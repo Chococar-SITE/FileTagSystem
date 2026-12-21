@@ -171,6 +171,18 @@ pub async fn logout() -> ApiResult<()> {
     empty(M::Post, "/api/auth/logout", None).await
 }
 
+pub async fn sessions() -> ApiResult<Vec<SessionInfo>> {
+    json(M::Get, "/api/auth/sessions", None).await
+}
+
+pub async fn revoke_session(id: &str) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/auth/sessions/{id}"), None).await
+}
+
+pub async fn revoke_other_sessions() -> ApiResult<CountResponse> {
+    json(M::Post, "/api/auth/sessions/revoke-others", None).await
+}
+
 pub async fn providers() -> ApiResult<Vec<String>> {
     json::<ProvidersResponse>(M::Get, "/api/auth/providers", None)
         .await

@@ -35,6 +35,15 @@ pub fn sqlite(t: OffsetDateTime) -> String {
         .unwrap_or_default()
 }
 
+/// Compact, sortable, filename-safe UTC stamp (`20260102-030405`).
+pub fn file_stamp(t: OffsetDateTime) -> String {
+    t.to_offset(time::UtcOffset::UTC)
+        .format(format_description!(
+            "[year][month][day]-[hour][minute][second]"
+        ))
+        .unwrap_or_default()
+}
+
 /// Parses any RFC 3339 timestamp (`Z` or a numeric offset).
 pub fn parse(s: &str) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(s, &Rfc3339).ok()
@@ -49,6 +58,7 @@ mod tests {
         let t = OffsetDateTime::from_unix_timestamp_nanos(1_767_323_045_000_006_000).unwrap();
         assert_eq!(rfc3339_micros(t), "2026-01-02T03:04:05.000006Z");
         assert_eq!(sqlite(t), "2026-01-02 03:04:05");
+        assert_eq!(file_stamp(t), "20260102-030405");
         assert_eq!(parse(&rfc3339(t)), Some(t));
         // Rows written by older versions use a numeric offset.
         assert!(parse("2026-01-02T03:04:05+00:00").is_some());

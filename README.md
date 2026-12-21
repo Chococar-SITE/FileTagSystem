@@ -99,7 +99,7 @@ cargo run --release -p filetag-server                          # 監聽 0.0.0.0:
 
 首次啟動會建立 `admin` 帳號(密碼取自 `ADMIN_PASSWORD`,未設則隨機產生並只印在終端機)——**請立即更改**。
 登入後在「瀏覽」頁新增儲存空間(伺服器上的資料夾)並掃描,再到「分類管理」建立欄位;頁面上有分類設計建議。
-設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。
+設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。資料庫每天自動備份到 `<DATA_DIR>/backups`(保留 `BACKUP_KEEP` 份,預設 7);若要強制管理員使用兩步驟驗證,設 `REQUIRE_ADMIN_2FA=true`。
 獨立掃描器 CLI:`cargo run --release -p filetag-scanner -- scan --root <資料夾>` 會輸出 NDJSON。
 
 ### 用 Docker 部署
@@ -110,7 +110,7 @@ cp .env.example .env            # 設定 APP_MASTER_KEY,首次啟動再設 ADMIN
 docker compose up -d            # http://localhost:8080
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 15 MB、壓縮後約 7 MB)、非 root 執行、不含 shell 與 libc;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 16 MB、壓縮後約 7.5 MB)、非 root 執行、不含 shell 與 libc;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
 
 ### 安全
 
@@ -207,7 +207,7 @@ cargo run --release -p filetag-server                          # listens on 0.0.
 # Dev: in another terminal run `cd web && trunk serve` (:5173, proxies /api → :8080)
 ```
 
-First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random and printed to the terminal only) — **change it immediately**. After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
+First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random and printed to the terminal only) — **change it immediately**. After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification. Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
 
 ### Deploy with Docker
 
@@ -217,7 +217,7 @@ cp .env.example .env            # set APP_MASTER_KEY (and ADMIN_PASSWORD for the
 docker compose up -d            # http://localhost:8080
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~15 MB, ~7 MB compressed), runs as non-root and has no shell or libc; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~16 MB, ~7.5 MB compressed), runs as non-root and has no shell or libc; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
 
 ### Security
 

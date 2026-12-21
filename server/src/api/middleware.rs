@@ -11,9 +11,30 @@ use axum::response::Response;
 use axum::Router;
 use std::net::SocketAddr;
 use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::compression::CompressionLayer;
+
+/// Brotli / gzip for the web UI (the WASM bundle shrinks ~3×) and JSON.
+/// File bytes from the raw endpoints (marked by Content-Disposition) and
+/// partial responses stay identity-encoded so HTTP Range keeps its meaning;
+/// already-compressed media is skipped too.
+fn compression() -> CompressionLayer<impl Predicate> {
+    let not_file_bytes =
+        |_: StatusCode, _: axum::http::Version, h: &HeaderMap, _: &axum::http::Extensions| {
+            !h.contains_key(header::CONTENT_DISPOSITION) && !h.contains_key(header::CONTENT_RANGE)
+        };
+    CompressionLayer::new().compress_when(
+        DefaultPredicate::new()
+            .and(NotForContentType::new("video/"))
+            .and(NotForContentType::new("audio/"))
+            .and(NotForContentType::new("application/zip"))
+            .and(not_file_bytes),
+    )
+}
 
 pub fn global(app: Router<AppState>, state: AppState) -> Router<AppState> {
-    app.layer(from_fn_with_state(state.clone(), rate_limit))
+    app.layer(compression())
+        .layer(from_fn_with_state(state.clone(), rate_limit))
         .layer(from_fn_with_state(state.clone(), origin_check))
         .layer(from_fn_with_state(state, security_headers))
         .layer(CatchPanicLayer::custom(|_| {

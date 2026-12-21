@@ -55,6 +55,10 @@ pub struct Config {
     /// Let OAuth sign-ins create new accounts. Off: only accounts that
     /// already exist (matched by verified email) can link and sign in.
     pub oauth_allow_signup: bool,
+    /// Daily database snapshots kept in `<data>/backups` (0 = no backups).
+    pub backup_keep: usize,
+    /// Admin rights (system or storage) only count once the account has 2FA.
+    pub require_admin_2fa: bool,
 }
 
 impl Config {
@@ -86,6 +90,8 @@ impl Config {
             thumb_cache_mb: env_parse("THUMB_CACHE_MB", 512),
             cookie_secure: env_bool("COOKIE_SECURE", false),
             oauth_allow_signup: env_bool("OAUTH_ALLOW_SIGNUP", false),
+            backup_keep: env_parse("BACKUP_KEEP", 7),
+            require_admin_2fa: env_bool("REQUIRE_ADMIN_2FA", false),
         }
     }
 
@@ -112,6 +118,8 @@ impl Config {
             thumb_cache_mb: 512,
             cookie_secure: false,
             oauth_allow_signup: false,
+            backup_keep: 7,
+            require_admin_2fa: false,
         }
     }
 }

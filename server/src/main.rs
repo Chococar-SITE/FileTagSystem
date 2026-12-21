@@ -7,8 +7,54 @@ use filetag_server::db::Db;
 use std::net::SocketAddr;
 use tracing_subscriber::EnvFilter;
 
+fn main() {
+    // `filetag-server healthcheck`: the container HEALTHCHECK (the image has
+    // no shell or curl), so it must not start the server or touch the DB.
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(healthcheck(&Config::from_env().http_addr));
+    }
+    serve();
+}
+
+/// GET /api/health on the configured address (a wildcard bind is probed on
+/// loopback). Exit code 0 = healthy, 1 = not.
+fn healthcheck(addr: &str) -> i32 {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let Some(mut sa) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
+        eprintln!("healthcheck: bad HTTP_ADDR {addr:?}");
+        return 1;
+    };
+    if sa.ip().is_unspecified() {
+        sa.set_ip(match sa.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        });
+    }
+    let probe = || -> std::io::Result<bool> {
+        let mut s = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head)?;
+        Ok(head.starts_with(b"HTTP/1.1 200") || head.starts_with(b"HTTP/1.0 200"))
+    };
+    match probe() {
+        Ok(true) => 0,
+        Ok(false) => {
+            eprintln!("healthcheck: unhealthy response");
+            1
+        }
+        Err(e) => {
+            eprintln!("healthcheck: {e}");
+            1
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -69,11 +115,33 @@ async fn run() -> filetag_server::error::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM (what `docker stop` and systemd send).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!("shutting down");
 }
 
 /// JWT signing key: `APP_JWT_KEY`, else a keyfile beside the master keyfile.

@@ -40,6 +40,25 @@ pub struct MeResponse {
     /// Effective system-level `admin` (shows the admin pages).
     #[serde(default)]
     pub is_admin: bool,
+    /// Holds admin rights that stay locked until 2FA is enabled
+    /// (`REQUIRE_ADMIN_2FA`).
+    #[serde(default)]
+    pub admin_needs_2fa: bool,
+}
+
+/// One signed-in device of the current user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// The session making this request.
+    #[serde(default)]
+    pub current: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

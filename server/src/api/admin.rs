@@ -261,6 +261,7 @@ pub async fn grant(
     if !req.grant.any() {
         return Err(Error::invalid("grant at least one action").into());
     }
+    state.admin_2fa_gate(&p).await?;
     // Folder/file by path: stat (normalizes the path) before the write lock.
     let target = match (req.resource_type, req.storage_id, req.path.clone()) {
         (ResourceType::File, Some(sid), Some(raw)) => Some((
@@ -330,6 +331,7 @@ pub async fn revoke(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
+    state.admin_2fa_gate(&p).await?;
     let (uid, groups) = (p.user_id, p.groups.clone());
     state
         .db

@@ -66,6 +66,10 @@ pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
         "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL",
         [id],
     )?;
+    c.execute(
+        "UPDATE user_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL",
+        [id],
+    )?;
     // Access tokens are stateless JWTs: a new epoch invalidates all of them.
     c.execute(
         "UPDATE users SET session_epoch = session_epoch + 1 WHERE id=?",

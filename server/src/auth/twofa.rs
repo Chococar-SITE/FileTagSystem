@@ -62,6 +62,15 @@ impl Auth {
         }
     }
 
+    /// Cheap check (no decryption) for per-request policy decisions.
+    pub fn has_2fa(c: &rusqlite::Connection, uid: i64) -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT COALESCE((SELECT is_enabled FROM user_2fa WHERE user_id=?), 0)",
+            [uid],
+            |r| r.get(0),
+        )?)
+    }
+
     pub async fn twofa_enabled(&self, uid: i64) -> Result<bool> {
         Ok(self.load_secret(uid).await?.is_some_and(|(_, e)| e))
     }

@@ -1,8 +1,9 @@
-//! The signed-in user's own account: password and two-step verification.
+//! The signed-in user's own account: password, two-step verification and
+//! signed-in devices.
 
 use crate::api;
 use crate::app::{notice, Session};
-use filetag_shared::TwoFaSetup;
+use filetag_shared::{SessionInfo, TwoFaSetup};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -21,6 +22,7 @@ pub fn AccountPage() -> impl IntoView {
             })}
             <PasswordCard/>
             <TwoFaCard/>
+            <SessionsCard/>
         </div>
     }
 }
@@ -88,6 +90,7 @@ fn TwoFaCard() -> impl IntoView {
                     setup.set(None);
                     code.set(String::new());
                     session.twofa.set(true);
+                    session.refresh(); // may unlock admin rights (REQUIRE_ADMIN_2FA)
                     notice.ok("已啟用兩步驟驗證");
                 }
                 Err(e) if e.status == 400 => notice.err("驗證碼不正確，請確認手機時間正確後再試"),
@@ -103,6 +106,7 @@ fn TwoFaCard() -> impl IntoView {
                     code.set(String::new());
                     backup.set(Vec::new());
                     session.twofa.set(false);
+                    session.refresh();
                     notice.ok("已停用兩步驟驗證");
                 }
                 Err(e) if e.status == 400 => notice.err("驗證碼不正確"),
@@ -189,4 +193,121 @@ fn QrCode(data: String) -> impl IntoView {
         </svg>
     }
     .into_any()
+}
+
+/// "Chrome · Windows" from a User-Agent string (best effort, display only).
+fn device_label(ua: Option<&str>) -> String {
+    let ua = ua.unwrap_or("");
+    let browser = if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("Chrome/") || ua.contains("CriOS/") {
+        "Chrome"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        ""
+    };
+    let os = if ua.contains("iPhone") || ua.contains("iPad") {
+        "iOS"
+    } else if ua.contains("Android") {
+        "Android"
+    } else if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Mac OS X") || ua.contains("Macintosh") {
+        "macOS"
+    } else if ua.contains("Linux") {
+        "Linux"
+    } else {
+        ""
+    };
+    match (browser, os) {
+        ("", "") if ua.is_empty() => "未知裝置".to_string(),
+        ("", "") => ua.chars().take(40).collect(),
+        (b, "") => b.to_string(),
+        ("", o) => o.to_string(),
+        (b, o) => format!("{b} · {o}"),
+    }
+}
+
+#[component]
+fn SessionsCard() -> impl IntoView {
+    let notice = notice();
+    let list = RwSignal::new(Vec::<SessionInfo>::new());
+    let load = move || {
+        spawn_local(async move {
+            match api::sessions().await {
+                Ok(v) => list.set(v),
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    load();
+    let sign_out = move |id: String| {
+        spawn_local(async move {
+            match api::revoke_session(&id).await {
+                Ok(()) => {
+                    notice.ok("已登出該裝置");
+                    load();
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let others = move |_| {
+        spawn_local(async move {
+            match api::revoke_other_sessions().await {
+                Ok(r) => {
+                    notice.ok(format!("已登出其他 {} 台裝置", r.count));
+                    load();
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    view! {
+        <div class="card stack">
+            <h3>"已登入的裝置"</h3>
+            <p class="hint">"列出目前仍能使用的登入（時間為 UTC）。看到不認得的裝置就登出它，並變更密碼。"</p>
+            <table class="table">
+                <thead><tr><th>"裝置"</th><th>"IP"</th><th>"最後使用"</th><th>"登入時間"</th><th></th></tr></thead>
+                <tbody>
+                    {move || list.get().into_iter().map(|s| {
+                        let id = s.id.clone();
+                        view! {
+                            <tr>
+                                <td>
+                                    {device_label(s.user_agent.as_deref())}
+                                    {s.current.then(|| view! { " " <span class="badge">"目前這台"</span> })}
+                                </td>
+                                <td class="nowrap small">{s.ip.clone().unwrap_or_default()}</td>
+                                <td class="nowrap small">{s.last_seen_at.clone()}</td>
+                                <td class="nowrap small">{s.created_at.clone()}</td>
+                                <td>{(!s.current).then(|| view! {
+                                    <button class="btn small" on:click=move |_| sign_out(id.clone())>"登出"</button>
+                                })}</td>
+                            </tr>
+                        }
+                    }).collect_view()}
+                </tbody>
+            </table>
+            <div><button class="btn" on:click=others
+                disabled=move || list.get().iter().all(|s| s.current)>"登出其他所有裝置"</button></div>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_label;
+
+    #[test]
+    fn labels_common_browsers() {
+        let chrome_win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+        assert_eq!(device_label(Some(chrome_win)), "Chrome · Windows");
+        let safari_ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+        assert_eq!(device_label(Some(safari_ios)), "Safari · iOS");
+        assert_eq!(device_label(None), "未知裝置");
+    }
 }

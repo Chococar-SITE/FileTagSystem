@@ -34,21 +34,31 @@ impl FromRequestParts<AppState> for Principal {
             .to_string();
         let claims = state.auth.jwt().verify(&token)?;
         let uid = claims.uid;
-        let (active, epoch, groups) = state
+        let sid = claims.sid.clone();
+        let (active, epoch, signed_out, groups) = state
             .db
             .read(move |c| {
-                let (active, epoch): (bool, i64) = c.query_row(
-                    "SELECT is_active, session_epoch FROM users WHERE id=?",
-                    [uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                let (active, epoch, signed_out): (bool, i64, bool) = c.query_row(
+                    "SELECT is_active, session_epoch,
+                            EXISTS (SELECT 1 FROM user_sessions
+                                    WHERE id=?2 AND revoked_at IS NOT NULL)
+                     FROM users WHERE id=?1",
+                    rusqlite::params![uid, sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
-                Ok((active, epoch, crate::auth::user_group_ids(c, uid)?))
+                Ok((
+                    active,
+                    epoch,
+                    signed_out,
+                    crate::auth::user_group_ids(c, uid)?,
+                ))
             })
             .await
             .map_err(|_| Error::Unauthorized)?;
         // Sessions revoked after this token was issued (password change or
-        // reset, deactivation) end immediately, not when the token expires.
-        if !active || claims.sep != epoch {
+        // reset, deactivation, signing this device out) end immediately, not
+        // when the token expires.
+        if !active || claims.sep != epoch || signed_out {
             return Err(Error::Unauthorized.into());
         }
         Ok(Principal {

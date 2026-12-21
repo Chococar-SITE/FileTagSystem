@@ -4,6 +4,7 @@
 mod jwt;
 mod oauth;
 mod tokens;
+pub use tokens::{describe_session, list_sessions, revoke_session, session_of_refresh};
 mod twofa;
 mod users;
 

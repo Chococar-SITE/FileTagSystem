@@ -1,6 +1,7 @@
 //! Background upkeep, run by `main`: scheduled rescans of storages that ask
 //! for them (every tick), thumbnail-cache eviction (hourly), and a daily purge
-//! of expired refresh tokens and old audit entries plus SQLite upkeep.
+//! of expired refresh tokens and old audit entries, SQLite upkeep, and a
+//! database snapshot (the last `BACKUP_KEEP` are kept).
 
 use crate::catalog;
 use crate::clock::{self, OffsetDateTime};
@@ -47,8 +48,64 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
                 Ok(Err(e)) => tracing::warn!("purge: {e}"),
                 Err(e) => tracing::warn!("purge task: {e}"),
             }
+            if cfg.backup_keep > 0 {
+                let (db2, dir, keep) = (db.clone(), cfg.data_dir.join("backups"), cfg.backup_keep);
+                match tokio::task::spawn_blocking(move || backup(&db2, &dir, keep, clock::now()))
+                    .await
+                {
+                    Ok(Ok(p)) => tracing::info!("backup: wrote {}", p.display()),
+                    Ok(Err(e)) => tracing::warn!("backup: {e}"),
+                    Err(e) => tracing::warn!("backup task: {e}"),
+                }
+            }
         }
     }
+}
+
+/// Writes a consistent snapshot of the live database to
+/// `dir/filetag-<stamp>.db` with `VACUUM INTO` (a reader connection, so
+/// writers are not blocked), owner-only on Unix, then keeps the newest `keep`.
+pub fn backup(
+    db: &Db,
+    dir: &Path,
+    keep: usize,
+    now: OffsetDateTime,
+) -> crate::error::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let path = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
+    if path.exists() {
+        std::fs::remove_file(&path)?; // VACUUM INTO refuses an existing file
+    }
+    let target = path.to_string_lossy().into_owned();
+    db.read_sync(|c| {
+        c.execute("VACUUM INTO ?", [&target])?;
+        Ok(())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut snaps: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("filetag-") && n.ends_with(".db"))
+        })
+        .collect();
+    snaps.sort(); // stamps sort chronologically
+    let excess = snaps.len().saturating_sub(keep);
+    for old in &snaps[..excess] {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(path)
 }
 
 /// Deletes refresh tokens past their expiry (replay detection only matters
@@ -63,6 +120,11 @@ pub fn purge(
         let tokens = c.execute(
             "DELETE FROM refresh_tokens WHERE expires_at < ?",
             [clock::rfc3339(now)],
+        )?;
+        // A session whose every refresh token is gone can never come back.
+        c.execute(
+            "DELETE FROM user_sessions WHERE id NOT IN (SELECT family_id FROM refresh_tokens)",
+            [],
         )?;
         let audit = if retention_days > 0 {
             let cutoff = clock::sqlite(now - clock::Duration::days(i64::from(retention_days)));
@@ -173,6 +235,41 @@ mod tests {
             !shard.join("0.png").exists() && shard.join("9.png").exists(),
             "oldest go first"
         );
+    }
+
+    #[test]
+    fn backups_are_consistent_private_and_rotated() {
+        let (d, db) = test_db();
+        db.write_sync(|c| {
+            c.execute_batch(
+                "INSERT INTO users(id,username,email,password_hash) VALUES (1,'u','u@x','h');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let dir = d.path().join("backups");
+        let t0 = clock::now();
+        let mut written = Vec::new();
+        for i in 0..4 {
+            written.push(backup(&db, &dir, 2, t0 + clock::Duration::seconds(i)).unwrap());
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        left.sort();
+        assert_eq!(left, written[2..].to_vec()); // only the newest two survive
+        let snap = rusqlite::Connection::open(&written[3]).unwrap();
+        let n: i64 = snap
+            .query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&written[3]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
     }
 
     #[test]

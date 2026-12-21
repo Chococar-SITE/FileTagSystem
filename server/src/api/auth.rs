@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
-    CodeRequest, LoginRequest, LoginResponse, MeResponse, PasswordChange, ProvidersResponse,
+    CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse, PasswordChange,
+    ProvidersResponse, SessionInfo,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -82,6 +83,25 @@ fn with_tokens(
     ))
 }
 
+/// Notes where a newly signed-in session comes from (IP, browser), for the
+/// owner's device list. Best effort: a failure here never fails the login.
+async fn describe(state: &AppState, refresh: &str, headers: &HeaderMap, peer: SocketAddr) {
+    let ip = client_ip(state, headers, Some(peer));
+    let ua = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let refresh = refresh.to_string();
+    if let Err(e) = state
+        .db
+        .write(move |c| crate::auth::describe_session(c, &refresh, &ip, &ua))
+        .await
+    {
+        tracing::warn!("session metadata: {e}");
+    }
+}
+
 fn clear_all(jar: CookieJar) -> CookieJar {
     jar.add(removal(COOKIE_ACCESS, "/"))
         .add(removal(COOKIE_REFRESH, "/api/auth"))
@@ -116,6 +136,9 @@ pub async fn login(
                     )
                 })
                 .await?;
+            if let LoginOutcome::Tokens { refresh, .. } = &out {
+                describe(&state, refresh, &headers, peer).await;
+            }
             Ok(match out {
                 LoginOutcome::Tokens {
                     user,
@@ -168,6 +191,7 @@ pub async fn login(
 
 pub async fn twofa_login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     jar: CookieJar,
     Json(req): Json<CodeRequest>,
@@ -183,6 +207,7 @@ pub async fn twofa_login(
             access,
             refresh,
         } => {
+            describe(&state, &refresh, &headers, peer).await;
             let sec = secure(&state, &headers);
             let jar = with_tokens(
                 jar.add(removal(COOKIE_PENDING, "/api/auth")),
@@ -242,10 +267,21 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         .await?;
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
+    let admin_needs_2fa = state.cfg.require_admin_2fa && !twofa_enabled && {
+        let groups = p.groups.clone();
+        state
+            .db
+            .read(move |c| {
+                crate::perm::resolve(c, uid, &groups, 0, "", crate::models::Action::Admin)
+            })
+            .await
+            .unwrap_or(false)
+    };
     Ok(axum::Json(MeResponse {
         user,
         twofa_enabled,
         is_admin,
+        admin_needs_2fa,
     }))
 }
 
@@ -253,6 +289,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
 /// fresh cookies.
 pub async fn change_password(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     p: Principal,
     headers: HeaderMap,
     jar: CookieJar,
@@ -262,6 +299,7 @@ pub async fn change_password(
         .auth
         .change_password(p.user_id, &req.current, &req.new)
         .await?;
+    describe(&state, &refresh, &headers, peer).await;
     let sec = secure(&state, &headers);
     Ok((
         with_tokens(jar, &state, sec, access, refresh),
@@ -378,6 +416,7 @@ pub struct CallbackQuery {
 
 pub async fn oauth_callback(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(provider): Path<String>,
     Query(q): Query<CallbackQuery>,
     headers: HeaderMap,
@@ -411,11 +450,14 @@ pub async fn oauth_callback(
     match state.auth.login_with_oauth(&provider, ou).await {
         Ok(LoginOutcome::Tokens {
             access, refresh, ..
-        }) => Ok((
-            with_tokens(jar, &state, sec, access, refresh),
-            Redirect::to("/"),
-        )
-            .into_response()),
+        }) => {
+            describe(&state, &refresh, &headers, peer).await;
+            Ok((
+                with_tokens(jar, &state, sec, access, refresh),
+                Redirect::to("/"),
+            )
+                .into_response())
+        }
         Ok(LoginOutcome::TwoFaRequired { pending, .. }) => Ok((
             jar.add(cookie(
                 COOKIE_PENDING,
@@ -435,6 +477,87 @@ pub async fn oauth_callback(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// The caller's signed-in devices.
+pub async fn sessions(
+    State(state): State<AppState>,
+    p: Principal,
+    jar: CookieJar,
+) -> ApiResult<axum::Json<Vec<SessionInfo>>> {
+    let uid = p.user_id;
+    let current = jar.get(COOKIE_REFRESH).map(|c| c.value().to_string());
+    Ok(axum::Json(
+        state
+            .db
+            .read(move |c| crate::auth::list_sessions(c, uid, current.as_deref()))
+            .await?,
+    ))
+}
+
+/// Signs out one of the caller's devices (its refresh and access tokens).
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<String>,
+) -> ApiResult<StatusCode> {
+    let uid = p.user_id;
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            crate::auth::revoke_session(&tx, uid, &sid)?;
+            audit::log(
+                &tx,
+                Some(uid),
+                audit::SESSION_REVOKE,
+                Some("user"),
+                Some(uid),
+                Some(json!({"count": 1})),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Signs out every device of the caller except this one.
+pub async fn revoke_other_sessions(
+    State(state): State<AppState>,
+    p: Principal,
+    jar: CookieJar,
+) -> ApiResult<axum::Json<CountResponse>> {
+    let uid = p.user_id;
+    let current = jar.get(COOKIE_REFRESH).map(|c| c.value().to_string());
+    let n = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let keep = match current.as_deref() {
+                Some(r) => crate::auth::session_of_refresh(&tx, r)?,
+                None => None,
+            };
+            let mut n: i64 = 0;
+            for s in crate::auth::list_sessions(&tx, uid, None)? {
+                if Some(&s.id) != keep.as_ref() {
+                    crate::auth::revoke_session(&tx, uid, &s.id)?;
+                    n += 1;
+                }
+            }
+            audit::log(
+                &tx,
+                Some(uid),
+                audit::SESSION_REVOKE,
+                Some("user"),
+                Some(uid),
+                Some(json!({"count": n, "others": true})),
+            )?;
+            tx.commit()?;
+            Ok(n)
+        })
+        .await?;
+    Ok(axum::Json(CountResponse { count: n }))
 }
 
 fn constant_eq(a: &str, b: &str) -> bool {
