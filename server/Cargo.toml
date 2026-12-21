@@ -30,7 +30,7 @@ bcrypt = "0.19"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 aes-gcm = "0.11"
 sha2 = "0.10"
-rand = "0.8"
+rand = "0.10"
 base64 = "0.22"
 hex = "0.4"
 url = "2"
