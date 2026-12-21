@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["scanner", "shared", "server", "web"]
-default-members = ["scanner", "shared", "server", "web"]
+members = ["scanner", "shared", "server", "web", "e2e"]
+default-members = ["scanner", "shared", "server"]
 
 [workspace.package]
 version = "0.2.0"

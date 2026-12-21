@@ -43,9 +43,10 @@
 
 ## 開發慣例
 
-- **Cargo workspace**(根目錄 `Cargo.toml`;成員 `scanner` / `shared` / `server` / `web`,`default-members` 不含 web)。CI 檢查:
+- **Cargo workspace**(根目錄 `Cargo.toml`;成員 `scanner` / `shared` / `server` / `web` / `e2e`,`default-members` 只含前三者)。CI 檢查:
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
+  - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。
   - 依賴漏洞:`cargo audit`(security workflow)
 - **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write(|c| ..)`(spawn_blocking)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。

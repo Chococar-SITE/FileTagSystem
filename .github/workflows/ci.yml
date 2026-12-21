@@ -36,7 +36,7 @@ jobs:
       - run: cargo test --workspace
 
   web:
-    name: Web UI (trunk build)
+    name: Web UI (trunk build, browser e2e)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -52,6 +52,13 @@ jobs:
       - name: Build
         working-directory: web
         run: trunk build --release
+      - name: Browser end-to-end tests (real server + headless Chrome)
+        env:
+          E2E_REQUIRED: "1"
+          CHROME: /usr/bin/google-chrome
+        run: |
+          cargo build -p filetag-server
+          cargo test -p filetag-e2e -- --test-threads=1
       - uses: actions/upload-artifact@v7
         with:
           name: web-dist
