@@ -2,7 +2,7 @@ name: Security
 
 on:
   push:
-    branches: [main, master, "claude/**"]
+    branches: [main]
   pull_request:
   schedule:
     - cron: "0 6 * * 1" # weekly, Monday 06:00 UTC
@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: security-${{ github.ref }}
-  cancel-in-progress: true
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Scan the full git history + working tree for committed secrets.
@@ -57,21 +57,9 @@ jobs:
         with:
           fail-on-severity: high
 
-  # Known-vulnerability advisories for the whole Cargo workspace (RustSec).
-  cargo-audit:
-    name: Rust advisories (cargo audit)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo install --locked cargo-audit
-      - run: cargo audit
-
-  # Supply-chain policy (deny.toml): advisories incl. unmaintained crates,
-  # permissive licences only, crates.io as the only source, no wildcards.
+  # Supply-chain policy (deny.toml): RustSec advisories (vulnerable, unmaintained,
+  # unsound, yanked; the same database cargo audit reads), permissive licences
+  # only, crates.io as the only source, no wildcards.
   cargo-deny:
     name: Rust supply chain (cargo deny)
     runs-on: ubuntu-latest
@@ -81,6 +69,10 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # PRs restore main's cache but never save their own (no cache thrash).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # rust-cache keeps ~/.cargo/bin: a no-op unless a newer release exists.
       - run: cargo install --locked cargo-deny
       - run: cargo deny check
 

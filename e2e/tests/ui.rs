@@ -158,6 +158,17 @@ fn browser() -> Option<Browser> {
             std::ffi::OsStr::new("--disable-background-networking"),
             std::ffi::OsStr::new("--disable-component-update"),
             std::ffi::OsStr::new("--no-first-run"),
+            // Hermetic: no Google services, pings or update checks mid-test.
+            std::ffi::OsStr::new("--disable-sync"),
+            std::ffi::OsStr::new("--disable-domain-reliability"),
+            std::ffi::OsStr::new("--disable-client-side-phishing-detection"),
+            std::ffi::OsStr::new("--no-pings"),
+            std::ffi::OsStr::new("--metrics-recording-only"),
+            std::ffi::OsStr::new("--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,NetworkTimeServiceQuerying"),
+            std::ffi::OsStr::new("--disable-default-apps"),
+            std::ffi::OsStr::new("--no-default-browser-check"),
+            // The first tab must not load the (remote) New Tab Page.
+            std::ffi::OsStr::new("about:blank"),
         ])
         .build()
         .unwrap();
