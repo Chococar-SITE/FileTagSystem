@@ -56,12 +56,58 @@ pub fn BrowserPage() -> impl IntoView {
             }
         }
     });
-    // Leaving a directory clears selection and focus.
+    // Big folders render in pages; a name filter narrows the list.
+    const PAGE: usize = 300;
+    let name_filter = RwSignal::new(String::new());
+    let shown = RwSignal::new(PAGE);
+    let filtered = Memo::new(move |_| {
+        let q = name_filter.get().trim().to_lowercase();
+        listing
+            .get()
+            .and_then(|r| r.ok())
+            .flatten()
+            .map(|l| {
+                l.entries
+                    .into_iter()
+                    .filter(|e| q.is_empty() || file_name(&e.path).to_lowercase().contains(&q))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    let visible_paths = move || {
+        filtered.with(|f| {
+            f.iter()
+                .take(shown.get())
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let all_selected = move || {
+        let v = visible_paths();
+        !v.is_empty() && selected.with(|s| v.iter().all(|p| s.contains(p)))
+    };
+    let toggle_all = move |_| {
+        let v = visible_paths();
+        if all_selected() {
+            selected.update(|s| s.retain(|p| !v.contains(p)));
+        } else {
+            selected.update(|s| {
+                for p in v {
+                    if !s.contains(&p) {
+                        s.push(p);
+                    }
+                }
+            });
+        }
+    };
+    // Leaving a directory clears selection, focus and the filter.
     Effect::new(move |_| {
         path.track();
         storage.track();
         selected.set(Vec::new());
         focus.set(None);
+        name_filter.set(String::new());
+        shown.set(PAGE);
     });
 
     let go = {
@@ -153,7 +199,16 @@ pub fn BrowserPage() -> impl IntoView {
             }}
 
             <div class="browser-main">
-                <div class="listing">
+                                <div class="listing">
+                    <Show when=move || matches!(listing.get(), Some(Ok(Some(_))))>
+                        <div class="list-head">
+                            <input type="checkbox" title="全選目前顯示的項目" aria-label="全選" prop:checked=all_selected on:change=toggle_all/>
+                            <input type="search" class="list-filter" placeholder="篩選此資料夾…" aria-label="篩選此資料夾"
+                                prop:value=move || name_filter.get()
+                                on:input=move |ev| { name_filter.set(event_target_value(&ev)); shown.set(PAGE); }/>
+                            <span class="muted small">{move || format!("{} 項", filtered.with(Vec::len))}</span>
+                        </div>
+                    </Show>
                     {
                         let go = go.clone();
                         move || match listing.get() {
@@ -161,12 +216,25 @@ pub fn BrowserPage() -> impl IntoView {
                             Some(Err(e)) => view! { <p class="error pad">{e.to_string()}</p> }.into_any(),
                             Some(Ok(None)) => view! { <p class="hint pad">"請先選擇儲存空間"</p> }.into_any(),
                             Some(Ok(Some(l))) if l.entries.is_empty() => view! { <p class="hint pad">"此資料夾是空的"</p> }.into_any(),
-                            Some(Ok(Some(l))) => {
+                            Some(Ok(Some(_))) => {
                                 let sid = storage.get_untracked().unwrap_or_default();
-                                l.entries.into_iter().map(|e| {
-                                    let go = go.clone();
-                                    view! { <Row entry=e sid=sid selected=selected focus=focus preview=preview go=Callback::new(go)/> }
-                                }).collect_view().into_any()
+                                let limit = shown.get();
+                                let (rows, rest) = filtered.with(|all| (all.iter().take(limit).cloned().collect::<Vec<_>>(), all.len().saturating_sub(limit)));
+                                if rows.is_empty() {
+                                    return view! { <p class="hint pad">"沒有符合的項目"</p> }.into_any();
+                                }
+                                let go = go.clone();
+                                view! {
+                                    {rows.into_iter().map(|e| {
+                                        let go = go.clone();
+                                        view! { <Row entry=e sid=sid selected=selected focus=focus preview=preview go=Callback::new(go)/> }
+                                    }).collect_view()}
+                                    {(rest > 0).then(|| view! {
+                                        <p class="center"><button class="btn" on:click=move |_| shown.update(|n| *n += PAGE)>
+                                            {format!("顯示更多（還有 {rest} 項）")}
+                                        </button></p>
+                                    })}
+                                }.into_any()
                             }
                         }
                     }

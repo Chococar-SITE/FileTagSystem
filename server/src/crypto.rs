@@ -3,10 +3,11 @@
 //! retired keys stay in the ring to decrypt legacy blobs.
 
 use crate::error::{Error, Result};
-use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -69,15 +70,16 @@ impl KeyRing {
             .keys
             .get(id)
             .ok_or_else(|| Error::internal("crypto: unknown key id"))?;
-        Ok(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
+        Aes256Gcm::new_from_slice(key).map_err(|_| Error::internal("crypto: bad key length"))
     }
 
     /// Seals plaintext under the active key → `keyid:base64(nonce‖ct)`.
     pub fn encrypt(&self, plain: &[u8]) -> Result<String> {
         let cipher = self.cipher(&self.active_id)?;
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let mut nonce = [0u8; NONCE_SIZE];
+        OsRng.fill_bytes(&mut nonce);
         let ct = cipher
-            .encrypt(&nonce, plain)
+            .encrypt(&Nonce::from(nonce), plain)
             .map_err(|_| Error::internal("crypto: encrypt failed"))?;
         let mut sealed = nonce.to_vec();
         sealed.extend_from_slice(&ct);
@@ -102,7 +104,11 @@ impl KeyRing {
         }
         let (nonce, ct) = raw.split_at(NONCE_SIZE);
         cipher
-            .decrypt(Nonce::from_slice(nonce), ct)
+            .decrypt(
+                &Nonce::try_from(nonce)
+                    .map_err(|_| Error::internal("crypto: malformed ciphertext blob"))?,
+                ct,
+            )
             .map_err(|_| Error::internal("crypto: decrypt failed"))
     }
 
@@ -181,6 +187,22 @@ mod tests {
         assert_eq!(ring_new.decrypt_str(&blob).unwrap(), "secret");
         assert!(ring_new.needs_reencrypt(&blob));
         assert!(!ring_new.needs_reencrypt(&ring_new.encrypt_str("x").unwrap()));
+    }
+
+    /// NIST GCM test case 14 (AES-256, zero key/IV, 16 zero bytes): proves the
+    /// on-disk format is standard AES-GCM, so blobs written by any earlier
+    /// version (or library) keep decrypting across upgrades.
+    #[test]
+    fn nist_known_answer() {
+        let key = [0u8; 32];
+        let ring = KeyRing::new(&key, &[]).unwrap();
+        let ct_tag =
+            hex::decode("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
+                .unwrap();
+        let mut sealed = vec![0u8; 12];
+        sealed.extend_from_slice(&ct_tag);
+        let blob = format!("{}:{}", ring.active_id(), B64.encode(sealed));
+        assert_eq!(ring.decrypt(&blob).unwrap(), vec![0u8; 16]);
     }
 
     #[test]
