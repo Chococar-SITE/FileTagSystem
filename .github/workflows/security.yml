@@ -67,6 +67,18 @@ jobs:
       - run: cargo install --locked cargo-audit
       - run: cargo audit
 
+  # Supply-chain policy (deny.toml): advisories incl. unmaintained crates,
+  # permissive licences only, crates.io as the only source, no wildcards.
+  cargo-deny:
+    name: Rust supply chain (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked cargo-deny
+      - run: cargo deny check
+
   # NOTE: CodeQL static analysis is provided by GitHub's *default* code-scanning
   # setup (Settings → Code security → Code scanning), which is enabled on this
   # repo. An advanced CodeQL workflow is intentionally NOT defined here: running

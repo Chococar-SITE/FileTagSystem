@@ -110,7 +110,7 @@ cp .env.example .env            # 設定 APP_MASTER_KEY,首次啟動再設 ADMIN
 docker compose up -d            # http://localhost:8080
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 distroless 為基底、非 root 執行、不含 shell;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 15 MB、壓縮後約 7 MB)、非 root 執行、不含 shell 與 libc;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
 
 ### 安全
 
@@ -217,7 +217,7 @@ cp .env.example .env            # set APP_MASTER_KEY (and ADMIN_PASSWORD for the
 docker compose up -d            # http://localhost:8080
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is distroless, runs as non-root and has no shell; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~15 MB, ~7 MB compressed), runs as non-root and has no shell or libc; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
 
 ### Security
 

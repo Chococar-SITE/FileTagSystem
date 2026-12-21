@@ -2,8 +2,8 @@
 //! revoked token revokes its whole family (theft detection, §6.4).
 
 use super::Auth;
+use crate::clock;
 use crate::error::{Error, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -11,6 +11,14 @@ pub(crate) fn random_token() -> String {
     let mut b = [0u8; 32];
     crate::crypto::fill_random(&mut b);
     hex::encode(b)
+}
+
+fn session_epoch(c: &Connection, uid: i64) -> Result<i64> {
+    Ok(
+        c.query_row("SELECT session_epoch FROM users WHERE id=?", [uid], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 pub(crate) fn hash_token(t: &str) -> String {
@@ -21,30 +29,31 @@ impl Auth {
     fn insert_refresh(&self, c: &Connection, uid: i64, family: &str) -> Result<String> {
         let tok = random_token();
         let exp =
-            Utc::now() + chrono::Duration::from_std(self.refresh_ttl).map_err(Error::internal)?;
+            clock::now() + clock::Duration::try_from(self.refresh_ttl).map_err(Error::internal)?;
         c.execute(
             "INSERT INTO refresh_tokens(user_id, token_hash, family_id, expires_at) VALUES (?,?,?,?)",
-            params![uid, hash_token(&tok), family, exp.to_rfc3339()],
+            params![uid, hash_token(&tok), family, clock::rfc3339(exp)],
         )?;
         Ok(tok)
     }
 
     /// A fresh access + refresh pair in a new family.
     pub async fn issue_tokens(&self, uid: i64) -> Result<(String, String)> {
-        let access = self.jwt.issue(uid)?;
         let family = random_token();
         let refresh = random_token();
         let hash = hash_token(&refresh);
-        let exp = (Utc::now()
-            + chrono::Duration::from_std(self.refresh_ttl).map_err(Error::internal)?)
-        .to_rfc3339();
-        self.db
+        let exp = clock::rfc3339(
+            clock::now() + clock::Duration::try_from(self.refresh_ttl).map_err(Error::internal)?,
+        );
+        let jwt = self.jwt.clone();
+        let access = self
+            .db
             .write(move |c| {
                 c.execute(
                     "INSERT INTO refresh_tokens(user_id, token_hash, family_id, expires_at) VALUES (?,?,?,?)",
                     params![uid, hash, family, exp],
                 )?;
-                Ok(())
+                jwt.issue(uid, session_epoch(c, uid)?)
             })
             .await?;
         Ok((access, refresh))
@@ -76,15 +85,15 @@ impl Auth {
             tx.commit()?;
             return Err(Error::Unauthorized);
         }
-        let expired = DateTime::parse_from_rfc3339(&expires)
-            .map(|e| Utc::now() > e)
-            .unwrap_or(true);
+        let expired = clock::parse(&expires).is_none_or(|e| clock::now() > e);
         if expired {
             return Err(Error::Unauthorized);
         }
-        let active: bool = tx.query_row("SELECT is_active FROM users WHERE id=?", [uid], |r| {
-            r.get(0)
-        })?;
+        let (active, epoch): (bool, i64) = tx.query_row(
+            "SELECT is_active, session_epoch FROM users WHERE id=?",
+            [uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         if !active {
             return Err(Error::Unauthorized);
         }
@@ -93,7 +102,7 @@ impl Auth {
             [id],
         )?;
         let new_refresh = self.insert_refresh(&tx, uid, &family)?;
-        let access = self.jwt.issue(uid)?;
+        let access = self.jwt.issue(uid, epoch)?;
         tx.commit()?;
         Ok((access, new_refresh, uid))
     }

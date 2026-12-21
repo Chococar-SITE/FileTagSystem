@@ -52,6 +52,9 @@ pub struct Config {
     pub thumb_cache_mb: u64,
     /// Force the `Secure` cookie flag (set when served over HTTPS).
     pub cookie_secure: bool,
+    /// Let OAuth sign-ins create new accounts. Off: only accounts that
+    /// already exist (matched by verified email) can link and sign in.
+    pub oauth_allow_signup: bool,
 }
 
 impl Config {
@@ -82,6 +85,7 @@ impl Config {
             audit_retention_days: env_parse("AUDIT_RETENTION_DAYS", 365),
             thumb_cache_mb: env_parse("THUMB_CACHE_MB", 512),
             cookie_secure: env_bool("COOKIE_SECURE", false),
+            oauth_allow_signup: env_bool("OAUTH_ALLOW_SIGNUP", false),
         }
     }
 
@@ -107,6 +111,7 @@ impl Config {
             audit_retention_days: 365,
             thumb_cache_mb: 512,
             cookie_secure: false,
+            oauth_allow_signup: false,
         }
     }
 }

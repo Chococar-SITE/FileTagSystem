@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A single NDJSON record emitted for one file or directory.
 #[derive(Debug, Serialize, Deserialize)]
@@ -11,9 +11,11 @@ pub struct FileRecord {
     /// Byte size for files; null for directories (computed later by server).
     pub size_bytes: Option<u64>,
     /// RFC3339 UTC string, or null when unavailable.
-    pub modified_at_fs: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub modified_at_fs: Option<OffsetDateTime>,
     /// RFC3339 UTC string, or null when unavailable (Linux birth time is null).
-    pub created_at_fs: Option<DateTime<Utc>>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub created_at_fs: Option<OffsetDateTime>,
 }
 
 impl FileRecord {

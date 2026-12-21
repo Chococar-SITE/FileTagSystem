@@ -3,6 +3,7 @@ name = "filetag-web"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "FileTagSystem web UI (Leptos, client-side rendered WebAssembly)"
 
 [dependencies]

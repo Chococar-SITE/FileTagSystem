@@ -193,6 +193,7 @@ impl Auth {
             return Err(Error::InvalidCredentials);
         }
         let provider = provider.to_string();
+        let allow_signup = self.oauth_allow_signup;
         let hash = hash_password(&random_url(24))?; // unusable password for OAuth-only accounts
         let uid = self
             .db
@@ -218,6 +219,11 @@ impl Auth {
                     .optional()?;
                 let uid = match existing {
                     Some(id) => id,
+                    // Closed by default: a public server must not hand an
+                    // account to anyone with a GitHub or Google login.
+                    None if !allow_signup => {
+                        return Err(Error::Forbidden("signup_disabled".into()))
+                    }
                     None => {
                         let base = derive_username(&ou.email);
                         let mut username = base.clone();
@@ -315,6 +321,26 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(again, LoginOutcome::Tokens { .. }));
+    }
+
+    #[tokio::test]
+    async fn signup_only_when_enabled() {
+        let (_d, db) = test_db();
+        let mut auth = test_auth(&db);
+        let carol = || OAuthUser {
+            provider_id: "77".into(),
+            email: "carol@x.com".into(),
+            email_verified: true,
+        };
+        let r = auth.login_with_oauth("google", carol()).await;
+        assert!(matches!(r, Err(Error::Forbidden(m)) if m == "signup_disabled"));
+        assert_eq!(db.read_sync(crate::auth::count_users).unwrap(), 0);
+        auth.oauth_allow_signup = true;
+        let ok = auth.login_with_oauth("google", carol()).await.unwrap();
+        let LoginOutcome::Tokens { user, .. } = ok else {
+            panic!()
+        };
+        assert_eq!(user.username, "carol");
     }
 
     #[test]

@@ -7,6 +7,14 @@ updates:
     commit-message:
       prefix: "ci"
 
+  # Base images in the Dockerfile (pinned by digest).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "docker"
+
   - package-ecosystem: cargo
     directory: /
     schedule:

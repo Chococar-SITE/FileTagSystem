@@ -427,6 +427,9 @@ pub async fn oauth_callback(
             Redirect::to("/login?twofa=1"),
         )
             .into_response()),
+        Err(Error::Forbidden(m)) if m == "signup_disabled" => {
+            Ok((jar, Redirect::to("/login?error=no_account")).into_response())
+        }
         Err(Error::Forbidden(_)) => {
             Ok((jar, Redirect::to("/login?error=email_unverified")).into_response())
         }

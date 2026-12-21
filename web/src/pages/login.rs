@@ -16,6 +16,7 @@ pub fn LoginPage() -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(query.with_untracked(|q| match q.get("error").as_deref() {
         Some("email_unverified") => Some("此第三方帳號的 Email 尚未驗證，無法登入。".to_string()),
+        Some("no_account") => Some("此第三方帳號沒有對應的本系統帳號，請聯絡管理員。".to_string()),
         Some(_) => Some("第三方登入失敗，請再試一次。".to_string()),
         None => None,
     }));

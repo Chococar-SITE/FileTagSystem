@@ -3,6 +3,7 @@ name = "filetag-scanner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "File scanner for the File Tag Management System — emits NDJSON to stdout or records in-process"
 authors = []
 
@@ -19,7 +20,7 @@ clap = { version = "4", features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = "1.1"
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["serde-well-known"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }

@@ -8,7 +8,6 @@
 use crate::catalog;
 use crate::db::Db;
 use crate::error::{Error, Result};
-use chrono::{SecondsFormat, Utc};
 use filetag_scanner::ndjson::FileRecord;
 use filetag_scanner::scan::{walk, ScanOptions};
 use filetag_shared::{ScanSettings, ScanStatus};
@@ -23,7 +22,7 @@ const BATCH: usize = 1000;
 
 /// Fixed-width UTC timestamps so string comparison orders correctly.
 pub fn ts() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
+    crate::clock::rfc3339_micros(crate::clock::now())
 }
 
 /// Streams records into `files` for one storage. Paths from the scanner are
@@ -124,8 +123,8 @@ impl<'a> Ingestor<'a> {
                         format!("{prefix}{}", r.path),
                         r.is_dir,
                         r.size_bytes.map(|s| s as i64),
-                        r.modified_at_fs.map(|t| t.to_rfc3339()),
-                        r.created_at_fs.map(|t| t.to_rfc3339()),
+                        r.modified_at_fs.map(crate::clock::rfc3339),
+                        r.created_at_fs.map(crate::clock::rfc3339),
                         start,
                     ])?;
                 }

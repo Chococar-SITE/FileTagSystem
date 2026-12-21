@@ -58,12 +58,17 @@ pub fn set_password_hash(c: &Connection, id: i64, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ends every session of a user by revoking all refresh tokens; access
-/// tokens die at their (short) expiry, and deactivated users are refused at
-/// once by the request extractor.
+/// Ends every session of a user: revokes all refresh tokens and moves the
+/// user's session epoch, which the request extractor checks on every access
+/// token.
 pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
     c.execute(
         "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL",
+        [id],
+    )?;
+    // Access tokens are stateless JWTs: a new epoch invalidates all of them.
+    c.execute(
+        "UPDATE users SET session_epoch = session_epoch + 1 WHERE id=?",
         [id],
     )?;
     Ok(())
