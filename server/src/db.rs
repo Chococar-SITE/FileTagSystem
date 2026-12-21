@@ -30,6 +30,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0004_scan_and_2fa.sql",
         include_str!("db/migrations/0004_scan_and_2fa.sql"),
     ),
+    (
+        5,
+        "0005_session_cutoff.sql",
+        include_str!("db/migrations/0005_session_cutoff.sql"),
+    ),
 ];
 
 const READERS: usize = 4;

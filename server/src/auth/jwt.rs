@@ -12,10 +12,14 @@ pub struct Claims {
     pub pur: String,
     pub exp: u64,
     pub iat: u64,
+    /// The user's session epoch when issued (`users.session_epoch`).
+    #[serde(default)]
+    pub sep: i64,
 }
 
 /// HS256 issuer/verifier. HS256 is the ONLY accepted algorithm, which rejects
 /// `alg=none` and RS256→HS256 downgrades (§6.4).
+#[derive(Clone)]
 pub struct Jwt {
     enc: EncodingKey,
     dec: DecodingKey,
@@ -43,23 +47,25 @@ impl Jwt {
         })
     }
 
-    fn sign(&self, uid: i64, pur: &str, ttl: Duration) -> Result<String> {
+    fn sign(&self, uid: i64, sep: i64, pur: &str, ttl: Duration) -> Result<String> {
         let iat = now();
         let claims = Claims {
             uid,
             pur: pur.into(),
             iat,
             exp: iat + ttl.as_secs(),
+            sep,
         };
         encode(&Header::new(Algorithm::HS256), &claims, &self.enc).map_err(Error::internal)
     }
 
-    pub fn issue(&self, uid: i64) -> Result<String> {
-        self.sign(uid, PURPOSE_ACCESS, self.access_ttl)
+    /// An access token stamped with the user's current session epoch.
+    pub fn issue(&self, uid: i64, sep: i64) -> Result<String> {
+        self.sign(uid, sep, PURPOSE_ACCESS, self.access_ttl)
     }
 
     pub fn issue_pending(&self, uid: i64) -> Result<String> {
-        self.sign(uid, PURPOSE_PENDING, self.pending_ttl)
+        self.sign(uid, 0, PURPOSE_PENDING, self.pending_ttl)
     }
 
     fn verify_purpose(&self, token: &str, pur: &str) -> Result<Claims> {
@@ -96,7 +102,7 @@ mod tests {
     #[test]
     fn round_trip_and_purpose() {
         let j = jwt();
-        let t = j.issue(7).unwrap();
+        let t = j.issue(7, 0).unwrap();
         assert_eq!(j.verify(&t).unwrap().uid, 7);
         assert!(j.verify_pending(&t).is_err());
         let p = j.issue_pending(7).unwrap();
@@ -113,7 +119,7 @@ mod tests {
             now() + 600
         ));
         assert!(j.verify(&format!("{header}.{body}.")).is_err());
-        let t = j.issue(1).unwrap();
+        let t = j.issue(1, 0).unwrap();
         let mut parts: Vec<&str> = t.split('.').collect();
         let forged = B64.encode(format!(
             r#"{{"uid":2,"pur":"access","exp":{},"iat":0}}"#,

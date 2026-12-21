@@ -6,7 +6,7 @@ use super::error::error_response;
 use super::AppState;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::{from_fn, from_fn_with_state, Next};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
 use std::net::SocketAddr;
@@ -14,8 +14,8 @@ use tower_http::catch_panic::CatchPanicLayer;
 
 pub fn global(app: Router<AppState>, state: AppState) -> Router<AppState> {
     app.layer(from_fn_with_state(state.clone(), rate_limit))
-        .layer(from_fn_with_state(state, origin_check))
-        .layer(from_fn(security_headers))
+        .layer(from_fn_with_state(state.clone(), origin_check))
+        .layer(from_fn_with_state(state, security_headers))
         .layer(CatchPanicLayer::custom(|_| {
             tracing::error!("handler panicked");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -90,9 +90,26 @@ async fn origin_check(State(_state): State<AppState>, req: Request, next: Next) 
     next.run(req).await
 }
 
-async fn security_headers(req: Request, next: Next) -> Response {
+async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    // Process isolation: no cross-origin window may script us, and no other
+    // site may embed our responses (file bytes, thumbnails, JSON).
+    h.insert(
+        "cross-origin-opener-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        "cross-origin-resource-policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    if state.cfg.cookie_secure {
+        // Served over HTTPS: pin browsers to it.
+        h.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     h.insert(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),

@@ -39,6 +39,9 @@ pub struct AppState {
     /// Separate, 10× larger bucket for media bytes (thumbnails, raw), which
     /// a single page requests by the dozen.
     pub media_limiter: Arc<TokenBucket>,
+    /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
+    /// (pixel-limited), so unbounded parallelism is a memory-exhaustion lever.
+    pub thumb_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -52,6 +55,7 @@ impl AppState {
             cfg.login_max_fails,
             cfg.login_lockout,
         )?;
+        auth.oauth_allow_signup = cfg.oauth_allow_signup;
         if cfg.github.configured() {
             auth.register_oauth(
                 "github",
@@ -94,6 +98,9 @@ impl AppState {
             db,
             auth: Arc::new(auth),
             jobs: Jobs::default(),
+            thumb_slots: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
+            )),
         })
     }
 

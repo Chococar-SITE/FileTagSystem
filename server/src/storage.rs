@@ -3,7 +3,6 @@
 //! (or stronger) permission on top (§6.3).
 
 use crate::error::{Error, Result};
-use chrono::{DateTime, Utc};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
@@ -14,7 +13,7 @@ pub struct FileInfo {
     pub path: String,
     pub is_dir: bool,
     pub size: i64,
-    pub modified: Option<DateTime<Utc>>,
+    pub modified: Option<time::OffsetDateTime>,
 }
 
 pub trait Provider: Send + Sync {
@@ -165,7 +164,12 @@ fn to_info(rel: &str, meta: &std::fs::Metadata) -> FileInfo {
         path: normalize_rel(rel, is_dir),
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
-        modified: meta.modified().ok().map(DateTime::<Utc>::from),
+        modified: meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i128::try_from(d.as_nanos()).ok())
+            .and_then(|n| time::OffsetDateTime::from_unix_timestamp_nanos(n).ok()),
     }
 }
 

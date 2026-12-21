@@ -197,7 +197,7 @@ pub fn provider(c: &Connection, storage_id: i64) -> Result<Box<dyn Provider>> {
 /// inside the same transaction as the write that needs the id.
 pub fn materialize(c: &Connection, storage_id: i64, fi: &FileInfo) -> Result<i64> {
     let size = if fi.is_dir { None } else { Some(fi.size) };
-    let modified = fi.modified.map(|t| t.to_rfc3339());
+    let modified = fi.modified.map(crate::clock::rfc3339);
     c.execute(
         "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs)
          VALUES (?,?,?,?,?) ON CONFLICT(storage_id, path) DO NOTHING",
@@ -274,7 +274,7 @@ pub fn list_children(c: &Connection, storage_id: i64, rel: &str) -> Result<Vec<F
             let row = known.get(&e.path);
             FileEntry {
                 size_bytes: if e.is_dir { None } else { Some(e.size) },
-                modified_at_fs: e.modified.map(|t| t.to_rfc3339()),
+                modified_at_fs: e.modified.map(crate::clock::rfc3339),
                 id: row.map(|r| r.0),
                 thumbnail_path: row.and_then(|r| r.1.clone()),
                 tags: Vec::new(),

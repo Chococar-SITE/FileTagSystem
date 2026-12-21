@@ -1,9 +1,9 @@
 use crate::ndjson::FileRecord;
-use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use time::OffsetDateTime;
 
 /// Options for a single scan run.
 pub struct ScanOptions {
@@ -305,16 +305,15 @@ fn build_relative_path(
     Some(path_str)
 }
 
-/// Convert `SystemTime` to a UTC `DateTime`, returning `None` on error.
-fn system_time_to_utc(t: Option<SystemTime>) -> Option<DateTime<Utc>> {
-    t.and_then(|st| {
-        let duration = st.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-        DateTime::<Utc>::from_timestamp(duration.as_secs() as i64, duration.subsec_nanos())
-    })
+/// Convert `SystemTime` to a UTC timestamp, returning `None` when it cannot
+/// be represented (pre-epoch or absurd far-future mtimes must not panic).
+fn system_time_to_utc(t: Option<SystemTime>) -> Option<OffsetDateTime> {
+    let d = t?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    OffsetDateTime::from_unix_timestamp_nanos(i128::try_from(d.as_nanos()).ok()?).ok()
 }
 
 /// Get the birth/created time. On Linux this is typically unavailable → null.
-fn get_created_at(meta: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+fn get_created_at(meta: &std::fs::Metadata) -> Option<OffsetDateTime> {
     #[cfg(windows)]
     {
         system_time_to_utc(meta.created().ok())

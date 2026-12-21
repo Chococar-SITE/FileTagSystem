@@ -34,18 +34,21 @@ impl FromRequestParts<AppState> for Principal {
             .to_string();
         let claims = state.auth.jwt().verify(&token)?;
         let uid = claims.uid;
-        let (active, groups) = state
+        let (active, epoch, groups) = state
             .db
             .read(move |c| {
-                let active: bool =
-                    c.query_row("SELECT is_active FROM users WHERE id=?", [uid], |r| {
-                        r.get(0)
-                    })?;
-                Ok((active, crate::auth::user_group_ids(c, uid)?))
+                let (active, epoch): (bool, i64) = c.query_row(
+                    "SELECT is_active, session_epoch FROM users WHERE id=?",
+                    [uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((active, epoch, crate::auth::user_group_ids(c, uid)?))
             })
             .await
             .map_err(|_| Error::Unauthorized)?;
-        if !active {
+        // Sessions revoked after this token was issued (password change or
+        // reset, deactivation) end immediately, not when the token expires.
+        if !active || claims.sep != epoch {
             return Err(Error::Unauthorized.into());
         }
         Ok(Principal {

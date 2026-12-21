@@ -3,10 +3,10 @@
 //! of expired refresh tokens and old audit entries plus SQLite upkeep.
 
 use crate::catalog;
+use crate::clock::{self, OffsetDateTime};
 use crate::config::Config;
 use crate::db::Db;
 use crate::ingest::Jobs;
-use chrono::{DateTime, Utc};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +21,8 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
     loop {
         tick.tick().await;
         let (db2, jobs2) = (db.clone(), jobs.clone());
-        match tokio::task::spawn_blocking(move || start_due_scans(&db2, &jobs2, Utc::now())).await {
+        match tokio::task::spawn_blocking(move || start_due_scans(&db2, &jobs2, clock::now())).await
+        {
             Ok(Ok(n)) if n > 0 => tracing::info!("scheduled rescans started: {n}"),
             Ok(Err(e)) => tracing::warn!("scheduled rescans: {e}"),
             Err(e) => tracing::warn!("scheduled rescans task: {e}"),
@@ -39,7 +40,7 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
         if last_purge.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600)) {
             last_purge = Some(Instant::now());
             let (db2, days) = (db.clone(), cfg.audit_retention_days);
-            match tokio::task::spawn_blocking(move || purge(&db2, days, Utc::now())).await {
+            match tokio::task::spawn_blocking(move || purge(&db2, days, clock::now())).await {
                 Ok(Ok((t, a))) => {
                     tracing::info!("purge: {t} expired refresh tokens, {a} old audit entries")
                 }
@@ -56,17 +57,15 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
 pub fn purge(
     db: &Db,
     retention_days: u32,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> crate::error::Result<(usize, usize)> {
     let res = db.write_sync(|c| {
         let tokens = c.execute(
             "DELETE FROM refresh_tokens WHERE expires_at < ?",
-            [now.to_rfc3339()],
+            [clock::rfc3339(now)],
         )?;
         let audit = if retention_days > 0 {
-            let cutoff = (now - chrono::Duration::days(i64::from(retention_days)))
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
+            let cutoff = clock::sqlite(now - clock::Duration::days(i64::from(retention_days)));
             c.execute("DELETE FROM audit_log WHERE created_at < ?", [cutoff])?
         } else {
             0
@@ -122,21 +121,15 @@ pub fn evict_thumbnails(dir: &Path, cap: u64) -> usize {
 
 /// Starts a full scan for every storage whose interval has elapsed since its
 /// last completed full scan (or that was never scanned). Returns how many.
-pub fn start_due_scans(db: &Db, jobs: &Jobs, now: DateTime<Utc>) -> crate::error::Result<usize> {
+pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::error::Result<usize> {
     let storages = db.read_sync(catalog::list_storages)?;
     let mut started = 0;
     for st in storages {
         let Some(hours) = st.scan.rescan_hours else {
             continue;
         };
-        let due = match st
-            .last_scan_at
-            .as_deref()
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        {
-            Some(last) => {
-                now.signed_duration_since(last) >= chrono::Duration::hours(i64::from(hours))
-            }
+        let due = match st.last_scan_at.as_deref().and_then(clock::parse) {
+            Some(last) => now - last >= clock::Duration::hours(i64::from(hours)),
             None => true,
         };
         if !due || jobs.is_running(st.id) {
@@ -185,11 +178,11 @@ mod tests {
     #[test]
     fn purge_expired_tokens_and_old_audit() {
         let (_d, db) = test_db();
-        let now = Utc::now();
+        let now = clock::now();
         db.write_sync(|c| {
             c.execute_batch("INSERT INTO users(id,username,email,password_hash) VALUES (1,'u','u@x','h');")?;
-            let past = (now - chrono::Duration::days(1)).to_rfc3339();
-            let future = (now + chrono::Duration::days(1)).to_rfc3339();
+            let past = clock::rfc3339(now - clock::Duration::days(1));
+            let future = clock::rfc3339(now + clock::Duration::days(1));
             for (h, exp) in [("a", &past), ("b", &future)] {
                 c.execute(
                     "INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES (1,?,'f',?)",
@@ -228,7 +221,7 @@ mod tests {
                 )?;
             }
             // "daily" finished a scan 2 hours ago → not due yet.
-            let two_h = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            let two_h = clock::rfc3339(clock::now() - clock::Duration::hours(2));
             c.execute(
                 "UPDATE storage_providers SET last_scan_at=? WHERE name='daily'",
                 [two_h],
@@ -237,7 +230,7 @@ mod tests {
         })
         .unwrap();
         let jobs = Jobs::default();
-        assert_eq!(start_due_scans(&db, &jobs, Utc::now()).unwrap(), 1); // only "hourly"
+        assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 1); // only "hourly"
         assert!(jobs.is_running(2) || jobs.status(2).state == "done");
         assert_eq!(jobs.status(1).state, "idle");
         assert_eq!(jobs.status(3).state, "idle");

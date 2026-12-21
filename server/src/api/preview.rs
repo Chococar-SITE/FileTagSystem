@@ -492,6 +492,7 @@ async fn thumb_for(
         });
         return Ok(png(data));
     }
+    let _slot = state.thumb_slots.acquire().await.map_err(Error::internal)?;
     let spath = source.path.clone();
     let data = state
         .db

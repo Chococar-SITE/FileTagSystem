@@ -759,6 +759,9 @@ async fn rate_limit_lockout_csrf_and_headers() {
     let h = c.get("/api/health").await;
     assert_eq!(h.status, StatusCode::OK);
     assert_eq!(h.headers["x-content-type-options"], "nosniff");
+    assert_eq!(h.headers["cross-origin-resource-policy"], "same-origin");
+    assert_eq!(h.headers["cross-origin-opener-policy"], "same-origin");
+    assert!(h.headers.get("strict-transport-security").is_none());
     assert_eq!(h.headers["x-frame-options"], "DENY");
 
     let env = setup();
@@ -968,6 +971,11 @@ async fn account_and_admin_management() {
         c.post("/api/auth/refresh", json!({})).await.status,
         StatusCode::NO_CONTENT
     );
+    // the other session's still-unexpired access token is dead at once
+    assert_eq!(
+        c2.get("/api/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         c2.post("/api/auth/refresh", json!({})).await.status,
         StatusCode::UNAUTHORIZED
@@ -987,6 +995,7 @@ async fn account_and_admin_management() {
         .status,
         StatusCode::NO_CONTENT
     );
+    assert_eq!(c.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         c.post("/api/auth/refresh", json!({})).await.status,
         StatusCode::UNAUTHORIZED

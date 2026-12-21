@@ -3,6 +3,7 @@ name = "filetag-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "FileTagSystem API server: sole SQLite writer, permissions, tagging, search, preview"
 
 [[bin]]
@@ -14,10 +15,9 @@ filetag-shared.workspace = true
 filetag-scanner.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
-time = "0.3"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tower-http = { version = "0.7", features = ["fs", "catch-panic", "limit"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }

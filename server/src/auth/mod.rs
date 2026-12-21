@@ -67,6 +67,8 @@ pub struct Auth {
     issuer: String,
     oauth: BTreeMap<String, OAuthProvider>,
     http: reqwest::Client,
+    /// See `Config::oauth_allow_signup`.
+    pub oauth_allow_signup: bool,
 }
 
 impl Auth {
@@ -94,6 +96,7 @@ impl Auth {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(Error::internal)?,
+            oauth_allow_signup: false,
         })
     }
 
@@ -172,6 +175,10 @@ impl Auth {
         self.limiter.reset(&key);
         let uid = claims.uid;
         let user = self.db.read(move |c| users::get_user(c, uid)).await?;
+        // Deactivated between the password step and the code: refuse.
+        if !user.is_active {
+            return Err(Error::InvalidCredentials);
+        }
         let (access, refresh) = self.issue_tokens(uid).await?;
         Ok(LoginOutcome::Tokens {
             user,
