@@ -346,7 +346,7 @@ fn search_modes_and_facets() {
         assert_eq!(p2.len(), 2);
 
         // facets: everything tagged; 動畫 rolls up 進擊的巨人 (AoT/ + Ark/other/)
-        let fs = search::facets(c, None, &[], false, 50)?;
+        let fs = search::facets(c, None, &[], false, 50, &mut |_, _| true)?;
         let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
         let count = |label: &str| {
             works
@@ -358,7 +358,7 @@ fn search_modes_and_facets() {
         assert_eq!(count("動畫"), Some(2));
         assert_eq!(count("手機遊戲"), Some(1));
         // narrowed by a filter
-        let fs = search::facets(c, None, &[f(chara, kal.id, false)], false, 50)?;
+        let fs = search::facets(c, None, &[f(chara, kal.id, false)], false, 50, &mut |_, _| true)?;
         let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
         assert_eq!(works.values.len(), 2); // 手機遊戲 + 明日方舟
 
@@ -367,10 +367,10 @@ fn search_modes_and_facets() {
         // because it overrides 作品.
         let fan = catalog_row(c, sid, "Ark/fan/");
         apply(c, fan, None, eren.id)?;
-        let direct = search::facets(c, None, &[f(work, ark.id, false)], false, 50)?;
+        let direct = search::facets(c, None, &[f(work, ark.id, false)], false, 50, &mut |_, _| true)?;
         let direct_chars = direct.iter().find(|x| x.field_type_id == chara).unwrap();
         assert!(direct_chars.values.iter().all(|v| v.value != "艾連"));
-        let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50)?;
+        let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50, &mut |_, _| true)?;
         let chars = inh.iter().find(|x| x.field_type_id == chara).unwrap();
         let n = |label: &str| {
             chars

@@ -19,6 +19,7 @@ use filetag_shared::{
     ValueHit,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use serde_json::json;
 
 async fn vocab_admin(state: &AppState, p: &Principal) -> ApiResult<()> {
@@ -375,9 +376,14 @@ pub async fn search(
                 q.cursor.unwrap_or(0),
             )?;
             // Per-item read check: a storage-wide grant may still have denied subfolders.
+                        let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
             let mut visible = Vec::with_capacity(hits.len());
             for h in hits {
-                if crate::perm::resolve(c, uid, &groups, h.storage_id, &h.path, Action::Read)? {
+                let r = match resolvers.entry(h.storage_id) {
+                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?),
+                };
+                if r.check(&h.path, Action::Read) {
                     visible.push(h);
                 }
             }
@@ -414,10 +420,22 @@ pub async fn facets(
     let q = parse_search(&pairs);
     search_scope(&state, &p, &q).await?;
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;
-    Ok(axum::Json(
-        state
-            .db
-            .read(move |c| search::facets(c, q.storage_id, &q.filters, q.inherit, per_field))
-            .await?,
-    ))
+    let (uid, groups) = (p.user_id, p.groups.clone());
+    let facets = state
+        .db
+        .read(move |c| {
+            // Count only items the caller may read, so denied subfolders do
+            // not leak through the numbers.
+            let mut resolvers: HashMap<i64, Option<crate::perm::Resolver>> = HashMap::new();
+            let mut visible = |sid: i64, path: &str| -> bool {
+                resolvers
+                    .entry(sid)
+                    .or_insert_with(|| crate::perm::Resolver::load(c, uid, &groups, sid).ok())
+                    .as_ref()
+                    .is_some_and(|r| r.check(path, Action::Read))
+            };
+            search::facets(c, q.storage_id, &q.filters, q.inherit, per_field, &mut visible)
+        })
+        .await?;
+    Ok(axum::Json(facets))
 }

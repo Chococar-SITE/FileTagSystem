@@ -667,6 +667,9 @@ async fn permissions_and_vocab_admin() {
         .map(|r| r["path"].clone())
         .collect();
     assert_eq!(paths, vec![json!("GameB/")]);
+    // ...and so do facet counts (GameA/ carries the same value but is denied)
+    let fac = bob.get(&format!("/api/search/facets?storage_id={sid}")).await.json();
+    assert_eq!(fac[0]["values"][0]["count"], 1, "denied items must not be counted: {fac}");
     // bob cannot tag (read only) and cannot grant
     assert_eq!(
         bob.post(
