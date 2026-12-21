@@ -7,45 +7,65 @@
 # Build:   docker build -t filetag .
 # Run:     see docker-compose.yml (mount your library read-only).
 #
+# The server and the web UI compile in parallel stages, which overlaps the
+# single-threaded fat-LTO link with the WASM build (4 cores: 334 s → 276 s).
 # Base images are pinned by digest; Dependabot (docker ecosystem) bumps them.
 
 ARG TRUNK_VERSION=v0.22.2
 
-# ── build ─────────────────────────────────────────────────────────────────────
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
-ARG TRUNK_VERSION
+# ── toolchain ─────────────────────────────────────────────────────────────────
+FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS toolchain
 RUN apt-get update \
  && apt-get install -y --no-install-recommends musl-tools \
  && rm -rf /var/lib/apt/lists/* \
- && rustup target add wasm32-unknown-unknown "$(uname -m)-unknown-linux-musl" \
- && if [ "$(uname -m)" = "x86_64" ]; then \
+ && rustup target add wasm32-unknown-unknown "$(uname -m)-unknown-linux-musl"
+WORKDIR /src
+
+# ── server + scanner (static musl) ────────────────────────────────────────────
+FROM toolchain AS server
+# Release profile overrides. The defaults match Cargo.toml (what ships); CI
+# passes cheaper values on pull requests, where only "does it build" matters
+# (CARGO_PROFILE_RELEASE_LTO=false, CODEGEN_UNITS=16).
+ARG CARGO_PROFILE_RELEASE_LTO=fat
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+COPY . .
+# Each parallel stage has its own registry cache: cargo's package lock lives in
+# CARGO_HOME, outside the mount, so a shared mount races on unpacking crates.
+RUN --mount=type=cache,id=cargo-registry-server,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=target-server,target=/src/target \
+    target="$(uname -m)-unknown-linux-musl" \
+ && cargo build --release --locked --target "$target" -p filetag-server -p filetag-scanner \
+ && mkdir -p /out/usr/local/bin /out/etc \
+ && cp "target/$target/release/filetag-server" "target/$target/release/filetag-scanner" \
+       /out/usr/local/bin/ \
+ && echo 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin' > /out/etc/passwd \
+ && echo 'nonroot:x:65532:' > /out/etc/group \
+ && mkdir -p /empty
+
+# ── web UI (WASM, via trunk) ──────────────────────────────────────────────────
+FROM toolchain AS web
+ARG TRUNK_VERSION
+ARG CARGO_PROFILE_RELEASE_LTO=fat
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+RUN if [ "$(uname -m)" = "x86_64" ]; then \
       curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
         | tar -xz -C /usr/local/bin trunk; \
     else \
       cargo install --locked trunk; \
     fi
-WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    target="$(uname -m)-unknown-linux-musl" \
- && cargo build --release --locked --target "$target" -p filetag-server -p filetag-scanner \
- && (cd web && trunk build --release) \
- && mkdir -p /out/rootfs/usr/local/bin /out/rootfs/etc /out/rootfs/app \
- && cp "target/$target/release/filetag-server" "target/$target/release/filetag-scanner" \
-       /out/rootfs/usr/local/bin/ \
- && cp -r web/dist /out/rootfs/app/web \
- && echo 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin' > /out/rootfs/etc/passwd \
- && echo 'nonroot:x:65532:' > /out/rootfs/etc/group \
- && mkdir -p /out/empty
+RUN --mount=type=cache,id=cargo-registry-web,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=target-web,target=/src/target \
+    cd web && trunk build --release && mkdir -p /out/app && cp -r dist /out/app/web
 
 # ── runtime ───────────────────────────────────────────────────────────────────
 FROM scratch
-COPY --from=build /out/rootfs/ /
+COPY --from=server /out/ /
+COPY --from=web /out/ /
 # Writable dirs for the unprivileged user: data, keys, and SQLite's temp files.
-COPY --from=build --chown=65532:65532 /out/empty /data
-COPY --from=build --chown=65532:65532 /out/empty /keys
-COPY --from=build --chmod=1777 /out/empty /tmp
+COPY --from=server --chown=65532:65532 /empty /data
+COPY --from=server --chown=65532:65532 /empty /keys
+COPY --from=server --chmod=1777 /empty /tmp
 USER 65532:65532
 
 # Keys live in their own volume, outside the data directory (§7.2). Prefer

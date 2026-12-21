@@ -24,3 +24,8 @@ updates:
     groups:
       leptos:
         patterns: ["leptos*"]
+      # Patch bumps land as one weekly PR (one CI run). Minor bumps stay
+      # separate: for 0.x crates (rand, sha2, axum, …) a "minor" bump is a
+      # breaking release and may need code changes.
+      cargo-patch:
+        update-types: ["patch"]

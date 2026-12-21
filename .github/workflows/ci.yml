@@ -1,8 +1,11 @@
 name: CI
 
+# Pull requests are checked once, on their merge commit; main is re-checked
+# after every merge. (Pushes to feature branches alone run nothing: open a PR
+# or use "Run workflow".)
 on:
   push:
-    branches: [main, master, "claude/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,17 +13,54 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # A new push supersedes a PR's running checks; every main commit is kept.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: v0.22.2
 
 jobs:
+  # Docs-only pull requests (Markdown, docs/) skip the build jobs.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      dockerfile: ${{ steps.diff.outputs.dockerfile }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "pull_request" ]; then
+            { echo "code=true"; echo "dockerfile=true"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # HEAD is the PR's merge commit; its first parent is the base tip.
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          printf '%s\n' "$changed"
+          if printf '%s\n' "$changed" | grep -qvE '(\.md$|^docs/|^LICENSE$)'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(Dockerfile|\.dockerignore)$'; then
+            echo "dockerfile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerfile=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # Scanner, shared types, server and web UI are one Cargo workspace.
   rust:
     name: Rust (fmt, clippy, test)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -30,6 +70,9 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # PRs restore main's cache but never save their own (no cache thrash).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (web, wasm32)
@@ -38,6 +81,8 @@ jobs:
 
   web:
     name: Web UI (trunk build, browser e2e)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -46,6 +91,9 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # PRs restore main's cache but never save their own (no cache thrash).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install trunk
         run: |
           set -euo pipefail
@@ -71,6 +119,8 @@ jobs:
   # paths, drive detection, case-insensitive excludes) only compile here.
   windows:
     name: Windows (build, test)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -78,11 +128,16 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build -p filetag-scanner -p filetag-server
+        with:
+          # PRs restore main's cache but never save their own (no cache thrash).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # `cargo test` also builds the binaries the integration tests need.
       - run: cargo test --no-fail-fast -p filetag-scanner -p filetag-shared -p filetag-server
 
   docker:
     name: Docker image (build)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -92,21 +147,36 @@ jobs:
           context: .
           push: false
           tags: filetag:ci
+          # main (and releases) build exactly what ships: every stage, fat LTO.
+          # A PR only has to prove the musl server builds, so it skips LTO and
+          # parallelizes codegen (measured on 4 cores: 230 s → 130 s), and
+          # builds just the `server` stage unless it touches the Dockerfile;
+          # the web UI build is already covered by the `web` job.
+          target: ${{ needs.changes.outputs.dockerfile != 'true' && 'server' || '' }}
+          build-args: |
+            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'false' || 'fat' }}
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Only main writes the layer cache, so PRs can't evict it.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
 
   # Single stable status check for branch protection.
+  # Skipped build jobs are fine only for a docs-only change.
   ci:
-    needs: [rust, web, windows, docker]
+    needs: [changes, rust, web, windows, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Verify no job failed
+        env:
+          CODE: ${{ needs.changes.outputs.code }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          results="${{ needs.rust.result }} ${{ needs.web.result }} ${{ needs.windows.result }} ${{ needs.docker.result }}"
-          echo "Job results: $results"
-          for r in $results; do
+          echo "code changed: ${CODE:-unknown}; job results: $RESULTS"
+          for r in $RESULTS; do
             case "$r" in
-              failure|cancelled|skipped) echo "::error::A CI job ended with '$r'"; exit 1 ;;
+              success) ;;
+              skipped) [ "$CODE" = "false" ] || { echo "::error::A CI job was skipped"; exit 1; } ;;
+              *) echo "::error::A CI job ended with '$r'"; exit 1 ;;
             esac
           done

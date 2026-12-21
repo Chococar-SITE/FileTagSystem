@@ -47,7 +47,8 @@
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
   - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。
-  - 依賴漏洞 / 供應鏈:`cargo audit` + `cargo deny check`(`deny.toml`:只允許寬鬆授權、只准 crates.io 來源;security workflow)
+  - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
+  - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write(|c| ..)`(spawn_blocking)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
 - 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080)。
