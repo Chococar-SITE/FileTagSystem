@@ -1163,7 +1163,7 @@ dependencies = [
  "aes-gcm",
  "axum",
  "axum-extra",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "chrono",
  "filetag-scanner",
