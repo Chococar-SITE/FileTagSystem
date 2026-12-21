@@ -4,13 +4,12 @@
 use super::Auth;
 use crate::error::{Error, Result};
 use chrono::{DateTime, Utc};
-use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn random_token() -> String {
     let mut b = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    crate::crypto::fill_random(&mut b);
     hex::encode(b)
 }
 

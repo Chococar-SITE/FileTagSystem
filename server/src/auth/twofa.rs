@@ -4,7 +4,6 @@
 use super::tokens::hash_token;
 use super::Auth;
 use crate::error::{Error, Result};
-use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
@@ -170,7 +169,7 @@ impl Auth {
 
 fn random_backup_code() -> String {
     let mut b = [0u8; 5];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    crate::crypto::fill_random(&mut b);
     let h = hex::encode(b);
     format!("{}-{}", &h[..5], &h[5..])
 }

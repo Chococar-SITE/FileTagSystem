@@ -7,18 +7,25 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 
 pub const KEY_SIZE: usize = 32;
+
+/// Fills `buf` from the operating system's CSPRNG. Panics if the OS source is
+/// unavailable: failing loudly beats issuing a weak key or token.
+pub fn fill_random(buf: &mut [u8]) {
+    use rand::TryRng;
+    rand::rngs::SysRng
+        .try_fill_bytes(buf)
+        .expect("OS random number generator unavailable");
+}
 const NONCE_SIZE: usize = 12;
 
 pub fn generate_key() -> [u8; KEY_SIZE] {
     let mut k = [0u8; KEY_SIZE];
-    OsRng.fill_bytes(&mut k);
+    fill_random(&mut k);
     k
 }
 
@@ -77,7 +84,7 @@ impl KeyRing {
     pub fn encrypt(&self, plain: &[u8]) -> Result<String> {
         let cipher = self.cipher(&self.active_id)?;
         let mut nonce = [0u8; NONCE_SIZE];
-        OsRng.fill_bytes(&mut nonce);
+        fill_random(&mut nonce);
         let ct = cipher
             .encrypt(&Nonce::from(nonce), plain)
             .map_err(|_| Error::internal("crypto: encrypt failed"))?;
@@ -165,7 +172,7 @@ pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<()> {
 /// Random lowercase hex string of `n` characters.
 pub fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n.div_ceil(2)];
-    OsRng.fill_bytes(&mut b);
+    fill_random(&mut b);
     let mut s = hex::encode(b);
     s.truncate(n);
     s
