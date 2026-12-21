@@ -346,7 +346,7 @@ fn search_modes_and_facets() {
         assert_eq!(p2.len(), 2);
 
         // facets: everything tagged; 動畫 rolls up 進擊的巨人 (AoT/ + Ark/other/)
-        let fs = search::facets(c, None, &[], false, 50)?;
+        let fs = search::facets(c, None, &[], false, 50, &mut |_, _| true)?;
         let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
         let count = |label: &str| {
             works
@@ -358,7 +358,14 @@ fn search_modes_and_facets() {
         assert_eq!(count("動畫"), Some(2));
         assert_eq!(count("手機遊戲"), Some(1));
         // narrowed by a filter
-        let fs = search::facets(c, None, &[f(chara, kal.id, false)], false, 50)?;
+        let fs = search::facets(
+            c,
+            None,
+            &[f(chara, kal.id, false)],
+            false,
+            50,
+            &mut |_, _| true,
+        )?;
         let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
         assert_eq!(works.values.len(), 2); // 手機遊戲 + 明日方舟
 
@@ -367,10 +374,19 @@ fn search_modes_and_facets() {
         // because it overrides 作品.
         let fan = catalog_row(c, sid, "Ark/fan/");
         apply(c, fan, None, eren.id)?;
-        let direct = search::facets(c, None, &[f(work, ark.id, false)], false, 50)?;
+        let direct = search::facets(
+            c,
+            None,
+            &[f(work, ark.id, false)],
+            false,
+            50,
+            &mut |_, _| true,
+        )?;
         let direct_chars = direct.iter().find(|x| x.field_type_id == chara).unwrap();
         assert!(direct_chars.values.iter().all(|v| v.value != "艾連"));
-        let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50)?;
+        let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50, &mut |_, _| {
+            true
+        })?;
         let chars = inh.iter().find(|x| x.field_type_id == chara).unwrap();
         let n = |label: &str| {
             chars
@@ -404,6 +420,64 @@ fn value_search_short_long_and_injection_safe() {
         assert_eq!(search::search_values(c, "%", None, 10)?.len(), 1); // literal %
         assert_eq!(search::search_values(c, "\" OR \"", None, 10)?.len(), 0);
         assert!(search::search_values(c, "  ", None, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn inherit_search_scales_with_matches_not_library_size() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "作品", false);
+        let v = create_value(c, t, None, "X")?;
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare("INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)")?;
+            for i in 0..30_000 {
+                // 29 noisy folders, one tagged folder "Tagged/" with 1000 items;
+                // "Tagged-x/" and "Tagged0/" sort right next to the range bounds.
+                let (dir, name) = match i % 30 {
+                    0 => ("Tagged/".to_string(), format!("f{i}.png")),
+                    1 => ("Tagged-x/".to_string(), format!("f{i}.png")),
+                    2 => ("Tagged0/".to_string(), format!("f{i}.png")),
+                    n => (format!("D{n}/"), format!("f{i}.png")),
+                };
+                st.execute(rusqlite::params![sid, format!("{dir}{name}"), false])?;
+            }
+            for d in ["Tagged/", "Tagged-x/", "Tagged0/"] {
+                st.execute(rusqlite::params![sid, d, true])?;
+            }
+        }
+        tx.commit()?;
+        let dir: i64 = c.query_row("SELECT id FROM files WHERE path='Tagged/'", [], |r| r.get(0))?;
+        apply(c, dir, None, v.id)?;
+        let f = [SearchFilter { field_type_id: t, field_value_id: v.id, strict: false }];
+        let start = std::time::Instant::now();
+        let mut n = 0;
+        let mut cursor = 0;
+        loop {
+            let (hits, next) = search::search(c, None, &f, true, 500, cursor)?;
+            assert!(hits.iter().all(|h| h.path.starts_with("Tagged/")), "range must not leak into siblings");
+            n += hits.len();
+            match next {
+                Some(x) => cursor = x,
+                None => break,
+            }
+        }
+        assert_eq!(n, 1001); // the folder + its 1000 items
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "inherit search took {took:?}");
+        // The descendant range is answered from the (storage_id, path) index.
+        let plan: Vec<String> = c
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT t.id FROM files a JOIN files t
+                 ON t.storage_id = a.storage_id AND t.path >= a.path AND t.path < a.path || '0' WHERE a.id = 1",
+            )?
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(plan.iter().any(|p| p.contains("INDEX") && p.contains("path>")), "plan: {plan:?}");
         Ok(())
     })
     .unwrap();

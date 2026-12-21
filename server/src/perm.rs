@@ -87,8 +87,87 @@ pub fn effective(rows: &[Row]) -> PermSet {
     }
 }
 
-/// The single chain query of §6.3.5: every row for the subject's principals on
-/// system, the storage, or any file whose path prefixes `target`.
+/// A user's permission rules for one storage, loaded with ONE query (§6.3.5)
+/// and then decided in memory — cheap enough to check every search hit.
+pub struct Resolver {
+    rows: Vec<Row>,
+}
+
+impl Resolver {
+    /// Rules for the subject's principals on system, the storage, and every
+    /// remembered item of that storage.
+    pub fn load(c: &Connection, user: i64, groups: &[i64], storage_id: i64) -> Result<Self> {
+        let mut principal = String::from("(p.principal_type='user' AND p.principal_id=?)");
+        let mut args: Vec<Value> = vec![Value::Integer(storage_id), Value::Integer(user)];
+        if !groups.is_empty() {
+            principal.push_str(&format!(
+                " OR (p.principal_type='group' AND p.principal_id IN ({}))",
+                placeholders(groups.len())
+            ));
+            args.extend(groups.iter().map(|g| Value::Integer(*g)));
+        }
+        args.push(Value::Integer(storage_id));
+        let sql = format!(
+            "SELECT p.resource_type, COALESCE(f.path, ''),
+                    p.can_read, p.can_write_meta, p.can_write_file, p.can_manage, p.can_admin, p.is_deny
+             FROM permissions p
+             LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id AND f.storage_id=?
+             WHERE ({principal})
+               AND ( p.resource_type='system'
+                  OR (p.resource_type='storage' AND p.resource_id=?)
+                  OR (p.resource_type='file' AND f.id IS NOT NULL) )"
+        );
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(args), |r| {
+            let rt: String = r.get(0)?;
+            Ok(Row {
+                resource_type: ResourceType::parse(&rt).unwrap_or(ResourceType::System),
+                path: r.get(1)?,
+                grant: PermSet {
+                    read: r.get(2)?,
+                    write_meta: r.get(3)?,
+                    write_file: r.get(4)?,
+                    manage: r.get(5)?,
+                    admin: r.get(6)?,
+                },
+                is_deny: r.get(7)?,
+            })
+        })?;
+        Ok(Resolver {
+            rows: rows.collect::<rusqlite::Result<_>>()?,
+        })
+    }
+
+    /// Does a rule apply to `target`? A rule on a folder (path ending in `/`)
+    /// covers everything below it; a rule on a file covers only that file —
+    /// a rule on `a.txt` must not leak onto `a.txt.bak`.
+    fn applies(row: &Row, target: &str) -> bool {
+        match row.resource_type {
+            ResourceType::File => {
+                row.path == target || (row.path.ends_with('/') && target.starts_with(&row.path))
+            }
+            _ => true,
+        }
+    }
+
+    pub fn rows_for(&self, target: &str) -> Vec<Row> {
+        self.rows
+            .iter()
+            .filter(|r| Self::applies(r, target))
+            .cloned()
+            .collect()
+    }
+
+    pub fn check(&self, target: &str, action: Action) -> bool {
+        check(&self.rows_for(target), action)
+    }
+
+    pub fn effective(&self, target: &str) -> PermSet {
+        effective(&self.rows_for(target))
+    }
+}
+
+/// The rules that apply to `target` (see [`Resolver`]).
 pub fn fetch_rows(
     c: &Connection,
     user: i64,
@@ -96,44 +175,7 @@ pub fn fetch_rows(
     storage_id: i64,
     target: &str,
 ) -> Result<Vec<Row>> {
-    let mut principal = String::from("(p.principal_type='user' AND p.principal_id=?)");
-    let mut args: Vec<Value> = vec![Value::Integer(storage_id), Value::Integer(user)];
-    if !groups.is_empty() {
-        principal.push_str(&format!(
-            " OR (p.principal_type='group' AND p.principal_id IN ({}))",
-            placeholders(groups.len())
-        ));
-        args.extend(groups.iter().map(|g| Value::Integer(*g)));
-    }
-    args.push(Value::Integer(storage_id));
-    args.push(Value::Text(target.to_string()));
-    let sql = format!(
-        "SELECT p.resource_type, COALESCE(f.path, ''),
-                p.can_read, p.can_write_meta, p.can_write_file, p.can_manage, p.can_admin, p.is_deny
-         FROM permissions p
-         LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id AND f.storage_id=?
-         WHERE ({principal})
-           AND ( p.resource_type='system'
-              OR (p.resource_type='storage' AND p.resource_id=?)
-              OR (p.resource_type='file' AND f.id IS NOT NULL AND substr(?, 1, length(f.path)) = f.path) )"
-    );
-    let mut st = c.prepare(&sql)?;
-    let rows = st.query_map(params_from_iter(args), |r| {
-        let rt: String = r.get(0)?;
-        Ok(Row {
-            resource_type: ResourceType::parse(&rt).unwrap_or(ResourceType::System),
-            path: r.get(1)?,
-            grant: PermSet {
-                read: r.get(2)?,
-                write_meta: r.get(3)?,
-                write_file: r.get(4)?,
-                manage: r.get(5)?,
-                admin: r.get(6)?,
-            },
-            is_deny: r.get(7)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Ok(Resolver::load(c, user, groups, storage_id)?.rows_for(target))
 }
 
 pub fn resolve(
@@ -454,6 +496,28 @@ mod tests {
             assert!(!resolve(c, 7, &[], 1, "ab/x", Action::Read)?);
             // a LIKE wildcard in the target must not widen the match
             assert!(!resolve(c, 7, &[], 1, "%", Action::Read)?);
+            // a rule on a FILE covers only that file, not same-prefix names
+            c.execute(
+                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',0)",
+                [],
+            )?;
+            grant_raw(
+                c,
+                &Permission {
+                    id: 0,
+                    principal_type: PrincipalType::User,
+                    principal_id: 8,
+                    resource_type: ResourceType::File,
+                    resource_id: Some(20),
+                    grant: READ,
+                    is_deny: false,
+                },
+            )?;
+            assert!(resolve(c, 8, &[], 1, "a.txt", Action::Read)?);
+            assert!(!resolve(c, 8, &[], 1, "a.txt.bak", Action::Read)?);
+            assert!(!resolve(c, 8, &[], 1, "a.txt/x", Action::Read)?);
+            let r = Resolver::load(c, 7, &[], 1)?;
+            assert!(r.check("a/b/c.txt", Action::Read) && !r.check("ab/x", Action::Read));
             // other storage
             assert!(!resolve(c, 7, &[], 2, "a/b/", Action::Read)?);
             Ok(())

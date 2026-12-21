@@ -46,6 +46,10 @@ pub struct Config {
     pub api_rate_burst: f64,
     /// Built web UI directory (served as an SPA when present).
     pub web_dist: PathBuf,
+    /// Audit entries older than this many days are purged (0 = keep forever).
+    pub audit_retention_days: u32,
+    /// Thumbnail cache size cap in MiB (least recently used evicted first).
+    pub thumb_cache_mb: u64,
     /// Force the `Secure` cookie flag (set when served over HTTPS).
     pub cookie_secure: bool,
 }
@@ -75,6 +79,8 @@ impl Config {
             api_rate_per_sec: env_parse("API_RATE_PER_SEC", 30.0),
             api_rate_burst: env_parse("API_RATE_BURST", 150.0),
             web_dist: PathBuf::from(env_or("WEB_DIST", "web/dist")),
+            audit_retention_days: env_parse("AUDIT_RETENTION_DAYS", 365),
+            thumb_cache_mb: env_parse("THUMB_CACHE_MB", 512),
             cookie_secure: env_bool("COOKIE_SECURE", false),
         }
     }
@@ -98,6 +104,8 @@ impl Config {
             api_rate_per_sec: 1000.0,
             api_rate_burst: 1000.0,
             web_dist: dir.join("no-web"),
+            audit_retention_days: 365,
+            thumb_cache_mb: 512,
             cookie_secure: false,
         }
     }

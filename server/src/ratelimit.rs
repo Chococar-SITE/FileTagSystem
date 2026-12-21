@@ -57,13 +57,18 @@ impl TokenBucket {
 }
 
 /// Failure counter that locks a key for `lockout` after `max` failures.
+/// Failures in the current window, window start, locked-until.
+type LockState = (u32, Instant, Option<Instant>);
+
 pub struct Lockout {
-    inner: Mutex<HashMap<String, (u32, Option<Instant>)>>,
+    inner: Mutex<HashMap<String, LockState>>,
     max: u32,
     lockout: Duration,
 }
 
 impl Lockout {
+    /// Locks a key for `lockout` once it reaches `max` failures within one
+    /// `lockout`-long window; older failures are forgotten.
     pub fn new(max: u32, lockout: Duration) -> Self {
         Lockout {
             inner: Mutex::new(HashMap::new()),
@@ -74,9 +79,10 @@ impl Lockout {
 
     pub fn allowed(&self, key: &str) -> bool {
         let mut g = self.inner.lock().expect("lockout poisoned");
+        let now = Instant::now();
         match g.get(key) {
-            Some((_, Some(until))) if Instant::now() < *until => false,
-            Some((_, Some(_))) => {
+            Some((_, _, Some(until))) if now < *until => false,
+            Some((_, _, Some(_))) => {
                 g.remove(key);
                 true
             }
@@ -86,10 +92,21 @@ impl Lockout {
 
     pub fn fail(&self, key: &str) {
         let mut g = self.inner.lock().expect("lockout poisoned");
-        let e = g.entry(key.to_string()).or_insert((0, None));
+        let now = Instant::now();
+        // Keep the map bounded: drop idle, unlocked entries.
+        if g.len() > 10_000 {
+            let window = self.lockout;
+            g.retain(|_, (_, start, until)| {
+                until.is_some_and(|u| u > now) || now.duration_since(*start) < window
+            });
+        }
+        let e = g.entry(key.to_string()).or_insert((0, now, None));
+        if now.duration_since(e.1) > self.lockout {
+            *e = (0, now, None);
+        }
         e.0 += 1;
         if self.max > 0 && e.0 >= self.max {
-            e.1 = Some(Instant::now() + self.lockout);
+            e.2 = Some(now + self.lockout);
         }
     }
 
@@ -111,6 +128,15 @@ mod tests {
         assert!(!l.allow_at("a", t0));
         assert!(l.allow_at("b", t0), "keys are independent");
         assert!(l.allow_at("a", t0 + Duration::from_millis(1100)));
+    }
+
+    #[test]
+    fn failures_expire_after_the_window() {
+        let l = Lockout::new(2, Duration::from_millis(30));
+        l.fail("k");
+        std::thread::sleep(Duration::from_millis(40));
+        l.fail("k"); // first failure is outside the window
+        assert!(l.allowed("k"));
     }
 
     #[test]

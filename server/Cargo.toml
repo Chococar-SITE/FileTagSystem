@@ -28,7 +28,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 bcrypt = "0.19"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 sha2 = "0.10"
 rand = "0.8"
 base64 = "0.22"

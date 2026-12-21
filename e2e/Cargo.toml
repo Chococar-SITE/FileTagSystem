@@ -1,0 +1,14 @@
+[package]
+name = "filetag-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Browser end-to-end tests: real server binary + built web UI + headless Chrome"
+
+[dependencies]
+
+[dev-dependencies]
+headless_chrome = "1.0.22"
+serde_json.workspace = true
+tempfile = "3"
