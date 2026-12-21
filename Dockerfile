@@ -7,8 +7,9 @@
 # Build:   docker build -t filetag .
 # Run:     see docker-compose.yml (mount your library read-only).
 #
-# The server and the web UI compile in parallel stages. Base images are
-# pinned by digest; Dependabot (docker ecosystem) bumps them.
+# The server and the web UI compile in parallel stages, which overlaps the
+# single-threaded fat-LTO link with the WASM build (4 cores: 334 s → 276 s).
+# Base images are pinned by digest; Dependabot (docker ecosystem) bumps them.
 
 ARG TRUNK_VERSION=v0.22.2
 
@@ -23,7 +24,8 @@ WORKDIR /src
 # ── server + scanner (static musl) ────────────────────────────────────────────
 FROM toolchain AS server
 # Release profile overrides. The defaults match Cargo.toml (what ships); CI
-# passes cheaper values on pull requests, where only "does it build" matters.
+# passes cheaper values on pull requests, where only "does it build" matters
+# (CARGO_PROFILE_RELEASE_LTO=false, CODEGEN_UNITS=16).
 ARG CARGO_PROFILE_RELEASE_LTO=fat
 ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 COPY . .

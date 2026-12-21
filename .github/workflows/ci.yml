@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      dockerfile: ${{ steps.diff.outputs.dockerfile }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            { echo "code=true"; echo "dockerfile=true"; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # HEAD is the PR's merge commit; its first parent is the base tip.
@@ -48,6 +49,11 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(Dockerfile|\.dockerignore)$'; then
+            echo "dockerfile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerfile=false" >> "$GITHUB_OUTPUT"
           fi
 
   # Scanner, shared types, server and web UI are one Cargo workspace.
@@ -141,11 +147,14 @@ jobs:
           context: .
           push: false
           tags: filetag:ci
-          # On PRs only "does the image build" matters: thin LTO and parallel
-          # codegen cut the (single-threaded) fat-LTO link. main and releases
-          # build exactly what ships.
+          # main (and releases) build exactly what ships: every stage, fat LTO.
+          # A PR only has to prove the musl server builds, so it skips LTO and
+          # parallelizes codegen (measured on 4 cores: 230 s → 130 s), and
+          # builds just the `server` stage unless it touches the Dockerfile;
+          # the web UI build is already covered by the `web` job.
+          target: ${{ needs.changes.outputs.dockerfile != 'true' && 'server' || '' }}
           build-args: |
-            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'thin' || 'fat' }}
+            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'false' || 'fat' }}
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
           cache-from: type=gha
           # Only main writes the layer cache, so PRs can't evict it.
