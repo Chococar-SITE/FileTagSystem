@@ -14,16 +14,14 @@ pub struct ScanOptions {
     pub follow_symlinks: bool,
 }
 
-/// Perform a full scan of `opts.root`, emitting NDJSON lines to `out`.
-/// Entries are collected and sorted before emission for deterministic output.
-pub fn scan_and_emit<W: Write>(opts: &ScanOptions, out: &mut W) {
-    let root = match opts.root.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: cannot canonicalize root {:?}: {e}", opts.root);
-            return;
-        }
-    };
+/// Scan `opts.root` and return every record, sorted by path (directories
+/// before their contents). Errors only when the root itself is unusable;
+/// unreadable subdirectories are skipped with a warning on stderr.
+pub fn scan_records(opts: &ScanOptions) -> Result<Vec<FileRecord>, String> {
+    let root = opts
+        .root
+        .canonicalize()
+        .map_err(|e| format!("cannot canonicalize root {:?}: {e}", opts.root))?;
 
     let mut records: Vec<FileRecord> = Vec::new();
     let mut visited: HashSet<PathBuf> = HashSet::new();
@@ -36,7 +34,19 @@ pub fn scan_and_emit<W: Write>(opts: &ScanOptions, out: &mut W) {
     // Sort for deterministic output: directories before their contents,
     // then alphabetically within the same level.
     records.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(records)
+}
 
+/// Perform a full scan of `opts.root`, emitting NDJSON lines to `out`.
+/// Entries are collected and sorted before emission for deterministic output.
+pub fn scan_and_emit<W: Write>(opts: &ScanOptions, out: &mut W) {
+    let records = match scan_records(opts) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return;
+        }
+    };
     for record in &records {
         let line = record.to_json_line();
         if let Err(e) = writeln!(out, "{line}") {

@@ -1,0 +1,466 @@
+//! Classification management (§5, §5.11): fields (facets) and their value
+//! trees, with usage counts, aliases, move, merge and safe deletes.
+
+use crate::api;
+use crate::app::{notice, vocab};
+use filetag_shared::{FieldType, FieldTypeInput, TreeNode};
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use leptos_router::hooks::{use_navigate, use_query_map};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Act {
+    Rename,
+    AddChild,
+    Move,
+    Merge,
+    Aliases,
+    Delete,
+}
+
+#[component]
+pub fn TagsPage() -> impl IntoView {
+    let vocab = vocab();
+    let query = use_query_map();
+    let navigate = use_navigate();
+    let selected =
+        Memo::new(move |_| query.with(|q| q.get("ft").and_then(|s| s.parse::<i64>().ok())));
+    let select = move |id: i64| navigate(&format!("/tags?ft={id}"), Default::default());
+    let current = move || {
+        selected.get().and_then(|id| {
+            vocab
+                .types
+                .with(|ts| ts.iter().find(|t| t.id == id).cloned())
+        })
+    };
+    view! {
+        <div class="tags-page">
+            <aside class="tags-side">
+                <FieldList selected=selected on_select=Callback::new(select)/>
+            </aside>
+            <section class="tags-main">
+                <Guide/>
+                {move || match current() {
+                    Some(ft) => view! { <FieldEditor ft=ft.clone()/><ValueTree ft=ft/> }.into_any(),
+                    None => view! { <p class="hint pad">"從左側選擇一個欄位，或新增一個。"</p> }.into_any(),
+                }}
+            </section>
+        </div>
+    }
+}
+
+/// The modeling advice of §5.10, where people make the decisions.
+#[component]
+fn Guide() -> impl IntoView {
+    view! {
+        <details class="card guide">
+            <summary>"💡 分類怎麼設計比較好用？"</summary>
+            <ol>
+                <li><b>"一個欄位只放一種東西。"</b>"作品、角色、場景、畫師…各開一個欄位，就能任意交叉搜尋（作品＝明日方舟 且 角色＝凱爾希）。"</li>
+                <li><b>"只有「純包含」才用樹。"</b>"種類 › 作品（明日方舟一定是手機遊戲）適合；不要把角色掛在作品底下——那會讓「凱爾希」無法跨作品搜尋。"</li>
+                <li><b>"單選 vs 多選："</b>"一個項目只會有一個值的（作品、狀態、年份）用單選；可能有很多個的（角色、主題）用多選。"</li>
+                <li><b>"貼在資料夾上。"</b>"資料夾的標籤會自動套用到裡面所有內容；子資料夾貼同欄位的另一個值即可覆蓋。只有例外才需要逐檔貼。"</li>
+                <li><b>"同義詞用別名，重複就合併。"</b>"「Kal'tsit」設成「凱爾希」的別名，搜哪個都找得到；不小心建了兩個值，用「合併」收成一個。"</li>
+                <li><b>"寫下欄位說明。"</b>"說明會顯示在貼標籤的地方，多人一起整理時能保持一致。"</li>
+            </ol>
+        </details>
+    }
+}
+
+#[component]
+fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl IntoView {
+    let vocab = vocab();
+    let notice = notice();
+    let creating = RwSignal::new(false);
+    let name = RwSignal::new(String::new());
+    let multi = RwSignal::new(false);
+    let desc = RwSignal::new(String::new());
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let input = FieldTypeInput {
+            name: Some(name.get_untracked()),
+            allow_multi: Some(multi.get_untracked()),
+            description: Some(desc.get_untracked()),
+        };
+        spawn_local(async move {
+            match api::create_field_type(&input).await {
+                Ok(ft) => {
+                    name.set(String::new());
+                    desc.set(String::new());
+                    multi.set(false);
+                    creating.set(false);
+                    vocab.reload();
+                    on_select.run(ft.id);
+                }
+                Err(e) => notice.err(e),
+            }
+        });
+    };
+    view! {
+        <header class="side-head">
+            <h3>"欄位"</h3>
+            <button class="btn small" on:click=move |_| creating.update(|c| *c = !*c)>"＋ 新增"</button>
+        </header>
+        <Show when=move || creating.get()>
+            <form class="card stack" on:submit=submit>
+                <input placeholder="欄位名稱（如：角色）" required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                <input placeholder="說明（放什麼？可留空）" prop:value=move || desc.get() on:input=move |ev| desc.set(event_target_value(&ev))/>
+                <label class="check"><input type="checkbox" prop:checked=move || multi.get() on:change=move |_| multi.update(|m| *m = !*m)/>"可多選（一個項目可有多個值）"</label>
+                <div class="row"><button class="btn primary" type="submit">"建立"</button>
+                    <button class="btn ghost" type="button" on:click=move |_| creating.set(false)>"取消"</button></div>
+            </form>
+        </Show>
+        <ul class="field-list">
+            <For each=move || vocab.types.get() key=|t| (t.id, t.name.clone(), t.allow_multi) let(t)>
+                <li>
+                    <button class="field-item" class:active=move || selected.get() == Some(t.id) on:click=move |_| on_select.run(t.id)>
+                        <span>{t.name.clone()}</span>
+                        {t.allow_multi.then(|| view! { <span class="badge">"多選"</span> })}
+                    </button>
+                </li>
+            </For>
+        </ul>
+        {move || vocab.types.get().is_empty().then(|| view! { <p class="hint">"還沒有欄位。先建立「作品」「角色」之類的欄位。"</p> })}
+    }
+}
+
+#[component]
+fn FieldEditor(ft: FieldType) -> impl IntoView {
+    let vocab = vocab();
+    let notice = notice();
+    let navigate = use_navigate();
+    let name = RwSignal::new(ft.name.clone());
+    let desc = RwSignal::new(ft.description.clone());
+    let multi = RwSignal::new(ft.allow_multi);
+    let confirm = RwSignal::new(None::<filetag_shared::DryRun>);
+    let id = ft.id;
+    let save = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let input = FieldTypeInput {
+            name: Some(name.get_untracked()),
+            allow_multi: Some(multi.get_untracked()),
+            description: Some(desc.get_untracked()),
+        };
+        spawn_local(async move {
+            match api::update_field_type(id, &input).await {
+                Ok(_) => {
+                    notice.ok("已儲存");
+                    vocab.reload();
+                }
+                Err(e) => {
+                    multi.set(
+                        vocab
+                            .types
+                            .with_untracked(|ts| ts.iter().any(|t| t.id == id && t.allow_multi)),
+                    );
+                    notice.err(e)
+                }
+            }
+        });
+    };
+    let ask_delete = move |_| {
+        spawn_local(async move {
+            match api::field_type_dry_run(id).await {
+                Ok(d) => confirm.set(Some(d)),
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let do_delete = move |_| {
+        let navigate = navigate.clone();
+        spawn_local(async move {
+            match api::delete_field_type(id).await {
+                Ok(()) => {
+                    notice.ok("已刪除欄位");
+                    vocab.reload();
+                    navigate("/tags", Default::default());
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    view! {
+        <form class="card field-editor" on:submit=save>
+            <div class="row">
+                <input class="title-input" aria-label="欄位名稱" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                <label class="check"><input type="checkbox" prop:checked=move || multi.get() on:change=move |_| multi.update(|m| *m = !*m)/>"多選"</label>
+                <button class="btn primary" type="submit">"儲存"</button>
+                <button class="btn danger" type="button" on:click=ask_delete>"刪除欄位"</button>
+            </div>
+            <input aria-label="欄位說明" placeholder="說明：這個欄位放什麼？（會顯示在貼標籤時）"
+                prop:value=move || desc.get() on:input=move |ev| desc.set(event_target_value(&ev))/>
+            {move || confirm.get().map(|d| {
+                let do_delete = do_delete.clone();
+                view! {
+                    <div class="confirm">
+                        <p>{format!("將刪除 {} 個標籤值，並從 {} 個項目移除此欄位。無法復原。", d.values, d.files)}</p>
+                        <button class="btn danger" type="button" on:click=do_delete>"確定刪除"</button>
+                        <button class="btn ghost" type="button" on:click=move |_| confirm.set(None)>"取消"</button>
+                    </div>
+                }
+            })}
+        </form>
+    }
+}
+
+/// Flattened (id, "a / b", path-ids) list for move/merge targets.
+fn flatten(
+    nodes: &[TreeNode],
+    prefix: &[String],
+    ids: &[i64],
+    out: &mut Vec<(i64, String, Vec<i64>)>,
+) {
+    for n in nodes {
+        let mut p = prefix.to_vec();
+        p.push(n.value.clone());
+        let mut chain = ids.to_vec();
+        chain.push(n.id);
+        out.push((n.id, p.join(" / "), chain.clone()));
+        flatten(&n.children, &p, &chain, out);
+    }
+}
+
+fn matches(n: &TreeNode, q: &str) -> bool {
+    q.is_empty()
+        || n.value.to_lowercase().contains(q)
+        || n.aliases.iter().any(|a| a.to_lowercase().contains(q))
+        || n.children.iter().any(|c| matches(c, q))
+}
+
+#[derive(Clone, Copy)]
+struct TreeCtx {
+    ft: i64,
+    version: RwSignal<u32>,
+    collapsed: RwSignal<HashSet<i64>>,
+    active: RwSignal<Option<(i64, Act)>>,
+    filter: RwSignal<String>,
+    all: RwSignal<Vec<(i64, String, Vec<i64>)>>,
+}
+
+#[component]
+fn ValueTree(ft: FieldType) -> impl IntoView {
+    let notice = notice();
+    let ctx = TreeCtx {
+        ft: ft.id,
+        version: RwSignal::new(0),
+        collapsed: RwSignal::new(HashSet::new()),
+        active: RwSignal::new(None),
+        filter: RwSignal::new(String::new()),
+        all: RwSignal::new(Vec::new()),
+    };
+    let tree = LocalResource::new(move || {
+        ctx.version.get();
+        async move { api::tree(ctx.ft).await }
+    });
+    Effect::new(move |_| {
+        if let Some(Ok(nodes)) = tree.get() {
+            let mut out = Vec::new();
+            flatten(&nodes, &[], &[], &mut out);
+            ctx.all.set(out);
+        }
+    });
+    let new_root = RwSignal::new(String::new());
+    let add_root = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let v = new_root.get_untracked();
+        spawn_local(async move {
+            match api::create_value(ctx.ft, None, &v).await {
+                Ok(_) => {
+                    new_root.set(String::new());
+                    ctx.version.update(|x| *x += 1);
+                }
+                Err(e) => notice.err(e),
+            }
+        });
+    };
+    view! {
+        <div class="card">
+            <div class="row">
+                <form class="row grow" on:submit=add_root>
+                    <input placeholder="新增最上層的值…" required prop:value=move || new_root.get() on:input=move |ev| new_root.set(event_target_value(&ev))/>
+                    <button class="btn" type="submit">"新增"</button>
+                </form>
+                <input type="search" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| ctx.filter.set(event_target_value(&ev))/>
+            </div>
+            <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
+            {move || match tree.get() {
+                None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+                Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+                Some(Ok(nodes)) if nodes.is_empty() => view! { <p class="hint">"這個欄位還沒有值。"</p> }.into_any(),
+                Some(Ok(nodes)) => view! { <ul class="tree">{render(nodes, ctx)}</ul> }.into_any(),
+            }}
+        </div>
+    }
+}
+
+fn render(nodes: Vec<TreeNode>, ctx: TreeCtx) -> AnyView {
+    let q = ctx.filter.get_untracked().to_lowercase();
+    nodes
+        .into_iter()
+        .filter(|n| matches(n, q.trim()))
+        .map(|n| {
+            let id = n.id;
+            let has_kids = !n.children.is_empty();
+            let open = move || !ctx.collapsed.with(|c| c.contains(&id)) || !ctx.filter.get().is_empty();
+            let kids = n.children.clone();
+            let act = move |a: Act| {
+                ctx.active.update(|cur| *cur = if *cur == Some((id, a)) { None } else { Some((id, a)) });
+            };
+            let unused = n.subtree == 0;
+            let alias_note = (!n.aliases.is_empty()).then(|| format!("別名：{}", n.aliases.join("、")));
+            view! {
+                <li>
+                    <div class="tree-row" class:unused=unused>
+                        <button class="twisty" disabled=!has_kids
+                            on:click=move |_| ctx.collapsed.update(|c| if !c.remove(&id) { c.insert(id); })>
+                            {move || if !has_kids { "·" } else if open() { "▾" } else { "▸" }}
+                        </button>
+                        <span class="tree-label" title=alias_note.clone().unwrap_or_default()>{n.value.clone()}</span>
+                        {alias_note.map(|_| view! { <span class="badge">{format!("別名 {}", n.aliases.len())}</span> })}
+                        <span class="count" title="直接 · 含子分類">{format!("{} · {}", n.direct, n.subtree)}</span>
+                        <span class="spacer"></span>
+                        <span class="tree-actions">
+                            <button class="icon-btn" title="新增子值" on:click=move |_| act(Act::AddChild)>"＋"</button>
+                            <button class="icon-btn" title="重新命名" on:click=move |_| act(Act::Rename)>"✏️"</button>
+                            <button class="icon-btn" title="別名" on:click=move |_| act(Act::Aliases)>"≈"</button>
+                            <button class="icon-btn" title="移動到…" on:click=move |_| act(Act::Move)>"↕"</button>
+                            <button class="icon-btn" title="合併到…" on:click=move |_| act(Act::Merge)>"⇢"</button>
+                            <button class="icon-btn" title="刪除" on:click=move |_| act(Act::Delete)>"🗑"</button>
+                        </span>
+                    </div>
+                    {move || ctx.active.get().filter(|(a, _)| *a == id).map(|(_, a)| view! { <NodeAction id=id value=n.value.clone() act=a ctx=ctx/> })}
+                    {move || (has_kids && open()).then(|| view! { <ul>{render(kids.clone(), ctx)}</ul> })}
+                </li>
+            }
+        })
+        .collect_view()
+        .into_any()
+}
+
+#[component]
+fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
+    let notice = notice();
+    let text = RwSignal::new(if act == Act::Rename {
+        value.clone()
+    } else {
+        String::new()
+    });
+    let target = RwSignal::new(String::new());
+    let done = move |msg: &'static str| {
+        notice.ok(msg);
+        ctx.active.set(None);
+        ctx.version.update(|v| *v += 1);
+    };
+    // Targets exclude the node itself and its descendants.
+    let targets = move || {
+        ctx.all.with(|all| {
+            all.iter()
+                .filter(|(_, _, chain)| !chain.contains(&id))
+                .map(|(i, l, _)| (*i, l.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let aliases = LocalResource::new(move || async move {
+        if act == Act::Aliases {
+            api::aliases(id).await
+        } else {
+            Ok(Vec::new())
+        }
+    });
+    let dry = LocalResource::new(move || async move {
+        if act == Act::Delete {
+            api::value_dry_run(id).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    });
+
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let (t, tgt) = (text.get_untracked(), target.get_untracked());
+        spawn_local(async move {
+            let r = match act {
+                Act::Rename => api::rename_value(id, &t).await.map(|_| "已重新命名"),
+                Act::AddChild => api::create_value(ctx.ft, Some(id), &t).await.map(|_| {
+                    ctx.collapsed.update(|c| {
+                        c.remove(&id);
+                    });
+                    "已新增子值"
+                }),
+                Act::Move => api::move_value(id, tgt.parse().ok())
+                    .await
+                    .map(|_| "已移動"),
+                Act::Merge => match tgt.parse() {
+                    Ok(t) => api::merge_value(id, t)
+                        .await
+                        .map(|_| "已合併；原名稱已成為別名"),
+                    Err(_) => return,
+                },
+                Act::Aliases => match api::add_alias(id, &t).await {
+                    Ok(_) => {
+                        text.set(String::new());
+                        aliases.refetch();
+                        ctx.version.update(|v| *v += 1);
+                        return;
+                    }
+                    Err(e) => Err(e),
+                },
+                Act::Delete => api::delete_value(id).await.map(|_| "已刪除"),
+            };
+            match r {
+                Ok(msg) => done(msg),
+                Err(e) => notice.err(e),
+            }
+        });
+    };
+
+    let body = match act {
+        Act::Rename | Act::AddChild => view! {
+            <input required placeholder=if act == Act::Rename { "新名稱" } else { "子值名稱" }
+                prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))/>
+            <button class="btn primary" type="submit">"確定"</button>
+        }
+        .into_any(),
+        Act::Move | Act::Merge => view! {
+            <select required on:change=move |ev| target.set(event_target_value(&ev))>
+                <option value="">{if act == Act::Move { "— 選擇新位置 —" } else { "— 合併到 —" }}</option>
+                {(act == Act::Move).then(|| view! { <option value="root">"（最上層）"</option> })}
+                {move || targets().into_iter().map(|(i, l)| view! { <option value=i.to_string()>{l}</option> }).collect_view()}
+            </select>
+            <button class="btn primary" type="submit">{if act == Act::Move { "移動" } else { "合併" }}</button>
+            {(act == Act::Merge).then(|| view! { <p class="hint small">"所有使用「"{value.clone()}"」的項目會改用目標值，原名稱自動成為別名。只能合併沒有子值的值。"</p> })}
+        }
+        .into_any(),
+        Act::Aliases => view! {
+            <div class="chips">
+                {move || aliases.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|a| {
+                    let aid = a.id;
+                    view! { <span class="chip"><span class="chip-value">{a.alias}</span>
+                        <button class="chip-x" type="button" on:click=move |_| spawn_local(async move {
+                            match api::delete_alias(id, aid).await {
+                                Ok(()) => { aliases.refetch(); ctx.version.update(|v| *v += 1); }
+                                Err(e) => notice.err(e),
+                            }
+                        })>"×"</button></span> }
+                }).collect_view()}
+            </div>
+            <input placeholder="新增別名（同義詞、外文名…）" prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))/>
+            <button class="btn" type="submit">"加入"</button>
+        }
+        .into_any(),
+        Act::Delete => view! {
+            {move || dry.get().and_then(|r| r.ok()).flatten().map(|d| view! {
+                <p>{format!("將刪除 {} 個值（含子值），並從 {} 個項目移除。無法復原。", d.values, d.files)}</p>
+            })}
+            <button class="btn danger" type="submit">"確定刪除"</button>
+        }
+        .into_any(),
+    };
+    view! {
+        <form class="node-action" on:submit=submit>
+            {body}
+            <button class="btn ghost" type="button" on:click=move |_| ctx.active.set(None)>"取消"</button>
+        </form>
+    }
+}

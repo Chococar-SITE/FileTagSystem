@@ -8,8 +8,8 @@ useDefault = true
 [allowlist]
 description = "Test fixtures, examples, and docs — no real secrets"
 paths = [
-  '''.*_test\.go$''',
-  '''.*\.test\.(ts|tsx)$''',
+  '''(^|/)server/tests/.*''',
+  '''.*/tests\.rs$''',
   '''(^|/)\.env\.example$''',
   '''(^|/)docs/.*''',
 ]

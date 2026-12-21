@@ -1,0 +1,415 @@
+//! Tag search (§5.3–§5.7, §8.7).
+//!
+//! Filters are AND-combined. Each is *fuzzy* (the value plus its whole subtree
+//! via the Materialized Path) or *strict* (that node only). By default only
+//! items that carry a matching tag themselves are returned (§5.7); the opt-in
+//! *inherit* mode also returns indexed items below a matching folder, judged by
+//! their effective (nearest-wins) tags. Facets count values among the matches
+//! for drill-down.
+
+use crate::db::{escape_like, placeholders};
+use crate::error::{Error, Result};
+use crate::tags::{breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT};
+use filetag_shared::paths::parse_path_ids;
+use filetag_shared::{Facet, FacetValue, SearchFilter, ValueHit};
+use rusqlite::types::Value;
+use rusqlite::{params_from_iter, Connection};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub id: i64,
+    pub storage_id: i64,
+    pub path: String,
+    pub is_dir: bool,
+    pub thumbnail_path: Option<String>,
+    /// Inherit mode: the ancestor whose tag made this item match.
+    pub via: Option<String>,
+}
+
+/// Expands one filter to the value ids it matches.
+pub fn expand(c: &Connection, f: &SearchFilter) -> Result<Vec<i64>> {
+    if f.strict {
+        let ok = c
+            .query_row(
+                "SELECT 1 FROM field_values WHERE id=? AND field_type_id=?",
+                [f.field_value_id, f.field_type_id],
+                |_| Ok(()),
+            )
+            .is_ok();
+        return Ok(if ok {
+            vec![f.field_value_id]
+        } else {
+            Vec::new()
+        });
+    }
+    let path: Option<String> = c
+        .query_row(
+            "SELECT path FROM field_values WHERE id=? AND field_type_id=?",
+            [f.field_value_id, f.field_type_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let mut st =
+        c.prepare("SELECT id FROM field_values WHERE field_type_id=? AND path LIKE ? || '%'")?;
+    let rows = st.query_map(rusqlite::params![f.field_type_id, path], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> String {
+    args.extend(ids.iter().map(|i| Value::Integer(*i)));
+    placeholders(ids.len())
+}
+
+/// Searches; returns hits plus the keyset cursor for the next page.
+pub fn search(
+    c: &Connection,
+    storage: Option<i64>,
+    filters: &[SearchFilter],
+    inherit: bool,
+    limit: i64,
+    cursor: i64,
+) -> Result<(Vec<Hit>, Option<i64>)> {
+    if filters.is_empty() {
+        return Err(Error::invalid("at least one filter is required"));
+    }
+    let limit = if (1..=500).contains(&limit) {
+        limit
+    } else {
+        50
+    };
+    let mut sets = Vec::with_capacity(filters.len());
+    for f in filters {
+        let ids = expand(c, f)?;
+        if ids.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        sets.push(ids);
+    }
+
+    let mut args: Vec<Value> = Vec::new();
+    let mut sql = String::from(
+        "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path FROM files f WHERE ",
+    );
+    if inherit {
+        // Candidate: for every filter, the item or a tagged ancestor directory
+        // (prefix with trailing '/', compared with substr — no LIKE wildcards)
+        // carries a matching value. Overrides are checked afterwards.
+        let conds: Vec<String> = sets
+            .iter()
+            .map(|ids| {
+                format!(
+                    "EXISTS (SELECT 1 FROM file_fields ff JOIN files a ON a.id = ff.file_id
+                     WHERE ff.field_value_id IN ({}) AND a.storage_id = f.storage_id
+                       AND (a.id = f.id OR (a.is_dir AND substr(f.path, 1, length(a.path)) = a.path)))",
+                    in_clause(ids, &mut args)
+                )
+            })
+            .collect();
+        sql.push_str(&conds.join(" AND "));
+    } else {
+        // Most selective set first so INTERSECT converges early (§5.4 C).
+        sets.sort_by_key(Vec::len);
+        let subs: Vec<String> = sets
+            .iter()
+            .map(|ids| {
+                format!(
+                    "SELECT file_id FROM file_fields WHERE field_value_id IN ({})",
+                    in_clause(ids, &mut args)
+                )
+            })
+            .collect();
+        sql.push_str(&format!("f.id IN ({})", subs.join(" INTERSECT ")));
+    }
+    if let Some(s) = storage {
+        sql.push_str(" AND f.storage_id = ?");
+        args.push(Value::Integer(s));
+    }
+    sql.push_str(" AND f.id > ? ORDER BY f.id LIMIT ?");
+    args.push(Value::Integer(cursor));
+    args.push(Value::Integer(limit + 1));
+
+    let mut st = c.prepare(&sql)?;
+    let rows = st.query_map(params_from_iter(args), |r| {
+        Ok(Hit {
+            id: r.get(0)?,
+            storage_id: r.get(1)?,
+            path: r.get(2)?,
+            is_dir: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
+            thumbnail_path: r.get(4)?,
+            via: None,
+        })
+    })?;
+    let mut hits: Vec<Hit> = rows.collect::<rusqlite::Result<_>>()?;
+    let next = if hits.len() as i64 > limit {
+        hits.truncate(limit as usize);
+        hits.last().map(|h| h.id)
+    } else {
+        None
+    };
+
+    if inherit {
+        hits = apply_overrides(c, hits, &sets)?;
+    }
+    Ok((hits, next))
+}
+
+/// Inherit mode: keep a candidate only if its *effective* tags (nearest tagged
+/// level wins per field) still satisfy every filter, so a subfolder that
+/// overrides a single-value field no longer matches the parent's value.
+fn apply_overrides(c: &Connection, hits: Vec<Hit>, sets: &[Vec<i64>]) -> Result<Vec<Hit>> {
+    let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for h in &hits {
+        by_storage
+            .entry(h.storage_id)
+            .or_default()
+            .push(h.path.clone());
+    }
+    let mut eff = HashMap::new();
+    for (sid, paths) in by_storage {
+        for (p, fields) in effective_fields_batch(c, sid, &paths)? {
+            eff.insert((sid, p), fields);
+        }
+    }
+    let sets: Vec<HashSet<i64>> = sets.iter().map(|s| s.iter().copied().collect()).collect();
+    Ok(hits
+        .into_iter()
+        .filter_map(|mut h| {
+            let fields = eff.get(&(h.storage_id, h.path.clone()))?;
+            let mut via: Option<&str> = None;
+            for set in &sets {
+                let m = fields.iter().find(|f| set.contains(&f.value_id))?;
+                if m.inherited && via.is_none_or(|v| m.source_path.len() > v.len()) {
+                    via = Some(&m.source_path);
+                }
+            }
+            h.via = via.map(str::to_string);
+            Some(h)
+        })
+        .collect())
+}
+
+/// Facet counts among items matching `filters` (direct tags; effective tags in
+/// inherit mode). With no filters,
+/// counts cover every tagged item in scope — a "browse by tag" entry point.
+/// Counts roll up the tree: a parent value counts distinct items tagged with it
+/// or any descendant.
+pub fn facets(
+    c: &Connection,
+    storage: Option<i64>,
+    filters: &[SearchFilter],
+    inherit: bool,
+    per_field: usize,
+) -> Result<Vec<Facet>> {
+    if inherit && !filters.is_empty() {
+        return facets_inherited(c, storage, filters, per_field);
+    }
+    let mut args: Vec<Value> = Vec::new();
+    let mut matched = String::from("SELECT f.id FROM files f WHERE 1=1");
+    for f in filters {
+        let ids = expand(c, f)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        matched.push_str(&format!(
+            " AND f.id IN (SELECT file_id FROM file_fields WHERE field_value_id IN ({}))",
+            in_clause(&ids, &mut args)
+        ));
+    }
+    if let Some(s) = storage {
+        matched.push_str(" AND f.storage_id = ?");
+        args.push(Value::Integer(s));
+    }
+    let sql = format!(
+        "SELECT ff.file_id, ff.field_type_id, ft.name, fv.path
+         FROM file_fields ff
+         JOIN field_values fv ON fv.id = ff.field_value_id
+         JOIN field_types ft ON ft.id = ff.field_type_id
+         WHERE ff.file_id IN ({matched})"
+    );
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params_from_iter(args))?;
+    let mut ft_names: BTreeMap<i64, String> = BTreeMap::new();
+    let mut counts: HashMap<(i64, i64), HashSet<i64>> = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let (fid, ft, name, path): (i64, i64, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        ft_names.insert(ft, name);
+        for anc in parse_path_ids(&path) {
+            counts.entry((ft, anc)).or_default().insert(fid);
+        }
+    }
+    drop(rows);
+    drop(st);
+    build_facets(c, ft_names, counts, per_field)
+}
+
+/// Upper bound on items examined for inherited facets (keeps them interactive).
+const INHERIT_FACET_CAP: usize = 5000;
+
+/// Facets over the inherit-mode matches, counted from each item's EFFECTIVE
+/// tags (nearest-wins), so values tagged on subfolders become drill-downs.
+fn facets_inherited(
+    c: &Connection,
+    storage: Option<i64>,
+    filters: &[SearchFilter],
+    per_field: usize,
+) -> Result<Vec<Facet>> {
+    let mut hits = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let (page, next) = search(c, storage, filters, true, 500, cursor)?;
+        hits.extend(page);
+        match next {
+            Some(n) if hits.len() < INHERIT_FACET_CAP => cursor = n,
+            _ => break,
+        }
+    }
+    let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for h in &hits {
+        by_storage
+            .entry(h.storage_id)
+            .or_default()
+            .push(h.path.clone());
+    }
+    let mut ft_names: BTreeMap<i64, String> = BTreeMap::new();
+    let mut applied: Vec<(i64, i64, i64)> = Vec::new(); // (item key, field, value)
+    let mut key = 0i64;
+    for (sid, paths) in by_storage {
+        for (_, fields) in effective_fields_batch(c, sid, &paths)? {
+            key += 1;
+            for f in fields {
+                ft_names.insert(f.field_type_id, f.field_type_name.clone());
+                applied.push((key, f.field_type_id, f.value_id));
+            }
+        }
+    }
+    let ids: Vec<i64> = applied
+        .iter()
+        .map(|a| a.2)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let paths: HashMap<i64, String> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut a = Vec::new();
+        let sql = format!("{FV_SELECT} WHERE id IN ({})", in_clause(&ids, &mut a));
+        query_values(c, &sql, params_from_iter(a))?
+            .into_iter()
+            .map(|v| (v.id, v.path))
+            .collect()
+    };
+    let mut counts: HashMap<(i64, i64), HashSet<i64>> = HashMap::new();
+    for (item, ft, vid) in applied {
+        for anc in paths
+            .get(&vid)
+            .map(|p| parse_path_ids(p))
+            .unwrap_or_default()
+        {
+            counts.entry((ft, anc)).or_default().insert(item);
+        }
+    }
+    build_facets(c, ft_names, counts, per_field)
+}
+
+fn build_facets(
+    c: &Connection,
+    ft_names: BTreeMap<i64, String>,
+    counts: HashMap<(i64, i64), HashSet<i64>>,
+    per_field: usize,
+) -> Result<Vec<Facet>> {
+    let ids: Vec<i64> = counts.keys().map(|(_, v)| *v).collect();
+    let values: HashMap<i64, (String, String)> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut a = Vec::new();
+        let sql = format!("{FV_SELECT} WHERE id IN ({})", in_clause(&ids, &mut a));
+        query_values(c, &sql, params_from_iter(a))?
+            .into_iter()
+            .map(|v| (v.id, (v.value, v.path)))
+            .collect()
+    };
+    let crumbs = breadcrumbs(c, values.values().map(|(_, p)| p.as_str()))?;
+
+    let mut out: Vec<Facet> = ft_names
+        .into_iter()
+        .map(|(ft, name)| {
+            let mut vals: Vec<FacetValue> = counts
+                .iter()
+                .filter(|((f, _), _)| *f == ft)
+                .filter_map(|((_, vid), files)| {
+                    let (label, path) = values.get(vid)?;
+                    Some(FacetValue {
+                        value_id: *vid,
+                        value: label.clone(),
+                        breadcrumb: crumbs.get(path).cloned().unwrap_or_default(),
+                        count: files.len() as i64,
+                    })
+                })
+                .collect();
+            vals.sort_by(|a, b| {
+                b.count
+                    .cmp(&a.count)
+                    .then_with(|| a.breadcrumb.cmp(&b.breadcrumb))
+            });
+            vals.truncate(per_field);
+            Facet {
+                field_type_id: ft,
+                field_type_name: name,
+                values: vals,
+            }
+        })
+        .collect();
+    out.retain(|f| !f.values.is_empty());
+    Ok(out)
+}
+
+/// Finds values whose label OR any alias contains `keyword` (§5.5). Three or
+/// more characters use the FTS5 trigram index; shorter input falls back to an
+/// escaped LIKE scan. Results carry field name, breadcrumb and aliases.
+pub fn search_values(
+    c: &Connection,
+    keyword: &str,
+    ft: Option<i64>,
+    limit: i64,
+) -> Result<Vec<ValueHit>> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = if (1..=200).contains(&limit) {
+        limit
+    } else {
+        50
+    };
+    let mut args: Vec<Value> = Vec::new();
+    let mut sql = if keyword.chars().count() >= 3 {
+        // Quote as a phrase so FTS5 operators in user input are inert.
+        args.push(Value::Text(format!("\"{}\"", keyword.replace('"', "\"\""))));
+        format!(
+            "{FV_SELECT} fv WHERE fv.id IN (SELECT rowid FROM field_value_fts WHERE text MATCH ?)"
+        )
+    } else {
+        let like = format!("%{}%", escape_like(keyword));
+        args.push(Value::Text(like.clone()));
+        args.push(Value::Text(like));
+        format!(
+            "{FV_SELECT} fv WHERE (fv.value LIKE ? ESCAPE '\\' OR EXISTS (
+                SELECT 1 FROM field_value_aliases a WHERE a.field_value_id = fv.id AND a.alias LIKE ? ESCAPE '\\'))"
+        )
+    };
+    if let Some(ft) = ft {
+        sql.push_str(" AND fv.field_type_id = ?");
+        args.push(Value::Integer(ft));
+    }
+    // Exact label matches first, then shorter labels, then alphabetical.
+    sql.push_str(" ORDER BY (lower(fv.value) = lower(?)) DESC, length(fv.value), fv.value LIMIT ?");
+    args.push(Value::Text(keyword.to_string()));
+    args.push(Value::Integer(limit));
+    let values = query_values(c, &sql, params_from_iter(args))?;
+    enrich_hits(c, values)
+}

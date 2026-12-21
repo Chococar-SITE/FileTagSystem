@@ -1,0 +1,13 @@
+[build]
+target = "index.html"
+dist = "dist"
+# Content-hashed asset names, so the server can cache them as immutable.
+filehash = true
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 5173
+
+# Dev: forward the API to the Rust server (cargo run -p filetag-server).
+[[proxy]]
+backend = "http://127.0.0.1:8080/api/"

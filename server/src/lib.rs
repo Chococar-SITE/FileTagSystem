@@ -1,0 +1,22 @@
+//! FileTagSystem server library. `main.rs` wires configuration and starts the
+//! HTTP server; everything else lives here so it can be tested directly.
+//!
+//! Layering (no cycles): `models`/`error` → `crypto`/`config` → `db` →
+//! `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest` → `api`.
+
+pub mod api;
+pub mod audit;
+pub mod auth;
+pub mod catalog;
+pub mod config;
+pub mod crypto;
+pub mod db;
+pub mod error;
+pub mod ingest;
+pub mod models;
+pub mod perm;
+pub mod ratelimit;
+pub mod search;
+pub mod storage;
+pub mod tags;
+pub mod thumbnail;

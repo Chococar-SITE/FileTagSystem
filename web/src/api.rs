@@ -1,0 +1,530 @@
+//! Typed client for the REST API. Cookies carry the session (httpOnly, set by
+//! the server); on a 401 the client rotates the refresh token once and retries.
+
+use crate::util::enc;
+use filetag_shared::*;
+use gloo_net::http::{Request, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+use std::cell::RefCell;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let friendly = match (self.status, self.message.as_str()) {
+            (403, "forbidden") => "權限不足".to_string(),
+            (401, _) => "請重新登入".to_string(),
+            (404, "not found") => "找不到項目".to_string(),
+            (429, _) => "請求太頻繁，請稍後再試".to_string(),
+            (0, m) => format!("網路錯誤：{m}"),
+            (_, m) => m.to_string(),
+        };
+        f.write_str(&friendly)
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+thread_local! {
+    static ON_UNAUTHORIZED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// Registers what to do when the session is gone (show the login page).
+pub fn set_on_unauthorized(f: impl Fn() + 'static) {
+    ON_UNAUTHORIZED.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+}
+
+#[derive(Clone, Copy)]
+enum M {
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+fn builder(m: M, url: &str) -> RequestBuilder {
+    match m {
+        M::Get => Request::get(url),
+        M::Post => Request::post(url),
+        M::Put => Request::put(url),
+        M::Delete => Request::delete(url),
+    }
+}
+
+fn net(e: impl std::fmt::Display) -> ApiError {
+    ApiError {
+        status: 0,
+        message: e.to_string(),
+    }
+}
+
+async fn send_once(m: M, url: &str, body: Option<&Value>) -> ApiResult<Response> {
+    let b = builder(m, url).header("Accept", "application/json");
+    let req = match body {
+        Some(v) => b.json(v).map_err(net)?,
+        None => b.build().map_err(net)?,
+    };
+    req.send().await.map_err(net)
+}
+
+async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<Response> {
+    let res = send_once(m, url, body.as_ref()).await?;
+    if res.status() == 401 && !url.starts_with("/api/auth/") {
+        let r = send_once(M::Post, "/api/auth/refresh", None).await?;
+        if r.ok() {
+            return check(send_once(m, url, body.as_ref()).await?).await;
+        }
+        ON_UNAUTHORIZED.with(|c| {
+            if let Some(f) = c.borrow().as_ref() {
+                f()
+            }
+        });
+    }
+    check(res).await
+}
+
+async fn check(res: Response) -> ApiResult<Response> {
+    if res.ok() {
+        return Ok(res);
+    }
+    let status = res.status();
+    let message = res
+        .json::<ErrorBody>()
+        .await
+        .map(|e| e.error)
+        .unwrap_or_else(|_| res.status_text());
+    Err(ApiError { status, message })
+}
+
+async fn json<T: DeserializeOwned>(m: M, url: &str, body: Option<Value>) -> ApiResult<T> {
+    send(m, url, body).await?.json::<T>().await.map_err(net)
+}
+
+async fn empty(m: M, url: &str, body: Option<Value>) -> ApiResult<()> {
+    send(m, url, body).await.map(|_| ())
+}
+
+fn to_value<T: Serialize>(v: &T) -> Option<Value> {
+    serde_json::to_value(v).ok()
+}
+
+// ── auth ─────────────────────────────────────────────────────────────────────
+
+pub async fn me() -> ApiResult<MeResponse> {
+    json(M::Get, "/api/auth/me", None).await
+}
+
+pub async fn change_password(current: &str, new: &str) -> ApiResult<()> {
+    let body = PasswordChange {
+        current: current.into(),
+        new: new.into(),
+    };
+    empty(M::Post, "/api/auth/password", to_value(&body)).await
+}
+
+pub async fn twofa_setup() -> ApiResult<TwoFaSetup> {
+    json(M::Post, "/api/auth/2fa/setup", None).await
+}
+
+pub async fn twofa_enable(code: &str) -> ApiResult<BackupCodes> {
+    json(
+        M::Post,
+        "/api/auth/2fa/enable",
+        to_value(&CodeRequest { code: code.into() }),
+    )
+    .await
+}
+
+pub async fn twofa_disable(code: &str) -> ApiResult<()> {
+    empty(
+        M::Post,
+        "/api/auth/2fa/disable",
+        to_value(&CodeRequest { code: code.into() }),
+    )
+    .await
+}
+
+pub async fn login(username: &str, password: &str) -> ApiResult<LoginResponse> {
+    let body = LoginRequest {
+        username: username.into(),
+        password: password.into(),
+    };
+    json(M::Post, "/api/auth/login", to_value(&body)).await
+}
+
+pub async fn verify_2fa(code: &str) -> ApiResult<LoginResponse> {
+    json(
+        M::Post,
+        "/api/auth/2fa/verify",
+        to_value(&CodeRequest { code: code.into() }),
+    )
+    .await
+}
+
+pub async fn logout() -> ApiResult<()> {
+    empty(M::Post, "/api/auth/logout", None).await
+}
+
+pub async fn providers() -> ApiResult<Vec<String>> {
+    json::<ProvidersResponse>(M::Get, "/api/auth/providers", None)
+        .await
+        .map(|p| p.providers)
+}
+
+// ── storages / files ─────────────────────────────────────────────────────────
+
+pub async fn storages() -> ApiResult<Vec<Storage>> {
+    json(M::Get, "/api/storages", None).await
+}
+
+pub async fn create_storage(name: &str, root: &str) -> ApiResult<Storage> {
+    json(
+        M::Post,
+        "/api/storages",
+        Some(serde_json::json!({"name": name, "type": "local", "root_path": root})),
+    )
+    .await
+}
+
+pub async fn scan(storage: i64) -> ApiResult<()> {
+    empty(M::Post, &format!("/api/storages/{storage}/scan"), None).await
+}
+
+pub async fn scan_status(storage: i64) -> ApiResult<ScanStatus> {
+    json(M::Get, &format!("/api/storages/{storage}/status"), None).await
+}
+
+pub async fn list_files(storage: i64, path: &str) -> ApiResult<FileListing> {
+    json(
+        M::Get,
+        &format!("/api/files?storage_id={storage}&path={}", enc(path)),
+        None,
+    )
+    .await
+}
+
+pub async fn effective_tags(storage: i64, path: &str) -> ApiResult<Vec<EffectiveField>> {
+    json(
+        M::Get,
+        &format!("/api/storages/{storage}/tags?path={}", enc(path)),
+        None,
+    )
+    .await
+}
+
+pub async fn tag_path(
+    storage: i64,
+    path: &str,
+    ft: i64,
+    value: i64,
+) -> ApiResult<TagByPathResponse> {
+    let body = TagByPathRequest {
+        path: path.into(),
+        field_type_id: ft,
+        field_value_id: value,
+    };
+    json(
+        M::Post,
+        &format!("/api/storages/{storage}/tags"),
+        to_value(&body),
+    )
+    .await
+}
+
+pub async fn batch(req: &BatchTagRequest) -> ApiResult<()> {
+    empty(M::Post, "/api/tags/batch", to_value(req)).await
+}
+
+/// Removes one value from one item (works for indexed items by path).
+pub async fn untag_path(storage: i64, path: &str, ft: i64, value: i64) -> ApiResult<()> {
+    batch(&BatchTagRequest {
+        targets: vec![BatchTarget {
+            storage_id: storage,
+            path: path.into(),
+        }],
+        remove_values: vec![FieldRef {
+            field_type_id: ft,
+            field_value_id: value,
+        }],
+        ..Default::default()
+    })
+    .await
+}
+
+pub fn thumb_url(storage: i64, path: &str) -> String {
+    format!("/api/storages/{storage}/thumbnail?path={}", enc(path))
+}
+
+pub fn raw_url(storage: i64, path: &str) -> String {
+    format!("/api/storages/{storage}/raw?path={}", enc(path))
+}
+
+pub async fn preview_info(storage: i64, path: &str) -> ApiResult<PreviewInfo> {
+    json(
+        M::Get,
+        &format!("/api/storages/{storage}/preview?path={}", enc(path)),
+        None,
+    )
+    .await
+}
+
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct TextExcerpt {
+    pub text: String,
+    pub truncated: bool,
+}
+
+pub async fn preview_text(storage: i64, path: &str) -> ApiResult<TextExcerpt> {
+    json(
+        M::Get,
+        &format!("/api/storages/{storage}/text?path={}", enc(path)),
+        None,
+    )
+    .await
+}
+
+pub async fn preview_archive(storage: i64, path: &str) -> ApiResult<ArchiveListing> {
+    json(
+        M::Get,
+        &format!("/api/storages/{storage}/archive?path={}", enc(path)),
+        None,
+    )
+    .await
+}
+
+// ── vocabulary ───────────────────────────────────────────────────────────────
+
+pub async fn field_types() -> ApiResult<Vec<FieldType>> {
+    json(M::Get, "/api/field-types", None).await
+}
+
+pub async fn create_field_type(input: &FieldTypeInput) -> ApiResult<FieldType> {
+    json(M::Post, "/api/field-types", to_value(input)).await
+}
+
+pub async fn update_field_type(id: i64, input: &FieldTypeInput) -> ApiResult<FieldType> {
+    json(M::Put, &format!("/api/field-types/{id}"), to_value(input)).await
+}
+
+pub async fn field_type_dry_run(id: i64) -> ApiResult<DryRun> {
+    json(M::Delete, &format!("/api/field-types/{id}?dry_run=1"), None).await
+}
+
+pub async fn delete_field_type(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/field-types/{id}"), None).await
+}
+
+pub async fn tree(ft: i64) -> ApiResult<Vec<TreeNode>> {
+    json(M::Get, &format!("/api/field-types/{ft}/tree"), None).await
+}
+
+pub async fn create_value(ft: i64, parent: Option<i64>, value: &str) -> ApiResult<FieldValue> {
+    let body = CreateValueRequest {
+        field_type_id: ft,
+        parent_id: parent,
+        value: value.into(),
+    };
+    json(M::Post, "/api/field-values", to_value(&body)).await
+}
+
+pub async fn get_value(id: i64) -> ApiResult<ValueHit> {
+    json(M::Get, &format!("/api/field-values/{id}"), None).await
+}
+
+pub async fn rename_value(id: i64, value: &str) -> ApiResult<FieldValue> {
+    let body = UpdateValueRequest {
+        value: Some(value.into()),
+        ..Default::default()
+    };
+    json(M::Put, &format!("/api/field-values/{id}"), to_value(&body)).await
+}
+
+pub async fn move_value(id: i64, parent: Option<i64>) -> ApiResult<FieldValue> {
+    let body = UpdateValueRequest {
+        value: None,
+        reparent: true,
+        parent_id: parent,
+    };
+    json(M::Put, &format!("/api/field-values/{id}"), to_value(&body)).await
+}
+
+pub async fn value_dry_run(id: i64) -> ApiResult<DryRun> {
+    json(
+        M::Delete,
+        &format!("/api/field-values/{id}?dry_run=1"),
+        None,
+    )
+    .await
+}
+
+pub async fn delete_value(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/field-values/{id}"), None).await
+}
+
+pub async fn merge_value(id: i64, target: i64) -> ApiResult<()> {
+    empty(
+        M::Post,
+        &format!("/api/field-values/{id}/merge"),
+        to_value(&MergeRequest { target_id: target }),
+    )
+    .await
+}
+
+pub async fn aliases(id: i64) -> ApiResult<Vec<Alias>> {
+    json(M::Get, &format!("/api/field-values/{id}/aliases"), None).await
+}
+
+pub async fn add_alias(id: i64, alias: &str) -> ApiResult<Alias> {
+    json(
+        M::Post,
+        &format!("/api/field-values/{id}/aliases"),
+        to_value(&AliasRequest {
+            alias: alias.into(),
+        }),
+    )
+    .await
+}
+
+pub async fn delete_alias(id: i64, alias_id: i64) -> ApiResult<()> {
+    empty(
+        M::Delete,
+        &format!("/api/field-values/{id}/aliases/{alias_id}"),
+        None,
+    )
+    .await
+}
+
+pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<Vec<ValueHit>> {
+    let mut url = format!("/api/field-values/search?limit=30&q={}", enc(q));
+    if let Some(ft) = ft {
+        url.push_str(&format!("&field_type_id={ft}"));
+    }
+    json(M::Get, &url, None).await
+}
+
+// ── administration ───────────────────────────────────────────────────────────
+
+pub async fn users() -> ApiResult<Vec<User>> {
+    json(M::Get, "/api/users", None).await
+}
+
+pub async fn create_user(req: &CreateUserRequest) -> ApiResult<IdResponse> {
+    json(M::Post, "/api/users", to_value(req)).await
+}
+
+pub async fn update_user(id: i64, req: &UpdateUserRequest) -> ApiResult<()> {
+    empty(M::Put, &format!("/api/users/{id}"), to_value(req)).await
+}
+
+pub async fn delete_user(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/users/{id}"), None).await
+}
+
+pub async fn groups() -> ApiResult<Vec<perm::Group>> {
+    json(M::Get, "/api/groups", None).await
+}
+
+pub async fn create_group(name: &str) -> ApiResult<IdResponse> {
+    json(
+        M::Post,
+        "/api/groups",
+        to_value(&NameRequest { name: name.into() }),
+    )
+    .await
+}
+
+pub async fn delete_group(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/groups/{id}"), None).await
+}
+
+pub async fn group_members(id: i64) -> ApiResult<Vec<User>> {
+    json(M::Get, &format!("/api/groups/{id}/members"), None).await
+}
+
+pub async fn add_member(group: i64, user: i64) -> ApiResult<()> {
+    empty(
+        M::Post,
+        &format!("/api/groups/{group}/members"),
+        to_value(&MemberRequest { user_id: user }),
+    )
+    .await
+}
+
+pub async fn remove_member(group: i64, user: i64) -> ApiResult<()> {
+    empty(
+        M::Delete,
+        &format!("/api/groups/{group}/members/{user}"),
+        None,
+    )
+    .await
+}
+
+pub async fn permissions() -> ApiResult<Vec<PermissionView>> {
+    json(M::Get, "/api/permissions", None).await
+}
+
+pub async fn grant(req: &GrantRequest) -> ApiResult<IdResponse> {
+    json(M::Post, "/api/permissions", to_value(req)).await
+}
+
+pub async fn revoke(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/permissions/{id}"), None).await
+}
+
+/// `resource_type` "system" | "storage" (id = storage) | "file" (id = files row).
+pub async fn effective(
+    user: i64,
+    resource_type: &str,
+    resource_id: Option<i64>,
+) -> ApiResult<EffectiveResponse> {
+    let mut url =
+        format!("/api/permissions/effective?user_id={user}&resource_type={resource_type}");
+    if let Some(id) = resource_id {
+        url.push_str(&format!("&resource_id={id}"));
+    }
+    json(M::Get, &url, None).await
+}
+
+pub async fn effective_path(user: i64, storage: i64, path: &str) -> ApiResult<EffectiveResponse> {
+    let url = format!(
+        "/api/permissions/effective?user_id={user}&resource_type=file&storage_id={storage}&path={}",
+        enc(path)
+    );
+    json(M::Get, &url, None).await
+}
+
+pub async fn audit(limit: i64) -> ApiResult<Vec<AuditEntry>> {
+    json(M::Get, &format!("/api/audit?limit={limit}"), None).await
+}
+
+// ── search ───────────────────────────────────────────────────────────────────
+
+pub async fn search(q: &SearchQuery) -> ApiResult<SearchResponse> {
+    json(
+        M::Get,
+        &format!("/api/search?{}", crate::util::build_qs(&q.to_pairs())),
+        None,
+    )
+    .await
+}
+
+pub async fn facets(q: &SearchQuery) -> ApiResult<Vec<Facet>> {
+    let mut q = q.clone();
+    q.cursor = None;
+    q.limit = Some(30);
+    json(
+        M::Get,
+        &format!(
+            "/api/search/facets?{}",
+            crate::util::build_qs(&q.to_pairs())
+        ),
+        None,
+    )
+    .await
+}

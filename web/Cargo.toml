@@ -1,0 +1,20 @@
+[package]
+name = "filetag-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FileTagSystem web UI (Leptos, client-side rendered WebAssembly)"
+
+[dependencies]
+filetag-shared.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+leptos = { version = "0.8", features = ["csr"] }
+leptos_router = "0.8"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Location", "UrlSearchParams", "Document", "HtmlElement"] }
+console_error_panic_hook = "0.1"
+qrcode = { version = "0.14", default-features = false }

@@ -56,6 +56,17 @@ jobs:
         with:
           fail-on-severity: high
 
+  # Known-vulnerability advisories for the whole Cargo workspace (RustSec).
+  cargo-audit:
+    name: Rust advisories (cargo audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install --locked cargo-audit
+      - run: cargo audit
+
   # NOTE: CodeQL static analysis is provided by GitHub's *default* code-scanning
   # setup (Settings → Code security → Code scanning), which is enabled on this
   # repo. An advanced CodeQL workflow is intentionally NOT defined here: running

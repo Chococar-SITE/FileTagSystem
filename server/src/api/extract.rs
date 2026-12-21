@@ -1,0 +1,93 @@
+use super::error::{ApiError, ApiResult};
+use super::AppState;
+use crate::error::Error;
+use crate::models::Action;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::request::Parts;
+use axum_extra::extract::CookieJar;
+use serde::de::DeserializeOwned;
+
+pub const COOKIE_ACCESS: &str = "ft_access";
+pub const COOKIE_REFRESH: &str = "ft_refresh";
+pub const COOKIE_PENDING: &str = "ft_pending";
+
+/// The authenticated caller plus group memberships (§6.3.1).
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub user_id: i64,
+    pub groups: Vec<i64>,
+}
+
+impl FromRequestParts<AppState> for Principal {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let jar = CookieJar::from_headers(&parts.headers);
+        let token = jar
+            .get(COOKIE_ACCESS)
+            .ok_or(Error::Unauthorized)?
+            .value()
+            .to_string();
+        let claims = state.auth.jwt().verify(&token)?;
+        let uid = claims.uid;
+        let (active, groups) = state
+            .db
+            .read(move |c| {
+                let active: bool =
+                    c.query_row("SELECT is_active FROM users WHERE id=?", [uid], |r| {
+                        r.get(0)
+                    })?;
+                Ok((active, crate::auth::user_group_ids(c, uid)?))
+            })
+            .await
+            .map_err(|_| Error::Unauthorized)?;
+        if !active {
+            return Err(Error::Unauthorized.into());
+        }
+        Ok(Principal {
+            user_id: uid,
+            groups,
+        })
+    }
+}
+
+impl Principal {
+    pub async fn require(
+        &self,
+        state: &AppState,
+        storage: i64,
+        path: &str,
+        action: Action,
+    ) -> ApiResult<()> {
+        if state.can(self, storage, path, action).await {
+            Ok(())
+        } else {
+            Err(Error::forbidden().into())
+        }
+    }
+
+    pub async fn require_system(&self, state: &AppState, action: Action) -> ApiResult<()> {
+        self.require(state, 0, "", action).await
+    }
+}
+
+/// JSON body extractor whose rejection is a generic 400 (no parser detail).
+pub struct Json<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::Json::<T>::from_request(req, state).await {
+            Ok(axum::Json(v)) => Ok(Json(v)),
+            Err(JsonRejection::MissingJsonContentType(_)) => {
+                Err(Error::invalid("expected application/json").into())
+            }
+            Err(_) => Err(Error::invalid("invalid request body").into()),
+        }
+    }
+}
