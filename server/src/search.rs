@@ -95,21 +95,31 @@ pub fn search(
         "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path FROM files f WHERE ",
     );
     if inherit {
-        // Candidate: for every filter, the item or a tagged ancestor directory
-        // (prefix with trailing '/', compared with substr — no LIKE wildcards)
-        // carries a matching value. Overrides are checked afterwards.
-        let conds: Vec<String> = sets
-            .iter()
-            .map(|ids| {
-                format!(
-                    "EXISTS (SELECT 1 FROM file_fields ff JOIN files a ON a.id = ff.file_id
-                     WHERE ff.field_value_id IN ({}) AND a.storage_id = f.storage_id
-                       AND (a.id = f.id OR (a.is_dir AND substr(f.path, 1, length(a.path)) = a.path)))",
-                    in_clause(ids, &mut args)
-                )
-            })
-            .collect();
-        sql.push_str(&conds.join(" AND "));
+        // Candidates: items that are, or sit below, an item carrying a value of
+        // EVERY filter. Driven from the most selective filter's tagged items;
+        // "below a folder" is an index range on (storage_id, path): a folder
+        // `A/` covers exactly the paths in ["A/", "A0") since '0' is the byte
+        // after '/'. A tagged file covers only itself. Nearest-wins overrides
+        // are checked afterwards (apply_overrides).
+        sets.sort_by_key(Vec::len);
+        const COVER: &str = "CASE WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || char(1) END";
+        let first = &sets[0];
+        let mut parts = vec![format!(
+            "f.id IN (SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id
+                      JOIN files t ON t.storage_id = a.storage_id AND t.path >= a.path AND t.path < ({})
+                      WHERE ff.field_value_id IN ({}))",
+            COVER,
+            in_clause(first, &mut args)
+        )];
+        for ids in &sets[1..] {
+            parts.push(format!(
+                "EXISTS (SELECT 1 FROM file_fields ff JOIN files a ON a.id = ff.file_id
+                         WHERE ff.field_value_id IN ({}) AND a.storage_id = f.storage_id
+                           AND f.path >= a.path AND f.path < ({COVER}))",
+                in_clause(ids, &mut args)
+            ));
+        }
+        sql.push_str(&parts.join(" AND "));
     } else {
         // Most selective set first so INTERSECT converges early (§5.4 C).
         sets.sort_by_key(Vec::len);

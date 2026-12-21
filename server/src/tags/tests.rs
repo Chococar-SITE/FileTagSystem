@@ -424,3 +424,61 @@ fn value_search_short_long_and_injection_safe() {
     })
     .unwrap();
 }
+
+#[test]
+fn inherit_search_scales_with_matches_not_library_size() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "作品", false);
+        let v = create_value(c, t, None, "X")?;
+        let tx = c.transaction()?;
+        {
+            let mut st = tx.prepare("INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)")?;
+            for i in 0..30_000 {
+                // 29 noisy folders, one tagged folder "Tagged/" with 1000 items;
+                // "Tagged-x/" and "Tagged0/" sort right next to the range bounds.
+                let (dir, name) = match i % 30 {
+                    0 => ("Tagged/".to_string(), format!("f{i}.png")),
+                    1 => ("Tagged-x/".to_string(), format!("f{i}.png")),
+                    2 => ("Tagged0/".to_string(), format!("f{i}.png")),
+                    n => (format!("D{n}/"), format!("f{i}.png")),
+                };
+                st.execute(rusqlite::params![sid, format!("{dir}{name}"), false])?;
+            }
+            for d in ["Tagged/", "Tagged-x/", "Tagged0/"] {
+                st.execute(rusqlite::params![sid, d, true])?;
+            }
+        }
+        tx.commit()?;
+        let dir: i64 = c.query_row("SELECT id FROM files WHERE path='Tagged/'", [], |r| r.get(0))?;
+        apply(c, dir, None, v.id)?;
+        let f = [SearchFilter { field_type_id: t, field_value_id: v.id, strict: false }];
+        let start = std::time::Instant::now();
+        let mut n = 0;
+        let mut cursor = 0;
+        loop {
+            let (hits, next) = search::search(c, None, &f, true, 500, cursor)?;
+            assert!(hits.iter().all(|h| h.path.starts_with("Tagged/")), "range must not leak into siblings");
+            n += hits.len();
+            match next {
+                Some(x) => cursor = x,
+                None => break,
+            }
+        }
+        assert_eq!(n, 1001); // the folder + its 1000 items
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "inherit search took {took:?}");
+        // The descendant range is answered from the (storage_id, path) index.
+        let plan: Vec<String> = c
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT t.id FROM files a JOIN files t
+                 ON t.storage_id = a.storage_id AND t.path >= a.path AND t.path < a.path || '0' WHERE a.id = 1",
+            )?
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(plan.iter().any(|p| p.contains("INDEX") && p.contains("path>")), "plan: {plan:?}");
+        Ok(())
+    })
+    .unwrap();
+}
