@@ -102,6 +102,16 @@ cargo run --release -p filetag-server                          # 監聽 0.0.0.0:
 設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。
 獨立掃描器 CLI:`cargo run --release -p filetag-scanner -- scan --root <資料夾>` 會輸出 NDJSON。
 
+### 用 Docker 部署
+
+```bash
+cp .env.example .env            # 設定 APP_MASTER_KEY,首次啟動再設 ADMIN_PASSWORD
+# 編輯 docker-compose.yml:把 /path/to/your/library 換成你的檔案資料夾(以唯讀掛載)
+docker compose up -d            # http://localhost:8080
+```
+
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 distroless 為基底、非 root 執行、不含 shell;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
+
 ### 安全
 
 詳見 [SECURITY.md](SECURITY.md)。要點:
@@ -198,6 +208,16 @@ cargo run --release -p filetag-server                          # listens on 0.0.
 ```
 
 First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random and printed to the terminal only) — **change it immediately**. After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
+
+### Deploy with Docker
+
+```bash
+cp .env.example .env            # set APP_MASTER_KEY (and ADMIN_PASSWORD for the first start)
+# edit docker-compose.yml: replace /path/to/your/library with your files (mounted read-only)
+docker compose up -d            # http://localhost:8080
+```
+
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is distroless, runs as non-root and has no shell; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
 
 ### Security
 

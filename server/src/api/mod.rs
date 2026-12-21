@@ -36,6 +36,9 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     pub jobs: Jobs,
     pub limiter: Arc<TokenBucket>,
+    /// Separate, 10× larger bucket for media bytes (thumbnails, raw), which
+    /// a single page requests by the dozen.
+    pub media_limiter: Arc<TokenBucket>,
 }
 
 impl AppState {
@@ -83,6 +86,10 @@ impl AppState {
         }
         Ok(AppState {
             limiter: Arc::new(TokenBucket::new(cfg.api_rate_per_sec, cfg.api_rate_burst)),
+            media_limiter: Arc::new(TokenBucket::new(
+                cfg.api_rate_per_sec * 10.0,
+                cfg.api_rate_burst * 10.0,
+            )),
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),
@@ -177,6 +184,12 @@ pub fn router(state: AppState) -> Router {
         .route("/storages/{id}/archive", get(preview::archive_by_path))
         .route("/storages/{id}/verify", post(storages::scan))
         .route("/storages/{id}/missing", get(storages::missing))
+        .route(
+            "/storages/{id}/missing/forget",
+            post(storages::forget_missing),
+        )
+        .route("/storages/{id}/cover", put(storages::set_cover))
+        .route("/files/{id}/relink", post(storages::relink_file))
         .route(
             "/storages/{id}/permissions",
             get(admin::storage_permissions),

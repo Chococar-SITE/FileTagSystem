@@ -25,6 +25,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0003_tag_governance.sql",
         include_str!("db/migrations/0003_tag_governance.sql"),
     ),
+    (
+        4,
+        "0004_scan_and_2fa.sql",
+        include_str!("db/migrations/0004_scan_and_2fa.sql"),
+    ),
 ];
 
 const READERS: usize = 4;

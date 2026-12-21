@@ -214,7 +214,7 @@ max_path_length = 32767
 | 問題 | 說明 | 處理方式 |
 |------|------|----------|
 | 路徑超過 260 字元 | Windows NTFS MAX_PATH 限制 | 使用 `\\?\` 前綴繞過 |
-| 全形路徑分隔符 | 全形斜線 ／（U+FF0F） | 路徑正規化前過濾 |
+| 全形路徑分隔符 | 全形斜線 ／（U+FF0F） | 視為檔名中的一般字元**原樣保留**(v0.6 起;舊版會轉成 `/`,導致路徑在磁碟上找不到) |
 | 符號連結（symlink） | 可能造成無限迴圈 | 偵測循環後跳過 |
 | 權限不足 | 無法讀取的資料夾 | 記錄錯誤後繼續掃描 |
 | Linux 建立時間 | ext4 等不支援 `created_at` | 存為 `NULL`,不報錯 |
@@ -1227,6 +1227,25 @@ GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
 - `GET /api/field-values/:id/aliases` 回傳 `[{id, alias}]`。
 - `POST /api/tags/batch` 新增 `remove_values: [{field_type_id, field_value_id}]`。
 - `DELETE /api/permissions/:id` 需對該權限的資源具 `admin`(與授予對稱)。
+
+### 8.10 儲存空間、掃描與遺失項目(v0.6 後續)
+
+```
+POST   /api/storages                      新增;root_path 必須是伺服器上既有的絕對路徑資料夾;可帶 scan 設定
+PUT    /api/storages/:id                  部分更新 name / root_path / scan
+DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permissions}(不刪)
+POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
+GET    /api/storages/:id/missing          {total, items:[{file, tags, permissions, candidate}]},有標籤者在前
+POST   /api/storages/:id/missing/forget   {ids?, all_unused?}:清除遺失紀錄(標籤一併刪除)
+POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,之後自動重掃
+PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料夾封面
+```
+
+- **掃描設定**存於 `storage_providers.config` 的 `"scan"`:`skip_hidden`、`exclude`(名稱,預設含 `.git`、`node_modules`、`@eaDir`、`Thumbs.db` 等)、`max_depth`、`rescan_hours`(背景每 5 分鐘檢查,依 `last_scan_at` 到期即重掃)。
+- **掃描串流化**:掃描器以 visitor 逐筆交出記錄,Server 每 1000 筆提交一次,記憶體不隨檔案數成長;取消會立即生效,**取消或中斷的掃描不做 missing 清掃**。被排除設定涵蓋的既有紀錄也不會被標為 missing。
+- **遺失項目的建議位置**:同名(檔案另需同大小)的現存項目;資料夾改名時改以「底下檔案出現在哪裡」投票推斷。
+- **API 限流**:縮圖與原始檔案位元組使用另一個 10 倍大小的桶;一般 API 預設 30/s、突發 150。
+- **TOTP**:每個時間步只接受一次(`user_2fa.last_used_step`,遷移 0004),攔截到的驗證碼無法在有效期內重放。
 
 ---
 

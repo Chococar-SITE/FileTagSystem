@@ -11,9 +11,8 @@ pub fn to_extended_path(path: &Path) -> PathBuf {
         // Already extended
         return path.to_path_buf();
     }
-    if s.starts_with("\\\\") {
+    if let Some(unc_part) = s.strip_prefix("\\\\") {
         // UNC path → \\?\UNC\...
-        let unc_part = &s[2..];
         return PathBuf::from(format!("\\\\?\\UNC\\{unc_part}"));
     }
     if path.is_absolute() {
@@ -27,9 +26,9 @@ pub fn to_extended_path(path: &Path) -> PathBuf {
 pub fn detect_drives() -> Vec<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetLogicalDriveStringsW, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE,
-        DRIVE_REMOVABLE,
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDriveStringsW};
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
     };
 
     let mut drives = Vec::new();

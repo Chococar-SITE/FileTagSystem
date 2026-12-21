@@ -155,6 +155,84 @@ pub struct Storage {
     pub kind: String,
     pub root_path: String,
     pub created_at: String,
+    /// How this storage is scanned (§3.1).
+    #[serde(default)]
+    pub scan: ScanSettings,
+    /// When the last full scan completed (RFC 3339), if ever.
+    #[serde(default)]
+    pub last_scan_at: Option<String>,
+}
+
+/// Per-storage scan settings (§3.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanSettings {
+    /// Skip every name starting with `.`.
+    #[serde(default)]
+    pub skip_hidden: bool,
+    /// Exact entry names to skip, with everything inside them.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Maximum folder depth below the root (`None` = unlimited).
+    #[serde(default)]
+    pub max_depth: Option<u32>,
+    /// Rescan automatically every N hours (`None` = only on demand).
+    #[serde(default)]
+    pub rescan_hours: Option<u32>,
+}
+
+impl Default for ScanSettings {
+    /// System / tool clutter that is never worth indexing.
+    fn default() -> Self {
+        ScanSettings {
+            skip_hidden: false,
+            exclude: [
+                ".git",
+                "node_modules",
+                "@eaDir",
+                "$RECYCLE.BIN",
+                "System Volume Information",
+                ".DS_Store",
+                "Thumbs.db",
+                "desktop.ini",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            max_depth: None,
+            rescan_hours: None,
+        }
+    }
+}
+
+/// Create or update a storage; omitted fields keep their value on update.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanSettings>,
+}
+
+/// Starts a scan; `path` limits it to one folder (and below).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// What deleting a storage would discard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageImpact {
+    /// Remembered rows (scanned, tagged, …).
+    pub files: i64,
+    /// Items with at least one tag.
+    pub tagged: i64,
+    /// Permission rules on the storage or its items.
+    pub permissions: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -167,6 +245,9 @@ pub struct ScanStatus {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    /// Folder being scanned (`""` = the whole storage).
+    #[serde(default)]
+    pub path: String,
 }
 
 /// A compact tag shown next to a listed item or search hit.
@@ -244,6 +325,56 @@ impl EffectiveField {
             inherited: self.inherited,
         }
     }
+}
+
+// ── missing items (§5.8) ─────────────────────────────────────────────────────
+
+/// A remembered row whose file was not found by the last scan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissingItem {
+    pub file: FileRow,
+    /// Tags applied directly to it (what would be lost).
+    pub tags: Vec<TagChip>,
+    /// Permission rules attached to it.
+    pub permissions: i64,
+    /// An existing item with the same name (and size, for files) — likely
+    /// where it was moved or renamed to.
+    pub candidate: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MissingList {
+    pub total: i64,
+    pub items: Vec<MissingItem>,
+}
+
+/// Forget missing rows: the given ids, or every missing row that carries no
+/// tag, cover or permission.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForgetRequest {
+    #[serde(default)]
+    pub ids: Vec<i64>,
+    #[serde(default)]
+    pub all_unused: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CountResponse {
+    pub count: i64,
+}
+
+/// Move a remembered item's tags, cover and permissions to its new path.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelinkRequest {
+    pub path: String,
+}
+
+/// Set (`image` = a file path) or clear (`None`) a folder's cover image.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoverRequest {
+    pub folder: String,
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 // ── tag vocabulary (§5) ──────────────────────────────────────────────────────
@@ -601,9 +732,17 @@ mod tests {
             kind: "local".into(),
             root_path: "/r".into(),
             created_at: "t".into(),
+            scan: ScanSettings::default(),
+            last_scan_at: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["type"], "local");
+        // Older payloads without scan settings still parse, with defaults.
+        let old: Storage = serde_json::from_str(
+            r#"{"id":1,"name":"n","type":"local","root_path":"/r","created_at":"t"}"#,
+        )
+        .unwrap();
+        assert!(old.scan.exclude.contains(&".git".to_string()));
     }
 
     #[test]

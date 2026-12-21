@@ -51,6 +51,10 @@ async fn run() -> filetag_server::error::Result<()> {
         }
     }
 
+    tokio::spawn(filetag_server::maintenance::run(
+        state.db.clone(),
+        state.jobs.clone(),
+    ));
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
     tracing::info!(

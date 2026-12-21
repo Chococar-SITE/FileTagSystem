@@ -743,6 +743,10 @@ async fn rate_limit_lockout_csrf_and_headers() {
             StatusCode::TOO_MANY_REQUESTS
         ]
     );
+    // Media requests use their own (10×) bucket, so a page full of
+    // thumbnails does not starve the API (and vice versa).
+    let media = c.get("/api/storages/1/thumbnail?path=x.png").await.status;
+    assert_eq!(media, StatusCode::UNAUTHORIZED, "media bucket is separate");
     let h = c.get("/api/health").await;
     assert_eq!(h.status, StatusCode::OK);
     assert_eq!(h.headers["x-content-type-options"], "nosniff");
@@ -1017,4 +1021,215 @@ async fn account_and_admin_management() {
     ] {
         assert!(audit.contains(action), "audit missing {action}");
     }
+}
+
+async fn wait_scan(c: &mut Client, sid: i64) -> Value {
+    for _ in 0..200 {
+        let s = c.get(&format!("/api/storages/{sid}/status")).await.json();
+        if s["state"] != "scanning" {
+            return s;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("scan did not finish");
+}
+
+#[tokio::test]
+async fn storage_lifecycle_scan_missing_relink_cover() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    // validation: root must be an existing absolute folder
+    let r = a
+        .post(
+            "/api/storages",
+            json!({"name": "x", "root_path": "relative/dir"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = a
+        .post(
+            "/api/storages",
+            json!({"name": "x", "root_path": format!("{}/nope", env.root)}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let st = a
+        .post("/api/storages", json!({"name": "lib", "root_path": env.root, "scan": {"exclude": ["art"], "rescan_hours": 24}}))
+        .await
+        .json();
+    let sid = st["id"].as_i64().unwrap();
+    assert_eq!(st["scan"]["exclude"], json!(["art"]));
+    assert!(st["last_scan_at"].is_null());
+    assert_eq!(
+        a.put(
+            &format!("/api/storages/{sid}"),
+            json!({"scan": {"exclude": ["a/b"]}})
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // full scan honours the exclusion and records completion
+    assert_eq!(
+        a.post(&format!("/api/storages/{sid}/scan"), json!({}))
+            .await
+            .status,
+        StatusCode::ACCEPTED
+    );
+    let s = wait_scan(&mut a, sid).await;
+    assert_eq!(s["state"], "done", "{s}");
+    let st = a.get("/api/storages").await.json();
+    assert!(st[0]["last_scan_at"].is_string());
+    let inner = a
+        .get(&format!("/api/files?storage_id={sid}&path=GameA/"))
+        .await
+        .json();
+    let art = inner["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "GameA/art/")
+        .unwrap()
+        .clone();
+    assert!(art["id"].is_null(), "excluded folder was not indexed");
+
+    // tag + cover, then "move" GameA → GameC on disk and rescan
+    let ft = a
+        .post("/api/field-types", json!({"name": "k"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let fv = a
+        .post(
+            "/api/field-values",
+            json!({"field_type_id": ft, "value": "v"}),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let ga = a
+        .post(
+            &format!("/api/storages/{sid}/tags"),
+            json!({"path": "GameA/", "field_type_id": ft, "field_value_id": fv}),
+        )
+        .await
+        .json()["file_id"]
+        .as_i64()
+        .unwrap();
+    let r = a
+        .put(
+            &format!("/api/storages/{sid}/cover"),
+            json!({"folder": "GameA", "image": "GameA/readme.txt"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "cover must be an image");
+    let r = a
+        .put(
+            &format!("/api/storages/{sid}/cover"),
+            json!({"folder": "GameA", "image": "GameA/art/pic.png"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let top = a
+        .get(&format!("/api/files?storage_id={sid}&path="))
+        .await
+        .json();
+    assert!(top["entries"][0]["thumbnail_path"]
+        .as_str()
+        .unwrap()
+        .starts_with("file:"));
+
+    std::fs::rename(format!("{}/GameA", env.root), format!("{}/GameC", env.root)).unwrap();
+    // folder-scoped scan of the root folder is the same as a full scan here
+    a.post(&format!("/api/storages/{sid}/scan"), json!({}))
+        .await;
+    wait_scan(&mut a, sid).await;
+    let m = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    assert!(m["total"].as_i64().unwrap() >= 2);
+    let first = &m["items"][0];
+    assert_eq!(first["file"]["path"], "GameA/", "tagged rows first: {m}");
+    assert_eq!(first["candidate"], "GameC/");
+    assert_eq!(first["tags"][0]["value"], "v");
+
+    // relink keeps the tags and the cover; then forget the unused leftovers
+    let r = a
+        .post(&format!("/api/files/{ga}/relink"), json!({"path": "GameC"}))
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    wait_scan(&mut a, sid).await;
+    let eff = a
+        .get(&format!("/api/storages/{sid}/tags?path=GameC/readme.txt"))
+        .await
+        .json();
+    assert_eq!(eff[0]["value"], "v");
+    assert_eq!(eff[0]["source_path"], "GameC/");
+    let top = a
+        .get(&format!("/api/files?storage_id={sid}&path="))
+        .await
+        .json();
+    let gc = top["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "GameC/")
+        .unwrap()
+        .clone();
+    assert!(gc["thumbnail_path"].as_str().unwrap().starts_with("file:"));
+    let f = a
+        .post(
+            &format!("/api/storages/{sid}/missing/forget"),
+            json!({"all_unused": true}),
+        )
+        .await
+        .json();
+    assert!(f["count"].as_i64().unwrap() >= 0);
+    assert_eq!(
+        a.get(&format!("/api/storages/{sid}/missing")).await.json()["total"],
+        0
+    );
+
+    // subfolder scan: only that folder is touched
+    let r = a
+        .post(
+            &format!("/api/storages/{sid}/scan"),
+            json!({"path": "GameC/readme.txt"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "files can't be scanned");
+    let r = a
+        .post(
+            &format!("/api/storages/{sid}/scan"),
+            json!({"path": "GameB"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(r.json()["path"], "GameB/");
+    wait_scan(&mut a, sid).await;
+
+    // delete: dry run first, then for real
+    let d = a
+        .delete(&format!("/api/storages/{sid}?dry_run=1"))
+        .await
+        .json();
+    assert_eq!(d["tagged"], 1);
+    assert!(d["files"].as_i64().unwrap() > 1);
+    assert_eq!(
+        a.delete(&format!("/api/storages/{sid}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(a
+        .get("/api/storages")
+        .await
+        .json()
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

@@ -1,9 +1,8 @@
 //! Alist-style live browsing with tags inline (§5.6, §5.9).
 
-use super::sleep;
 use crate::api;
 use crate::app::{notice, vocab};
-use crate::components::{Chip, ChipList, PreviewDrawer, TagPicker};
+use crate::components::{Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
 use crate::util::{browse_href, group_fields, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
 use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, TagChip, ValueHit};
@@ -22,7 +21,6 @@ fn is_image(path: &str) -> bool {
 pub fn BrowserPage() -> impl IntoView {
     let query = use_query_map();
     let navigate = use_navigate();
-    let notice = notice();
     let storage =
         Memo::new(move |_| query.with(|q| q.get("s").and_then(|s| s.parse::<i64>().ok())));
     let path = Memo::new(move |_| query.with(|q| q.get("p").unwrap_or_default()));
@@ -75,37 +73,17 @@ pub fn BrowserPage() -> impl IntoView {
         }
     };
 
-    let scan = move |_| {
-        let Some(s) = storage.get_untracked() else {
-            return;
-        };
-        spawn_local(async move {
-            if let Err(e) = api::scan(s).await {
-                notice.err(e);
-                return;
+    // Missing items of this storage (shown as a warning badge).
+    let missing_total = LocalResource::new(move || {
+        let s = storage.get();
+        version.get();
+        async move {
+            match s {
+                Some(s) => api::missing(s).await.map(|m| m.total).unwrap_or(0),
+                None => 0,
             }
-            notice.ok("開始掃描…");
-            loop {
-                sleep(1000).await;
-                match api::scan_status(s).await {
-                    Ok(st) if st.state == "scanning" => continue,
-                    Ok(st) if st.state == "done" => {
-                        notice.ok(format!("掃描完成：{} 個項目", st.processed));
-                        version.update(|v| *v += 1);
-                        break;
-                    }
-                    Ok(st) => {
-                        notice.err(format!("掃描結束：{}", st.state));
-                        break;
-                    }
-                    Err(e) => {
-                        notice.err(e);
-                        break;
-                    }
-                }
-            }
-        });
-    };
+        }
+    });
 
     let crumbs = move || {
         let p = path.get();
@@ -152,7 +130,20 @@ pub fn BrowserPage() -> impl IntoView {
                 </nav>
                 <span class="spacer"></span>
                 <Show when=move || storage.get().is_some()>
-                    <button class="btn ghost" on:click=scan title="重新掃描此儲存空間">"⟳ 掃描"</button>
+                    {move || {
+                        let n = missing_total.get().unwrap_or(0);
+                        let s = storage.get().unwrap_or_default();
+                        (n > 0).then(|| view! {
+                            <a class="badge warn" href=format!("/missing?s={s}") title="上次掃描找不到這些項目；它們的標籤還在，可以重新對應或清除">
+                                {format!("⚠ {n} 個遺失")}
+                            </a>
+                        })
+                    }}
+                    <ScanControl
+                        sid=Signal::derive(move || storage.get().unwrap_or_default())
+                        path=Signal::derive(move || path.get())
+                        on_done=Callback::new(move |_| version.update(|v| *v += 1))
+                    />
                 </Show>
             </div>
 
@@ -246,7 +237,7 @@ fn Row(
         let p = path.clone();
         move |_| preview.set(Some((sid, p.clone())))
     };
-    let thumb = api::thumb_url(sid, &path);
+    let thumb = api::thumb_url(sid, &path, entry.thumbnail_path.as_deref());
     let is_dir = entry.is_dir;
     view! {
         <div class="row-item" class:selected=is_sel_row class:focused=is_focus>
@@ -362,6 +353,7 @@ fn TagPanel(
                 <h4>"新增標籤"</h4>
                 <TagPicker on_pick=add/>
             </section>
+            <CoverActions sid=sid entry=entry.clone() version=version/>
         </aside>
     }
 }
@@ -469,7 +461,7 @@ fn AddStorage(on_added: Callback<()>) -> impl IntoView {
             {
                 Ok(s) => {
                     notice.ok(format!("已新增「{}」，開始掃描", s.name));
-                    let _ = api::scan(s.id).await;
+                    let _ = api::scan(s.id, None).await;
                     on_added.run(());
                 }
                 Err(e) => notice.err(e),
@@ -485,4 +477,50 @@ fn AddStorage(on_added: Callback<()>) -> impl IntoView {
             <button class="btn primary" type="submit">"新增並掃描"</button>
         </form>
     }
+}
+
+/// Folder covers (§5.7): an image can become its folder's cover; a folder
+/// with a chosen cover can go back to "first image inside".
+#[component]
+fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl IntoView {
+    let notice = notice();
+    let parent = parent_dir(&entry.path);
+    let run = move |folder: String, image: Option<String>, msg: &'static str| {
+        spawn_local(async move {
+            match api::set_cover(sid, &folder, image.as_deref()).await {
+                Ok(()) => {
+                    notice.ok(msg);
+                    version.update(|v| *v += 1);
+                }
+                Err(e) => notice.err(e),
+            }
+        });
+    };
+    if !entry.is_dir && is_image(&entry.path) && !parent.is_empty() {
+        let (folder, image) = (parent.clone(), entry.path.clone());
+        let label = format!("設為「{}」的封面", file_name(&parent));
+        return view! {
+            <section>
+                <h4>"封面"</h4>
+                <button class="btn" on:click=move |_| run(folder.clone(), Some(image.clone()), "已設為資料夾封面")>{label}</button>
+            </section>
+        }
+        .into_any();
+    }
+    if entry.is_dir {
+        let folder = entry.path.clone();
+        let custom = entry.thumbnail_path.is_some();
+        return view! {
+            <section>
+                <h4>"封面"</h4>
+                {if custom {
+                    view! { <button class="btn" on:click=move |_| run(folder.clone(), None, "已改回自動封面")>"清除指定的封面"</button> }.into_any()
+                } else {
+                    view! { <p class="hint">"目前自動使用資料夾內第一張圖。打開一張圖片的標籤面板即可把它設為封面。"</p> }.into_any()
+                }}
+            </section>
+        }
+        .into_any();
+    }
+    ().into_any()
 }

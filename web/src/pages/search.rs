@@ -249,7 +249,7 @@ pub fn SearchPage() -> impl IntoView {
 #[component]
 fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoView {
     let failed = RwSignal::new(false);
-    let thumb = api::thumb_url(r.storage_id, &r.path);
+    let thumb = api::thumb_url(r.storage_id, &r.path, r.thumbnail_path.as_deref());
     let open_href = if r.is_dir {
         browse_href(r.storage_id, &r.path)
     } else {

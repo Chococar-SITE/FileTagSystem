@@ -184,3 +184,12 @@ label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 .codes { display: grid; grid-template-columns: repeat(2, max-content); gap: 4px 24px; flex-basis: 100%; }
 .codes code { font-size: 1rem; user-select: all; }
 .ok-box { border-color: var(--ok); }
+
+/* ── storages / scans / missing ─────────────────────────────────────────── */
+textarea { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; width: 100%; resize: vertical; }
+.row.top { align-items: flex-start; }
+.badge.warn { background: rgba(230, 119, 0, .15); color: #c25e00; padding: 2px 8px; font-size: .8rem; }
+.badge.warn:hover { text-decoration: none; }
+.scan-progress { display: inline-flex; align-items: center; gap: 6px; font-size: .85rem; color: var(--muted); }
+.spinner { width: 12px; height: 12px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }

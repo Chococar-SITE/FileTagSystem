@@ -1,0 +1,102 @@
+//! Start / follow / cancel a scan of a storage or one folder.
+
+use crate::api;
+use crate::app::notice;
+use crate::pages::sleep;
+use filetag_shared::ScanStatus;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+
+/// A scan button that shows live progress and can cancel. `path` is the
+/// folder to scan (`""` = whole storage). `on_done` runs after a completed scan.
+#[component]
+pub fn ScanControl(
+    #[prop(into)] sid: Signal<i64>,
+    #[prop(into)] path: Signal<String>,
+    on_done: Callback<()>,
+) -> impl IntoView {
+    let notice = notice();
+    let status = RwSignal::new(None::<ScanStatus>);
+    let follow = move |s: i64| {
+        spawn_local(async move {
+            loop {
+                match api::scan_status(s).await {
+                    Ok(st) if st.state == "scanning" => {
+                        status.set(Some(st));
+                        sleep(700).await;
+                    }
+                    Ok(st) => {
+                        match st.state.as_str() {
+                            "done" => {
+                                notice.ok(format!("掃描完成：{} 個項目", st.processed));
+                                on_done.run(());
+                            }
+                            "cancelled" => notice.ok("已取消掃描（已掃到的部分會保留）"),
+                            _ => notice.err(format!(
+                                "掃描失敗：{}",
+                                st.error.clone().unwrap_or_default()
+                            )),
+                        }
+                        status.set(None);
+                        break;
+                    }
+                    Err(e) => {
+                        notice.err(e);
+                        status.set(None);
+                        break;
+                    }
+                }
+            }
+        });
+    };
+    // Pick up a scan that is already running (e.g. scheduled).
+    Effect::new(move |_| {
+        let s = sid.get();
+        spawn_local(async move {
+            if let Ok(st) = api::scan_status(s).await {
+                if st.state == "scanning" && status.get_untracked().is_none() {
+                    status.set(Some(st));
+                    follow(s);
+                }
+            }
+        });
+    });
+    let start = move |_| {
+        let (s, p) = (sid.get_untracked(), path.get_untracked());
+        spawn_local(async move {
+            match api::scan(s, (!p.is_empty()).then_some(p.as_str())).await {
+                Ok(st) => {
+                    status.set(Some(st));
+                    follow(s);
+                }
+                Err(e) if e.status == 409 => notice.err("已有掃描在進行中"),
+                Err(e) => notice.err(e),
+            }
+        });
+    };
+    let cancel = move |_| {
+        let s = sid.get_untracked();
+        spawn_local(async move {
+            if let Err(e) = api::cancel_scan(s).await {
+                notice.err(e);
+            }
+        });
+    };
+    view! {
+        {move || match status.get() {
+            Some(st) => view! {
+                <span class="scan-progress">
+                    <span class="spinner" aria-hidden="true"></span>
+                    {format!("掃描{}中… {} 項", if st.path.is_empty() { String::new() } else { format!("「{}」", st.path) }, st.processed)}
+                    <button class="btn small ghost" on:click=cancel>"取消"</button>
+                </span>
+            }.into_any(),
+            None => view! {
+                <button class="btn ghost" on:click=start
+                    title=move || if path.get().is_empty() { "掃描整個儲存空間，更新索引並找出遺失的項目" } else { "只掃描目前這個資料夾" }>
+                    {move || if path.get().is_empty() { "⟳ 掃描" } else { "⟳ 掃描此資料夾" }}
+                </button>
+            }.into_any(),
+        }}
+    }
+}

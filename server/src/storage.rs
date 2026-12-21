@@ -27,6 +27,12 @@ pub trait Provider: Send + Sync {
     fn open(&self, rel: &str) -> Result<(File, FileInfo)>;
     /// `Some(url)` for sources that redirect (cloud 302); `None` to proxy.
     fn link(&self, rel: &str) -> Result<Option<String>>;
+    /// The validated on-disk path, for sources the local scanner can walk.
+    fn local_path(&self, _rel: &str) -> Result<PathBuf> {
+        Err(Error::invalid(
+            "this storage type cannot be scanned locally",
+        ))
+    }
 }
 
 /// Serves a local directory subtree.
@@ -212,6 +218,11 @@ impl Provider for LocalProvider {
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
         let abs = self.resolve(rel)?;
+        // Check first: Windows refuses to open() a directory ("access
+        // denied"), which would otherwise surface as a 500.
+        if std::fs::metadata(&abs)?.is_dir() {
+            return Err(Error::IsDir);
+        }
         let f = File::open(abs)?;
         let meta = f.metadata()?;
         if meta.is_dir() {
@@ -223,6 +234,10 @@ impl Provider for LocalProvider {
     fn link(&self, rel: &str) -> Result<Option<String>> {
         self.resolve(rel)?;
         Ok(None)
+    }
+
+    fn local_path(&self, rel: &str) -> Result<PathBuf> {
+        self.resolve(rel)
     }
 }
 

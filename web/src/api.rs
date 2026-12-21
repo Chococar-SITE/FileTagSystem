@@ -192,8 +192,78 @@ pub async fn create_storage(name: &str, root: &str) -> ApiResult<Storage> {
     .await
 }
 
-pub async fn scan(storage: i64) -> ApiResult<()> {
-    empty(M::Post, &format!("/api/storages/{storage}/scan"), None).await
+/// Starts a scan of the whole storage, or of one folder.
+pub async fn scan(storage: i64, path: Option<&str>) -> ApiResult<ScanStatus> {
+    let body = ScanRequest {
+        path: path.map(str::to_string),
+    };
+    json(
+        M::Post,
+        &format!("/api/storages/{storage}/scan"),
+        to_value(&body),
+    )
+    .await
+}
+
+pub async fn cancel_scan(storage: i64) -> ApiResult<()> {
+    empty(
+        M::Post,
+        &format!("/api/storages/{storage}/scan/cancel"),
+        None,
+    )
+    .await
+}
+
+pub async fn update_storage(id: i64, input: &StorageInput) -> ApiResult<Storage> {
+    json(M::Put, &format!("/api/storages/{id}"), to_value(input)).await
+}
+
+pub async fn create_storage_with(input: &StorageInput) -> ApiResult<Storage> {
+    json(M::Post, "/api/storages", to_value(input)).await
+}
+
+pub async fn storage_impact(id: i64) -> ApiResult<StorageImpact> {
+    json(M::Delete, &format!("/api/storages/{id}?dry_run=1"), None).await
+}
+
+pub async fn delete_storage(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/storages/{id}"), None).await
+}
+
+pub async fn missing(storage: i64) -> ApiResult<MissingList> {
+    json(M::Get, &format!("/api/storages/{storage}/missing"), None).await
+}
+
+pub async fn forget(storage: i64, ids: Vec<i64>, all_unused: bool) -> ApiResult<CountResponse> {
+    json(
+        M::Post,
+        &format!("/api/storages/{storage}/missing/forget"),
+        to_value(&ForgetRequest { ids, all_unused }),
+    )
+    .await
+}
+
+pub async fn relink(file_id: i64, path: &str) -> ApiResult<CountResponse> {
+    json(
+        M::Post,
+        &format!("/api/files/{file_id}/relink"),
+        to_value(&RelinkRequest { path: path.into() }),
+    )
+    .await
+}
+
+/// Sets (`Some(image)`) or clears (`None`) a folder's cover.
+pub async fn set_cover(storage: i64, folder: &str, image: Option<&str>) -> ApiResult<()> {
+    let body = CoverRequest {
+        folder: folder.into(),
+        image: image.map(str::to_string),
+    };
+    empty(
+        M::Put,
+        &format!("/api/storages/{storage}/cover"),
+        to_value(&body),
+    )
+    .await
 }
 
 pub async fn scan_status(storage: i64) -> ApiResult<ScanStatus> {
@@ -257,8 +327,14 @@ pub async fn untag_path(storage: i64, path: &str, ft: i64, value: i64) -> ApiRes
     .await
 }
 
-pub fn thumb_url(storage: i64, path: &str) -> String {
-    format!("/api/storages/{storage}/thumbnail?path={}", enc(path))
+/// Thumbnail URL; `version` (e.g. the row's cover reference) busts the
+/// browser cache when a folder's cover changes.
+pub fn thumb_url(storage: i64, path: &str, version: Option<&str>) -> String {
+    let mut u = format!("/api/storages/{storage}/thumbnail?path={}", enc(path));
+    if let Some(v) = version {
+        u.push_str(&format!("&v={}", enc(v)));
+    }
+    u
 }
 
 pub fn raw_url(storage: i64, path: &str) -> String {

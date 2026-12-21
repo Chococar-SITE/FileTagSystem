@@ -1,7 +1,9 @@
 //! App shell: session, shared vocabulary, notifications, routing.
 
 use crate::api;
-use crate::pages::{AccountPage, AdminPage, BrowserPage, LoginPage, SearchPage, TagsPage};
+use crate::pages::{
+    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, TagsPage,
+};
 use filetag_shared::{FieldType, User};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -149,6 +151,7 @@ pub fn App() -> impl IntoView {
                             <Route path=path!("/search") view=SearchPage/>
                             <Route path=path!("/tags") view=TagsPage/>
                             <Route path=path!("/account") view=AccountPage/>
+                            <Route path=path!("/missing") view=MissingPage/>
                             <Route path=path!("/admin") view=AdminPage/>
                         </Routes>
                     </main>

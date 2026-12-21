@@ -67,14 +67,33 @@ impl Auth {
         Ok(self.load_secret(uid).await?.is_some_and(|(_, e)| e))
     }
 
-    fn code_ok(&self, secret: &str, code: &str) -> bool {
+    /// The time step a valid current code belongs to.
+    fn code_step(&self, secret: &str, code: &str) -> Option<u64> {
         let code = code.trim();
-        code.len() == 6
-            && self
-                .totp(secret, "x")
-                .ok()
-                .and_then(|t| t.check_current(code))
-                .is_some()
+        if code.len() != 6 {
+            return None;
+        }
+        self.totp(secret, "x")
+            .ok()
+            .and_then(|t| t.check_current(code))
+    }
+
+    /// Accepts each TOTP step at most once (RFC 6238 §5.2): an intercepted
+    /// code cannot be replayed within its validity window. Atomic, so two
+    /// concurrent logins with the same code cannot both pass.
+    async fn accept_step(&self, uid: i64, step: u64) -> Result<bool> {
+        let step = i64::try_from(step).map_err(Error::internal)?;
+        let n = self
+            .db
+            .write(move |c| {
+                Ok(c.execute(
+                    "UPDATE user_2fa SET last_used_step=?1
+                     WHERE user_id=?2 AND (last_used_step IS NULL OR last_used_step < ?1)",
+                    params![step, uid],
+                )?)
+            })
+            .await?;
+        Ok(n == 1)
     }
 
     /// Verifies a code against the pending secret, enables 2FA, and returns
@@ -84,8 +103,9 @@ impl Auth {
             .load_secret(uid)
             .await?
             .ok_or_else(|| Error::invalid("run 2FA setup first"))?;
-        if !self.code_ok(&secret, code) {
-            return Err(Error::invalid("invalid code"));
+        match self.code_step(&secret, code) {
+            Some(step) if self.accept_step(uid, step).await? => {}
+            _ => return Err(Error::invalid("invalid code")),
         }
         let codes: Vec<String> = (0..10).map(|_| random_backup_code()).collect();
         let hashes: Vec<String> = codes.iter().map(|c| hash_token(c)).collect();
@@ -129,8 +149,9 @@ impl Auth {
         let Some((secret, true)) = self.load_secret(uid).await? else {
             return Ok(false);
         };
-        if self.code_ok(&secret, code) {
-            return Ok(true);
+        if let Some(step) = self.code_step(&secret, code) {
+            // A valid but already-used code is rejected, not retried as a backup code.
+            return self.accept_step(uid, step).await;
         }
         let h = hash_token(code.trim());
         let n = self
@@ -176,6 +197,11 @@ mod tests {
             .to_string();
         let backups = auth.enable_twofa(uid, &code).await.unwrap();
         assert_eq!(backups.len(), 10);
+        // The code used to enable cannot be replayed to log in.
+        assert!(
+            !auth.verify_twofa(uid, &code).await.unwrap(),
+            "TOTP replay must be refused"
+        );
 
         let out = auth.login("alice", "password123", "1.1.1.1").await.unwrap();
         let LoginOutcome::TwoFaRequired { pending, .. } = out else {
