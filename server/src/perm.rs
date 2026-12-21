@@ -1,0 +1,547 @@
+//! Authorization (§6.3). Permissions inherit down the resource chain
+//! (file → parent folders → storage → system); the most specific level that
+//! mentions an action decides it; a deny beats a grant on the same level;
+//! `admin` is a fallback grant; silence means deny. The whole chain is fetched
+//! with ONE query (§6.3.5) and decided in memory.
+
+use crate::db::placeholders;
+use crate::error::{Error, Result};
+use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+
+/// One permission row relevant to a target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub resource_type: ResourceType,
+    /// For file rows: the (ancestor) file path; otherwise empty.
+    pub path: String,
+    pub grant: PermSet,
+    pub is_deny: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Undecided,
+    Allow,
+    Deny,
+}
+
+/// More specific sorts first: file rows (longer path = closer), storage, system.
+fn specificity(r: &Row) -> (u8, usize) {
+    match r.resource_type {
+        ResourceType::File => (3, r.path.len()),
+        ResourceType::Storage => (2, 0),
+        ResourceType::System => (1, 0),
+    }
+}
+
+fn resolve_action(rows: &[Row], action: Action) -> Decision {
+    let mut sorted: Vec<&Row> = rows.iter().collect();
+    sorted.sort_by_key(|r| std::cmp::Reverse(specificity(r)));
+    let mut i = 0;
+    while i < sorted.len() {
+        let level = specificity(sorted[i]);
+        let (mut grant, mut deny) = (false, false);
+        let mut j = i;
+        while j < sorted.len() && specificity(sorted[j]) == level {
+            if sorted[j].grant.has(action) {
+                if sorted[j].is_deny {
+                    deny = true;
+                } else {
+                    grant = true;
+                }
+            }
+            j += 1;
+        }
+        if deny {
+            return Decision::Deny;
+        }
+        if grant {
+            return Decision::Allow;
+        }
+        i = j;
+    }
+    Decision::Undecided
+}
+
+/// Decides one action. Undecided actions fall back to `admin` (except admin).
+pub fn check(rows: &[Row], action: Action) -> bool {
+    match resolve_action(rows, action) {
+        Decision::Allow => true,
+        Decision::Deny => false,
+        Decision::Undecided => {
+            action != Action::Admin && resolve_action(rows, Action::Admin) == Decision::Allow
+        }
+    }
+}
+
+/// The resolved set across all actions (§8.8).
+pub fn effective(rows: &[Row]) -> PermSet {
+    PermSet {
+        read: check(rows, Action::Read),
+        write_meta: check(rows, Action::WriteMeta),
+        write_file: check(rows, Action::WriteFile),
+        manage: check(rows, Action::Manage),
+        admin: check(rows, Action::Admin),
+    }
+}
+
+/// The single chain query of §6.3.5: every row for the subject's principals on
+/// system, the storage, or any file whose path prefixes `target`.
+pub fn fetch_rows(
+    c: &Connection,
+    user: i64,
+    groups: &[i64],
+    storage_id: i64,
+    target: &str,
+) -> Result<Vec<Row>> {
+    let mut principal = String::from("(p.principal_type='user' AND p.principal_id=?)");
+    let mut args: Vec<Value> = vec![Value::Integer(storage_id), Value::Integer(user)];
+    if !groups.is_empty() {
+        principal.push_str(&format!(
+            " OR (p.principal_type='group' AND p.principal_id IN ({}))",
+            placeholders(groups.len())
+        ));
+        args.extend(groups.iter().map(|g| Value::Integer(*g)));
+    }
+    args.push(Value::Integer(storage_id));
+    args.push(Value::Text(target.to_string()));
+    let sql = format!(
+        "SELECT p.resource_type, COALESCE(f.path, ''),
+                p.can_read, p.can_write_meta, p.can_write_file, p.can_manage, p.can_admin, p.is_deny
+         FROM permissions p
+         LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id AND f.storage_id=?
+         WHERE ({principal})
+           AND ( p.resource_type='system'
+              OR (p.resource_type='storage' AND p.resource_id=?)
+              OR (p.resource_type='file' AND f.id IS NOT NULL AND substr(?, 1, length(f.path)) = f.path) )"
+    );
+    let mut st = c.prepare(&sql)?;
+    let rows = st.query_map(params_from_iter(args), |r| {
+        let rt: String = r.get(0)?;
+        Ok(Row {
+            resource_type: ResourceType::parse(&rt).unwrap_or(ResourceType::System),
+            path: r.get(1)?,
+            grant: PermSet {
+                read: r.get(2)?,
+                write_meta: r.get(3)?,
+                write_file: r.get(4)?,
+                manage: r.get(5)?,
+                admin: r.get(6)?,
+            },
+            is_deny: r.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn resolve(
+    c: &Connection,
+    user: i64,
+    groups: &[i64],
+    storage_id: i64,
+    target: &str,
+    action: Action,
+) -> Result<bool> {
+    Ok(check(
+        &fetch_rows(c, user, groups, storage_id, target)?,
+        action,
+    ))
+}
+
+pub fn resolve_effective(
+    c: &Connection,
+    user: i64,
+    groups: &[i64],
+    storage_id: i64,
+    target: &str,
+) -> Result<PermSet> {
+    Ok(effective(&fetch_rows(c, user, groups, storage_id, target)?))
+}
+
+// ── administration ───────────────────────────────────────────────────────────
+
+fn insert(c: &Connection, p: &Permission) -> Result<i64> {
+    c.execute(
+        "INSERT INTO permissions(principal_type, principal_id, resource_type, resource_id,
+            can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny)
+         VALUES (?,?,?,?,?,?,?,?,?,?)",
+        params![
+            p.principal_type.as_str(),
+            p.principal_id,
+            p.resource_type.as_str(),
+            p.resource_id,
+            p.grant.read,
+            p.grant.write_meta,
+            p.grant.write_file,
+            p.grant.manage,
+            p.grant.admin,
+            p.is_deny
+        ],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+/// Inserts with NO authorization check — bootstrap/seed only.
+pub fn grant_raw(c: &Connection, p: &Permission) -> Result<i64> {
+    insert(c, p)
+}
+
+/// (storage id, path) used to resolve permissions for a permission's resource.
+fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)> {
+    let bad = || Error::invalid("invalid resource");
+    match p.resource_type {
+        ResourceType::System => Ok((0, String::new())),
+        ResourceType::Storage => {
+            let id = p.resource_id.ok_or_else(bad)?;
+            c.query_row("SELECT id FROM storage_providers WHERE id=?", [id], |_| {
+                Ok(())
+            })
+            .optional()?
+            .ok_or_else(bad)?;
+            Ok((id, String::new()))
+        }
+        ResourceType::File => {
+            let id = p.resource_id.ok_or_else(bad)?;
+            c.query_row("SELECT storage_id, path FROM files WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .ok_or_else(bad)
+        }
+    }
+}
+
+/// Inserts a permission on behalf of `granter`, enforcing anti-escalation
+/// (§6.3.1, §6.4): the granter needs `admin` on the target, and a grant (not a
+/// deny) may not exceed the granter's own effective permissions there.
+pub fn grant(c: &Connection, granter: i64, granter_groups: &[i64], p: &Permission) -> Result<i64> {
+    if p.resource_type == ResourceType::System && p.resource_id.is_some() {
+        return Err(Error::invalid("invalid resource"));
+    }
+    let (sid, path) = resource_context(c, p)?;
+    let mine = resolve_effective(c, granter, granter_groups, sid, &path)?;
+    if !mine.admin {
+        return Err(Error::forbidden());
+    }
+    if !p.is_deny && !mine.covers(&p.grant) {
+        return Err(Error::Forbidden(
+            "cannot grant permissions beyond your own".into(),
+        ));
+    }
+    insert(c, p)
+}
+
+/// Looks up the resource a permission row targets, for authorizing revocation.
+pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
+    Ok(c.query_row(
+        "SELECT id, principal_type, principal_id, resource_type, resource_id,
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny
+         FROM permissions WHERE id=?",
+        [id],
+        perm_from_row,
+    )?)
+}
+
+/// Revokes a permission. The revoker needs `admin` on the row's resource.
+pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<Permission> {
+    let p = permission_target(c, id)?;
+    let (sid, path) = resource_context(c, &p).unwrap_or((0, String::new()));
+    if !resolve_effective(c, revoker, groups, sid, &path)?.admin {
+        return Err(Error::forbidden());
+    }
+    c.execute("DELETE FROM permissions WHERE id=?", [id])?;
+    Ok(p)
+}
+
+fn perm_from_row(r: &rusqlite::Row) -> rusqlite::Result<Permission> {
+    let pt: String = r.get(1)?;
+    let rt: String = r.get(3)?;
+    Ok(Permission {
+        id: r.get(0)?,
+        principal_type: PrincipalType::parse(&pt).unwrap_or(PrincipalType::User),
+        principal_id: r.get(2)?,
+        resource_type: ResourceType::parse(&rt).unwrap_or(ResourceType::System),
+        resource_id: r.get(4)?,
+        grant: PermSet {
+            read: r.get(5)?,
+            write_meta: r.get(6)?,
+            write_file: r.get(7)?,
+            manage: r.get(8)?,
+            admin: r.get(9)?,
+        },
+        is_deny: r.get(10)?,
+    })
+}
+
+/// Permission rows on one resource.
+pub fn list_resource(
+    c: &Connection,
+    rt: ResourceType,
+    resource_id: Option<i64>,
+) -> Result<Vec<Permission>> {
+    let mut st = c.prepare(
+        "SELECT id, principal_type, principal_id, resource_type, resource_id,
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny
+         FROM permissions WHERE resource_type=? AND resource_id IS ? ORDER BY id",
+    )?;
+    let rows = st.query_map(params![rt.as_str(), resource_id], perm_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::test_db;
+
+    fn g(rt: ResourceType, path: &str, s: PermSet) -> Row {
+        Row {
+            resource_type: rt,
+            path: path.into(),
+            grant: s,
+            is_deny: false,
+        }
+    }
+    fn d(rt: ResourceType, path: &str, s: PermSet) -> Row {
+        Row {
+            resource_type: rt,
+            path: path.into(),
+            grant: s,
+            is_deny: true,
+        }
+    }
+    const READ: PermSet = PermSet {
+        read: true,
+        write_meta: false,
+        write_file: false,
+        manage: false,
+        admin: false,
+    };
+    const ADMIN: PermSet = PermSet {
+        read: false,
+        write_meta: false,
+        write_file: false,
+        manage: false,
+        admin: true,
+    };
+
+    #[test]
+    fn default_deny() {
+        assert!(!check(&[], Action::Read));
+    }
+
+    #[test]
+    fn system_grant_only_that_action() {
+        let rows = [g(ResourceType::System, "", READ)];
+        assert!(check(&rows, Action::Read));
+        assert!(!check(&rows, Action::WriteFile));
+    }
+
+    #[test]
+    fn specific_deny_beats_broader_grant() {
+        let rows = [
+            g(ResourceType::Storage, "", READ),
+            d(ResourceType::File, "a/b/", READ),
+        ];
+        assert!(!check(&rows, Action::Read));
+    }
+
+    #[test]
+    fn same_level_deny_wins() {
+        let rows = [
+            g(ResourceType::File, "a/b/", READ),
+            d(ResourceType::File, "a/b/", READ),
+        ];
+        assert!(!check(&rows, Action::Read));
+    }
+
+    #[test]
+    fn more_specific_grant_beats_broader_deny() {
+        let rows = [
+            d(ResourceType::File, "a/", READ),
+            g(ResourceType::File, "a/b/", READ),
+        ];
+        assert!(check(&rows, Action::Read));
+    }
+
+    #[test]
+    fn admin_fallback_and_explicit_deny() {
+        let rows = [g(ResourceType::System, "", ADMIN)];
+        for a in Action::ALL {
+            assert!(check(&rows, a));
+        }
+        let rows = [
+            g(ResourceType::Storage, "", ADMIN),
+            d(
+                ResourceType::File,
+                "a/",
+                PermSet {
+                    manage: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        assert!(!check(&rows, Action::Manage));
+        assert!(check(&rows, Action::Read));
+        assert!(!check(&[g(ResourceType::System, "", READ)], Action::Admin));
+    }
+
+    fn seed(c: &Connection) {
+        c.execute_batch(
+            "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+             INSERT INTO files(id,storage_id,path,is_dir) VALUES (10,1,'a/',1),(11,1,'a/b/',1),(12,1,'ab/',1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn chain_query_matches_prefix_with_slash() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            grant_raw(
+                c,
+                &Permission {
+                    id: 0,
+                    principal_type: PrincipalType::User,
+                    principal_id: 7,
+                    resource_type: ResourceType::File,
+                    resource_id: Some(10),
+                    grant: READ,
+                    is_deny: false,
+                },
+            )?;
+            assert!(resolve(c, 7, &[], 1, "a/b/c.txt", Action::Read)?);
+            // "ab/" must not inherit from "a/"
+            assert!(!resolve(c, 7, &[], 1, "ab/x", Action::Read)?);
+            // a LIKE wildcard in the target must not widen the match
+            assert!(!resolve(c, 7, &[], 1, "%", Action::Read)?);
+            // other storage
+            assert!(!resolve(c, 7, &[], 2, "a/b/", Action::Read)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn group_membership_counts() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            grant_raw(
+                c,
+                &Permission {
+                    id: 0,
+                    principal_type: PrincipalType::Group,
+                    principal_id: 3,
+                    resource_type: ResourceType::Storage,
+                    resource_id: Some(1),
+                    grant: READ,
+                    is_deny: false,
+                },
+            )?;
+            assert!(resolve(c, 7, &[3], 1, "a/", Action::Read)?);
+            assert!(!resolve(c, 7, &[4], 1, "a/", Action::Read)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn p(
+        principal: i64,
+        rt: ResourceType,
+        rid: Option<i64>,
+        grant: PermSet,
+        deny: bool,
+    ) -> Permission {
+        Permission {
+            id: 0,
+            principal_type: PrincipalType::User,
+            principal_id: principal,
+            resource_type: rt,
+            resource_id: rid,
+            grant,
+            is_deny: deny,
+        }
+    }
+
+    #[test]
+    fn grant_requires_admin_and_no_overgrant() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            grant_raw(
+                c,
+                &p(
+                    10,
+                    ResourceType::Storage,
+                    Some(1),
+                    PermSet {
+                        manage: true,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            )?;
+            let r = grant(
+                c,
+                10,
+                &[],
+                &p(20, ResourceType::Storage, Some(1), READ, false),
+            );
+            assert!(matches!(r, Err(Error::Forbidden(_))));
+
+            grant_raw(c, &p(11, ResourceType::Storage, Some(1), ADMIN, false))?;
+            grant_raw(
+                c,
+                &p(
+                    11,
+                    ResourceType::Storage,
+                    Some(1),
+                    PermSet {
+                        write_file: true,
+                        ..Default::default()
+                    },
+                    true,
+                ),
+            )?;
+            let over = grant(
+                c,
+                11,
+                &[],
+                &p(
+                    20,
+                    ResourceType::Storage,
+                    Some(1),
+                    PermSet {
+                        write_file: true,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            );
+            assert!(matches!(over, Err(Error::Forbidden(m)) if m.contains("beyond")));
+            assert!(
+                grant(
+                    c,
+                    11,
+                    &[],
+                    &p(20, ResourceType::Storage, Some(1), READ, false)
+                )? > 0
+            );
+            // a missing resource is a bad request, not a silent success
+            assert!(matches!(
+                grant(
+                    c,
+                    11,
+                    &[],
+                    &p(20, ResourceType::Storage, Some(99), READ, false)
+                ),
+                Err(Error::Invalid(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
+}

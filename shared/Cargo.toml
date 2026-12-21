@@ -1,0 +1,12 @@
+[package]
+name = "filetag-shared"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "API types and pure helpers shared by the FileTagSystem server and web UI"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

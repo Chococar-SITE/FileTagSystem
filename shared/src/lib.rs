@@ -1,0 +1,527 @@
+//! Wire types for the REST API (§8) plus small pure helpers, shared by the
+//! server (serializes) and the Leptos web UI (deserializes) so the contract is
+//! checked by the compiler on both sides.
+
+pub mod paths;
+
+use serde::{Deserialize, Serialize};
+
+// ── auth ─────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    pub email: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoginResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub twofa_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeResponse {
+    pub user: User,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProvidersResponse {
+    pub providers: Vec<String>,
+}
+
+// ── storages / files ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Storage {
+    pub id: i64,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub root_path: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanStatus {
+    pub state: String,
+    pub processed: i64,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
+/// A compact tag shown next to a listed item or search hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagChip {
+    pub field_type_id: i64,
+    pub field_type_name: String,
+    pub value_id: i64,
+    pub value: String,
+    /// Root → node labels of the value in its field's tree (§5.6).
+    #[serde(default)]
+    pub breadcrumb: Vec<String>,
+    /// True when the tag comes from an ancestor folder (§4.2).
+    #[serde(default)]
+    pub inherited: bool,
+}
+
+/// One live directory entry, LEFT-JOINed with its `files` row if any (§5.9).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<i64>,
+    pub modified_at_fs: Option<String>,
+    pub id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
+    /// Effective tags (direct + inherited), resolved in one batch per listing.
+    #[serde(default)]
+    pub tags: Vec<TagChip>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileListing {
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+}
+
+/// A remembered `files` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileRow {
+    pub id: i64,
+    pub storage_id: i64,
+    pub path: String,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
+    pub path_status: String,
+    pub size_bytes: Option<i64>,
+    pub modified_at_fs: Option<String>,
+    pub created_at_fs: Option<String>,
+}
+
+/// A field value resolved for a file: applied directly or inherited from the
+/// nearest tagged ancestor (§4.2). Multi-value fields yield one entry per value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveField {
+    pub field_type_id: i64,
+    pub field_type_name: String,
+    pub value_id: i64,
+    pub value: String,
+    pub source_path: String,
+    pub inherited: bool,
+    pub breadcrumb: Vec<String>,
+}
+
+impl EffectiveField {
+    pub fn chip(&self) -> TagChip {
+        TagChip {
+            field_type_id: self.field_type_id,
+            field_type_name: self.field_type_name.clone(),
+            value_id: self.value_id,
+            value: self.value.clone(),
+            breadcrumb: self.breadcrumb.clone(),
+            inherited: self.inherited,
+        }
+    }
+}
+
+// ── tag vocabulary (§5) ──────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldType {
+    pub id: i64,
+    pub name: String,
+    pub allow_multi: bool,
+    /// What belongs in this field — guides consistent tagging (§5.10).
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Create/update payload. On update every field is optional (partial update),
+/// so renaming never silently flips `allow_multi`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FieldTypeInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_multi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldValue {
+    pub id: i64,
+    pub field_type_id: i64,
+    pub parent_id: Option<i64>,
+    pub value: String,
+    /// Materialized path, e.g. `/1/3/5/` (§5.4).
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateValueRequest {
+    pub field_type_id: i64,
+    pub parent_id: Option<i64>,
+    pub value: String,
+}
+
+/// Rename and/or move a value. `parent_id` is honoured only when `reparent`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateValueRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub reparent: bool,
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+}
+
+/// A value found by text search, with enough context to display it
+/// unambiguously ("作品 › 手機遊戲 / 明日方舟").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueHit {
+    #[serde(flatten)]
+    pub value: FieldValue,
+    pub field_type_name: String,
+    pub breadcrumb: Vec<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// A whole field-value tree with usage counts, for management and browsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeNode {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub value: String,
+    pub aliases: Vec<String>,
+    /// Items tagged with exactly this value.
+    pub direct: i64,
+    /// Items tagged with this value or any descendant.
+    pub subtree: i64,
+    pub children: Vec<TreeNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alias {
+    pub id: i64,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AliasRequest {
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MergeRequest {
+    pub target_id: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRun {
+    pub values: i64,
+    pub files: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub direct: i64,
+    pub subtree: i64,
+}
+
+// ── tag application (§5.9, §5.11) ────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldRef {
+    pub field_type_id: i64,
+    pub field_value_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApplyRequest {
+    pub field_type_id: i64,
+    pub field_value_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TagByPathRequest {
+    pub path: String,
+    pub field_type_id: i64,
+    pub field_value_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TagByPathResponse {
+    pub file_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchTarget {
+    pub storage_id: i64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatchTagRequest {
+    pub targets: Vec<BatchTarget>,
+    #[serde(default)]
+    pub apply: Vec<FieldRef>,
+    /// Field type ids to clear entirely.
+    #[serde(default)]
+    pub remove: Vec<i64>,
+    /// Individual values to remove (multi-value fields).
+    #[serde(default)]
+    pub remove_values: Vec<FieldRef>,
+}
+
+// ── search (§5.3, §5.7, §8.7) ────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    pub field_type_id: i64,
+    pub field_value_id: i64,
+    /// Exact node only (no descendants).
+    #[serde(default)]
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub id: i64,
+    pub storage_id: i64,
+    pub path: String,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
+    /// Tags applied directly to this item (§5.7).
+    #[serde(default)]
+    pub tags: Vec<TagChip>,
+    /// Set in "include inherited" mode: the tagged ancestor this hit came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub results: Vec<SearchResult>,
+    pub next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FacetValue {
+    pub value_id: i64,
+    pub value: String,
+    pub breadcrumb: Vec<String>,
+    pub count: i64,
+}
+
+/// Value counts of one field among the items matching the current filters —
+/// the drill-down panel of the search page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facet {
+    pub field_type_id: i64,
+    pub field_type_name: String,
+    pub values: Vec<FacetValue>,
+}
+
+/// Parameters shared by `/api/search` and `/api/search/facets`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchQuery {
+    pub storage_id: Option<i64>,
+    pub filters: Vec<SearchFilter>,
+    pub inherit: bool,
+    pub limit: Option<i64>,
+    pub cursor: Option<i64>,
+}
+
+impl SearchQuery {
+    /// Encodes as `filters[i][field_type_id]=…` query pairs (§8.7).
+    pub fn to_pairs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(s) = self.storage_id {
+            out.push(("storage_id".into(), s.to_string()));
+        }
+        if let Some(l) = self.limit {
+            out.push(("limit".into(), l.to_string()));
+        }
+        if let Some(c) = self.cursor {
+            out.push(("cursor".into(), c.to_string()));
+        }
+        if self.inherit {
+            out.push(("inherit".into(), "1".into()));
+        }
+        for (i, f) in self.filters.iter().enumerate() {
+            out.push((
+                format!("filters[{i}][field_type_id]"),
+                f.field_type_id.to_string(),
+            ));
+            out.push((
+                format!("filters[{i}][field_value_id]"),
+                f.field_value_id.to_string(),
+            ));
+            if f.strict {
+                out.push((format!("filters[{i}][strict]"), "1".into()));
+            }
+        }
+        out
+    }
+
+    /// Inverse of [`to_pairs`](Self::to_pairs); unknown keys are ignored and
+    /// filters stop at the first gap.
+    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        use std::collections::HashMap;
+        let map: HashMap<&str, &str> = pairs.into_iter().collect();
+        let num = |k: &str| {
+            map.get(k)
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|n| *n >= 0)
+        };
+        let mut q = SearchQuery {
+            storage_id: num("storage_id"),
+            limit: num("limit"),
+            cursor: num("cursor"),
+            inherit: matches!(map.get("inherit"), Some(&"1") | Some(&"true")),
+            filters: Vec::new(),
+        };
+        for i in 0.. {
+            let ft = num(&format!("filters[{i}][field_type_id]"));
+            let fv = num(&format!("filters[{i}][field_value_id]"));
+            let (Some(ft), Some(fv)) = (ft, fv) else {
+                break;
+            };
+            let strict = matches!(
+                map.get(format!("filters[{i}][strict]").as_str()),
+                Some(&"1") | Some(&"true")
+            );
+            q.filters.push(SearchFilter {
+                field_type_id: ft,
+                field_value_id: fv,
+                strict,
+            });
+        }
+        q
+    }
+}
+
+// ── preview (§9) ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewInfo {
+    pub kind: String,
+    pub mime: String,
+    pub size: i64,
+    pub streamable: bool,
+    pub truncated: bool,
+    #[serde(default)]
+    pub archive_supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveEntry {
+    pub name: String,
+    pub size: u64,
+    pub compressed: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveListing {
+    pub entries: Vec<ArchiveEntry>,
+}
+
+// ── misc ─────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct IdResponse {
+    pub id: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_query_round_trip() {
+        let q = SearchQuery {
+            storage_id: Some(2),
+            filters: vec![
+                SearchFilter {
+                    field_type_id: 1,
+                    field_value_id: 5,
+                    strict: false,
+                },
+                SearchFilter {
+                    field_type_id: 3,
+                    field_value_id: 9,
+                    strict: true,
+                },
+            ],
+            inherit: true,
+            limit: Some(30),
+            cursor: None,
+        };
+        let pairs = q.to_pairs();
+        let back = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        assert_eq!(back, q);
+    }
+
+    #[test]
+    fn storage_kind_serializes_as_type() {
+        let s = Storage {
+            id: 1,
+            name: "n".into(),
+            kind: "local".into(),
+            root_path: "/r".into(),
+            created_at: "t".into(),
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["type"], "local");
+    }
+
+    #[test]
+    fn value_hit_is_flat() {
+        let h = ValueHit {
+            value: FieldValue {
+                id: 1,
+                field_type_id: 2,
+                parent_id: None,
+                value: "x".into(),
+                path: "/1/".into(),
+            },
+            field_type_name: "t".into(),
+            breadcrumb: vec!["x".into()],
+            aliases: vec![],
+        };
+        let v = serde_json::to_value(&h).unwrap();
+        assert_eq!(v["id"], 1);
+        assert_eq!(v["field_type_name"], "t");
+    }
+}

@@ -1,0 +1,398 @@
+use super::*;
+use crate::db::test_db;
+use crate::error::Error;
+use crate::search;
+use crate::storage::FileInfo;
+use filetag_shared::{FieldTypeInput, SearchFilter};
+use rusqlite::Connection;
+
+fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
+    create_field_type(
+        c,
+        &FieldTypeInput {
+            name: Some(name.into()),
+            allow_multi: Some(multi),
+            description: None,
+        },
+    )
+    .unwrap()
+    .id
+}
+
+fn dir(p: &str) -> FileInfo {
+    FileInfo {
+        path: p.into(),
+        is_dir: p.ends_with('/'),
+        size: 0,
+        modified: None,
+    }
+}
+
+fn storage(c: &Connection) -> i64 {
+    c.execute(
+        "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local','/r')",
+        [],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+#[test]
+fn tree_paths_move_and_cycle() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "引擎", false);
+        let a = create_value(c, t, None, "引擎A")?;
+        let v1 = create_value(c, t, Some(a.id), "版本1")?;
+        let v11 = create_value(c, t, Some(v1.id), "1.1")?;
+        assert_eq!(v11.path, format!("/{}/{}/{}/", a.id, v1.id, v11.id));
+        let b = create_value(c, t, None, "引擎B")?;
+        // same label under a different parent is fine; same parent is not
+        create_value(c, t, Some(b.id), "版本1")?;
+        assert!(matches!(
+            create_value(c, t, Some(a.id), "版本1"),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            create_value(c, t, Some(a.id), "  "),
+            Err(Error::Invalid(_))
+        ));
+        // cycle
+        assert!(matches!(
+            move_value(c, a.id, Some(v11.id)),
+            Err(Error::Invalid(_))
+        ));
+        // move v1 under b conflicts (b already has 版本1)
+        assert!(matches!(
+            move_value(c, v1.id, Some(b.id)),
+            Err(Error::Conflict(_))
+        ));
+        rename_value(c, v1.id, "版本X")?;
+        move_value(c, v1.id, Some(b.id))?;
+        assert_eq!(
+            get_value(c, v11.id)?.path,
+            format!("/{}/{}/{}/", b.id, v1.id, v11.id)
+        );
+        // other field type parent refused
+        let other = ft(c, "其他", false);
+        let o = create_value(c, other, None, "o")?;
+        assert!(matches!(
+            move_value(c, v1.id, Some(o.id)),
+            Err(Error::Invalid(_))
+        ));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn prefix_slash_guard_1_vs_10() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "t", false);
+        // create ids 1..=10 at root so that /1/ and /10/ both exist
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            ids.push(create_value(c, t, None, &format!("v{i}"))?.id);
+        }
+        let first = ids[0];
+        let tenth = *ids
+            .iter()
+            .find(|i| i.to_string().starts_with(&first.to_string()) && **i != first)
+            .unwrap();
+        let _child = create_value(c, t, Some(tenth), "child-of-10")?;
+        let d = value_influence(c, first)?;
+        assert_eq!(d.values, 1, "deleting /{first}/ must not include /{tenth}/");
+        let expanded = search::expand(
+            c,
+            &SearchFilter {
+                field_type_id: t,
+                field_value_id: first,
+                strict: false,
+            },
+        )?;
+        assert_eq!(expanded, vec![first]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn apply_validates_type_and_single_value() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let work = ft(c, "作品", false);
+        let chara = ft(c, "角色", true);
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let aot = create_value(c, work, None, "進擊的巨人")?;
+        let kal = create_value(c, chara, None, "凱爾希")?;
+        let ami = create_value(c, chara, None, "阿米婭")?;
+        let fid = apply_by_path(c, sid, &dir("X/"), Some(work), ark.id)?;
+        // a value applied under the wrong field type is refused
+        assert!(matches!(
+            apply(c, fid, Some(chara), ark.id),
+            Err(Error::Invalid(_))
+        ));
+        // single-value replaces
+        apply(c, fid, Some(work), aot.id)?;
+        let eff = effective_fields(c, sid, "X/")?;
+        assert_eq!(eff.iter().filter(|e| e.field_type_id == work).count(), 1);
+        // multi-value keeps both and both are reported (Go version dropped all but one)
+        apply(c, fid, Some(chara), kal.id)?;
+        apply(c, fid, None, ami.id)?;
+        let eff = effective_fields(c, sid, "X/")?;
+        let names: Vec<_> = eff
+            .iter()
+            .filter(|e| e.field_type_id == chara)
+            .map(|e| e.value.as_str())
+            .collect();
+        assert_eq!(names.len(), 2);
+        // remove a single value
+        remove_value(c, fid, chara, kal.id)?;
+        assert_eq!(
+            effective_fields(c, sid, "X/")?
+                .iter()
+                .filter(|e| e.field_type_id == chara)
+                .count(),
+            1
+        );
+        // the DB trigger is a safety net for single-value fields
+        let raw = c.execute(
+            "INSERT INTO file_fields(file_id, field_type_id, field_value_id) VALUES (?,?,?)",
+            rusqlite::params![fid, work, ark.id],
+        );
+        assert!(raw.is_err());
+        // turning multi off is refused while an item has two values
+        apply(c, fid, None, kal.id)?;
+        let r = update_field_type(
+            c,
+            chara,
+            &FieldTypeInput {
+                allow_multi: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(r, Err(Error::Conflict(_))));
+        // renaming alone does not touch allow_multi
+        let renamed = update_field_type(
+            c,
+            chara,
+            &FieldTypeInput {
+                name: Some("人物".into()),
+                ..Default::default()
+            },
+        )?;
+        assert!(renamed.allow_multi);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn inheritance_nearest_wins_and_batch_listing() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let work = ft(c, "作品", false);
+        let scene = ft(c, "場景", false);
+        let game = create_value(c, work, None, "手機遊戲")?;
+        let ark = create_value(c, work, Some(game.id), "明日方舟")?;
+        let other = create_value(c, work, None, "其他")?;
+        let rhodes = create_value(c, scene, None, "羅德島")?;
+        apply_by_path(c, sid, &dir("P/"), None, ark.id)?;
+        apply_by_path(c, sid, &dir("P/sub/"), None, other.id)?;
+        apply_by_path(c, sid, &dir("P/sub/deep/"), None, rhodes.id)?;
+
+        let eff = effective_fields(c, sid, "P/sub/deep/file.png")?;
+        let w = eff.iter().find(|e| e.field_type_id == work).unwrap();
+        assert_eq!(w.value, "其他", "nearest ancestor wins");
+        assert!(w.inherited);
+        assert_eq!(w.source_path, "P/sub/");
+        let s = eff.iter().find(|e| e.field_type_id == scene).unwrap();
+        assert_eq!(s.source_path, "P/sub/deep/");
+
+        let own = effective_fields(c, sid, "P/")?;
+        assert_eq!(own[0].breadcrumb, vec!["手機遊戲", "明日方舟"]);
+        assert!(!own[0].inherited);
+
+        let batch =
+            effective_chips_batch(c, sid, &["P/a.txt".into(), "P/sub/".into(), "Q/".into()])?;
+        assert_eq!(batch["P/a.txt"][0].value, "明日方舟");
+        assert!(batch["P/a.txt"][0].inherited);
+        assert_eq!(batch["P/sub/"][0].value, "其他");
+        assert!(!batch["P/sub/"][0].inherited);
+        assert!(batch["Q/"].is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn governance_merge_usage_unused_tree() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let chara = ft(c, "角色", true);
+        let a = create_value(c, chara, None, "Kal'tsit")?;
+        let b = create_value(c, chara, None, "凱爾希")?;
+        let unused = create_value(c, chara, None, "沒人用")?;
+        add_alias(c, a.id, "kaltsit")?;
+        assert!(matches!(
+            add_alias(c, a.id, "KALTSIT"),
+            Err(Error::Conflict(_))
+        ));
+        apply_by_path(c, sid, &dir("1/"), None, a.id)?;
+        apply_by_path(c, sid, &dir("2/"), None, a.id)?;
+        apply_by_path(c, sid, &dir("2/"), None, b.id)?;
+        merge_value(c, a.id, b.id)?;
+        assert_eq!(value_usage(c, b.id)?.direct, 2, "deduped on 2/");
+        let aliases: Vec<_> = list_aliases(c, b.id)?
+            .into_iter()
+            .map(|x| x.alias)
+            .collect();
+        assert!(
+            aliases.contains(&"Kal'tsit".to_string()) && aliases.contains(&"kaltsit".to_string())
+        );
+        let un = unused_values(c, chara)?;
+        assert_eq!(un.iter().map(|v| v.id).collect::<Vec<_>>(), vec![unused.id]);
+        let tree = value_tree(c, chara)?;
+        let nb = tree.iter().find(|n| n.id == b.id).unwrap();
+        assert_eq!((nb.direct, nb.subtree), (2, 2));
+        // merged label is searchable as an alias
+        let hits = search::search_values(c, "Kal", None, 10)?;
+        assert_eq!(hits[0].value.id, b.id);
+        assert_eq!(hits[0].field_type_name, "角色");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn search_modes_and_facets() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let work = ft(c, "作品", false);
+        let chara = ft(c, "角色", true);
+        let game = create_value(c, work, None, "手機遊戲")?;
+        let ark = create_value(c, work, Some(game.id), "明日方舟")?;
+        let anime = create_value(c, work, None, "動畫")?;
+        let aot = create_value(c, work, Some(anime.id), "進擊的巨人")?;
+        let kal = create_value(c, chara, None, "凱爾希")?;
+        let eren = create_value(c, chara, None, "艾連")?;
+        let a = apply_by_path(c, sid, &dir("Ark/"), None, ark.id)?;
+        apply(c, a, None, kal.id)?;
+        let b = apply_by_path(c, sid, &dir("AoT/"), None, aot.id)?;
+        apply(c, b, None, eren.id)?;
+        // indexed children (as a scan would create)
+        catalog_row(c, sid, "Ark/fan/");
+        catalog_row(c, sid, "Ark/fan/x.png");
+        let over = catalog_row(c, sid, "Ark/other/");
+        apply(c, over, None, aot.id)?;
+
+        let f = |ftid, vid, strict| SearchFilter {
+            field_type_id: ftid,
+            field_value_id: vid,
+            strict,
+        };
+        // fuzzy: 手機遊戲 includes 明日方舟
+        let (h, _) = search::search(c, None, &[f(work, game.id, false)], false, 50, 0)?;
+        assert_eq!(
+            h.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
+            vec!["Ark/"]
+        );
+        // strict: only exactly 手機遊戲 → none
+        assert!(
+            search::search(c, None, &[f(work, game.id, true)], false, 50, 0)?
+                .0
+                .is_empty()
+        );
+        // AND across facets
+        let (h, _) = search::search(
+            c,
+            None,
+            &[f(work, game.id, false), f(chara, kal.id, false)],
+            false,
+            50,
+            0,
+        )?;
+        assert_eq!(h.len(), 1);
+        assert!(search::search(
+            c,
+            None,
+            &[f(work, game.id, false), f(chara, eren.id, false)],
+            false,
+            50,
+            0
+        )?
+        .0
+        .is_empty());
+        // a value id from another field never matches
+        assert!(
+            search::search(c, None, &[f(chara, ark.id, false)], false, 50, 0)?
+                .0
+                .is_empty()
+        );
+        // inherit: children of Ark/ match, but Ark/other/ overrides 作品 → excluded
+        let (h, _) = search::search(c, None, &[f(work, ark.id, false)], true, 50, 0)?;
+        let paths: Vec<_> = h.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(paths, vec!["Ark/", "Ark/fan/", "Ark/fan/x.png"]);
+        assert_eq!(h[2].via.as_deref(), Some("Ark/"));
+        // pagination
+        let (p1, next) = search::search(c, None, &[f(work, ark.id, false)], true, 1, 0)?;
+        assert_eq!(p1.len(), 1);
+        let (p2, _) = search::search(c, None, &[f(work, ark.id, false)], true, 5, next.unwrap())?;
+        assert_eq!(p2.len(), 2);
+
+        // facets: everything tagged; 動畫 rolls up 進擊的巨人 (AoT/ + Ark/other/)
+        let fs = search::facets(c, None, &[], 50)?;
+        let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
+        let count = |label: &str| {
+            works
+                .values
+                .iter()
+                .find(|v| v.value == label)
+                .map(|v| v.count)
+        };
+        assert_eq!(count("動畫"), Some(2));
+        assert_eq!(count("手機遊戲"), Some(1));
+        // narrowed by a filter
+        let fs = search::facets(c, None, &[f(chara, kal.id, false)], 50)?;
+        let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
+        assert_eq!(
+            works
+                .values
+                .iter()
+                .map(|v| v.value.as_str())
+                .collect::<Vec<_>>()
+                .len(),
+            2
+        ); // 手機遊戲 + 明日方舟
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn catalog_row(c: &Connection, sid: i64, path: &str) -> i64 {
+    crate::catalog::materialize(c, sid, &dir(path)).unwrap()
+}
+
+#[test]
+fn value_search_short_long_and_injection_safe() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "作品", false);
+        let g = create_value(c, t, None, "手機遊戲")?;
+        create_value(c, t, Some(g.id), "明日方舟")?;
+        create_value(c, t, None, "100%_done")?;
+        assert_eq!(search::search_values(c, "方舟", None, 10)?.len(), 1); // 2 chars → LIKE
+        let hits = search::search_values(c, "明日方", None, 10)?; // FTS
+        assert_eq!(hits[0].breadcrumb, vec!["手機遊戲", "明日方舟"]);
+        assert_eq!(search::search_values(c, "%", None, 10)?.len(), 1); // literal %
+        assert_eq!(search::search_values(c, "\" OR \"", None, 10)?.len(), 0);
+        assert!(search::search_values(c, "  ", None, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}

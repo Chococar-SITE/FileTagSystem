@@ -1,8 +1,4 @@
-mod config;
-mod ndjson;
-mod scan;
-#[cfg(windows)]
-mod windows;
+use filetag_scanner::{config, scan};
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -175,7 +171,7 @@ fn interactive_mode(config_path: &std::path::Path) {
 fn detect_mounts() -> Vec<String> {
     #[cfg(windows)]
     {
-        windows::detect_drives()
+        filetag_scanner::windows::detect_drives()
     }
     #[cfg(not(windows))]
     {

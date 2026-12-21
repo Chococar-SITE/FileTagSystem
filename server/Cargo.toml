@@ -1,0 +1,44 @@
+[package]
+name = "filetag-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FileTagSystem API server: sole SQLite writer, permissions, tagging, search, preview"
+
+[[bin]]
+name = "filetag-server"
+path = "src/main.rs"
+
+[dependencies]
+filetag-shared.workspace = true
+filetag-scanner.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+axum = "0.8"
+axum-extra = { version = "0.12", features = ["cookie"] }
+time = "0.3"
+tower-http = { version = "0.7", features = ["fs", "catch-panic", "limit"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["io"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+bcrypt = "0.19"
+totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+zip = { version = "9", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

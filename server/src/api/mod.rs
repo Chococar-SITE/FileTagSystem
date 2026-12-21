@@ -1,0 +1,251 @@
+//! HTTP REST API (§8). Every handler is permission-aware (§6.3); errors reach
+//! clients as generic messages (§7.2).
+
+mod admin;
+mod auth;
+mod error;
+mod extract;
+mod files;
+mod middleware;
+mod preview;
+mod storages;
+mod tags;
+mod web;
+
+pub use error::{ApiError, ApiResult};
+pub use extract::Principal;
+
+use crate::auth::{Auth, OAuthProvider};
+use crate::config::Config;
+use crate::crypto::KeyRing;
+use crate::db::Db;
+use crate::error::Result;
+use crate::ingest::Jobs;
+use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
+use crate::ratelimit::TokenBucket;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{delete, get, post, put};
+use axum::Router;
+use std::sync::Arc;
+
+/// Shared application state.
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub db: Db,
+    pub auth: Arc<Auth>,
+    pub jobs: Jobs,
+    pub limiter: Arc<TokenBucket>,
+}
+
+impl AppState {
+    pub fn new(cfg: Config, db: Db, keys: KeyRing, jwt_key: &[u8]) -> Result<Self> {
+        let mut auth = Auth::new(
+            db.clone(),
+            keys,
+            jwt_key,
+            cfg.access_ttl,
+            cfg.refresh_ttl,
+            cfg.login_max_fails,
+            cfg.login_lockout,
+        )?;
+        if cfg.github.configured() {
+            auth.register_oauth(
+                "github",
+                OAuthProvider {
+                    kind: "github".into(),
+                    client_id: cfg.github.client_id.clone(),
+                    client_secret: cfg.github.client_secret.clone(),
+                    auth_url: "https://github.com/login/oauth/authorize".into(),
+                    token_url: "https://github.com/login/oauth/access_token".into(),
+                    user_url: "https://api.github.com/user".into(),
+                    emails_url: Some("https://api.github.com/user/emails".into()),
+                    redirect_url: cfg.github.redirect_url.clone(),
+                    scopes: vec!["read:user".into(), "user:email".into()],
+                },
+            );
+        }
+        if cfg.google.configured() {
+            auth.register_oauth(
+                "google",
+                OAuthProvider {
+                    kind: "google".into(),
+                    client_id: cfg.google.client_id.clone(),
+                    client_secret: cfg.google.client_secret.clone(),
+                    auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+                    token_url: "https://oauth2.googleapis.com/token".into(),
+                    user_url: "https://openidconnect.googleapis.com/v1/userinfo".into(),
+                    emails_url: None,
+                    redirect_url: cfg.google.redirect_url.clone(),
+                    scopes: vec!["openid".into(), "email".into(), "profile".into()],
+                },
+            );
+        }
+        Ok(AppState {
+            limiter: Arc::new(TokenBucket::new(cfg.api_rate_per_sec, cfg.api_rate_burst)),
+            cfg: Arc::new(cfg),
+            db,
+            auth: Arc::new(auth),
+            jobs: Jobs::default(),
+        })
+    }
+
+    /// May `p` perform `action` on (storage, path)? Errors count as "no".
+    pub async fn can(&self, p: &Principal, storage_id: i64, path: &str, action: Action) -> bool {
+        let (uid, groups, path) = (p.user_id, p.groups.clone(), path.to_string());
+        match self
+            .db
+            .read(move |c| crate::perm::resolve(c, uid, &groups, storage_id, &path, action))
+            .await
+        {
+            Ok(ok) => ok,
+            Err(e) => {
+                tracing::warn!("permission resolve failed: {e}");
+                false
+            }
+        }
+    }
+
+    pub async fn can_system(&self, p: &Principal, action: Action) -> bool {
+        self.can(p, 0, "", action).await
+    }
+
+    /// Seeds a system admin when the install has no users.
+    pub fn bootstrap(&self, username: &str, password: &str) -> Result<bool> {
+        self.db.write_sync(|c| {
+            if crate::auth::count_users(c)? > 0 {
+                return Ok(false);
+            }
+            let tx = c.transaction()?;
+            let id =
+                crate::auth::create_user(&tx, username, &format!("{username}@local"), password)?;
+            crate::perm::grant_raw(
+                &tx,
+                &Permission {
+                    id: 0,
+                    principal_type: PrincipalType::User,
+                    principal_id: id,
+                    resource_type: ResourceType::System,
+                    resource_id: None,
+                    grant: PermSet {
+                        admin: true,
+                        ..Default::default()
+                    },
+                    is_deny: false,
+                },
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+}
+
+/// Builds the router with the global middleware stack.
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        // auth
+        .route("/auth/login", post(auth::login))
+        .route("/auth/2fa/verify", post(auth::twofa_login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/refresh", post(auth::refresh))
+        .route("/auth/me", get(auth::me))
+        .route("/auth/2fa/setup", post(auth::twofa_setup))
+        .route("/auth/2fa/enable", post(auth::twofa_enable))
+        .route("/auth/2fa/disable", post(auth::twofa_disable))
+        .route("/auth/providers", get(auth::providers))
+        .route("/auth/oauth/{provider}", get(auth::oauth_start))
+        .route("/auth/oauth/{provider}/callback", get(auth::oauth_callback))
+        // storages
+        .route("/storages", get(storages::list).post(storages::create))
+        .route(
+            "/storages/{id}",
+            put(storages::update).delete(storages::remove),
+        )
+        .route("/storages/{id}/scan", post(storages::scan))
+        .route("/storages/{id}/status", get(storages::status))
+        .route("/storages/{id}/scan/cancel", post(storages::cancel))
+        .route(
+            "/storages/{id}/tags",
+            get(files::tags_by_path).post(files::tag_by_path),
+        )
+        .route("/storages/{id}/root", put(storages::set_root))
+        .route("/storages/{id}/thumbnail", get(preview::thumbnail_by_path))
+        .route("/storages/{id}/verify", post(storages::scan))
+        .route("/storages/{id}/missing", get(storages::missing))
+        .route(
+            "/storages/{id}/permissions",
+            get(admin::storage_permissions),
+        )
+        // files
+        .route("/files", get(files::list))
+        .route("/files/{id}", get(files::get_file))
+        .route("/files/{id}/fields", get(files::fields).post(files::apply))
+        .route("/files/{id}/fields/{ftid}", delete(files::remove))
+        .route(
+            "/files/{id}/thumbnail",
+            get(preview::thumbnail).put(files::set_thumbnail),
+        )
+        .route("/files/{id}/preview", get(preview::info))
+        .route("/files/{id}/raw", get(preview::raw))
+        .route("/files/{id}/text", get(preview::text))
+        .route("/files/{id}/archive", get(preview::archive))
+        // vocabulary
+        .route(
+            "/field-types",
+            get(tags::list_types).post(tags::create_type),
+        )
+        .route(
+            "/field-types/{id}",
+            put(tags::update_type).delete(tags::delete_type),
+        )
+        .route("/field-types/{id}/values", get(tags::root_values))
+        .route("/field-types/{id}/tree", get(tags::tree))
+        .route("/field-types/{id}/unused", get(tags::unused))
+        .route("/field-values", post(tags::create_value))
+        .route("/field-values/search", get(tags::search_values))
+        .route(
+            "/field-values/{id}",
+            get(tags::get_value)
+                .put(tags::update_value)
+                .delete(tags::delete_value),
+        )
+        .route("/field-values/{id}/children", get(tags::children))
+        .route(
+            "/field-values/{id}/aliases",
+            get(tags::aliases).post(tags::add_alias),
+        )
+        .route(
+            "/field-values/{id}/aliases/{aid}",
+            delete(tags::delete_alias),
+        )
+        .route("/field-values/{id}/merge", post(tags::merge))
+        .route("/field-values/{id}/usage", get(tags::usage))
+        .route("/tags/batch", post(files::batch))
+        // search
+        .route("/search", get(tags::search))
+        .route("/search/facets", get(tags::facets))
+        // users / groups / permissions
+        .route("/users", get(admin::list_users).post(admin::create_user))
+        .route(
+            "/users/{id}",
+            delete(admin::delete_user).put(admin::update_user),
+        )
+        .route("/groups", get(admin::list_groups).post(admin::create_group))
+        .route("/groups/{id}", delete(admin::delete_group))
+        .route("/groups/{id}/members", post(admin::add_member))
+        .route("/groups/{id}/members/{uid}", delete(admin::remove_member))
+        .route("/permissions", post(admin::grant))
+        .route("/permissions/{id}", delete(admin::revoke))
+        .route("/permissions/effective", get(admin::effective))
+        .route("/audit", get(admin::audit))
+        .route(
+            "/health",
+            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .fallback(|| async { ApiError::from(crate::error::Error::NotFound) })
+        .layer(DefaultBodyLimit::max(1 << 20));
+
+    let app = Router::new().nest("/api", api);
+    let app = web::attach(app, &state.cfg.web_dist);
+    middleware::global(app, state.clone()).with_state(state)
+}

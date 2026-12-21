@@ -1,0 +1,208 @@
+//! AES-256-GCM for sensitive at-rest fields (§7.2) and master-key resolution.
+//! Ciphertext is stored as `keyid:base64(nonce‖ct)` so keys can be rotated:
+//! retired keys stay in the ring to decrypt legacy blobs.
+
+use crate::error::{Error, Result};
+use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const KEY_SIZE: usize = 32;
+const NONCE_SIZE: usize = 12;
+
+pub fn generate_key() -> [u8; KEY_SIZE] {
+    let mut k = [0u8; KEY_SIZE];
+    OsRng.fill_bytes(&mut k);
+    k
+}
+
+/// Decodes a base64 master key and validates its length.
+pub fn parse_key(b64: &str) -> Result<Vec<u8>> {
+    let raw = B64
+        .decode(b64.trim())
+        .map_err(|e| Error::internal(format!("crypto: decode key: {e}")))?;
+    if raw.len() != KEY_SIZE {
+        return Err(Error::internal(format!(
+            "crypto: key must be {KEY_SIZE} bytes, got {}",
+            raw.len()
+        )));
+    }
+    Ok(raw)
+}
+
+/// Short, stable fingerprint of a key, used as the blob prefix.
+fn key_id(key: &[u8]) -> String {
+    hex::encode(&Sha256::digest(key)[..4])
+}
+
+/// The active key plus retired keys kept for decryption.
+pub struct KeyRing {
+    keys: HashMap<String, Vec<u8>>,
+    active_id: String,
+}
+
+impl KeyRing {
+    pub fn new(active: &[u8], retired: &[Vec<u8>]) -> Result<Self> {
+        if active.len() != KEY_SIZE {
+            return Err(Error::internal("crypto: active key must be 32 bytes"));
+        }
+        let active_id = key_id(active);
+        let mut keys = HashMap::new();
+        keys.insert(active_id.clone(), active.to_vec());
+        for k in retired.iter().filter(|k| k.len() == KEY_SIZE) {
+            keys.insert(key_id(k), k.clone());
+        }
+        Ok(KeyRing { keys, active_id })
+    }
+
+    pub fn active_id(&self) -> &str {
+        &self.active_id
+    }
+
+    fn cipher(&self, id: &str) -> Result<Aes256Gcm> {
+        let key = self
+            .keys
+            .get(id)
+            .ok_or_else(|| Error::internal("crypto: unknown key id"))?;
+        Ok(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
+    }
+
+    /// Seals plaintext under the active key → `keyid:base64(nonce‖ct)`.
+    pub fn encrypt(&self, plain: &[u8]) -> Result<String> {
+        let cipher = self.cipher(&self.active_id)?;
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ct = cipher
+            .encrypt(&nonce, plain)
+            .map_err(|_| Error::internal("crypto: encrypt failed"))?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend_from_slice(&ct);
+        Ok(format!("{}:{}", self.active_id, B64.encode(sealed)))
+    }
+
+    pub fn encrypt_str(&self, s: &str) -> Result<String> {
+        self.encrypt(s.as_bytes())
+    }
+
+    /// Opens a blob, selecting the key by its id prefix.
+    pub fn decrypt(&self, blob: &str) -> Result<Vec<u8>> {
+        let (id, b64) = blob
+            .split_once(':')
+            .ok_or_else(|| Error::internal("crypto: malformed ciphertext blob"))?;
+        let cipher = self.cipher(id)?;
+        let raw = B64
+            .decode(b64)
+            .map_err(|e| Error::internal(format!("crypto: {e}")))?;
+        if raw.len() < NONCE_SIZE {
+            return Err(Error::internal("crypto: malformed ciphertext blob"));
+        }
+        let (nonce, ct) = raw.split_at(NONCE_SIZE);
+        cipher
+            .decrypt(Nonce::from_slice(nonce), ct)
+            .map_err(|_| Error::internal("crypto: decrypt failed"))
+    }
+
+    pub fn decrypt_str(&self, blob: &str) -> Result<String> {
+        String::from_utf8(self.decrypt(blob)?).map_err(|_| Error::internal("crypto: not utf-8"))
+    }
+
+    /// Whether a blob was sealed under a non-active key.
+    pub fn needs_reencrypt(&self, blob: &str) -> bool {
+        blob.split_once(':')
+            .map(|(id, _)| id != self.active_id)
+            .unwrap_or(true)
+    }
+}
+
+/// Resolves the master key: `APP_MASTER_KEY` → existing keyfile → generate and
+/// persist (0600) at `keyfile`, which should live OUTSIDE the data dir (§7.2).
+pub fn load_or_create_master_key(env_val: &str, keyfile: &Path) -> Result<Vec<u8>> {
+    if !env_val.trim().is_empty() {
+        return parse_key(env_val);
+    }
+    match std::fs::read_to_string(keyfile) {
+        Ok(data) => return parse_key(&data),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
+        Err(_) => {}
+    }
+    let key = generate_key();
+    write_secret_file(keyfile, B64.encode(key).as_bytes())?;
+    Ok(key.to_vec())
+}
+
+/// Writes a secret file with owner-only permissions, creating parent dirs.
+pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(data)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, data)?;
+    Ok(())
+}
+
+/// Random lowercase hex string of `n` characters.
+pub fn random_hex(n: usize) -> String {
+    let mut b = vec![0u8; n.div_ceil(2)];
+    OsRng.fill_bytes(&mut b);
+    let mut s = hex::encode(b);
+    s.truncate(n);
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_rotation() {
+        let old = generate_key();
+        let new = generate_key();
+        let ring_old = KeyRing::new(&old, &[]).unwrap();
+        let blob = ring_old.encrypt_str("secret").unwrap();
+        assert_eq!(ring_old.decrypt_str(&blob).unwrap(), "secret");
+
+        let ring_new = KeyRing::new(&new, &[old.to_vec()]).unwrap();
+        assert_eq!(ring_new.decrypt_str(&blob).unwrap(), "secret");
+        assert!(ring_new.needs_reencrypt(&blob));
+        assert!(!ring_new.needs_reencrypt(&ring_new.encrypt_str("x").unwrap()));
+    }
+
+    #[test]
+    fn tamper_and_unknown_key_fail() {
+        let ring = KeyRing::new(&generate_key(), &[]).unwrap();
+        let blob = ring.encrypt_str("secret").unwrap();
+        let mut bad = blob.clone();
+        bad.pop();
+        bad.push(if blob.ends_with('A') { 'B' } else { 'A' });
+        assert!(ring.decrypt(&bad).is_err());
+        let other = KeyRing::new(&generate_key(), &[]).unwrap();
+        assert!(other.decrypt(&blob).is_err());
+        assert!(ring.decrypt("no-colon").is_err());
+    }
+
+    #[test]
+    fn keyfile_created_then_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("k/master.key");
+        let a = load_or_create_master_key("", &p).unwrap();
+        let b = load_or_create_master_key("", &p).unwrap();
+        assert_eq!(a, b);
+        assert!(parse_key("dG9vLXNob3J0").is_err());
+    }
+}
