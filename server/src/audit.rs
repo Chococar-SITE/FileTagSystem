@@ -22,6 +22,9 @@ pub const TWOFA_CHANGE: &str = "2fa.change";
 pub const PASSWORD_CHANGE: &str = "user.password";
 pub const USER_UPDATE: &str = "user.update";
 pub const GROUP_CHANGE: &str = "group.change";
+pub const FILE_FORGET: &str = "file.forget";
+pub const FILE_RELINK: &str = "file.relink";
+pub const COVER_SET: &str = "cover.set";
 
 pub fn log(
     c: &Connection,

@@ -40,6 +40,10 @@ enum Commands {
         /// Follow symbolic links (default: false, to prevent loops)
         #[arg(long, default_value_t = false)]
         follow_symlinks: bool,
+
+        /// Skip entries with this exact name (repeatable), e.g. --exclude node_modules
+        #[arg(long)]
+        exclude: Vec<String>,
     },
 }
 
@@ -53,6 +57,7 @@ fn main() {
             skip_hidden,
             max_path_length,
             follow_symlinks,
+            exclude,
         }) => {
             let opts = scan::ScanOptions {
                 root: root.clone(),
@@ -60,6 +65,7 @@ fn main() {
                 skip_hidden,
                 max_path_length: max_path_length.unwrap_or(32767),
                 follow_symlinks,
+                exclude,
             };
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
@@ -85,6 +91,7 @@ fn main() {
                                     .and_then(|l| l.max_path_length)
                                     .unwrap_or(32767),
                                 follow_symlinks: false,
+                                exclude: Vec::new(),
                             };
                             scan::scan_and_emit(&opts, &mut out);
                         }
@@ -162,6 +169,7 @@ fn interactive_mode(config_path: &std::path::Path) {
             skip_hidden: limits.and_then(|l| l.skip_hidden).unwrap_or(true),
             max_path_length: limits.and_then(|l| l.max_path_length).unwrap_or(32767),
             follow_symlinks: false,
+            exclude: Vec::new(),
         };
         scan::scan_and_emit(&opts, &mut out);
     }

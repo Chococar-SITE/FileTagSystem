@@ -5,10 +5,17 @@ use crate::audit;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
-use axum::extract::{Path, State};
+use crate::relink;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use filetag_shared::{FileRow, ScanStatus, Storage};
+use axum::response::{IntoResponse, Response};
+use filetag_shared::{
+    CountResponse, CoverRequest, ForgetRequest, MissingList, RelinkRequest, ScanRequest,
+    ScanStatus, Storage, StorageImpact, StorageInput,
+};
 use serde::Deserialize;
+use serde_json::json;
 
 pub async fn list(
     State(state): State<AppState>,
@@ -24,59 +31,91 @@ pub async fn list(
     Ok(axum::Json(visible))
 }
 
-#[derive(Deserialize)]
-pub struct CreateReq {
-    name: String,
-    #[serde(default, rename = "type")]
-    kind: String,
-    root_path: String,
+/// The root must be an existing directory on the server.
+fn check_root(root: &str) -> crate::error::Result<String> {
+    let root = root.trim();
+    if root.is_empty() {
+        return Err(Error::invalid("root_path is required"));
+    }
+    let p = std::path::Path::new(root);
+    if !p.is_absolute() {
+        return Err(Error::invalid("root_path must be an absolute path"));
+    }
+    if !p.is_dir() {
+        return Err(Error::invalid(
+            "root_path is not an existing folder on the server",
+        ));
+    }
+    Ok(root.to_string())
 }
 
 pub async fn create(
     State(state): State<AppState>,
     p: Principal,
-    Json(req): Json<CreateReq>,
+    Json(req): Json<StorageInput>,
 ) -> ApiResult<(StatusCode, axum::Json<Storage>)> {
     p.require_system(&state, Action::Manage).await?;
-    let kind = if req.kind.is_empty() {
-        "local".to_string()
-    } else {
-        req.kind
-    };
+    let kind = req
+        .kind
+        .clone()
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| "local".into());
     if kind != "local" {
         return Err(Error::invalid("unsupported storage type").into());
     }
-    if req.name.trim().is_empty() || req.root_path.trim().is_empty() {
-        return Err(Error::invalid("name and root_path are required").into());
-    }
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| Error::invalid("name is required"))?
+        .to_string();
+    let root = check_root(req.root_path.as_deref().unwrap_or(""))?;
+    let scan = catalog::validate_scan_settings(&req.scan.clone().unwrap_or_default())?;
     let st = state
         .db
         .write(move |c| {
-            let id = catalog::create_storage(c, req.name.trim(), &kind, req.root_path.trim())?;
-            catalog::get_storage(c, id)
+            let tx = c.transaction()?;
+            let id = catalog::create_storage(&tx, &name, &kind, &root)?;
+            catalog::set_scan_settings(&tx, id, &scan)?;
+            let st = catalog::get_storage(&tx, id)?;
+            tx.commit()?;
+            Ok(st)
         })
         .await?;
     Ok((StatusCode::CREATED, axum::Json(st)))
 }
 
-#[derive(Deserialize)]
-pub struct UpdateReq {
-    name: Option<String>,
-    root_path: Option<String>,
-}
-
+/// Partial update (name, root, scan settings). Moving the root keeps every
+/// relative path — and so every tag (§5.8); run a scan afterwards to verify.
 pub async fn update(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
-    Json(req): Json<UpdateReq>,
+    Json(req): Json<StorageInput>,
 ) -> ApiResult<axum::Json<Storage>> {
     p.require(&state, id, "", Action::Manage).await?;
+    let name = match req.name.as_deref().map(str::trim) {
+        Some("") => return Err(Error::invalid("name is required").into()),
+        n => n.map(str::to_string),
+    };
+    let root = req.root_path.as_deref().map(check_root).transpose()?;
+    let scan = req
+        .scan
+        .as_ref()
+        .map(catalog::validate_scan_settings)
+        .transpose()?;
     let st = state
         .db
         .write(move |c| {
-            catalog::update_storage(c, id, req.name.as_deref(), req.root_path.as_deref())?;
-            catalog::get_storage(c, id)
+            let tx = c.transaction()?;
+            catalog::update_storage(&tx, id, name.as_deref(), root.as_deref())?;
+            if let Some(s) = &scan {
+                catalog::set_scan_settings(&tx, id, s)?;
+            }
+            let st = catalog::get_storage(&tx, id)?;
+            tx.commit()?;
+            Ok(st)
         })
         .await?;
     Ok(axum::Json(st))
@@ -95,26 +134,43 @@ pub async fn set_root(
     Json(req): Json<RootReq>,
 ) -> ApiResult<StatusCode> {
     p.require(&state, id, "", Action::Manage).await?;
-    if req.root_path.trim().is_empty() {
-        return Err(Error::invalid("root_path required").into());
-    }
+    let root = check_root(&req.root_path)?;
     state
         .db
-        .write(move |c| catalog::update_storage(c, id, None, Some(req.root_path.trim())))
+        .write(move |c| catalog::update_storage(c, id, None, Some(&root)))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize, Default)]
+pub struct DryRunQuery {
+    dry_run: Option<String>,
+}
+
+/// Deletes a storage with everything remembered about it (tags, covers,
+/// permissions). `?dry_run=1` reports what would go.
 pub async fn remove(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
-) -> ApiResult<StatusCode> {
+    Query(q): Query<DryRunQuery>,
+) -> ApiResult<Response> {
     p.require(&state, id, "", Action::Admin).await?;
+    if matches!(q.dry_run.as_deref(), Some("1" | "true")) {
+        let impact: StorageImpact = state
+            .db
+            .read(move |c| catalog::storage_impact(c, id))
+            .await?;
+        return Ok(axum::Json(impact).into_response());
+    }
+    if state.jobs.is_running(id) {
+        return Err(Error::conflict("a scan is running; cancel it first").into());
+    }
     let uid = p.user_id;
     state
         .db
         .write(move |c| {
+            let st = catalog::get_storage(c, id)?;
             catalog::delete_storage(c, id)?;
             audit::log(
                 c,
@@ -122,28 +178,46 @@ pub async fn remove(
                 audit::STORAGE_DELETE,
                 Some("storage"),
                 Some(id),
-                None,
+                Some(json!({"name": st.name})),
             )
         })
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Starts a background scan (also used as "verify" after a root move).
+/// Starts a background scan of the storage, or of one folder with
+/// `{"path": "A/B/"}` (needs `manage` there). Also used as "verify" after a
+/// root move.
 pub async fn scan(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
-) -> ApiResult<(StatusCode, axum::Json<serde_json::Value>)> {
-    p.require(&state, id, "", Action::Manage).await?;
-    let st = state.db.read(move |c| catalog::get_storage(c, id)).await?;
+    body: Bytes,
+) -> ApiResult<(StatusCode, axum::Json<ScanStatus>)> {
+    let req: ScanRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ScanRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| Error::invalid("invalid request body"))?
+    };
+    let raw = req.path.unwrap_or_default();
+    let (st, prefix, root) = state
+        .db
+        .read(move |c| {
+            let st = catalog::get_storage(c, id)?;
+            let prov = catalog::provider(c, id)?;
+            let fi = prov.stat(&raw)?;
+            if !fi.is_dir && !fi.path.is_empty() {
+                return Err(Error::invalid("only folders can be scanned"));
+            }
+            let root = prov.local_path(&fi.path)?;
+            Ok((st, fi.path, root))
+        })
+        .await?;
+    p.require(&state, id, &prefix, Action::Manage).await?;
     state
         .jobs
-        .start(state.db.clone(), id, st.root_path.into())?;
-    Ok((
-        StatusCode::ACCEPTED,
-        axum::Json(serde_json::json!({"job_id": id})),
-    ))
+        .start(state.db.clone(), id, root, prefix, st.scan)?;
+    Ok((StatusCode::ACCEPTED, axum::Json(state.jobs.status(id))))
 }
 
 pub async fn status(
@@ -167,13 +241,135 @@ pub async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Items the last scans could not find, most important first (§5.8).
 pub async fn missing(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
-) -> ApiResult<axum::Json<Vec<FileRow>>> {
+) -> ApiResult<axum::Json<MissingList>> {
     p.require(&state, id, "", Action::Read).await?;
     Ok(axum::Json(
-        state.db.read(move |c| catalog::list_missing(c, id)).await?,
+        state.db.read(move |c| relink::missing_items(c, id)).await?,
     ))
+}
+
+/// Forgets missing rows (selected ids, and/or every one carrying nothing).
+pub async fn forget_missing(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(id): Path<i64>,
+    Json(req): Json<ForgetRequest>,
+) -> ApiResult<axum::Json<CountResponse>> {
+    p.require(&state, id, "", Action::Manage).await?;
+    let uid = p.user_id;
+    let count = state
+        .db
+        .write(move |c| {
+            let n = relink::forget(c, id, &req.ids, req.all_unused)?;
+            audit::log(
+                c,
+                Some(uid),
+                audit::FILE_FORGET,
+                Some("storage"),
+                Some(id),
+                Some(json!({"count": n})),
+            )?;
+            Ok(n)
+        })
+        .await?;
+    Ok(axum::Json(CountResponse { count }))
+}
+
+/// Relinks a remembered item to its new path; a relinked folder is rescanned.
+pub async fn relink_file(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(fid): Path<i64>,
+    Json(req): Json<RelinkRequest>,
+) -> ApiResult<axum::Json<CountResponse>> {
+    let f = state.db.read(move |c| catalog::get_file(c, fid)).await?;
+    let sid = f.storage_id;
+    p.require(&state, sid, "", Action::Manage).await?;
+    let raw = req.path.clone();
+    let target = state
+        .db
+        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
+        .await?;
+    let uid = p.user_id;
+    let (to, from) = (target.path.clone(), f.path.clone());
+    let count = state
+        .db
+        .write(move |c| {
+            let n = relink::relink(c, fid, &target)? as i64;
+            audit::log(
+                c,
+                Some(uid),
+                audit::FILE_RELINK,
+                Some("file"),
+                Some(fid),
+                Some(json!({"from": from, "to": target.path})),
+            )?;
+            Ok(n)
+        })
+        .await?;
+    if to.ends_with('/') && !state.jobs.is_running(sid) {
+        let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
+        let t2 = to.clone();
+        if let Ok(root) = state
+            .db
+            .read(move |c| catalog::provider(c, sid)?.local_path(&t2))
+            .await
+        {
+            let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
+        }
+    }
+    Ok(axum::Json(CountResponse { count }))
+}
+
+/// Sets or clears a folder's cover image.
+pub async fn set_cover(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<i64>,
+    Json(req): Json<CoverRequest>,
+) -> ApiResult<StatusCode> {
+    let (folder_raw, image_raw) = (req.folder.clone(), req.image.clone());
+    let (folder, image) = state
+        .db
+        .read(move |c| {
+            let prov = catalog::provider(c, sid)?;
+            let folder = prov.stat(&folder_raw)?;
+            let image = image_raw.map(|i| prov.stat(&i)).transpose()?;
+            Ok((folder, image))
+        })
+        .await?;
+    if !folder.is_dir || folder.path.is_empty() {
+        return Err(Error::invalid("covers are set on folders").into());
+    }
+    if let Some(img) = &image {
+        if img.is_dir || super::preview::kind_for(&img.path).kind != "image" {
+            return Err(Error::invalid("the cover must be an image file").into());
+        }
+        p.require(&state, sid, &img.path, Action::Read).await?;
+    }
+    p.require(&state, sid, &folder.path, Action::WriteMeta)
+        .await?;
+    let uid = p.user_id;
+    state
+        .db
+        .write(move |c| {
+            relink::set_cover(c, sid, &folder, image.as_ref())?;
+            audit::log(
+                c,
+                Some(uid),
+                audit::COVER_SET,
+                Some("storage"),
+                Some(sid),
+                Some(
+                    json!({"folder": folder.path, "image": image.as_ref().map(|i| i.path.clone())}),
+                ),
+            )
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

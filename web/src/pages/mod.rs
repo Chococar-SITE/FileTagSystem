@@ -2,6 +2,7 @@ mod account;
 mod admin;
 mod browser;
 mod login;
+mod missing;
 mod search;
 mod tags;
 
@@ -9,6 +10,7 @@ pub use account::AccountPage;
 pub use admin::AdminPage;
 pub use browser::BrowserPage;
 pub use login::LoginPage;
+pub use missing::MissingPage;
 pub use search::SearchPage;
 pub use tags::TagsPage;
 

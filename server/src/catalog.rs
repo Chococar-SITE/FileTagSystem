@@ -5,7 +5,7 @@
 use crate::db::placeholders;
 use crate::error::{Error, Result};
 use crate::storage::{build_provider, FileInfo, Provider};
-use filetag_shared::{FileEntry, FileRow, Storage};
+use filetag_shared::{FileEntry, FileRow, ScanSettings, Storage, StorageImpact};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 
@@ -19,27 +19,130 @@ pub fn create_storage(c: &Connection, name: &str, kind: &str, root: &str) -> Res
     Ok(c.last_insert_rowid())
 }
 
+/// Columns read by [`storage_from_row`].
+const STORAGE_COLS: &str = "id, name, type, root_path, created_at, config, last_scan_at";
+
 fn storage_from_row(r: &Row) -> rusqlite::Result<Storage> {
+    let config: Option<String> = r.get(5)?;
     Ok(Storage {
         id: r.get(0)?,
         name: r.get(1)?,
         kind: r.get(2)?,
         root_path: r.get(3)?,
         created_at: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        scan: scan_settings_from(config.as_deref()),
+        last_scan_at: r.get(6)?,
+    })
+}
+
+/// Scan settings live under `"scan"` in the JSON `config` column; anything
+/// missing or unreadable falls back to the defaults.
+fn scan_settings_from(config: Option<&str>) -> ScanSettings {
+    config
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+        .and_then(|v| v.get("scan").cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+/// Rejects settings that would break or bloat a scan.
+pub fn validate_scan_settings(s: &ScanSettings) -> Result<ScanSettings> {
+    let mut out = s.clone();
+    out.exclude = s
+        .exclude
+        .iter()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect();
+    out.exclude.sort();
+    out.exclude.dedup();
+    if out.exclude.len() > 200 {
+        return Err(Error::invalid("at most 200 excluded names"));
+    }
+    if out
+        .exclude
+        .iter()
+        .any(|x| x.contains('/') || x.contains('\\') || x.chars().any(char::is_control))
+    {
+        return Err(Error::invalid("excluded entries are names, not paths"));
+    }
+    if out
+        .rescan_hours
+        .is_some_and(|h| !(1..=24 * 30).contains(&h))
+    {
+        return Err(Error::invalid("rescan interval must be 1–720 hours"));
+    }
+    if out.max_depth.is_some_and(|d| d > 1000) {
+        return Err(Error::invalid("max depth too large"));
+    }
+    Ok(out)
+}
+
+/// Stores scan settings, keeping any other keys of the config object.
+pub fn set_scan_settings(c: &Connection, id: i64, settings: &ScanSettings) -> Result<()> {
+    let settings = validate_scan_settings(settings)?;
+    let cur: Option<String> = c.query_row(
+        "SELECT config FROM storage_providers WHERE id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    let mut obj = cur
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    obj["scan"] = serde_json::to_value(&settings).map_err(Error::internal)?;
+    c.execute(
+        "UPDATE storage_providers SET config=? WHERE id=?",
+        params![obj.to_string(), id],
+    )?;
+    Ok(())
+}
+
+/// Records completion of a full scan.
+pub fn mark_scanned(c: &Connection, id: i64, at: &str) -> Result<()> {
+    c.execute(
+        "UPDATE storage_providers SET last_scan_at=? WHERE id=?",
+        params![at, id],
+    )?;
+    Ok(())
+}
+
+/// What deleting a storage would discard (dry run).
+pub fn storage_impact(c: &Connection, id: i64) -> Result<StorageImpact> {
+    get_storage(c, id)?;
+    let files = c.query_row("SELECT count(*) FROM files WHERE storage_id=?", [id], |r| {
+        r.get(0)
+    })?;
+    let tagged = c.query_row(
+        "SELECT count(DISTINCT ff.file_id) FROM file_fields ff JOIN files f ON f.id=ff.file_id WHERE f.storage_id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    let permissions = c.query_row(
+        "SELECT count(*) FROM permissions
+         WHERE (resource_type='storage' AND resource_id=?1)
+            OR (resource_type='file' AND resource_id IN (SELECT id FROM files WHERE storage_id=?1))",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(StorageImpact {
+        files,
+        tagged,
+        permissions,
     })
 }
 
 pub fn list_storages(c: &Connection) -> Result<Vec<Storage>> {
-    let mut st = c.prepare(
-        "SELECT id, name, type, root_path, created_at FROM storage_providers ORDER BY id",
-    )?;
+    let mut st = c.prepare(&format!(
+        "SELECT {STORAGE_COLS} FROM storage_providers ORDER BY id"
+    ))?;
     let rows = st.query_map([], storage_from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn get_storage(c: &Connection, id: i64) -> Result<Storage> {
     Ok(c.query_row(
-        "SELECT id, name, type, root_path, created_at FROM storage_providers WHERE id=?",
+        &format!("SELECT {STORAGE_COLS} FROM storage_providers WHERE id=?"),
         [id],
         storage_from_row,
     )?)

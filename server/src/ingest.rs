@@ -1,45 +1,113 @@
-//! Scan ingestion (§3.4, §7.1). The scanner library walks the tree and returns
-//! records without touching the DB; this module — the sole writer — upserts
-//! them in batches and then flags rows not seen as `missing`, scoped to the
-//! scanned prefix (rule 9) so a partial rescan never misflags rows outside it.
+//! Scan ingestion (§3.4, §7.1). The scanner library walks the tree and hands
+//! over records without touching the DB; this module — the sole writer —
+//! upserts them in batches *while the walk is running* (memory stays flat on
+//! big disks, and a cancel takes effect immediately), then flags rows not seen
+//! as `missing`, scoped to the scanned folder (rule 9) so a partial rescan never
+//! misflags rows outside it.
 
+use crate::catalog;
 use crate::db::Db;
 use crate::error::{Error, Result};
 use chrono::{SecondsFormat, Utc};
 use filetag_scanner::ndjson::FileRecord;
-use filetag_scanner::scan::{scan_records, ScanOptions};
-use filetag_shared::ScanStatus;
+use filetag_scanner::scan::{walk, ScanOptions};
+use filetag_shared::{ScanSettings, ScanStatus};
 use rusqlite::params;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const BATCH: usize = 1000;
 
-fn ts() -> String {
-    // Fixed-width UTC timestamps so string comparison orders correctly.
+/// Fixed-width UTC timestamps so string comparison orders correctly.
+pub fn ts() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-/// Upserts records for `storage_id` (paths prefixed with `prefix`), then runs
-/// the scoped missing-sweep. Commits every [`BATCH`] rows so other writers can
-/// interleave. Returns the number of records processed.
-pub fn ingest(
-    db: &Db,
+/// Streams records into `files` for one storage. Paths from the scanner are
+/// relative to the scanned folder; `prefix` (that folder, `""` = root, with a
+/// trailing `/` otherwise) maps them back to storage-relative paths.
+pub struct Ingestor<'a> {
+    db: &'a Db,
     storage_id: i64,
-    prefix: &str,
-    records: &[FileRecord],
-    cancel: &AtomicBool,
-    progress: &AtomicI64,
-) -> Result<i64> {
-    let scan_start = ts();
-    let mut done = 0i64;
-    for chunk in records.chunks(BATCH) {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::conflict("cancelled"));
+    prefix: String,
+    scan_start: String,
+    buf: Vec<FileRecord>,
+    done: i64,
+    settings: ScanSettings,
+}
+
+/// Whether the settings keep `path` (storage-relative) out of scans — such
+/// rows still exist on disk, so the sweep must not call them missing.
+pub fn excluded_by(settings: &ScanSettings, path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.iter().any(|seg| {
+        (settings.skip_hidden && seg.starts_with('.'))
+            || settings.exclude.iter().any(|x| {
+                if cfg!(windows) {
+                    x.eq_ignore_ascii_case(seg)
+                } else {
+                    x == seg
+                }
+            })
+    }) || settings
+        .max_depth
+        .is_some_and(|d| segs.len() as u32 > d + 1)
+}
+
+impl<'a> Ingestor<'a> {
+    pub fn new(db: &'a Db, storage_id: i64, prefix: &str) -> Self {
+        Self::with_settings(
+            db,
+            storage_id,
+            prefix,
+            ScanSettings {
+                exclude: Vec::new(),
+                ..ScanSettings::default()
+            },
+        )
+    }
+
+    pub fn with_settings(
+        db: &'a Db,
+        storage_id: i64,
+        prefix: &str,
+        settings: ScanSettings,
+    ) -> Self {
+        Ingestor {
+            db,
+            storage_id,
+            prefix: prefix.to_string(),
+            scan_start: ts(),
+            buf: Vec::with_capacity(BATCH),
+            done: 0,
+            settings,
         }
-        db.write_sync(|c| {
+    }
+
+    pub fn processed(&self) -> i64 {
+        self.done + self.buf.len() as i64
+    }
+
+    pub fn push(&mut self, r: FileRecord) -> Result<()> {
+        self.buf.push(r);
+        if self.buf.len() >= BATCH {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Commits the buffered records (one transaction; the write lock is
+    /// released between batches so other writers can interleave).
+    pub fn flush(&mut self) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let (sid, prefix, start) = (self.storage_id, &self.prefix, &self.scan_start);
+        let batch = &self.buf;
+        self.db.write_sync(|c| {
             let tx = c.transaction()?;
             {
                 let mut st = tx.prepare_cached(
@@ -50,41 +118,122 @@ pub fn ingest(
                        modified_at_fs=excluded.modified_at_fs, created_at_fs=excluded.created_at_fs,
                        last_scanned=excluded.last_scanned, path_status='ok'",
                 )?;
-                for r in chunk {
+                for r in batch {
                     st.execute(params![
-                        storage_id,
+                        sid,
                         format!("{prefix}{}", r.path),
                         r.is_dir,
                         r.size_bytes.map(|s| s as i64),
                         r.modified_at_fs.map(|t| t.to_rfc3339()),
                         r.created_at_fs.map(|t| t.to_rfc3339()),
-                        scan_start,
+                        start,
                     ])?;
                 }
             }
             tx.commit()?;
             Ok(())
         })?;
-        done += chunk.len() as i64;
-        progress.store(done, Ordering::Relaxed);
-    }
-    // Rows never scanned (last_scanned NULL — tag-only) are left alone.
-    db.write_sync(|c| {
-        c.execute(
-            "UPDATE files SET path_status='missing'
-             WHERE storage_id=? AND last_scanned IS NOT NULL AND last_scanned < ?
-               AND substr(path, 1, length(?)) = ?",
-            params![storage_id, scan_start, prefix, prefix],
-        )?;
+        self.done += self.buf.len() as i64;
+        self.buf.clear();
         Ok(())
-    })?;
-    Ok(done)
+    }
+
+    /// Flushes, then flags rows under `prefix` that this scan did not see as
+    /// `missing`. Only call after a COMPLETE walk — after a cancel the unseen
+    /// rows are merely unvisited. The scanned folder itself is excluded (the
+    /// scanner does not emit its root), as are never-scanned rows
+    /// (`last_scanned IS NULL`: tag-only rows).
+    pub fn finish(mut self) -> Result<i64> {
+        self.flush()?;
+        let (sid, prefix, start) = (
+            self.storage_id,
+            self.prefix.clone(),
+            self.scan_start.clone(),
+        );
+        let settings = self.settings.clone();
+        self.db.write_sync(|c| {
+            let tx = c.transaction()?;
+            let unseen: Vec<(i64, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, path FROM files
+                     WHERE storage_id=? AND last_scanned IS NOT NULL AND last_scanned < ?
+                       AND path_status <> 'missing'
+                       AND substr(path, 1, length(?)) = ? AND path <> ?",
+                )?;
+                let rows = st.query_map(params![sid, start, prefix, prefix, prefix], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (id, path) in unseen {
+                if !excluded_by(&settings, &path) {
+                    tx.execute("UPDATE files SET path_status='missing' WHERE id=?", [id])?;
+                }
+            }
+            tx.commit()?;
+            if prefix.is_empty() {
+                catalog::mark_scanned(c, sid, &ts())?;
+            }
+            Ok(())
+        })?;
+        Ok(self.done)
+    }
+}
+
+/// Walks `root` (the on-disk folder for `prefix`) and ingests as it goes.
+pub fn run_scan(
+    db: &Db,
+    storage_id: i64,
+    root: PathBuf,
+    prefix: &str,
+    settings: &ScanSettings,
+    cancel: &AtomicBool,
+    progress: &AtomicI64,
+) -> Result<i64> {
+    let mut opts = ScanOptions::new(root);
+    opts.skip_hidden = settings.skip_hidden;
+    opts.exclude = settings.exclude.clone();
+    // Depth is relative to the storage root, so shrink it for a subfolder.
+    let depth_below = prefix.matches('/').count() as u32;
+    opts.max_depth = settings.max_depth.map(|d| d.saturating_sub(depth_below));
+    if settings.max_depth.is_some_and(|d| d < depth_below) {
+        return Err(Error::invalid(
+            "folder is deeper than the storage's max depth",
+        ));
+    }
+
+    let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone());
+    let mut failure: Option<Error> = None;
+    let completed = walk(&opts, |r| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if let Err(e) = ing.push(r) {
+            failure = Some(e);
+            return false;
+        }
+        progress.store(ing.processed(), Ordering::Relaxed);
+        true
+    })
+    .map_err(Error::invalid)?;
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if !completed || cancel.load(Ordering::Relaxed) {
+        // Keep what was ingested, but never sweep after a partial walk.
+        ing.flush()?;
+        return Err(Error::conflict("cancelled"));
+    }
+    let n = ing.finish()?;
+    progress.store(n, Ordering::Relaxed);
+    Ok(n)
 }
 
 struct Job {
     status: ScanStatus,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicI64>,
+    finished: Option<Instant>,
 }
 
 /// At most one running scan per storage.
@@ -94,8 +243,16 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    /// Starts a background scan of `root` into `storage_id`.
-    pub fn start(&self, db: Db, storage_id: i64, root: PathBuf) -> Result<()> {
+    /// Starts a background scan of folder `prefix` (`""` = whole storage),
+    /// whose on-disk location is `root`.
+    pub fn start(
+        &self,
+        db: Db,
+        storage_id: i64,
+        root: PathBuf,
+        prefix: String,
+        settings: ScanSettings,
+    ) -> Result<()> {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicI64::new(0));
         {
@@ -114,47 +271,32 @@ impl Jobs {
                     status: ScanStatus {
                         state: "scanning".into(),
                         processed: 0,
-                        phase: "walking".into(),
+                        phase: "scanning".into(),
                         error: None,
                         started_at: Some(ts()),
+                        path: prefix.clone(),
                     },
                     cancel: cancel.clone(),
                     progress: progress.clone(),
+                    finished: None,
                 },
             );
         }
         let jobs = self.clone();
         tokio::task::spawn_blocking(move || {
-            let opts = ScanOptions {
-                root,
-                max_depth: None,
-                skip_hidden: false,
-                max_path_length: 32767,
-                follow_symlinks: false,
-            };
-            let result = scan_records(&opts)
-                .map_err(Error::invalid)
-                .and_then(|records| {
-                    jobs.set_phase(storage_id, "ingesting");
-                    ingest(&db, storage_id, "", &records, &cancel, &progress)
-                });
+            let result = run_scan(
+                &db, storage_id, root, &prefix, &settings, &cancel, &progress,
+            );
             let _ = db.checkpoint();
             jobs.finish(storage_id, result, cancel.load(Ordering::Relaxed));
         });
         Ok(())
     }
 
-    fn set_phase(&self, id: i64, phase: &str) {
-        if let Ok(mut g) = self.inner.lock() {
-            if let Some(j) = g.get_mut(&id) {
-                j.status.phase = phase.into();
-            }
-        }
-    }
-
     fn finish(&self, id: i64, result: Result<i64>, cancelled: bool) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(j) = g.get_mut(&id) {
+                j.finished = Some(Instant::now());
                 j.status.processed = j.progress.load(Ordering::Relaxed);
                 match result {
                     _ if cancelled => {
@@ -170,7 +312,10 @@ impl Jobs {
                         tracing::warn!("scan of storage {id} failed: {e}");
                         j.status.state = "error".into();
                         j.status.phase = "error".into();
-                        j.status.error = Some("scan failed".into());
+                        j.status.error = Some(match e {
+                            Error::Invalid(m) | Error::Conflict(m) => m,
+                            _ => "scan failed".into(),
+                        });
                     }
                 }
             }
@@ -192,6 +337,13 @@ impl Jobs {
                 ..Default::default()
             },
         }
+    }
+
+    pub fn is_running(&self, id: i64) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.get(&id).is_some_and(|j| j.status.state == "scanning"))
+            .unwrap_or(false)
     }
 
     pub fn cancel(&self, id: i64) -> bool {
@@ -221,6 +373,17 @@ mod tests {
         }
     }
 
+    fn status(db: &Db, path: &str) -> String {
+        db.read_sync(|c| {
+            Ok(
+                c.query_row("SELECT path_status FROM files WHERE path=?", [path], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+    }
+
     #[test]
     fn ingest_upserts_and_scopes_missing_sweep() {
         let (_d, db) = test_db();
@@ -232,37 +395,90 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
-        let n = ingest(
-            &db,
-            1,
-            "",
-            &[
-                rec("a/", true),
-                rec("a/x.txt", false),
-                rec("b/", true),
-                rec("b/y.txt", false),
-            ],
-            &no,
-            &p,
-        )
-        .unwrap();
-        assert_eq!(n, 4);
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        // rescan only "a/": b/* must NOT be flagged; a/x.txt vanished → missing
-        ingest(&db, 1, "a/", &[], &no, &p).unwrap();
-        let status = |path: &str| -> String {
-            db.read_sync(|c| {
-                Ok(
-                    c.query_row("SELECT path_status FROM files WHERE path=?", [path], |r| {
-                        r.get(0)
-                    })?,
-                )
+        let mut ing = Ingestor::new(&db, 1, "");
+        for r in [
+            rec("a/", true),
+            rec("a/x.txt", false),
+            rec("b/", true),
+            rec("b/y.txt", false),
+        ] {
+            ing.push(r).unwrap();
+        }
+        assert_eq!(ing.finish().unwrap(), 4);
+        let last: Option<String> = db
+            .read_sync(|c| {
+                Ok(c.query_row(
+                    "SELECT last_scan_at FROM storage_providers WHERE id=1",
+                    [],
+                    |r| r.get(0),
+                )?)
             })
-            .unwrap()
+            .unwrap();
+        assert!(last.is_some(), "full scan records completion");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // Rescan only "a/" with nothing inside: a/x.txt → missing, but neither
+        // "a/" itself (not emitted for the scan root) nor anything outside.
+        Ingestor::new(&db, 1, "a/").finish().unwrap();
+        assert_eq!(status(&db, "a/x.txt"), "missing");
+        assert_eq!(status(&db, "a/"), "ok");
+        assert_eq!(status(&db, "b/y.txt"), "ok");
+        assert_eq!(status(&db, "tagonly/"), "ok");
+    }
+
+    #[test]
+    fn run_scan_streams_cancels_without_sweep_and_scopes_subfolders() {
+        let (dir, db) = test_db();
+        let root = dir.path().join("lib");
+        for d in ["A/deep", "B", "node_modules/x"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["A/1.txt", "A/deep/2.txt", "B/3.txt", "node_modules/x/4.js"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        db.write_sync(|c| {
+            Ok(c.execute(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r')",
+                [],
+            )?)
+        })
+        .unwrap();
+        let settings = ScanSettings::default();
+        let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
+        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p).unwrap();
+        assert_eq!(n, 6, "node_modules excluded by default");
+        // A pre-cancelled rescan ingests nothing and sweeps nothing.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let yes = AtomicBool::new(true);
+        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p).is_err());
+        assert_eq!(status(&db, "B/3.txt"), "ok");
+        // Subfolder scan maps paths back and respects depth relative to root.
+        std::fs::remove_file(root.join("A/deep/2.txt")).unwrap();
+        let n = run_scan(&db, 1, root.join("A"), "A/", &settings, &no, &p).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(status(&db, "A/deep/2.txt"), "missing");
+        assert_eq!(status(&db, "B/3.txt"), "ok");
+        // Excluding a folder after it was indexed does not make it "missing".
+        let no_b = ScanSettings {
+            exclude: vec!["B".into()],
+            ..ScanSettings::default()
         };
-        assert_eq!(status("a/x.txt"), "missing");
-        assert_eq!(status("b/y.txt"), "ok");
-        assert_eq!(status("tagonly/"), "ok");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p).unwrap();
+        assert_eq!(status(&db, "B/3.txt"), "ok");
+        assert_eq!(status(&db, "B/"), "ok");
+        assert!(excluded_by(&no_b, "x/B/y.txt"));
+        assert!(!excluded_by(&no_b, "Bee/y.txt"));
+        assert!(excluded_by(
+            &ScanSettings {
+                max_depth: Some(0),
+                ..ScanSettings::default()
+            },
+            "a/b.txt"
+        ));
+        let shallow = ScanSettings {
+            max_depth: Some(0),
+            ..ScanSettings::default()
+        };
+        assert!(run_scan(&db, 1, root.join("A/deep"), "A/deep/", &shallow, &no, &p).is_err());
     }
 }

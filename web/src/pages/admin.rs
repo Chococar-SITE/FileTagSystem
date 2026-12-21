@@ -3,8 +3,12 @@
 
 use crate::api;
 use crate::app::{notice, Session};
+use crate::components::ScanControl;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
-use filetag_shared::{CreateUserRequest, GrantRequest, UpdateUserRequest, User};
+use filetag_shared::{
+    CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact, StorageInput,
+    UpdateUserRequest, User,
+};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -74,6 +78,7 @@ pub fn AdminPage() -> impl IntoView {
         <Show when=move || session.is_admin.get() fallback=|| view! { <p class="center muted pad">"需要系統管理員權限。"</p> }>
             <div class="page wide">
                 <nav class="tabs">
+                    {link("storages", "儲存空間")}
                     {link("users", "使用者")}
                     {link("groups", "群組")}
                     {link("perms", "權限")}
@@ -83,6 +88,7 @@ pub fn AdminPage() -> impl IntoView {
                     "groups" => view! { <GroupsTab ctx=ctx/> }.into_any(),
                     "perms" => view! { <PermsTab ctx=ctx/> }.into_any(),
                     "audit" => view! { <AuditTab ctx=ctx/> }.into_any(),
+                    "storages" => view! { <StoragesTab/> }.into_any(),
                     _ => view! { <UsersTab ctx=ctx/> }.into_any(),
                 }}
             </div>
@@ -676,5 +682,232 @@ fn AuditTab(ctx: AdminCtx) -> impl IntoView {
                 }}
             </tbody>
         </table>
+    }
+}
+
+// ── storages ─────────────────────────────────────────────────────────────────
+
+/// Editable copy of a storage's settings.
+#[derive(Clone, Copy)]
+struct StorageForm {
+    name: RwSignal<String>,
+    root: RwSignal<String>,
+    skip_hidden: RwSignal<bool>,
+    exclude: RwSignal<String>,
+    max_depth: RwSignal<String>,
+    rescan: RwSignal<String>,
+}
+
+impl StorageForm {
+    fn new(st: Option<&Storage>) -> Self {
+        let scan = st.map(|s| s.scan.clone()).unwrap_or_default();
+        StorageForm {
+            name: RwSignal::new(st.map(|s| s.name.clone()).unwrap_or_default()),
+            root: RwSignal::new(st.map(|s| s.root_path.clone()).unwrap_or_default()),
+            skip_hidden: RwSignal::new(scan.skip_hidden),
+            exclude: RwSignal::new(scan.exclude.join("\n")),
+            max_depth: RwSignal::new(scan.max_depth.map(|d| d.to_string()).unwrap_or_default()),
+            rescan: RwSignal::new(scan.rescan_hours.map(|h| h.to_string()).unwrap_or_default()),
+        }
+    }
+
+    fn input(&self) -> StorageInput {
+        StorageInput {
+            name: Some(self.name.get_untracked()),
+            kind: None,
+            root_path: Some(self.root.get_untracked()),
+            scan: Some(ScanSettings {
+                skip_hidden: self.skip_hidden.get_untracked(),
+                exclude: self
+                    .exclude
+                    .get_untracked()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect(),
+                max_depth: self.max_depth.get_untracked().trim().parse().ok(),
+                rescan_hours: self.rescan.get_untracked().trim().parse().ok(),
+            }),
+        }
+    }
+}
+
+#[component]
+fn StorageFields(f: StorageForm) -> impl IntoView {
+    view! {
+        <div class="row">
+            <label>"名稱"<input required prop:value=move || f.name.get() on:input=move |ev| f.name.set(event_target_value(&ev))/></label>
+            <label class="grow">"根目錄（伺服器上的絕對路徑）"
+                <input required placeholder="/srv/library" prop:value=move || f.root.get() on:input=move |ev| f.root.set(event_target_value(&ev))/></label>
+        </div>
+        <div class="row top">
+            <label class="grow">"略過的名稱（每行一個，資料夾連同內容一起略過）"
+                <textarea rows="4" prop:value=move || f.exclude.get() on:input=move |ev| f.exclude.set(event_target_value(&ev))></textarea></label>
+            <div class="stack">
+                <label class="check"><input type="checkbox" prop:checked=move || f.skip_hidden.get() on:change=move |_| f.skip_hidden.update(|v| *v = !*v)/>"略過以 . 開頭的隱藏項目"</label>
+                <label>"最大深度（空白＝不限）"<input type="number" min="0" prop:value=move || f.max_depth.get() on:input=move |ev| f.max_depth.set(event_target_value(&ev))/></label>
+                <label>"自動重新掃描"
+                    <select on:change=move |ev| f.rescan.set(event_target_value(&ev)) prop:value=move || f.rescan.get()>
+                        <option value="">"不自動"</option>
+                        <option value="1">"每小時"</option>
+                        <option value="6">"每 6 小時"</option>
+                        <option value="24">"每天"</option>
+                        <option value="168">"每週"</option>
+                    </select>
+                </label>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn StoragesTab() -> impl IntoView {
+    let notice = notice();
+    let version = RwSignal::new(0u32);
+    let storages = LocalResource::new(move || {
+        version.get();
+        async move { api::storages().await }
+    });
+    let adding = RwSignal::new(false);
+    let form = StorageForm::new(None);
+    let add = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let mut input = form.input();
+        input.kind = Some("local".into());
+        spawn_local(async move {
+            match api::create_storage_with(&input).await {
+                Ok(st) => {
+                    notice.ok(format!("已新增「{}」，開始掃描", st.name));
+                    let _ = api::scan(st.id, None).await;
+                    adding.set(false);
+                    version.update(|v| *v += 1);
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    view! {
+        <div class="row">
+            <p class="hint grow">"儲存空間是伺服器上的一個資料夾。掃描會建立索引並找出被搬走或刪除的項目；搬移根目錄時標籤都會保留。"</p>
+            <button class="btn primary" on:click=move |_| adding.update(|a| *a = !*a)>"＋ 新增儲存空間"</button>
+        </div>
+        <Show when=move || adding.get()>
+            <form class="card stack" on:submit=add>
+                <h3>"新增儲存空間"</h3>
+                <StorageFields f=form/>
+                <div class="row"><button class="btn primary" type="submit">"新增並掃描"</button>
+                    <button class="btn ghost" type="button" on:click=move |_| adding.set(false)>"取消"</button></div>
+            </form>
+        </Show>
+        {move || match storages.get() {
+            None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+            Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+            Some(Ok(list)) if list.is_empty() => view! { <p class="hint">"還沒有儲存空間。"</p> }.into_any(),
+            Some(Ok(list)) => list.into_iter().map(|st| view! {
+                <StorageCard st=st on_change=Callback::new(move |_| version.update(|v| *v += 1))/>
+            }).collect_view().into_any(),
+        }}
+    }
+}
+
+#[component]
+fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
+    let notice = notice();
+    let id = st.id;
+    let editing = RwSignal::new(false);
+    let impact = RwSignal::new(None::<StorageImpact>);
+    let form = StorageForm::new(Some(&st));
+    let old_root = st.root_path.clone();
+    let save = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let input = form.input();
+        let moved = input.root_path.as_deref() != Some(old_root.as_str());
+        spawn_local(async move {
+            match api::update_storage(id, &input).await {
+                Ok(_) => {
+                    editing.set(false);
+                    if moved {
+                        notice.ok("根目錄已更新，正在重新掃描以驗證");
+                        let _ = api::scan(id, None).await;
+                    } else {
+                        notice.ok("已儲存");
+                    }
+                    on_change.run(());
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let ask_delete = move |_| {
+        spawn_local(async move {
+            match api::storage_impact(id).await {
+                Ok(i) => impact.set(Some(i)),
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let delete = move |_| {
+        spawn_local(async move {
+            match api::delete_storage(id).await {
+                Ok(()) => {
+                    notice.ok("已刪除儲存空間");
+                    on_change.run(());
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let summary = {
+        let s = &st.scan;
+        let mut parts = Vec::new();
+        if !s.exclude.is_empty() {
+            parts.push(format!("略過 {} 種名稱", s.exclude.len()));
+        }
+        if s.skip_hidden {
+            parts.push("略過隱藏項目".into());
+        }
+        if let Some(d) = s.max_depth {
+            parts.push(format!("深度 ≤ {d}"));
+        }
+        parts.push(match s.rescan_hours {
+            Some(h) if h % 24 == 0 => format!("每 {} 天自動掃描", h / 24),
+            Some(h) => format!("每 {h} 小時自動掃描"),
+            None => "手動掃描".into(),
+        });
+        parts.join(" · ")
+    };
+    let last = st
+        .last_scan_at
+        .clone()
+        .map(|t| t.chars().take(16).collect::<String>().replace('T', " "))
+        .unwrap_or_else(|| "從未".into());
+    view! {
+        <div class="card stack">
+            <div class="row">
+                <h3 class="grow">"🗄 "{st.name.clone()}</h3>
+                <ScanControl sid=Signal::derive(move || id) path=Signal::derive(String::new) on_done=on_change/>
+                <a class="btn ghost" href=format!("/missing?s={id}")>"遺失項目"</a>
+                <a class="btn ghost" href=format!("/browser?s={id}")>"瀏覽"</a>
+                <button class="btn ghost" on:click=move |_| editing.update(|e| *e = !*e)>"設定"</button>
+                <button class="btn danger" on:click=ask_delete>"刪除"</button>
+            </div>
+            <p class="muted small"><code>{st.root_path.clone()}</code>{format!(" · 上次完整掃描：{last} (UTC) · {summary}")}</p>
+            {move || impact.get().map(|i| view! {
+                <div class="confirm">
+                    <p>{format!("將刪除 {} 筆索引紀錄、{} 個項目的標籤與 {} 條權限規則（實際檔案不會被刪除）。無法復原。", i.files, i.tagged, i.permissions)}</p>
+                    <button class="btn danger" on:click=delete>"確定刪除"</button>
+                    <button class="btn ghost" on:click=move |_| impact.set(None)>"取消"</button>
+                </div>
+            })}
+            <Show when=move || editing.get()>
+                <form class="stack" on:submit={ let save = save.clone(); save }>
+                    <StorageFields f=form/>
+                    <p class="hint">"變更根目錄時，資料夾結構必須相同；所有標籤會保留，儲存後會自動重新掃描找出對不上的項目。"</p>
+                    <div class="row"><button class="btn primary" type="submit">"儲存"</button>
+                        <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
+                </form>
+            </Show>
+        </div>
     }
 }

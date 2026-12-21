@@ -50,7 +50,15 @@ pub fn peer(req: &Request) -> Option<SocketAddr> {
 async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if req.uri().path() != "/api/health" && req.uri().path().starts_with("/api/") {
         let ip = client_ip(&state, req.headers(), peer(&req));
-        if !state.limiter.allow(&ip) {
+        let path = req.uri().path();
+        let media = *req.method() == axum::http::Method::GET
+            && (path.ends_with("/thumbnail") || path.ends_with("/raw"));
+        let bucket = if media {
+            &state.media_limiter
+        } else {
+            &state.limiter
+        };
+        if !bucket.allow(&ip) {
             let mut r = error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
             r.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));

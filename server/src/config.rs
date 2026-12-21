@@ -72,8 +72,8 @@ impl Config {
             login_lockout: env_dur("LOGIN_LOCKOUT", Duration::from_secs(15 * 60)),
             text_preview_cap: env_parse("TEXT_PREVIEW_CAP", 256 * 1024),
             trust_proxy: env_bool("TRUST_PROXY", false),
-            api_rate_per_sec: env_parse("API_RATE_PER_SEC", 20.0),
-            api_rate_burst: env_parse("API_RATE_BURST", 40.0),
+            api_rate_per_sec: env_parse("API_RATE_PER_SEC", 30.0),
+            api_rate_burst: env_parse("API_RATE_BURST", 150.0),
             web_dist: PathBuf::from(env_or("WEB_DIST", "web/dist")),
             cookie_secure: env_bool("COOKIE_SECURE", false),
         }

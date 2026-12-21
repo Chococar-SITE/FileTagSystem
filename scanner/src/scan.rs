@@ -12,27 +12,65 @@ pub struct ScanOptions {
     pub skip_hidden: bool,
     pub max_path_length: usize,
     pub follow_symlinks: bool,
+    /// Entry names (files or directories) to skip entirely, e.g.
+    /// `node_modules`, `.git`, `Thumbs.db`. Exact match; ASCII
+    /// case-insensitive on Windows.
+    pub exclude: Vec<String>,
 }
 
-/// Scan `opts.root` and return every record, sorted by path (directories
-/// before their contents). Errors only when the root itself is unusable;
-/// unreadable subdirectories are skipped with a warning on stderr.
-pub fn scan_records(opts: &ScanOptions) -> Result<Vec<FileRecord>, String> {
+impl ScanOptions {
+    /// Defaults: unlimited depth, hidden entries included, no exclusions,
+    /// symlinks not followed, Windows' extended path limit.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        ScanOptions {
+            root: root.into(),
+            max_depth: None,
+            skip_hidden: false,
+            max_path_length: 32767,
+            follow_symlinks: false,
+            exclude: Vec::new(),
+        }
+    }
+
+    fn excluded(&self, name: &str) -> bool {
+        self.exclude.iter().any(|x| {
+            if cfg!(windows) {
+                x.eq_ignore_ascii_case(name)
+            } else {
+                x == name
+            }
+        })
+    }
+}
+
+/// Walks `opts.root`, handing each record to `visit` as soon as it is read
+/// (directory before its contents), so callers can stream results instead of
+/// holding a whole disk in memory. `visit` returns `false` to stop early.
+/// Returns `Ok(true)` when the walk completed, `Ok(false)` when stopped, and
+/// `Err` only when the root itself is unusable; unreadable subdirectories are
+/// skipped with a warning on stderr.
+pub fn walk(opts: &ScanOptions, mut visit: impl FnMut(FileRecord) -> bool) -> Result<bool, String> {
     let root = opts
         .root
         .canonicalize()
         .map_err(|e| format!("cannot canonicalize root {:?}: {e}", opts.root))?;
-
-    let mut records: Vec<FileRecord> = Vec::new();
+    if !root.is_dir() {
+        return Err(format!("root {:?} is not a directory", opts.root));
+    }
     let mut visited: HashSet<PathBuf> = HashSet::new();
-
     // Insert root in visited to detect loops back to root
     visited.insert(root.clone());
+    Ok(scan_dir(&root, &root, 0, opts, &mut visited, &mut visit))
+}
 
-    scan_dir(&root, &root, 0, opts, &mut visited, &mut records);
-
-    // Sort for deterministic output: directories before their contents,
-    // then alphabetically within the same level.
+/// Scan `opts.root` and return every record, sorted by path (directories
+/// before their contents) for deterministic output.
+pub fn scan_records(opts: &ScanOptions) -> Result<Vec<FileRecord>, String> {
+    let mut records: Vec<FileRecord> = Vec::new();
+    walk(opts, |r| {
+        records.push(r);
+        true
+    })?;
     records.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(records)
 }
@@ -62,11 +100,11 @@ fn scan_dir(
     depth: u32,
     opts: &ScanOptions,
     visited: &mut HashSet<PathBuf>,
-    records: &mut Vec<FileRecord>,
-) {
+    visit: &mut dyn FnMut(FileRecord) -> bool,
+) -> bool {
     if let Some(max) = opts.max_depth {
         if depth > max {
-            return;
+            return true;
         }
     }
 
@@ -74,7 +112,7 @@ fn scan_dir(
         Ok(e) => e,
         Err(e) => {
             eprintln!("warning: cannot read directory {:?}: {e}", dir);
-            return;
+            return true;
         }
     };
 
@@ -103,11 +141,17 @@ fn scan_dir(
             }
         };
 
-        // Normalize full-width slash U+FF0F in the file name component
-        let file_name = normalize_fullwidth_slash(&file_name);
+        // A full-width slash (U+FF0F) is an ordinary character in a file
+        // name, not a separator: the name is kept verbatim so the path still
+        // resolves on disk (§3.2).
 
         // Skip hidden files/dirs when requested
         if opts.skip_hidden && file_name.starts_with('.') {
+            continue;
+        }
+
+        // Skip excluded names (and, for directories, everything inside)
+        if opts.excluded(&file_name) {
             continue;
         }
 
@@ -194,13 +238,15 @@ fn scan_dir(
 
         let size_bytes = if is_dir { None } else { Some(meta.len()) };
 
-        records.push(FileRecord {
+        if !visit(FileRecord {
             path: relative,
             is_dir,
             size_bytes,
             modified_at_fs,
             created_at_fs,
-        });
+        }) {
+            return false;
+        }
 
         // Recurse into directory
         if is_dir {
@@ -211,12 +257,16 @@ fn scan_dir(
             } else {
                 real_path.clone()
             };
-            scan_dir(root, &recurse_path, depth + 1, opts, visited, records);
+            let keep_going = scan_dir(root, &recurse_path, depth + 1, opts, visited, visit);
             if let Some(ref canon) = canonical {
                 visited.remove(canon);
             }
+            if !keep_going {
+                return false;
+            }
         }
     }
+    true
 }
 
 /// Build the relative path string from root to entry, using forward slashes.
@@ -248,9 +298,6 @@ fn build_relative_path(
 
     let mut path_str = parts.join("/");
 
-    // Normalize any remaining full-width slashes
-    path_str = normalize_fullwidth_slash(&path_str);
-
     if is_dir && !path_str.ends_with('/') {
         path_str.push('/');
     }
@@ -278,12 +325,6 @@ fn get_created_at(meta: &std::fs::Metadata) -> Option<DateTime<Utc>> {
         // Per spec (§3.2): store null, do not error.
         system_time_to_utc(meta.created().ok())
     }
-}
-
-/// Replace the full-width slash U+FF0F (／) with the regular ASCII slash U+002F.
-/// This normalizes paths containing full-width separators before processing.
-pub fn normalize_fullwidth_slash(s: &str) -> String {
-    s.replace('\u{FF0F}', "/")
 }
 
 /// Returns true if `name` (case-insensitive, without extension) is a Windows
@@ -365,14 +406,40 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_fullwidth_slash() {
-        assert_eq!(normalize_fullwidth_slash("a／b"), "a/b");
-        assert_eq!(normalize_fullwidth_slash("no change"), "no change");
-        assert_eq!(normalize_fullwidth_slash("／leading"), "/leading");
-        assert_eq!(normalize_fullwidth_slash("trailing／"), "trailing/");
-        assert_eq!(normalize_fullwidth_slash("a／b／c"), "a/b/c");
-        // Regular slash is untouched
-        assert_eq!(normalize_fullwidth_slash("a/b"), "a/b");
+    fn test_fullwidth_slash_kept_verbatim() {
+        let recs = run_scan(
+            |tmp| {
+                fs::write(tmp.path().join("作品／角色.txt"), b"x").unwrap();
+            },
+            None,
+            false,
+            false,
+        );
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].path, "作品／角色.txt");
+    }
+
+    #[test]
+    fn test_exclude_and_early_stop() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("node_modules/x")).unwrap();
+        fs::create_dir_all(tmp.path().join("keep")).unwrap();
+        fs::write(tmp.path().join("keep/a.txt"), b"a").unwrap();
+        fs::write(tmp.path().join("keep/b.txt"), b"b").unwrap();
+        let mut opts = ScanOptions::new(tmp.path());
+        opts.exclude = vec!["node_modules".into()];
+        let all = scan_records(&opts).unwrap();
+        assert!(all.iter().all(|r| !r.path.starts_with("node_modules")));
+        assert_eq!(all.len(), 3);
+        let mut seen = 0;
+        let done = walk(&opts, |_| {
+            seen += 1;
+            seen < 2
+        })
+        .unwrap();
+        assert!(!done);
+        assert_eq!(seen, 2);
+        assert!(walk(&ScanOptions::new(tmp.path().join("keep/a.txt")), |_| true).is_err());
     }
 
     // ─── Integration tests: actual filesystem scanning ────────────────────────
@@ -393,6 +460,7 @@ mod tests {
             skip_hidden,
             max_path_length: 32767,
             follow_symlinks,
+            exclude: Vec::new(),
         };
 
         let mut buf: Vec<u8> = Vec::new();
@@ -689,6 +757,7 @@ mod tests {
             skip_hidden: false,
             max_path_length: 32767,
             follow_symlinks: false,
+            exclude: Vec::new(),
         };
 
         let mut buf: Vec<u8> = Vec::new();
@@ -734,6 +803,7 @@ mod tests {
             skip_hidden: false,
             max_path_length: 32767,
             follow_symlinks: false,
+            exclude: Vec::new(),
         };
 
         let mut buf: Vec<u8> = Vec::new();
@@ -782,6 +852,7 @@ mod tests {
             skip_hidden: false,
             max_path_length: 50,
             follow_symlinks: false,
+            exclude: Vec::new(),
         };
 
         let mut buf: Vec<u8> = Vec::new();
