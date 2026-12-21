@@ -27,7 +27,9 @@ FROM toolchain AS server
 ARG CARGO_PROFILE_RELEASE_LTO=fat
 ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 COPY . .
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+# Each parallel stage has its own registry cache: cargo's package lock lives in
+# CARGO_HOME, outside the mount, so a shared mount races on unpacking crates.
+RUN --mount=type=cache,id=cargo-registry-server,target=/usr/local/cargo/registry \
     --mount=type=cache,id=target-server,target=/src/target \
     target="$(uname -m)-unknown-linux-musl" \
  && cargo build --release --locked --target "$target" -p filetag-server -p filetag-scanner \
@@ -50,7 +52,7 @@ RUN if [ "$(uname -m)" = "x86_64" ]; then \
       cargo install --locked trunk; \
     fi
 COPY . .
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-web,target=/usr/local/cargo/registry \
     --mount=type=cache,id=target-web,target=/src/target \
     cd web && trunk build --release && mkdir -p /out/app && cp -r dist /out/app/web
 
