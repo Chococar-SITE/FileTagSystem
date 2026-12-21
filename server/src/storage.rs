@@ -218,6 +218,11 @@ impl Provider for LocalProvider {
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
         let abs = self.resolve(rel)?;
+        // Check first: Windows refuses to open() a directory ("access
+        // denied"), which would otherwise surface as a 500.
+        if std::fs::metadata(&abs)?.is_dir() {
+            return Err(Error::IsDir);
+        }
         let f = File::open(abs)?;
         let meta = f.metadata()?;
         if meta.is_dir() {
