@@ -29,7 +29,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["rust_cry
 bcrypt = "0.19"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 aes-gcm = "0.11"
-sha2 = "0.10"
+sha2 = "0.11"
 rand = "0.10"
 base64 = "0.22"
 hex = "0.4"
