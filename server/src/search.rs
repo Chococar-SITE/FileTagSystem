@@ -192,7 +192,8 @@ fn apply_overrides(c: &Connection, hits: Vec<Hit>, sets: &[Vec<i64>]) -> Result<
         .collect())
 }
 
-/// Facet counts among items matching `filters` (direct tags). With no filters,
+/// Facet counts among items matching `filters` (direct tags; effective tags in
+/// inherit mode). With no filters,
 /// counts cover every tagged item in scope — a "browse by tag" entry point.
 /// Counts roll up the tree: a parent value counts distinct items tagged with it
 /// or any descendant.
@@ -200,8 +201,12 @@ pub fn facets(
     c: &Connection,
     storage: Option<i64>,
     filters: &[SearchFilter],
+    inherit: bool,
     per_field: usize,
 ) -> Result<Vec<Facet>> {
+    if inherit && !filters.is_empty() {
+        return facets_inherited(c, storage, filters, per_field);
+    }
     let mut args: Vec<Value> = Vec::new();
     let mut matched = String::from("SELECT f.id FROM files f WHERE 1=1");
     for f in filters {
@@ -239,7 +244,84 @@ pub fn facets(
     }
     drop(rows);
     drop(st);
+    build_facets(c, ft_names, counts, per_field)
+}
 
+/// Upper bound on items examined for inherited facets (keeps them interactive).
+const INHERIT_FACET_CAP: usize = 5000;
+
+/// Facets over the inherit-mode matches, counted from each item's EFFECTIVE
+/// tags (nearest-wins), so values tagged on subfolders become drill-downs.
+fn facets_inherited(
+    c: &Connection,
+    storage: Option<i64>,
+    filters: &[SearchFilter],
+    per_field: usize,
+) -> Result<Vec<Facet>> {
+    let mut hits = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let (page, next) = search(c, storage, filters, true, 500, cursor)?;
+        hits.extend(page);
+        match next {
+            Some(n) if hits.len() < INHERIT_FACET_CAP => cursor = n,
+            _ => break,
+        }
+    }
+    let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for h in &hits {
+        by_storage
+            .entry(h.storage_id)
+            .or_default()
+            .push(h.path.clone());
+    }
+    let mut ft_names: BTreeMap<i64, String> = BTreeMap::new();
+    let mut applied: Vec<(i64, i64, i64)> = Vec::new(); // (item key, field, value)
+    let mut key = 0i64;
+    for (sid, paths) in by_storage {
+        for (_, fields) in effective_fields_batch(c, sid, &paths)? {
+            key += 1;
+            for f in fields {
+                ft_names.insert(f.field_type_id, f.field_type_name.clone());
+                applied.push((key, f.field_type_id, f.value_id));
+            }
+        }
+    }
+    let ids: Vec<i64> = applied
+        .iter()
+        .map(|a| a.2)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let paths: HashMap<i64, String> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut a = Vec::new();
+        let sql = format!("{FV_SELECT} WHERE id IN ({})", in_clause(&ids, &mut a));
+        query_values(c, &sql, params_from_iter(a))?
+            .into_iter()
+            .map(|v| (v.id, v.path))
+            .collect()
+    };
+    let mut counts: HashMap<(i64, i64), HashSet<i64>> = HashMap::new();
+    for (item, ft, vid) in applied {
+        for anc in paths
+            .get(&vid)
+            .map(|p| parse_path_ids(p))
+            .unwrap_or_default()
+        {
+            counts.entry((ft, anc)).or_default().insert(item);
+        }
+    }
+    build_facets(c, ft_names, counts, per_field)
+}
+
+fn build_facets(
+    c: &Connection,
+    ft_names: BTreeMap<i64, String>,
+    counts: HashMap<(i64, i64), HashSet<i64>>,
+    per_field: usize,
+) -> Result<Vec<Facet>> {
     let ids: Vec<i64> = counts.keys().map(|(_, v)| *v).collect();
     let values: HashMap<i64, (String, String)> = if ids.is_empty() {
         HashMap::new()

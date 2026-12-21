@@ -507,6 +507,35 @@ async fn preview_raw_range_text_thumbnail_archive() {
         "zip-slip names are normalized: {names:?}"
     );
 
+    // by-path variants work for unindexed files and refuse folders
+    let r = c
+        .get(&format!(
+            "/api/storages/{sid}/preview?path=GameA/art/pic.png"
+        ))
+        .await
+        .json();
+    assert_eq!(r["kind"], "image");
+    assert_eq!(
+        c.get(&format!("/api/storages/{sid}/raw?path=GameA/readme.txt"))
+            .await
+            .body,
+        b"hello world"
+    );
+    assert_eq!(
+        c.get(&format!("/api/storages/{sid}/raw?path=GameA/"))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        c.get(&format!(
+            "/api/storages/{sid}/text?path=GameA/x/../readme.txt"
+        ))
+        .await
+        .json()["text"],
+        "hello world"
+    );
+
     // traversal through the API is neutralized
     let r = c
         .get(&format!("/api/files?storage_id={sid}&path=../../"))

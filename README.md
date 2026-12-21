@@ -3,14 +3,14 @@
 [![CI](https://github.com/chococar-site/filetagsystem/actions/workflows/ci.yml/badge.svg)](https://github.com/chococar-site/filetagsystem/actions/workflows/ci.yml)
 [![Security](https://github.com/chococar-site/filetagsystem/actions/workflows/security.yml/badge.svg)](https://github.com/chococar-site/filetagsystem/actions/workflows/security.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Status: design](https://img.shields.io/badge/status-design%20%E2%86%92%20early%20dev-orange.svg)](docs/design-v0.5.md)
+[![Status: design](https://img.shields.io/badge/status-design%20%E2%86%92%20early%20dev-orange.svg)](docs/design-v0.6.md)
 
 A local-first file manager with a **structured, user-defined tagging system** — Alist-like browsing, plus multi-dimensional tags for fast search.
 本地優先的檔案管理平台,核心是**使用者自訂的結構化標籤系統** —— 類 Alist 的瀏覽體驗,搭配多維度標籤快速搜尋。
 
 **[繁體中文](#繁體中文) · [English](#english)**
 
-> **Status / 狀態:** Milestones **M1–M8 implemented and tested** (scanner, database/migrations, storage + permissions, tag system + inheritance, search, auth/2FA, REST API, preview, React UI). M9 (SMB/FTP/S3 providers) is reserved. / M1–M8 已實作並通過測試;M9 多 Provider 為預留。
+> **Status / 狀態:** Milestones **M1–M8 implemented and tested** (scanner, database/migrations, storage + permissions, tag system + inheritance, search, auth/2FA, REST API, preview, web UI). **v0.6: the whole stack is Rust** (axum server + Leptos/WebAssembly UI). M9 (SMB/FTP/S3 providers) is reserved. / M1–M8 已實作並通過測試;**v0.6 起全面改為 Rust**(axum 後端 + Leptos/WebAssembly 前端);M9 多 Provider 為預留。
 
 ---
 
@@ -24,7 +24,8 @@ A local-first file manager with a **structured, user-defined tagging system** �
 
 - **完全自訂標籤**:欄位種類 + 無限層樹狀欄位值,系統不預設任何 schema。
 - **路徑式繼承**:標籤只存直接套用的節點,子內容查詢時動態繼承(不寫死、不膨脹)。
-- **強大搜尋**:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、分面計數。
+- **強大搜尋**:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
+- **分類管理**:整棵標籤樹含使用次數、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
 - **多儲存來源抽象**:`local` 首發;`SMB` / `FTP` / `S3` 預留擴充。
 - **多人 + 細粒度權限**:user / group 主體,5 種 action,「最具體優先 + deny 優先」逐 action 判定。
 - **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP)、備用碼。
@@ -34,30 +35,32 @@ A local-first file manager with a **structured, user-defined tagging system** �
 ### 架構
 
 ```
-React 前端  ──HTTP/REST──>  Go API Server  ──Go 為 SQLite 唯一寫者──>  SQLite
-                                  │
-                          Storage Provider 抽象層 (Local / SMB / FTP / S3)
-                                  ▲
-                        NDJSON (stdout) │ 由 Go 以 subprocess 攝入
-                                  └──  Rust Scanner
+Leptos 前端 (WASM) ──HTTP/REST──> Rust API Server ──唯一寫者──> SQLite
+                                         │
+                                 Storage Provider 抽象層 (Local / SMB / FTP / S3)
+                                         ▲
+                           掃描結果 (函式庫 / NDJSON) │ 由 Server 攝入
+                                         └──  Rust Scanner(不碰 DB)
 ```
 
 | 模組 | 技術 | 理由 |
 |---|---|---|
 | 掃描器 | Rust | 大量 I/O、效能敏感、邊界案例多 |
-| API Server | Go | 網路服務、並發、生態成熟 |
-| Web UI | React | 互動式瀏覽與標籤管理 |
+| API Server | Rust(axum + rusqlite) | 網路服務、並發;與掃描器同語言、單一執行檔 |
+| Web UI | Rust(Leptos → WebAssembly) | 互動式瀏覽與標籤管理;與後端共用 API 型別 |
 | 資料庫 | SQLite | 輕量、單檔、免伺服器(WAL) |
 
-> 掃描器**不直接寫資料庫**,只輸出 NDJSON;**Go 是 SQLite 的唯一寫者**,寫入路徑單一,避免跨進程鎖競爭。
+> 掃描器**不直接寫資料庫**,只產生記錄(函式庫呼叫或 CLI 輸出 NDJSON);**API Server 是 SQLite 的唯一寫者**,寫入路徑單一,避免鎖競爭。
 
 ### 專案結構
 
 ```
-scanner/   Rust 掃描器(輸出 NDJSON)
-server/    Go API Server(SQLite 唯一寫者、權限、預覽)
-web/       React 前端
-docs/      完整設計規格(design-v0.5.md)
+Cargo.toml Cargo workspace
+scanner/   Rust 掃描器(函式庫 + filetag-scanner CLI,輸出 NDJSON)
+shared/    前後端共用的 API 型別與純函式
+server/    Rust API Server(SQLite 唯一寫者、權限、標籤、搜尋、預覽)
+web/       Leptos 前端(Trunk 建置)
+docs/      完整設計規格(design-v0.6.md)
 .github/   CI/CD 與安全掃描工作流程
 ```
 
@@ -67,33 +70,36 @@ docs/      完整設計規格(design-v0.5.md)
 |---|---|
 | M1 | Rust 掃描器:config、本地掃描、NDJSON、增量掃描 |
 | M2 | DB:Schema、WAL/PRAGMA、外鍵/串聯、加密 helper、`user_version` 遷移 |
-| M3 | Go API + 路徑穿越防護 + 權限中介層骨架 |
+| M3 | API Server + 路徑穿越防護 + 權限中介層骨架 |
 | M4 | 標籤 CRUD:欄位種類/值、by-path 套用、路徑式繼承、別名 |
 | M5 | 搜尋:模糊/嚴格、Materialized Path、記憶體快取、FTS5、多條件交集、分面 |
 | M6 | 驗證與權限:JWT、OAuth、2FA、refresh 輪替、群組、稽核紀錄 |
-| M7 | React 前端:瀏覽、標籤管理、批次、治理、搜尋 |
+| M7 | 前端:瀏覽、標籤管理、批次、治理、搜尋(v0.6 起為 Leptos) |
 | M8 | 線上預覽:類型判定、Range 串流、各格式 viewer、縮圖、預覽安全 |
 | M9 | 多 Provider:SMB / FTP / S3(憑證加密儲存)|
 
 ### 開始使用
 
 ```bash
-# 1. 掃描器(Rust)— 產生 filetag-scanner 執行檔
-cargo build --release --manifest-path scanner/Cargo.toml
+# 需要:Rust stable、wasm32 target、Trunk
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk            # 或下載 trunk 的預編譯執行檔
 
-# 2. API Server(Go)— 設定密鑰與掃描器路徑後啟動
+# 1. 前端(Leptos)— 產生 web/dist
+(cd web && trunk build --release)
+
+# 2. API Server — 同時提供 web/dist
 export APP_MASTER_KEY="$(head -c 32 /dev/urandom | base64)"   # 或固定值,妥善保管
-export SCANNER_BIN="$(pwd)/scanner/target/release/filetag-scanner"
 export ADMIN_PASSWORD="change-me"                              # 首次啟動建立 admin
-go -C server run ./cmd/server                                  # 監聽 :8080
+cargo run --release -p filetag-server                          # 監聽 0.0.0.0:8080
 
-# 3. 前端(React)— 開發模式 proxy /api → :8080
-npm --prefix web ci && npm --prefix web run dev
+# 開發模式:另開終端執行 `cd web && trunk serve`(:5173,/api 轉發到 :8080)
 ```
 
-首次啟動會建立 `admin` 帳號(密碼取自 `ADMIN_PASSWORD`,未設則隨機產生並印在日誌)——**請立即更改**。
-單一執行檔部署:`npm --prefix web run build` 後設 `WEB_DIST=web/dist`,Server 會一併提供前端。
-設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行(cookie 會自動帶 `Secure`)。
+首次啟動會建立 `admin` 帳號(密碼取自 `ADMIN_PASSWORD`,未設則隨機產生並只印在終端機)——**請立即更改**。
+登入後在「瀏覽」頁新增儲存空間(伺服器上的資料夾)並掃描,再到「分類管理」建立欄位;頁面上有分類設計建議。
+設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。
+獨立掃描器 CLI:`cargo run --release -p filetag-scanner -- scan --root <資料夾>` 會輸出 NDJSON。
 
 ### 安全
 
@@ -105,7 +111,7 @@ npm --prefix web ci && npm --prefix web run dev
 
 ### 文件
 
-完整系統設計:**[docs/design-v0.5.md](docs/design-v0.5.md)**。
+完整系統設計:**[docs/design-v0.6.md](docs/design-v0.6.md)**。
 
 ### 授權
 
@@ -127,7 +133,8 @@ Unlike a plain file browser, this system lets users **define their own field typ
 
 - **Fully custom tags** — field types + unlimited-depth value trees; no built-in schema.
 - **Path-based inheritance** — tags live only on the node they're applied to; descendants inherit dynamically at query time (no write amplification).
-- **Powerful search** — fuzzy / strict modes (per field), multi-condition AND, aliases, facet counts.
+- **Powerful search** — fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
+- **Classification management** — full value tree with usage counts, field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
 - **Storage provider abstraction** — `local` first; `SMB` / `FTP` / `S3` reserved.
 - **Multi-user, fine-grained permissions** — user/group principals, 5 actions, most-specific-wins + deny-wins per action.
 - **Auth** — password, GitHub / Google OAuth, 2FA (TOTP), backup codes.
@@ -137,54 +144,58 @@ Unlike a plain file browser, this system lets users **define their own field typ
 ### Architecture
 
 ```
-React UI  ──HTTP/REST──>  Go API Server  ──Go is the sole SQLite writer──>  SQLite
-                                │
-                       Storage Provider layer (Local / SMB / FTP / S3)
-                                ▲
-                       NDJSON (stdout) │ ingested by Go as a subprocess
-                                └──  Rust Scanner
+Leptos UI (WASM) ──HTTP/REST──> Rust API Server ──sole writer──> SQLite
+                                        │
+                               Storage Provider layer (Local / SMB / FTP / S3)
+                                        ▲
+                       scan records (library / NDJSON) │ ingested by the server
+                                        └──  Rust Scanner (never touches the DB)
 ```
 
 | Module | Tech | Why |
 |---|---|---|
 | Scanner | Rust | Heavy I/O, perf-sensitive, many edge cases |
-| API Server | Go | Networking, concurrency, mature ecosystem |
-| Web UI | React | Interactive browsing & tag management |
+| API Server | Rust (axum + rusqlite) | Networking, concurrency; same language as the scanner, single binary |
+| Web UI | Rust (Leptos → WebAssembly) | Interactive browsing & tag management; shares API types with the server |
 | Database | SQLite | Lightweight, single-file, serverless (WAL) |
 
-> The scanner **never writes to the database** — it only emits NDJSON; **Go is the single SQLite writer**, keeping one write path and avoiding cross-process lock contention.
+> The scanner **never writes to the database** — it only produces records (as a library call or NDJSON from its CLI); **the API server is the single SQLite writer**, keeping one write path and avoiding lock contention.
 
 ### Repository Layout
 
 ```
-scanner/   Rust scanner (emits NDJSON)
-server/    Go API server (sole SQLite writer, permissions, preview)
-web/       React frontend
-docs/      Full design spec (design-v0.5.md)
+Cargo.toml Cargo workspace
+scanner/   Rust scanner (library + filetag-scanner CLI emitting NDJSON)
+shared/    API types and pure helpers shared by server and UI
+server/    Rust API server (sole SQLite writer, permissions, tags, search, preview)
+web/       Leptos frontend (built with Trunk)
+docs/      Full design spec (design-v0.6.md)
 .github/   CI/CD and security workflows
 ```
 
 ### Status / Roadmap
 
-**M1–M8 are implemented and tested**: M1 scanner → M2 database/migrations → M3 API + storage + permission engine → M4 tags + inheritance → M5 search → M6 auth/2FA/permissions → M7 React frontend → M8 preview. M9 (SMB/FTP/S3 providers) is reserved. Security and concurrency foundations (WAL, FK cascades, secrets, path-traversal, permission middleware) were front-loaded into M2–M3.
+**M1–M8 are implemented and tested**: M1 scanner → M2 database/migrations → M3 API + storage + permission engine → M4 tags + inheritance → M5 search → M6 auth/2FA/permissions → M7 web frontend → M8 preview; v0.6 moved the server and UI to Rust. M9 (SMB/FTP/S3 providers) is reserved. Security and concurrency foundations (WAL, FK cascades, secrets, path-traversal, permission middleware) were front-loaded into M2–M3.
 
 ### Getting Started
 
 ```bash
-# 1. Scanner (Rust) → builds the filetag-scanner binary
-cargo build --release --manifest-path scanner/Cargo.toml
+# Needs: Rust stable, the wasm32 target, Trunk
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk            # or download a prebuilt trunk binary
 
-# 2. API server (Go)
+# 1. Frontend (Leptos) → web/dist
+(cd web && trunk build --release)
+
+# 2. API server — also serves web/dist
 export APP_MASTER_KEY="$(head -c 32 /dev/urandom | base64)"   # keep this safe
-export SCANNER_BIN="$(pwd)/scanner/target/release/filetag-scanner"
 export ADMIN_PASSWORD="change-me"                              # creates admin on first run
-go -C server run ./cmd/server                                  # listens on :8080
+cargo run --release -p filetag-server                          # listens on 0.0.0.0:8080
 
-# 3. Frontend (React) — dev server proxies /api → :8080
-npm --prefix web ci && npm --prefix web run dev
+# Dev: in another terminal run `cd web && trunk serve` (:5173, proxies /api → :8080)
 ```
 
-First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random + logged) — **change it immediately**. For a single-binary deploy, `npm --prefix web run build` then set `WEB_DIST=web/dist` so the server also serves the UI. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production (cookies then carry `Secure` automatically).
+First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random and printed to the terminal only) — **change it immediately**. After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
 
 ### Security
 
@@ -192,7 +203,7 @@ See [SECURITY.md](SECURITY.md). The master key `APP_MASTER_KEY` is **always inje
 
 ### Documentation
 
-Full system design: **[docs/design-v0.5.md](docs/design-v0.5.md)**.
+Full system design: **[docs/design-v0.6.md](docs/design-v0.6.md)**.
 
 ### License
 

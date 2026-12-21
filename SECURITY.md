@@ -26,6 +26,6 @@ This project is in early development; only the latest `main` is supported.
 
 ## Scope Highlights · 設計中的防護重點
 
-Path-traversal & SSRF guards, JWT algorithm pinning + httpOnly/SameSite cookies + CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview with DOMPurify + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. See [`docs/design-v0.5.md`](docs/design-v0.5.md) §6–§9 for details.
+Path-traversal & SSRF guards, JWT algorithm pinning + httpOnly/SameSite cookies + CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
 
-路徑穿越與 SSRF 防護、JWT 演算法鎖定 + httpOnly/SameSite cookie + CSRF、OAuth `state`/PKCE/`email_verified` 帳號連結、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP + DOMPurify + zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。詳見 [`docs/design-v0.5.md`](docs/design-v0.5.md) §6–§9。
+路徑穿越與 SSRF 防護、JWT 演算法鎖定 + httpOnly/SameSite cookie + CSRF、OAuth `state`/PKCE/`email_verified` 帳號連結、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。

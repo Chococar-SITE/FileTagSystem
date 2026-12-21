@@ -175,7 +175,7 @@ pub(crate) fn test_auth(db: &Db) -> Auth {
     Auth::new(
         db.clone(),
         keys,
-        b"test-jwt-key-0123456789abcdef0123456789",
+        b"0123456789abcdef0123456789abcdef",
         Duration::from_secs(900),
         Duration::from_secs(3600),
         3,

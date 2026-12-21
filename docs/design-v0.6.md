@@ -1,5 +1,16 @@
 # 檔案標籤管理系統
-**File Tag Management System — 系統設計文件 v0.5**
+**File Tag Management System — 系統設計文件 v0.6**
+
+---
+
+## v0.6 變更摘要
+
+本版把整個系統改為 **Rust**,並依實際使用回饋完善分類(標籤)系統:
+
+- **技術棧**:API Server 由 Go 改為 Rust(axum + rusqlite,SQLite 以 `bundled` 靜態連結);Web UI 由 React 改為 **Leptos**(Rust → WebAssembly,Trunk 建置)。前後端共用 `filetag-shared` crate 定義 API 型別,契約由編譯器檢查。掃描器同時是函式庫:Server 直接在背景執行緒呼叫,不再需要 `SCANNER_BIN` 子行程;CLI 仍可輸出 NDJSON。**單一寫者**、路徑約定、PRAGMA、遷移等原則不變(§2、§4、§7.1)。文中程式碼片段為設計示意(部分沿用 Go 語法),實作以 Rust 原始碼為準。
+- **分類系統修正**:多選欄位在查閱 / 繼承時會完整顯示所有值(舊版只留一個);套用時以「值所屬欄位」為準,拒絕把 A 欄位的值掛到 B 欄位;欄位更新改為部分更新(改名不再意外關閉多選);同一父節點下值名稱唯一(不分大小寫);新增 DB trigger 守住單選與欄位一致性(§4.1);別名 API 回傳 id 以便刪除。
+- **分類系統新功能**(§5.12):欄位說明、整棵標籤樹含使用次數(直接 / 含子分類)、跨欄位關鍵字找值(含麵包屑與別名)、搜尋分面(drill-down,樹狀上卷計數,含繼承模式時依「有效標籤」計數)、「含繼承」搜尋依最近覆蓋規則判定、列目錄直接顯示有效標籤、依路徑查有效標籤、資料夾自動封面(未指定時取資料夾內第一張圖)。
+- **安全強化**:權限鏈與 missing 清掃的前綴比對改用 `substr(...)=` 精確比對,資料夾名稱含 `_` / `%` 不再被 LIKE 當萬用字元而誤授權;權限檢查前先把路徑做詞法正規化(`x/../Denied/` 無法繞過 deny);搜尋結果逐筆再驗 `read`;變更型請求檢查 `Origin`(SameSite 之外的 CSRF 縱深防禦);稽核與操作同交易;前端 CSP 以 inline script 的 SHA-256 雜湊組成,不需 `'unsafe-inline'`;預覽可依路徑讀取,不會為了「讀」而 materialize `files` 列。
 
 ---
 
@@ -83,11 +94,11 @@
 | 模組 | 語言 / 技術 | 理由 |
 |------|-------------|------|
 | 檔案掃描器 | Rust | 大量 I/O、效能敏感,邊界案例處理 |
-| API Server | Go | 網路服務、並發處理、生態成熟 |
-| Web UI | React | 互動式檔案瀏覽與標籤管理 |
+| API Server | Rust(axum + rusqlite) | 網路服務、並發處理;與掃描器同語言、單一執行檔 |
+| Web UI | Rust(Leptos → WebAssembly) | 互動式檔案瀏覽與標籤管理;與後端共用 API 型別 |
 | 資料庫 | SQLite | 輕量、單一檔案、不需伺服器 |
 
-> **寫入模型**:SQLite 由 **Go 單一進程**負責所有寫入,掃描器僅產生資料供 Go 攝入(見 §7.1)。Go 端建議使用純 Go 的 SQLite 驅動(如 `modernc.org/sqlite`)免 cgo,讓跨平台與單一執行檔的開源散布更單純。
+> **寫入模型**:SQLite 由 **API Server 單一進程**負責所有寫入,掃描器僅產生資料供 Server 攝入(見 §7.1)。rusqlite 以 `bundled` 靜態連結 SQLite(含 FTS5),跨平台散布只需一個執行檔加前端靜態檔。
 
 ---
 
@@ -97,12 +108,12 @@
 
 ```
 ┌─────────────────────────────────────┐
-│           React 前端                │
+│      Leptos 前端 (WebAssembly)      │
 │   檔案瀏覽 / 標籤管理 / 搜尋        │
 └─────────────┬───────────────────────┘
               │ HTTP / REST API
 ┌─────────────▼───────────────────────┐
-│           Go API Server             │
+│        Rust API Server (axum)       │
 │  ┌──────────────┐ ┌───────────────┐ │
 │  │  檔案路由     │ │   標籤路由    │ │
 │  └──────┬───────┘ └───────┬───────┘ │
@@ -112,14 +123,14 @@
 │  │   Local / SMB / FTP / S3     │   │
 │  └──────────────────────────────┘   │
 └─────────────┬───────────────────────┘
-              │  Go = SQLite 唯一寫者
-         ┌────▼─────┐     NDJSON      ┌───────────────┐
-         │  SQLite  │◄── 由 Go 攝入 ──│  Rust Scanner │
-         │  標籤 DB  │   (subprocess)  │  (輸出 stdout) │
+              │  Server = SQLite 唯一寫者
+         ┌────▼─────┐   FileRecord    ┌───────────────┐
+         │  SQLite  │◄─ 由 Server 攝入 ─│  Rust Scanner │
+         │  標籤 DB  │  (函式庫/NDJSON) │  (不碰 DB)    │
          └──────────┘                 └───────────────┘
 ```
 
-掃描器**不直接寫資料庫**:它把掃描結果以 NDJSON 輸出,由 Go 以單一寫者身分批次攝入(詳見 §7.1)。這讓 SQLite 的寫入路徑只有一條,避免跨進程同時寫入造成鎖競爭。
+掃描器**不直接寫資料庫**:它把掃描結果以 NDJSON 輸出,由 API Server 以單一寫者身分批次攝入(詳見 §7.1)。這讓 SQLite 的寫入路徑只有一條,避免跨進程同時寫入造成鎖競爭。
 
 ### 2.2 Storage Provider 抽象層
 
@@ -223,11 +234,11 @@ max_path_length = 32767
 
 ### 3.4 輸出格式與增量掃描
 
-掃描器以 **NDJSON**(每行一筆 JSON 記錄)輸出至 stdout,Go 以 subprocess 方式呼叫並串流讀取——大碟也不需要把整份結果一次載入記憶體。
+掃描器以 **NDJSON**(每行一筆 JSON 記錄)輸出至 stdout,Server 以函式庫方式在背景執行緒呼叫(CLI 亦可輸出 NDJSON 供其他工具使用)——大碟也不需要把整份結果一次載入記憶體。
 
 每筆記錄至少包含:`path`、`is_dir`、`size_bytes`、`modified_at_fs`、`created_at_fs`(不支援的平台為 `null`)。
 
-Go 端的攝入與「外部刪除偵測」流程:
+Server 端的攝入與「外部刪除偵測」流程:
 
 ```
 1. 記下 scan_start 時間戳
@@ -612,7 +623,7 @@ WHERE path LIKE :old_prefix || '%';
 
 #### 優化 B：記憶體快取（應用層）
 
-標籤樹不常變動但搜尋頻繁,Go API 在記憶體維護一份展開好的子孫對照表:
+標籤樹不常變動但搜尋頻繁,API Server 在記憶體維護一份展開好的子孫對照表:
 
 ```go
 type FieldValueCache struct {
@@ -632,7 +643,7 @@ type FieldValueCache struct {
 保底 TTL        → 每 10 分鐘強制重建,防止不一致
 ```
 
-> 此快取存於 Go 進程記憶體,適合單一實例部署。若未來水平擴展多實例,各實例的快取一致性需另解(10 分鐘 TTL 僅為兜底)。
+> 此快取存於 Server 進程記憶體,適合單一實例部署。若未來水平擴展多實例,各實例的快取一致性需另解(10 分鐘 TTL 僅為兜底)。
 
 > **快取重建收斂**:Lazy 重建時,多個並發搜尋會同時觸發重建(thundering herd)。以 singleflight 把同一時刻的重建收斂為一次,其餘請求等該次結果。
 
@@ -802,6 +813,31 @@ ON CONFLICT DO NOTHING;
 - **使用統計與未使用清理**:顯示每個值的直接套用數與子孫合計(§8.4 `usage`),並能列出未被使用的值供清理(`unused`),避免詞庫膨脹。
 - **破壞性操作防呆**:刪除值 / 子樹前以 `?dry_run=1` 取得影響數,UI 明示「將從 N 個項目移除」,並提供軟刪除 / 撤銷(見 §4.3)。
 
+### 5.12 分類系統使用建議與 v0.6 能力
+
+**建模原則(延續 §5.10,於「分類管理」頁也有提示):**
+
+1. **一個欄位只放一種東西。** 作品、角色、場景、畫師、狀態…各開一個欄位(分面)。欄位之間可任意 AND 組合搜尋。
+2. **只有「純包含」才用樹。** `種類 › 作品` 合適(明日方舟必然是手機遊戲);不要把角色、場景掛在作品底下,否則無法跨作品聚合。
+3. **單選 / 多選依語意決定。** 一個項目只會有一個值(作品、狀態、年份)用單選——貼新值會取代舊值,繼承時子層可以覆蓋;可能有多個值(角色、主題)用多選。
+4. **貼在資料夾,而非逐檔。** 資料夾標籤自動往下繼承(§4.2),子資料夾貼同欄位的值即可覆蓋;只在例外處逐檔貼。這讓 `file_fields` 保持精簡,也讓新加入的檔案自動帶上分類。
+5. **同義詞用別名,重複就合併。** 外文名、簡稱設為別名(§5.5);重複建立的值用「合併」(§5.11),原名稱自動成為別名,不會失去可搜尋性。
+6. **為欄位寫說明。** 說明顯示在貼標籤的選擇器中,多人協作時能維持「這個欄位放什麼」的一致性。
+
+**v0.6 提供的對應能力:**
+
+| 能力 | 說明 | 端點 |
+|---|---|---|
+| 標籤樹 + 使用次數 | 一次取回整棵樹,每個值附「直接套用數 / 含子分類的不重複項目數」與別名;未使用的值以灰色標示供清理 | `GET /api/field-types/:id/tree` |
+| 跨欄位找值 | 關鍵字比對值與別名(FTS5 trigram;少於 3 字退回逸出後的 LIKE),結果附欄位名與麵包屑,同名值可分辨;完全相符者排前 | `GET /api/field-values/search?q=` |
+| 分面(drill-down) | 依目前條件統計各欄位的值,樹狀上卷計數(父值涵蓋子孫);無條件時為「依分類瀏覽」入口;含繼承模式時依每個項目的有效標籤計數(上限 5000 項) | `GET /api/search/facets` |
+| 含繼承搜尋 | 回傳符合資料夾底下**已索引**的內容,並以「最近覆蓋」判定:子層覆蓋了單選欄位就不再符合;結果附 `via` 指出繼承來源 | `GET /api/search?inherit=1` |
+| 列目錄帶標籤 | 每個項目附有效標籤(直接 + 繼承),整批一次查詢(§5.6) | `GET /api/files` |
+| 依路徑查有效標籤 | 尚未 materialize 的項目也能看到繼承來的標籤 | `GET /api/storages/:id/tags?path=` |
+| 單值移除 | 多選欄位可只移除其中一個值 | `DELETE /api/files/:id/fields/:ftid?value_id=`、批次 `remove_values` |
+
+> **繼承的語意**:對每個欄位,往上找到「最近一層有該欄位標籤」的節點就停,並取該層的**所有**值(多選欄位完整保留)。搜尋預設只回直接套用的節點(§5.7);勾選「包含繼承」才展開。
+
 ---
 
 ## 6. 驗證與權限系統
@@ -889,7 +925,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
      OR (p.resource_type = 'file' AND :path LIKE f.path || '%') );
 ```
 
-Go 端把結果按**具體度**排序(file 列依 `path` 長度 desc > storage > system)後套用 §6.3.4 的規則,整個檢查只需這一條查詢。
+Server 端把結果按**具體度**排序(file 列依 `path` 長度 desc > storage > system)後套用 §6.3.4 的規則,整個檢查只需這一條查詢。
 
 #### 6.3.6 列目錄的權限效能
 
@@ -920,7 +956,7 @@ Go 端把結果按**具體度**排序(file 列依 `path` 長度 desc > storage >
 
 ### 7.1 資料庫並發模型
 
-**核心原則:SQLite 由 Go 單一進程負責所有寫入。** 掃描器只產生 NDJSON,由 Go 攝入(§3.4),寫入路徑因此只有一條。
+**核心原則:SQLite 由 API Server 單一進程負責所有寫入。** 掃描器只產生 NDJSON,由 Server 攝入(§3.4),寫入路徑因此只有一條。
 
 每條連線必設的 PRAGMA:
 
@@ -931,7 +967,7 @@ PRAGMA foreign_keys = ON;       -- 預設是關的,務必每條連線開啟
 PRAGMA synchronous = NORMAL;    -- WAL 下安全且快
 ```
 
-Go 端的連線配置(用 `database/sql`):
+Server 端的連線配置(rusqlite:一條寫連線 + 唯讀連線池;下為示意):
 
 ```go
 // 寫入 handle：序列化所有寫入,根除 "database is locked"
@@ -981,7 +1017,7 @@ func Decrypt(blob string, keys map[string][]byte) ([]byte, error)  // 依 keyid 
 
 ### 7.3 路徑穿越防護
 
-**在 Storage Provider 抽象層設單一收斂點**:每個吃 `path` 的方法都先 resolve 並驗證仍在 root 內。local provider(Go)範例:
+**在 Storage Provider 抽象層設單一收斂點**:每個吃 `path` 的方法都先 resolve 並驗證仍在 root 內。local provider 範例(示意):
 
 ```go
 func (p *LocalProvider) resolve(rel string) (string, error) {
@@ -1161,6 +1197,27 @@ GET    /api/files/:id/permissions               列出某資料夾/檔案的權�
 GET    /api/permissions/effective?user_id=&resource_type=&resource_id=   有效權限與判定原因（§6.3 / 見 §8.0 說明）
 ```
 
+### 8.9 v0.6 新增 / 調整的端點
+
+```
+GET    /api/field-types/:id/tree          整棵值樹 + 使用次數 + 別名
+DELETE /api/field-types/:id?dry_run=1     刪除欄位的影響數(不刪)
+GET    /api/field-values/:id              單一值(含欄位名、麵包屑、別名)
+GET    /api/search/facets                 分面計數(參數同 /api/search,可無條件)
+GET    /api/search?...&inherit=1          含繼承搜尋
+GET    /api/storages/:id/tags?path=       依路徑取有效標籤
+GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
+                                          依路徑預覽(不需 files 列;資料夾縮圖取封面或第一張圖)
+GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON)
+PUT    /api/users/:id                     啟用 / 停用帳號
+POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
+```
+
+- `PUT /api/field-types/:id` 為**部分更新**(`name` / `allow_multi` / `description` 皆可省略)。
+- `GET /api/field-values/:id/aliases` 回傳 `[{id, alias}]`。
+- `POST /api/tags/batch` 新增 `remove_values: [{field_type_id, field_value_id}]`。
+- `DELETE /api/permissions/:id` 需對該權限的資源具 `admin`(與授予對稱)。
+
 ---
 
 ## 9. 檔案線上檢視（Preview）
@@ -1169,7 +1226,7 @@ GET    /api/permissions/effective?user_id=&resource_type=&resource_id=   有效�
 
 本系統提供瀏覽器內**直接檢視**檔案的能力,使用者不必先下載即可預覽常見格式(照片、文字、聲音、影片、Office 文件、壓縮檔內容)。預覽完全**沿用既有機制**,不另建一套取檔路徑:
 
-- 取得位元組仍走 §2.3 的下載模型——本地 Provider 由 Go **代理串流**,雲端 Provider 以 `Link()` 回傳 **302** 直連。
+- 取得位元組仍走 §2.3 的下載模型——本地 Provider 由 Server **代理串流**,雲端 Provider 以 `Link()` 回傳 **302** 直連。
 - 進入任何預覽前,先過 §6.3 的 `read` 權限檢查,並經 §7.3 的路徑穿越防護;**預覽不放寬任何授權**。
 - 縮圖沿用既有 `files.thumbnail_path`(§4.1)與縮圖端點(§8.3):縮圖是「列表小圖」,預覽是「完整檢視」,兩者分工。
 
@@ -1208,7 +1265,7 @@ GET    /api/permissions/effective?user_id=&resource_type=&resource_id=   有效�
 
 影片與音訊**必須支援 HTTP Range**(`206 Partial Content`)以提供 seek 與邊載邊播:
 
-- **本地 Provider**:Go 代理時須正確解析請求的 `Range` 標頭,回應 `Content-Range` 與 `Accept-Ranges: bytes`,並只讀取所需區段(勿整檔載入記憶體——與 §3.4 NDJSON 串流、§7.1 的串流精神一致)。
+- **本地 Provider**:Server 代理時須正確解析請求的 `Range` 標頭,回應 `Content-Range` 與 `Accept-Ranges: bytes`,並只讀取所需區段(勿整檔載入記憶體——與 §3.4 NDJSON 串流、§7.1 的串流精神一致)。
 - **雲端 Provider**:以 302 交由物件儲存自身的 Range 支援處理,或回傳預簽名 URL。
 - **文字預覽**:以位元組上限截斷,於 metadata 標 `truncated = true`,讓前端提示「僅顯示前段」。
 
@@ -1276,11 +1333,11 @@ GET /api/files/:id/archive/entry?path=...     串流壓縮檔內單一 entry（�
 |------|------|----------|
 | M1 — 掃描器 | Rust 掃描器可運作 | 讀取 config、掃描本地路徑、輸出 NDJSON、增量掃描（scan_start）|
 | M2 — 資料庫 | Schema 與完整性就緒 | SQLite 初始化、WAL/PRAGMA、外鍵與 `ON DELETE CASCADE`、`UNIQUE(storage_id, path)`、AES-GCM 加密 helper、`user_version` 遷移框架 |
-| M3 — API 核心 + 權限骨架 | Go API 可存取檔案且 permission-aware | Storage Provider 介面（含路徑穿越防護）、檔案瀏覽、根路徑搬移、**權限中介層骨架** |
+| M3 — API 核心 + 權限骨架 | API Server 可存取檔案且 permission-aware | Storage Provider 介面（含路徑穿越防護）、檔案瀏覽、根路徑搬移、**權限中介層骨架** |
 | M4 — 標籤系統 | 標籤 CRUD 完成 | 欄位種類/值、by-path 套用與 materialize、路徑式繼承、別名 |
 | M5 — 搜尋 | 標籤搜尋可用 | 模糊 / 嚴格模式、Materialized Path、記憶體快取、FTS5 / trigram 文字索引、多條件交集、布林 / 群組查詢、分面計數 |
 | M6 — 驗證與權限 | 多人登入與完整授權 | JWT（演算法鎖定 / 金鑰管理）、OAuth（state / PKCE / 連結政策）、2FA、refresh 輪替、群組、權限解析、提權防護、登入限流 / 鎖定、稽核紀錄、有效權限解釋 |
-| M7 — 前端 | React UI 完成 | 檔案瀏覽、標籤管理、批次貼標、標籤治理（合併 / 使用統計）、破壞性操作防呆、搜尋介面 |
+| M7 — 前端 | Web UI 完成(v0.6 起為 Leptos) | 檔案瀏覽、標籤管理、批次貼標、標籤治理（合併 / 使用統計）、破壞性操作防呆、搜尋介面 |
 | M8 — 檔案檢視 | 線上預覽常見格式 | 預覽類型判定、Range 串流、各格式 viewer、壓縮檔列目錄、縮圖產生（影片 / PDF）、預覽安全（CSP / sandbox / zip-slip / 解碼上限）|
 | M9 — 擴充 | 多 Provider 支援 | SMB / FTP / S3 Provider 實作（憑證加密儲存）|
 

@@ -1,0 +1,277 @@
+//! Tag search (§5.3–§5.7). The URL is the state, so every search is linkable
+//! (chips elsewhere link here). Facets drive drill-down.
+
+use crate::api;
+use crate::app::{notice, vocab};
+use crate::components::{ChipList, PreviewDrawer};
+use crate::util::{browse_href, build_qs, crumb_label, search_query_from};
+use filetag_shared::paths::{file_name, parent_dir};
+use filetag_shared::{SearchFilter, SearchQuery, SearchResult, ValueHit};
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use leptos_router::hooks::{use_location, use_navigate};
+
+const PAGE: i64 = 60;
+
+#[component]
+pub fn SearchPage() -> impl IntoView {
+    let location = use_location();
+    let navigate = use_navigate();
+    let notice = notice();
+    let vocab = vocab();
+    let q = Memo::new(move |_| search_query_from(&location.search.get()));
+    let set_q = {
+        let navigate = navigate.clone();
+        move |mut nq: SearchQuery| {
+            nq.cursor = None;
+            nq.limit = None;
+            navigate(
+                &format!("/search?{}", build_qs(&nq.to_pairs())),
+                Default::default(),
+            );
+        }
+    };
+    let add_filter = {
+        let set_q = set_q.clone();
+        move |ft: i64, vid: i64| {
+            let mut nq = q.get_untracked();
+            if !nq.filters.iter().any(|f| f.field_value_id == vid) {
+                nq.filters.push(SearchFilter {
+                    field_type_id: ft,
+                    field_value_id: vid,
+                    strict: false,
+                });
+            }
+            set_q(nq);
+        }
+    };
+
+    let storages = LocalResource::new(|| async { api::storages().await.unwrap_or_default() });
+    // Labels for the active filter chips.
+    let labels = LocalResource::new(move || {
+        let fs = q.get().filters;
+        async move {
+            let mut out = Vec::new();
+            for f in fs {
+                out.push(api::get_value(f.field_value_id).await.ok());
+            }
+            out
+        }
+    });
+    let facets = LocalResource::new(move || {
+        let q = q.get();
+        async move { api::facets(&q).await }
+    });
+
+    let results = RwSignal::new(Vec::<SearchResult>::new());
+    let next = RwSignal::new(None::<i64>);
+    let loading = RwSignal::new(false);
+    let load = move |cursor: Option<i64>| {
+        let mut query = q.get_untracked();
+        if query.filters.is_empty() {
+            results.set(Vec::new());
+            next.set(None);
+            return;
+        }
+        query.limit = Some(PAGE);
+        query.cursor = cursor;
+        loading.set(true);
+        spawn_local(async move {
+            match api::search(&query).await {
+                Ok(r) => {
+                    if cursor.is_some() {
+                        results.update(|v| v.extend(r.results));
+                    } else {
+                        results.set(r.results);
+                    }
+                    next.set(r.next_cursor);
+                }
+                Err(e) => notice.err(e),
+            }
+            loading.set(false);
+        });
+    };
+    Effect::new(move |_| {
+        q.track();
+        load(None);
+    });
+
+    // Keyword → value hits across all fields.
+    let keyword = RwSignal::new(String::new());
+    let hits = LocalResource::new(move || {
+        let k = keyword.get();
+        async move {
+            if k.trim().is_empty() {
+                Ok(Vec::<ValueHit>::new())
+            } else {
+                api::search_values(k.trim(), None).await
+            }
+        }
+    });
+    let preview = RwSignal::new(None::<(i64, String)>);
+
+    view! {
+        <div class="search">
+            <aside class="search-side">
+                <section>
+                    <h4>"找標籤"</h4>
+                    <input type="search" placeholder="例如：凱爾希、明日方舟…"
+                        prop:value=move || keyword.get() on:input=move |ev| keyword.set(event_target_value(&ev))/>
+                    <ul class="pick-list">
+                        {
+                            let add_filter = add_filter.clone();
+                            move || hits.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|h| {
+                                let (ft, vid) = (h.value.field_type_id, h.value.id);
+                                let add_filter = add_filter.clone();
+                                view! {
+                                    <li><button class="pick-item" on:click=move |_| { add_filter(ft, vid); keyword.set(String::new()); }>
+                                        <span class="chip-field">{h.field_type_name.clone()}</span>
+                                        {crumb_label(&h.breadcrumb, &h.value.value)}
+                                    </button></li>
+                                }
+                            }).collect_view()
+                        }
+                    </ul>
+                </section>
+                <section>
+                    <h4>"條件"<span class="muted small">"（全部符合）"</span></h4>
+                    {
+                        let set_q = set_q.clone();
+                        move || {
+                            let query = q.get();
+                            if query.filters.is_empty() {
+                                return view! { <p class="hint">"尚未選擇條件。可從上方搜尋，或點下方的分類。"</p> }.into_any();
+                            }
+                            let lbls = labels.get().unwrap_or_default();
+                            query.filters.iter().enumerate().map(|(i, f)| {
+                                let label = lbls.get(i).cloned().flatten()
+                                    .map(|h| format!("{}：{}", h.field_type_name, crumb_label(&h.breadcrumb, &h.value.value)))
+                                    .unwrap_or_else(|| format!("{}：#{}", vocab.name_of(f.field_type_id), f.field_value_id));
+                                let strict = f.strict;
+                                let (set_a, set_b) = (set_q.clone(), set_q.clone());
+                                view! {
+                                    <div class="filter">
+                                        <span class="grow">{label}</span>
+                                        <button class="toggle" class:on=strict
+                                            title="開：只找剛好是這個值；關：也包含它底下的子分類"
+                                            on:click=move |_| { let mut nq = q.get_untracked(); nq.filters[i].strict = !strict; set_a(nq); }>
+                                            {if strict { "僅此值" } else { "含子分類" }}
+                                        </button>
+                                        <button class="chip-x" title="移除條件"
+                                            on:click=move |_| { let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
+                                    </div>
+                                }
+                            }).collect_view().into_any()
+                        }
+                    }
+                    <label class="check">
+                        <input type="checkbox" prop:checked=move || q.get().inherit
+                            on:change={ let set_q = set_q.clone(); move |_| { let mut nq = q.get_untracked(); nq.inherit = !nq.inherit; set_q(nq); } }/>
+                        "包含繼承（列出符合資料夾裡已索引的內容）"
+                    </label>
+                    <label>"儲存空間"
+                        <select on:change={ let set_q = set_q.clone(); move |ev| { let mut nq = q.get_untracked(); nq.storage_id = event_target_value(&ev).parse().ok(); set_q(nq); } }
+                            prop:value=move || q.get().storage_id.map(|s| s.to_string()).unwrap_or_default()>
+                            <option value="">"全部"</option>
+                            {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
+                        </select>
+                    </label>
+                </section>
+                <section>
+                    <h4>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h4>
+                    {
+                        let add_filter = add_filter.clone();
+                        move || match facets.get() {
+                            None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+                            Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+                            Some(Ok(fs)) if fs.is_empty() => view! { <p class="hint">"沒有可用的分類"</p> }.into_any(),
+                            Some(Ok(fs)) => {
+                                let active: Vec<i64> = q.get_untracked().filters.iter().map(|f| f.field_value_id).collect();
+                                fs.into_iter()
+                                    .filter(|f| f.values.iter().any(|v| !active.contains(&v.value_id)))
+                                    .map(|f| {
+                                    let ft = f.field_type_id;
+                                    let add_filter = add_filter.clone();
+                                    let active = active.clone();
+                                    view! {
+                                        <details class="facet" open>
+                                            <summary>{f.field_type_name}</summary>
+                                            <ul>
+                                                {f.values.into_iter().filter(|v| !active.contains(&v.value_id)).map(|v| {
+                                                    let vid = v.value_id;
+                                                    let add_filter = add_filter.clone();
+                                                    view! {
+                                                        <li><button class="facet-item" on:click=move |_| add_filter(ft, vid)>
+                                                            <span class="grow">{crumb_label(&v.breadcrumb, &v.value)}</span>
+                                                            <span class="count">{v.count}</span>
+                                                        </button></li>
+                                                    }
+                                                }).collect_view()}
+                                            </ul>
+                                        </details>
+                                    }
+                                }).collect_view().into_any()
+                            }
+                        }
+                    }
+                </section>
+            </aside>
+            <section class="results">
+                {move || {
+                    if q.get().filters.is_empty() {
+                        return view! { <div class="empty">
+                            <p>"選擇一個或多個標籤來搜尋。"</p>
+                            <p class="hint">"不同欄位的條件會同時成立（AND），例如「作品＝明日方舟」且「角色＝凱爾希」。"</p>
+                        </div> }.into_any();
+                    }
+                    let rs = results.get();
+                    if rs.is_empty() {
+                        return view! { <div class="empty"><p>{if loading.get() { "搜尋中…" } else { "沒有符合的項目" }}</p>
+                            {(!q.get().inherit && !loading.get()).then(|| view! { <p class="hint">"資料夾裡的檔案只繼承標籤；可勾選「包含繼承」把它們也列出來。"</p> })}
+                        </div> }.into_any();
+                    }
+                    view! {
+                        <p class="muted small">{format!("{} 項{}", rs.len(), if next.get().is_some() { "以上" } else { "" })}</p>
+                        <div class="grid">
+                            {rs.into_iter().map(|r| view! { <Card r=r preview=preview/> }).collect_view()}
+                        </div>
+                        {move || next.get().map(|c| view! {
+                            <p class="center"><button class="btn" disabled=move || loading.get() on:click=move |_| load(Some(c))>"載入更多"</button></p>
+                        })}
+                    }.into_any()
+                }}
+            </section>
+            <PreviewDrawer target=preview/>
+        </div>
+    }
+}
+
+#[component]
+fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoView {
+    let failed = RwSignal::new(false);
+    let thumb = api::thumb_url(r.storage_id, &r.path);
+    let open_href = if r.is_dir {
+        browse_href(r.storage_id, &r.path)
+    } else {
+        browse_href(r.storage_id, &parent_dir(&r.path))
+    };
+    let (sid, path, is_dir) = (r.storage_id, r.path.clone(), r.is_dir);
+    view! {
+        <div class="card result">
+            <a class="card-thumb" href=open_href.clone()>
+                {move || if failed.get() {
+                    view! { <span class="icon big">{if is_dir { "📁" } else { "📄" }}</span> }.into_any()
+                } else {
+                    view! { <img src=thumb.clone() loading="lazy" alt="" on:error=move |_| failed.set(true)/> }.into_any()
+                }}
+            </a>
+            <div class="card-body">
+                <a class="card-name" href=open_href title=r.path.clone()>{file_name(&r.path).to_string()}</a>
+                <p class="muted small ellipsis" title=r.path.clone()>{r.path.clone()}</p>
+                {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{v}</p> })}
+                <ChipList chips=r.tags.clone() compact=true/>
+                {(!is_dir).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
+            </div>
+        </div>
+    }
+}

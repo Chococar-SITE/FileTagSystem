@@ -417,7 +417,7 @@ pub async fn facets(
     Ok(axum::Json(
         state
             .db
-            .read(move |c| search::facets(c, q.storage_id, &q.filters, per_field))
+            .read(move |c| search::facets(c, q.storage_id, &q.filters, q.inherit, per_field))
             .await?,
     ))
 }

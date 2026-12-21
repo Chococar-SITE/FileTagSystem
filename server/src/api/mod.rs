@@ -170,6 +170,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/storages/{id}/root", put(storages::set_root))
         .route("/storages/{id}/thumbnail", get(preview::thumbnail_by_path))
+        .route("/storages/{id}/preview", get(preview::info_by_path))
+        .route("/storages/{id}/raw", get(preview::raw_by_path))
+        .route("/storages/{id}/text", get(preview::text_by_path))
+        .route("/storages/{id}/archive", get(preview::archive_by_path))
         .route("/storages/{id}/verify", post(storages::scan))
         .route("/storages/{id}/missing", get(storages::missing))
         .route(

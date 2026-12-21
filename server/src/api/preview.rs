@@ -105,21 +105,68 @@ pub fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
+#[derive(Deserialize)]
+pub struct PathQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// Resolves `?path=` in a storage to a normalized file path and checks `read`.
+async fn target(state: &AppState, p: &Principal, sid: i64, raw: &str) -> ApiResult<(i64, String)> {
+    let raw = raw.to_string();
+    let fi = state
+        .db
+        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
+        .await?;
+    if fi.is_dir {
+        return Err(Error::IsDir.into());
+    }
+    p.require(state, sid, &fi.path, Action::Read).await?;
+    Ok((sid, fi.path))
+}
+
+async fn by_id(state: &AppState, p: &Principal, id: i64) -> ApiResult<(i64, String)> {
+    let f = file_for(state, p, id, Action::Read).await?;
+    Ok((f.storage_id, f.path))
+}
+
+async fn info_at(
+    state: &AppState,
+    (sid, path): (i64, String),
+) -> ApiResult<axum::Json<PreviewInfo>> {
+    let p2 = path.clone();
+    let size = state
+        .db
+        .read(move |c| Ok(catalog::provider(c, sid)?.stat(&p2)?.size))
+        .await?;
+    let k = kind_for(&path);
+    Ok(axum::Json(PreviewInfo {
+        kind: k.kind.into(),
+        mime: k.mime.into(),
+        size,
+        streamable: k.streamable,
+        truncated: false,
+        archive_supported: path.to_ascii_lowercase().ends_with(".zip"),
+    }))
+}
+
 pub async fn info(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<PreviewInfo>> {
-    let f = file_for(&state, &p, id, Action::Read).await?;
-    let k = kind_for(&f.path);
-    Ok(axum::Json(PreviewInfo {
-        kind: k.kind.into(),
-        mime: k.mime.into(),
-        size: f.size_bytes.unwrap_or(0),
-        streamable: k.streamable,
-        truncated: false,
-        archive_supported: f.path.to_ascii_lowercase().ends_with(".zip"),
-    }))
+    let t = by_id(&state, &p, id).await?;
+    info_at(&state, t).await
+}
+
+pub async fn info_by_path(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<i64>,
+    Query(q): Query<PathQuery>,
+) -> ApiResult<axum::Json<PreviewInfo>> {
+    let t = target(&state, &p, sid, &q.path).await?;
+    info_at(&state, t).await
 }
 
 /// Parses a single `bytes=a-b` range against `len`.
@@ -151,8 +198,27 @@ pub async fn raw(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let f = file_for(&state, &p, id, Action::Read).await?;
-    let (sid, path) = (f.storage_id, f.path.clone());
+    let t = by_id(&state, &p, id).await?;
+    raw_at(&state, t, &headers).await
+}
+
+pub async fn raw_by_path(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<i64>,
+    Query(q): Query<PathQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let t = target(&state, &p, sid, &q.path).await?;
+    raw_at(&state, t, &headers).await
+}
+
+async fn raw_at(
+    state: &AppState,
+    (sid, fpath): (i64, String),
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let path = fpath.clone();
     let (link, opened) = state
         .db
         .read(move |c| {
@@ -168,7 +234,7 @@ pub async fn raw(
     }
     let (mut file, fi) = opened.ok_or_else(|| Error::internal("no file"))?;
     let len = fi.size.max(0) as u64;
-    let k = kind_for(&f.path);
+    let k = kind_for(&fpath);
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let (status, start, end) = match range {
         None => (StatusCode::OK, 0, len.saturating_sub(1)),
@@ -197,7 +263,7 @@ pub async fn raw(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("inline; filename=\"{}\"", sanitize_filename(file_name(&f.path))),
+            format!("inline; filename=\"{}\"", sanitize_filename(file_name(&fpath))),
         )
         .header(header::CACHE_CONTROL, "private, max-age=300")
         // Frameable only by our own UI (preview drawer); PDFs need the browser
@@ -239,9 +305,25 @@ pub async fn text(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
-    let f = file_for(&state, &p, id, Action::Read).await?;
+    let t = by_id(&state, &p, id).await?;
+    text_at(&state, t).await
+}
+
+pub async fn text_by_path(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<i64>,
+    Query(q): Query<PathQuery>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    let t = target(&state, &p, sid, &q.path).await?;
+    text_at(&state, t).await
+}
+
+async fn text_at(
+    state: &AppState,
+    (sid, path): (i64, String),
+) -> ApiResult<axum::Json<serde_json::Value>> {
     let cap = state.cfg.text_preview_cap;
-    let (sid, path) = (f.storage_id, f.path);
     let (text, truncated) = state
         .db
         .read(move |c| {
@@ -266,11 +348,27 @@ pub async fn archive(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<ArchiveListing>> {
-    let f = file_for(&state, &p, id, Action::Read).await?;
-    if !f.path.to_ascii_lowercase().ends_with(".zip") {
+    let t = by_id(&state, &p, id).await?;
+    archive_at(&state, t).await
+}
+
+pub async fn archive_by_path(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<i64>,
+    Query(q): Query<PathQuery>,
+) -> ApiResult<axum::Json<ArchiveListing>> {
+    let t = target(&state, &p, sid, &q.path).await?;
+    archive_at(&state, t).await
+}
+
+async fn archive_at(
+    state: &AppState,
+    (sid, path): (i64, String),
+) -> ApiResult<axum::Json<ArchiveListing>> {
+    if !path.to_ascii_lowercase().ends_with(".zip") {
         return Err(Error::invalid("archive listing supports zip only").into());
     }
-    let (sid, path) = (f.storage_id, f.path);
     let entries = state
         .db
         .read(move |c| {
@@ -304,12 +402,6 @@ pub async fn archive(
 
 // ── thumbnails (§9.8) ────────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-pub struct ThumbQuery {
-    #[serde(default)]
-    path: String,
-}
-
 pub async fn thumbnail(
     State(state): State<AppState>,
     p: Principal,
@@ -325,7 +417,7 @@ pub async fn thumbnail_by_path(
     State(state): State<AppState>,
     p: Principal,
     Path(sid): Path<i64>,
-    Query(q): Query<ThumbQuery>,
+    Query(q): Query<PathQuery>,
 ) -> ApiResult<Response> {
     thumb_for(&state, &p, sid, &q.path).await
 }
