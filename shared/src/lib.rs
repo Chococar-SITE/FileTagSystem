@@ -3,6 +3,7 @@
 //! checked by the compiler on both sides.
 
 pub mod paths;
+pub mod perm;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +34,105 @@ pub struct LoginResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeResponse {
     pub user: User,
+    /// 2FA is active for this account.
+    #[serde(default)]
+    pub twofa_enabled: bool,
+    /// Effective system-level `admin` (shows the admin pages).
+    #[serde(default)]
+    pub is_admin: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TwoFaSetup {
+    pub secret: String,
+    pub otpauth_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupCodes {
+    pub backup_codes: Vec<String>,
+}
+
+/// Self-service password change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PasswordChange {
+    pub current: String,
+    pub new: String,
+}
+
+// ── administration (§6.3, §7.5, §8.8) ────────────────────────────────────────
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    #[serde(default)]
+    pub email: String,
+    pub password: String,
+}
+
+/// Admin update of an account; omitted fields are left unchanged. Both a
+/// deactivation and a password reset end the user's existing sessions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateUserRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NameRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemberRequest {
+    pub user_id: i64,
+}
+
+/// Grant (or deny) request. For a folder/file target either pass the
+/// `files` row id as `resource_id`, or `storage_id` + `path` — the row is then
+/// materialized in the same transaction (§5.9).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantRequest {
+    pub principal_type: perm::PrincipalType,
+    pub principal_id: i64,
+    pub resource_type: perm::ResourceType,
+    #[serde(default)]
+    pub resource_id: Option<i64>,
+    #[serde(default)]
+    pub storage_id: Option<i64>,
+    #[serde(default)]
+    pub path: Option<String>,
+    pub grant: perm::PermSet,
+    #[serde(default)]
+    pub is_deny: bool,
+}
+
+/// A permission row with human-readable principal and resource.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionView {
+    #[serde(flatten)]
+    pub permission: perm::Permission,
+    pub principal_name: String,
+    /// "系統", the storage name, or "storage:path".
+    pub resource_label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EffectiveResponse {
+    pub effective: perm::PermSet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub action: String,
+    pub resource_type: Option<String>,
+    pub resource_id: Option<i64>,
+    pub detail: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

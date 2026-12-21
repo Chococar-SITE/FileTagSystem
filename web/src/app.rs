@@ -1,7 +1,7 @@
 //! App shell: session, shared vocabulary, notifications, routing.
 
 use crate::api;
-use crate::pages::{BrowserPage, LoginPage, SearchPage, TagsPage};
+use crate::pages::{AccountPage, AdminPage, BrowserPage, LoginPage, SearchPage, TagsPage};
 use filetag_shared::{FieldType, User};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -9,10 +9,25 @@ use leptos_router::components::{Redirect, Route, Router, Routes, A};
 use leptos_router::path;
 use std::time::Duration;
 
-/// Logged-in user (None → login page).
+/// Logged-in user (None → login page) and account flags from `/auth/me`.
 #[derive(Clone, Copy)]
 pub struct Session {
     pub user: RwSignal<Option<User>>,
+    pub is_admin: RwSignal<bool>,
+    pub twofa: RwSignal<bool>,
+}
+
+impl Session {
+    /// Re-reads `/auth/me` (after login, 2FA changes, …).
+    pub fn refresh(&self) {
+        let s = *self;
+        spawn_local(async move {
+            if let Ok(m) = api::me().await {
+                s.is_admin.set(m.is_admin);
+                s.twofa.set(m.twofa_enabled);
+            }
+        });
+    }
 }
 
 /// Field types, shared by every page; reloaded after vocabulary edits.
@@ -83,6 +98,11 @@ pub fn vocab() -> Vocab {
 pub fn App() -> impl IntoView {
     let user = RwSignal::new(None::<User>);
     let checked = RwSignal::new(false);
+    let session = Session {
+        user,
+        is_admin: RwSignal::new(false),
+        twofa: RwSignal::new(false),
+    };
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
     };
@@ -90,21 +110,30 @@ pub fn App() -> impl IntoView {
         msg: RwSignal::new(None),
         seq: RwSignal::new(0),
     };
-    provide_context(Session { user });
+    provide_context(session);
     provide_context(vocab);
     provide_context(notice);
 
     api::set_on_unauthorized(move || user.set(None));
     spawn_local(async move {
-        if let Ok(u) = api::me().await {
-            user.set(Some(u));
+        if let Ok(m) = api::me().await {
+            session.is_admin.set(m.is_admin);
+            session.twofa.set(m.twofa_enabled);
+            user.set(Some(m.user));
         }
         checked.set(true);
     });
-    Effect::new(move |_| {
-        if user.get().is_some() {
+    // On login (user None → Some): load the vocabulary and the account flags.
+    Effect::new(move |prev: Option<bool>| {
+        let logged_in = user.with(Option::is_some);
+        if logged_in && prev != Some(true) {
             vocab.reload();
+            session.refresh();
         }
+        if !logged_in {
+            session.is_admin.set(false);
+        }
+        logged_in
     });
 
     view! {
@@ -119,6 +148,8 @@ pub fn App() -> impl IntoView {
                             <Route path=path!("/browser") view=BrowserPage/>
                             <Route path=path!("/search") view=SearchPage/>
                             <Route path=path!("/tags") view=TagsPage/>
+                            <Route path=path!("/account") view=AccountPage/>
+                            <Route path=path!("/admin") view=AdminPage/>
                         </Routes>
                     </main>
                 </Show>
@@ -145,8 +176,11 @@ fn NavBar() -> impl IntoView {
             <A href="/browser">"瀏覽"</A>
             <A href="/search">"搜尋"</A>
             <A href="/tags">"分類管理"</A>
+            <Show when=move || session.is_admin.get()>
+                <A href="/admin">"管理"</A>
+            </Show>
             <span class="spacer"></span>
-            <span class="muted">{move || session.user.get().map(|u| u.username).unwrap_or_default()}</span>
+            <A href="/account">{move || session.user.get().map(|u| format!("👤 {}", u.username)).unwrap_or_default()}</A>
             <button class="btn ghost" on:click=logout>"登出"</button>
         </nav>
     }

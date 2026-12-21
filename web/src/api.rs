@@ -116,10 +116,38 @@ fn to_value<T: Serialize>(v: &T) -> Option<Value> {
 
 // ── auth ─────────────────────────────────────────────────────────────────────
 
-pub async fn me() -> ApiResult<User> {
-    json::<MeResponse>(M::Get, "/api/auth/me", None)
-        .await
-        .map(|m| m.user)
+pub async fn me() -> ApiResult<MeResponse> {
+    json(M::Get, "/api/auth/me", None).await
+}
+
+pub async fn change_password(current: &str, new: &str) -> ApiResult<()> {
+    let body = PasswordChange {
+        current: current.into(),
+        new: new.into(),
+    };
+    empty(M::Post, "/api/auth/password", to_value(&body)).await
+}
+
+pub async fn twofa_setup() -> ApiResult<TwoFaSetup> {
+    json(M::Post, "/api/auth/2fa/setup", None).await
+}
+
+pub async fn twofa_enable(code: &str) -> ApiResult<BackupCodes> {
+    json(
+        M::Post,
+        "/api/auth/2fa/enable",
+        to_value(&CodeRequest { code: code.into() }),
+    )
+    .await
+}
+
+pub async fn twofa_disable(code: &str) -> ApiResult<()> {
+    empty(
+        M::Post,
+        "/api/auth/2fa/disable",
+        to_value(&CodeRequest { code: code.into() }),
+    )
+    .await
 }
 
 pub async fn login(username: &str, password: &str) -> ApiResult<LoginResponse> {
@@ -378,6 +406,101 @@ pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<Vec<ValueHit>>
         url.push_str(&format!("&field_type_id={ft}"));
     }
     json(M::Get, &url, None).await
+}
+
+// ── administration ───────────────────────────────────────────────────────────
+
+pub async fn users() -> ApiResult<Vec<User>> {
+    json(M::Get, "/api/users", None).await
+}
+
+pub async fn create_user(req: &CreateUserRequest) -> ApiResult<IdResponse> {
+    json(M::Post, "/api/users", to_value(req)).await
+}
+
+pub async fn update_user(id: i64, req: &UpdateUserRequest) -> ApiResult<()> {
+    empty(M::Put, &format!("/api/users/{id}"), to_value(req)).await
+}
+
+pub async fn delete_user(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/users/{id}"), None).await
+}
+
+pub async fn groups() -> ApiResult<Vec<perm::Group>> {
+    json(M::Get, "/api/groups", None).await
+}
+
+pub async fn create_group(name: &str) -> ApiResult<IdResponse> {
+    json(
+        M::Post,
+        "/api/groups",
+        to_value(&NameRequest { name: name.into() }),
+    )
+    .await
+}
+
+pub async fn delete_group(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/groups/{id}"), None).await
+}
+
+pub async fn group_members(id: i64) -> ApiResult<Vec<User>> {
+    json(M::Get, &format!("/api/groups/{id}/members"), None).await
+}
+
+pub async fn add_member(group: i64, user: i64) -> ApiResult<()> {
+    empty(
+        M::Post,
+        &format!("/api/groups/{group}/members"),
+        to_value(&MemberRequest { user_id: user }),
+    )
+    .await
+}
+
+pub async fn remove_member(group: i64, user: i64) -> ApiResult<()> {
+    empty(
+        M::Delete,
+        &format!("/api/groups/{group}/members/{user}"),
+        None,
+    )
+    .await
+}
+
+pub async fn permissions() -> ApiResult<Vec<PermissionView>> {
+    json(M::Get, "/api/permissions", None).await
+}
+
+pub async fn grant(req: &GrantRequest) -> ApiResult<IdResponse> {
+    json(M::Post, "/api/permissions", to_value(req)).await
+}
+
+pub async fn revoke(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/permissions/{id}"), None).await
+}
+
+/// `resource_type` "system" | "storage" (id = storage) | "file" (id = files row).
+pub async fn effective(
+    user: i64,
+    resource_type: &str,
+    resource_id: Option<i64>,
+) -> ApiResult<EffectiveResponse> {
+    let mut url =
+        format!("/api/permissions/effective?user_id={user}&resource_type={resource_type}");
+    if let Some(id) = resource_id {
+        url.push_str(&format!("&resource_id={id}"));
+    }
+    json(M::Get, &url, None).await
+}
+
+pub async fn effective_path(user: i64, storage: i64, path: &str) -> ApiResult<EffectiveResponse> {
+    let url = format!(
+        "/api/permissions/effective?user_id={user}&resource_type=file&storage_id={storage}&path={}",
+        enc(path)
+    );
+    json(M::Get, &url, None).await
+}
+
+pub async fn audit(limit: i64) -> ApiResult<Vec<AuditEntry>> {
+    json(M::Get, &format!("/api/audit?limit={limit}"), None).await
 }
 
 // ── search ───────────────────────────────────────────────────────────────────

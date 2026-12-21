@@ -794,3 +794,227 @@ async fn rate_limit_lockout_csrf_and_headers() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(c.get("/api/nope").await.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn account_and_admin_management() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let me = a.get("/api/auth/me").await.json();
+    assert_eq!(me["is_admin"], true);
+    assert_eq!(me["twofa_enabled"], false);
+
+    // users: weak password refused, then create
+    assert_eq!(
+        a.post(
+            "/api/users",
+            json!({"username": "carol", "password": "short"})
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    let carol = a
+        .post(
+            "/api/users",
+            json!({"username": "carol", "email": "c@x.io", "password": "carolpass1"}),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let mut c = Client::new(&env);
+    assert_eq!(c.login("carol", "carolpass1").await.status, StatusCode::OK);
+    assert_eq!(c.get("/api/auth/me").await.json()["is_admin"], false);
+    assert_eq!(
+        c.get("/api/permissions").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // groups + members
+    let g = a
+        .post("/api/groups", json!({"name": "editors"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        a.post(
+            &format!("/api/groups/{g}/members"),
+            json!({"user_id": carol})
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    let members = a.get(&format!("/api/groups/{g}/members")).await.json();
+    assert_eq!(members[0]["username"], "carol");
+
+    // grant the group read on a folder BY PATH (materializes it), list with labels
+    let r = a
+        .post(
+            "/api/permissions",
+            json!({"principal_type": "group", "principal_id": g,
+        "resource_type": "file", "storage_id": sid, "path": "GameA", "grant": {"read": true}}),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let perm_id = r.json()["id"].as_i64().unwrap();
+    assert_eq!(
+        a.post(
+            "/api/permissions",
+            json!({"principal_type": "user", "principal_id": 999,
+        "resource_type": "system", "grant": {"read": true}})
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    let list = a.get("/api/permissions").await.json();
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == perm_id)
+        .unwrap()
+        .clone();
+    assert_eq!(row["principal_name"], "editors");
+    assert_eq!(row["resource_label"], "main:GameA/");
+    assert_eq!(row["grant"]["read"], true);
+    // carol (via the group) can now read GameA/ but not the storage root
+    assert_eq!(
+        c.get(&format!("/api/files?storage_id={sid}&path=GameA/"))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        c.get(&format!("/api/files?storage_id={sid}&path="))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let eff = a
+        .get(&format!(
+            "/api/permissions/effective?user_id={carol}&resource_type=file&resource_id={}",
+            row["resource_id"]
+        ))
+        .await
+        .json();
+    assert_eq!(eff["effective"]["read"], true);
+    assert_eq!(eff["effective"]["write_meta"], false);
+    let eff2 = a.get(&format!("/api/permissions/effective?user_id={carol}&resource_type=file&storage_id={sid}&path=GameA/art/pic.png")).await.json();
+    assert_eq!(eff2["effective"]["read"], true, "inherited from GameA/");
+    // removing her from the group takes the access away
+    assert_eq!(
+        a.delete(&format!("/api/groups/{g}/members/{carol}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        c.get(&format!("/api/files?storage_id={sid}&path=GameA/"))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        a.delete(&format!("/api/permissions/{perm_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // self-service password change: wrong current refused; success keeps this
+    // session, ends the other one
+    let mut c2 = Client::new(&env);
+    c2.login("carol", "carolpass1").await;
+    let r = c
+        .post(
+            "/api/auth/password",
+            json!({"current": "nope-nope", "new": "carolpass2"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        c.post(
+            "/api/auth/password",
+            json!({"current": "carolpass1", "new": "carolpass2"})
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(c.get("/api/auth/me").await.status, StatusCode::OK);
+    assert_eq!(
+        c.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        c2.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        Client::new(&env).login("carol", "carolpass1").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // admin reset + deactivate; cannot deactivate self
+    assert_eq!(
+        a.put(
+            &format!("/api/users/{carol}"),
+            json!({"password": "resetpass9"})
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        c.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        Client::new(&env).login("carol", "resetpass9").await.status,
+        StatusCode::OK
+    );
+    let admin_id = me["user"]["id"].as_i64().unwrap();
+    assert_eq!(
+        a.put(
+            &format!("/api/users/{admin_id}"),
+            json!({"is_active": false})
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2FA via API, reflected in /me
+    let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    assert!(setup["otpauth_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("otpauth://"));
+    assert_eq!(
+        a.post("/api/auth/2fa/enable", json!({"code": "000000"}))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let audit = String::from_utf8_lossy(&a.get("/api/audit?limit=200").await.body).to_string();
+    for action in [
+        "user.create",
+        "group.change",
+        "perm.grant",
+        "perm.revoke",
+        "user.password",
+        "user.update",
+    ] {
+        assert!(audit.contains(action), "audit missing {action}");
+    }
+}

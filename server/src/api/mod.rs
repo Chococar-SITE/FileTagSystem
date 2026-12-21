@@ -149,6 +149,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/me", get(auth::me))
+        .route("/auth/password", post(auth::change_password))
         .route("/auth/2fa/setup", post(auth::twofa_setup))
         .route("/auth/2fa/enable", post(auth::twofa_enable))
         .route("/auth/2fa/disable", post(auth::twofa_disable))
@@ -236,9 +237,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/groups", get(admin::list_groups).post(admin::create_group))
         .route("/groups/{id}", delete(admin::delete_group))
-        .route("/groups/{id}/members", post(admin::add_member))
+        .route(
+            "/groups/{id}/members",
+            get(admin::group_members).post(admin::add_member),
+        )
         .route("/groups/{id}/members/{uid}", delete(admin::remove_member))
-        .route("/permissions", post(admin::grant))
+        .route(
+            "/permissions",
+            get(admin::list_permissions).post(admin::grant),
+        )
         .route("/permissions/{id}", delete(admin::revoke))
         .route("/permissions/effective", get(admin::effective))
         .route("/audit", get(admin::audit))

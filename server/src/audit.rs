@@ -2,8 +2,8 @@
 //! with the same connection/transaction as the operation it records.
 
 use crate::error::Result;
+pub use filetag_shared::AuditEntry as Entry;
 use rusqlite::{params, Connection};
-use serde::Serialize;
 
 pub const LOGIN: &str = "login";
 pub const LOGIN_FAIL: &str = "login.fail";
@@ -19,17 +19,9 @@ pub const USER_CREATE: &str = "user.create";
 pub const USER_DELETE: &str = "user.delete";
 pub const STORAGE_DELETE: &str = "storage.delete";
 pub const TWOFA_CHANGE: &str = "2fa.change";
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Entry {
-    pub id: i64,
-    pub user_id: Option<i64>,
-    pub action: String,
-    pub resource_type: Option<String>,
-    pub resource_id: Option<i64>,
-    pub detail: Option<String>,
-    pub created_at: String,
-}
+pub const PASSWORD_CHANGE: &str = "user.password";
+pub const USER_UPDATE: &str = "user.update";
+pub const GROUP_CHANGE: &str = "group.change";
 
 pub fn log(
     c: &Connection,

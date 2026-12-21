@@ -1209,9 +1209,19 @@ GET    /api/storages/:id/tags?path=       依路徑取有效標籤
 GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
                                           依路徑預覽(不需 files 列;資料夾縮圖取封面或第一張圖)
 GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON)
-PUT    /api/users/:id                     啟用 / 停用帳號
+PUT    /api/users/:id                     啟用 / 停用、管理員重設密碼(兩者都會撤銷該使用者所有 refresh token)
+POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
+GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)
+GET    /api/groups/:id/members            群組成員
+GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
+GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
+                                          依路徑解釋有效權限(未 materialize 的路徑也可)
 ```
+
+- `POST /api/permissions` 對資料夾 / 檔案可改傳 `storage_id` + `path`:於同一交易 materialize `files` 列後授予;授予被拒則一併回滾。授予前檢查主體存在。
+- 群組成員異動、使用者更新、密碼變更皆寫入 `audit_log`(`group.change` / `user.update` / `user.password`)。
+- 前端新增「我的帳號」(變更密碼、2FA 設定:QR code 以 SVG 元素繪製、備用碼僅顯示一次)與「管理」(使用者、群組、權限規則與有效權限檢查、稽核紀錄)頁面。
 
 - `PUT /api/field-types/:id` 為**部分更新**(`name` / `allow_multi` / `description` 皆可省略)。
 - `GET /api/field-values/:id/aliases` 回傳 `[{id, alias}]`。

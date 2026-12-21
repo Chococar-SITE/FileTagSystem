@@ -7,11 +7,13 @@ use crate::audit;
 use crate::auth;
 use crate::catalog;
 use crate::error::Error;
-use crate::models::{Action, Group, PermSet, Permission, ResourceType};
+use crate::models::{Action, Group, PermSet, Permission, PrincipalType, ResourceType};
 use crate::perm;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use filetag_shared::{IdResponse, User};
+use filetag_shared::{
+    CreateUserRequest, GrantRequest, IdResponse, PermissionView, UpdateUserRequest, User,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -27,18 +29,10 @@ pub async fn list_users(
     Ok(axum::Json(state.db.read(auth::list_users).await?))
 }
 
-#[derive(Deserialize)]
-pub struct CreateUserReq {
-    username: String,
-    #[serde(default)]
-    email: String,
-    password: String,
-}
-
 pub async fn create_user(
     State(state): State<AppState>,
     p: Principal,
-    Json(req): Json<CreateUserReq>,
+    Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
     let uid = p.user_id;
@@ -66,27 +60,57 @@ pub async fn create_user(
     Ok((StatusCode::CREATED, axum::Json(IdResponse { id })))
 }
 
-#[derive(Deserialize)]
-pub struct UpdateUserReq {
-    is_active: Option<bool>,
-}
-
+/// Activate/deactivate and/or reset a password. Either one ends the user's
+/// existing sessions (refresh tokens revoked).
 pub async fn update_user(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
-    Json(req): Json<UpdateUserReq>,
+    Json(req): Json<UpdateUserRequest>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
-    if let Some(active) = req.is_active {
-        if id == p.user_id && !active {
-            return Err(Error::invalid("cannot deactivate yourself").into());
-        }
-        state
-            .db
-            .write(move |c| auth::set_active(c, id, active))
-            .await?;
+    if req.is_active == Some(false) && id == p.user_id {
+        return Err(Error::invalid("cannot deactivate yourself").into());
     }
+    let hash = match &req.password {
+        Some(pw) => {
+            auth::validate_password(pw)?;
+            let pw = pw.clone();
+            Some(
+                tokio::task::spawn_blocking(move || auth::hash_password(&pw))
+                    .await
+                    .map_err(Error::internal)??,
+            )
+        }
+        None => None,
+    };
+    let uid = p.user_id;
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            auth::get_user(&tx, id)?;
+            if let Some(active) = req.is_active {
+                auth::set_active(&tx, id, active)?;
+            }
+            if let Some(h) = &hash {
+                auth::set_password_hash(&tx, id, h)?;
+            }
+            if hash.is_some() || req.is_active == Some(false) {
+                auth::revoke_sessions(&tx, id)?;
+            }
+            audit::log(
+                &tx,
+                Some(uid),
+                audit::USER_UPDATE,
+                Some("user"),
+                Some(id),
+                Some(json!({"is_active": req.is_active, "password_reset": hash.is_some()})),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -149,7 +173,21 @@ pub async fn delete_group(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
-    state.db.write(move |c| auth::delete_group(c, id)).await?;
+    let me = p.user_id;
+    state
+        .db
+        .write(move |c| {
+            auth::delete_group(c, id)?;
+            audit::log(
+                c,
+                Some(me),
+                audit::GROUP_CHANGE,
+                Some("group"),
+                Some(id),
+                Some(json!({"deleted": true})),
+            )
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -165,9 +203,23 @@ pub async fn add_member(
     Json(req): Json<MemberReq>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    let uid = p.user_id;
     state
         .db
-        .write(move |c| auth::add_member(c, gid, req.user_id))
+        .write(move |c| {
+            let tx = c.transaction()?;
+            auth::add_member(&tx, gid, req.user_id)?;
+            audit::log(
+                &tx,
+                Some(uid),
+                audit::GROUP_CHANGE,
+                Some("group"),
+                Some(gid),
+                Some(json!({"add_user": req.user_id})),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -178,9 +230,23 @@ pub async fn remove_member(
     Path((gid, uid)): Path<(i64, i64)>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    let me = p.user_id;
     state
         .db
-        .write(move |c| auth::remove_member(c, gid, uid))
+        .write(move |c| {
+            let tx = c.transaction()?;
+            auth::remove_member(&tx, gid, uid)?;
+            audit::log(
+                &tx,
+                Some(me),
+                audit::GROUP_CHANGE,
+                Some("group"),
+                Some(gid),
+                Some(json!({"remove_user": uid})),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -190,16 +256,55 @@ pub async fn remove_member(
 pub async fn grant(
     State(state): State<AppState>,
     p: Principal,
-    Json(req): Json<Permission>,
+    Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     if !req.grant.any() {
         return Err(Error::invalid("grant at least one action").into());
     }
+    // Folder/file by path: stat (normalizes the path) before the write lock.
+    let target = match (req.resource_type, req.storage_id, req.path.clone()) {
+        (ResourceType::File, Some(sid), Some(raw)) => Some((
+            sid,
+            state
+                .db
+                .read(move |c| catalog::provider(c, sid)?.stat(&raw))
+                .await?,
+        )),
+        _ => None,
+    };
     let (uid, groups) = (p.user_id, p.groups.clone());
     let id = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            let exists = match req.principal_type {
+                PrincipalType::User => auth::get_user(&tx, req.principal_id).is_ok(),
+                PrincipalType::Group => tx
+                    .query_row(
+                        "SELECT 1 FROM groups WHERE id=?",
+                        [req.principal_id],
+                        |_| Ok(()),
+                    )
+                    .is_ok(),
+            };
+            if !exists {
+                return Err(Error::invalid("unknown user or group"));
+            }
+            // Assigning a permission materializes the row (§5.9); a refused
+            // grant rolls the materialization back with the transaction.
+            let resource_id = match &target {
+                Some((sid, fi)) => Some(catalog::materialize(&tx, *sid, fi)?),
+                None => req.resource_id,
+            };
+            let req = Permission {
+                id: 0,
+                principal_type: req.principal_type,
+                principal_id: req.principal_id,
+                resource_type: req.resource_type,
+                resource_id,
+                grant: req.grant,
+                is_deny: req.is_deny,
+            };
             let id = perm::grant(&tx, uid, &groups, &req)?;
             audit::log(
                 &tx,
@@ -246,6 +351,42 @@ pub async fn revoke(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct PermListQuery {
+    resource_type: Option<String>,
+    resource_id: Option<i64>,
+}
+
+/// All permission rows with readable names (system admins).
+pub async fn list_permissions(
+    State(state): State<AppState>,
+    p: Principal,
+    Query(q): Query<PermListQuery>,
+) -> ApiResult<axum::Json<Vec<PermissionView>>> {
+    sys_admin(&state, &p).await?;
+    let rt = match q.resource_type.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(ResourceType::parse(s).ok_or_else(|| Error::invalid("bad resource_type"))?),
+    };
+    Ok(axum::Json(
+        state
+            .db
+            .read(move |c| perm::list_views(c, rt, q.resource_id))
+            .await?,
+    ))
+}
+
+pub async fn group_members(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(id): Path<i64>,
+) -> ApiResult<axum::Json<Vec<User>>> {
+    sys_admin(&state, &p).await?;
+    Ok(axum::Json(
+        state.db.read(move |c| auth::group_members(c, id)).await?,
+    ))
+}
+
 pub async fn storage_permissions(
     State(state): State<AppState>,
     p: Principal,
@@ -265,6 +406,9 @@ pub struct EffectiveQuery {
     user_id: i64,
     resource_type: String,
     resource_id: Option<i64>,
+    /// For `file`: alternatively a storage + path (indexed or not).
+    storage_id: Option<i64>,
+    path: Option<String>,
 }
 
 /// Explains a user's effective permissions on a resource (§8.8).
@@ -280,6 +424,11 @@ pub async fn effective(
             let (sid, path) = match ResourceType::parse(&q.resource_type) {
                 Some(ResourceType::System) => (0, String::new()),
                 Some(ResourceType::Storage) => (q.resource_id.unwrap_or(0), String::new()),
+                Some(ResourceType::File) if q.storage_id.is_some() => {
+                    let sid = q.storage_id.unwrap_or_default();
+                    let fi = catalog::provider(c, sid)?.stat(q.path.as_deref().unwrap_or(""))?;
+                    (sid, fi.path)
+                }
                 Some(ResourceType::File) => {
                     let f = catalog::get_file(
                         c,

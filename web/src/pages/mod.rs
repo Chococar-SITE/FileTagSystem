@@ -1,8 +1,12 @@
+mod account;
+mod admin;
 mod browser;
 mod login;
 mod search;
 mod tags;
 
+pub use account::AccountPage;
+pub use admin::AdminPage;
 pub use browser::BrowserPage;
 pub use login::LoginPage;
 pub use search::SearchPage;

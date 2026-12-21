@@ -18,9 +18,7 @@ pub fn create_user(c: &Connection, username: &str, email: &str, password: &str) 
     if username.is_empty() || password.is_empty() {
         return Err(Error::invalid("username and password required"));
     }
-    if password.len() < 8 {
-        return Err(Error::invalid("password must be at least 8 characters"));
-    }
+    validate_password(password)?;
     let hash = hash_password(password)?;
     c.execute(
         "INSERT INTO users(username, email, password_hash) VALUES (?,?,?)",
@@ -35,6 +33,40 @@ pub fn create_user(c: &Connection, username: &str, email: &str, password: &str) 
         e => e.into(),
     })?;
     Ok(c.last_insert_rowid())
+}
+
+/// Minimal password policy (length; bcrypt only uses the first 72 bytes).
+pub fn validate_password(pw: &str) -> Result<()> {
+    if pw.chars().count() < 8 {
+        return Err(Error::invalid("password must be at least 8 characters"));
+    }
+    if pw.len() > 72 {
+        return Err(Error::invalid("password must be at most 72 bytes"));
+    }
+    Ok(())
+}
+
+/// Replaces a password (already validated + hashed by the caller).
+pub fn set_password_hash(c: &Connection, id: i64, hash: &str) -> Result<()> {
+    if c.execute(
+        "UPDATE users SET password_hash=? WHERE id=?",
+        params![hash, id],
+    )? == 0
+    {
+        return Err(Error::NotFound);
+    }
+    Ok(())
+}
+
+/// Ends every session of a user by revoking all refresh tokens; access
+/// tokens die at their (short) expiry, and deactivated users are refused at
+/// once by the request extractor.
+pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
+    c.execute(
+        "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL",
+        [id],
+    )?;
+    Ok(())
 }
 
 pub fn get_user(c: &Connection, id: i64) -> Result<User> {
@@ -142,6 +174,16 @@ pub fn remove_member(c: &Connection, group: i64, user: i64) -> Result<()> {
         params![user, group],
     )?;
     Ok(())
+}
+
+pub fn group_members(c: &Connection, group: i64) -> Result<Vec<User>> {
+    c.query_row("SELECT id FROM groups WHERE id=?", [group], |_| Ok(()))?;
+    let mut st = c.prepare(
+        "SELECT u.id, u.username, u.email, u.is_active FROM users u
+         JOIN user_groups ug ON ug.user_id = u.id WHERE ug.group_id=? ORDER BY u.username",
+    )?;
+    let rows = st.query_map([group], user_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn user_group_ids(c: &Connection, user: i64) -> Result<Vec<i64>> {

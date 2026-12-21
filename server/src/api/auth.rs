@@ -10,7 +10,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
-use filetag_shared::{CodeRequest, LoginRequest, LoginResponse, MeResponse, ProvidersResponse};
+use filetag_shared::{
+    CodeRequest, LoginRequest, LoginResponse, MeResponse, PasswordChange, ProvidersResponse,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -238,7 +240,34 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         .db
         .read(move |c| crate::auth::get_user(c, uid))
         .await?;
-    Ok(axum::Json(MeResponse { user }))
+    let twofa_enabled = state.auth.twofa_enabled(uid).await?;
+    let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
+    Ok(axum::Json(MeResponse {
+        user,
+        twofa_enabled,
+        is_admin,
+    }))
+}
+
+/// Changes the caller's own password; other sessions end, this one gets
+/// fresh cookies.
+pub async fn change_password(
+    State(state): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(req): Json<PasswordChange>,
+) -> ApiResult<Response> {
+    let (access, refresh) = state
+        .auth
+        .change_password(p.user_id, &req.current, &req.new)
+        .await?;
+    let sec = secure(&state, &headers);
+    Ok((
+        with_tokens(jar, &state, sec, access, refresh),
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
 }
 
 pub async fn twofa_setup(

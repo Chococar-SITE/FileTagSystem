@@ -28,7 +28,8 @@ A local-first file manager with a **structured, user-defined tagging system** �
 - **分類管理**:整棵標籤樹含使用次數、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
 - **多儲存來源抽象**:`local` 首發;`SMB` / `FTP` / `S3` 預留擴充。
 - **多人 + 細粒度權限**:user / group 主體,5 種 action,「最具體優先 + deny 優先」逐 action 判定。
-- **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP)、備用碼。
+- **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP,含 QR code 設定)、備用碼;自助變更密碼。
+- **管理介面**:使用者(建立、停用、重設密碼)、群組成員、權限規則(允許 / 拒絕,可指定到資料夾)、有效權限檢查、稽核紀錄。
 - **線上預覽**:圖片、文字、影音(HTTP Range 串流)、PDF、Office(唯讀渲染)、壓縮檔列目錄。
 - **跨平台**:Windows / Linux,單一 SQLite,易於自部署。
 
@@ -137,7 +138,8 @@ Unlike a plain file browser, this system lets users **define their own field typ
 - **Classification management** — full value tree with usage counts, field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
 - **Storage provider abstraction** — `local` first; `SMB` / `FTP` / `S3` reserved.
 - **Multi-user, fine-grained permissions** — user/group principals, 5 actions, most-specific-wins + deny-wins per action.
-- **Auth** — password, GitHub / Google OAuth, 2FA (TOTP), backup codes.
+- **Auth** — password, GitHub / Google OAuth, 2FA (TOTP with QR enrollment), backup codes; self-service password change.
+- **Admin UI** — users (create, deactivate, reset password), group membership, allow/deny permission rules down to a folder, an effective-permission checker, and the audit log.
 - **Online preview** — images, text, audio/video (HTTP Range streaming), PDF, Office (read-only), archive listing.
 - **Cross-platform** — Windows / Linux, single SQLite file, easy self-hosting.
 

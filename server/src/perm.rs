@@ -290,6 +290,43 @@ pub fn list_resource(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every permission row (optionally one resource) with readable labels.
+pub fn list_views(
+    c: &Connection,
+    rt: Option<ResourceType>,
+    resource_id: Option<i64>,
+) -> Result<Vec<filetag_shared::PermissionView>> {
+    let mut st = c.prepare(
+        "SELECT p.id, p.principal_type, p.principal_id, p.resource_type, p.resource_id,
+                p.can_read, p.can_write_meta, p.can_write_file, p.can_manage, p.can_admin, p.is_deny,
+                CASE p.principal_type WHEN 'user' THEN u.username ELSE g.name END,
+                CASE p.resource_type
+                  WHEN 'system' THEN '系統'
+                  WHEN 'storage' THEN s.name
+                  ELSE fs.name || ':' || CASE f.path WHEN '' THEN '/' ELSE f.path END END
+         FROM permissions p
+         LEFT JOIN users u ON p.principal_type='user' AND u.id=p.principal_id
+         LEFT JOIN groups g ON p.principal_type='group' AND g.id=p.principal_id
+         LEFT JOIN storage_providers s ON p.resource_type='storage' AND s.id=p.resource_id
+         LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id
+         LEFT JOIN storage_providers fs ON fs.id=f.storage_id
+         WHERE (?1 IS NULL OR p.resource_type=?1) AND (?2 IS NULL OR p.resource_id=?2)
+         ORDER BY p.resource_type, p.resource_id, p.id",
+    )?;
+    let rows = st.query_map(params![rt.map(|r| r.as_str()), resource_id], |r| {
+        Ok(filetag_shared::PermissionView {
+            permission: perm_from_row(r)?,
+            principal_name: r
+                .get::<_, Option<String>>(11)?
+                .unwrap_or_else(|| "（已刪除）".into()),
+            resource_label: r
+                .get::<_, Option<String>>(12)?
+                .unwrap_or_else(|| "（已刪除）".into()),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

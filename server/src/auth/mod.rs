@@ -169,6 +169,64 @@ impl Auth {
     }
 }
 
+impl Auth {
+    /// Self-service password change: verifies the current password (throttled
+    /// like a login), stores the new hash, and revokes every refresh token so
+    /// other sessions end. Returns a fresh token pair for the caller.
+    pub async fn change_password(
+        &self,
+        uid: i64,
+        current: &str,
+        new: &str,
+    ) -> Result<(String, String)> {
+        let key = format!("pw:{uid}");
+        if !self.limiter.allowed(&key) {
+            return Err(Error::Locked);
+        }
+        validate_password(new)?;
+        let hash = self
+            .db
+            .read(move |c| {
+                Ok(
+                    c.query_row("SELECT password_hash FROM users WHERE id=?", [uid], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                )
+            })
+            .await?;
+        let (cur, newpw) = (current.to_string(), new.to_string());
+        let (ok, new_hash) = tokio::task::spawn_blocking(move || {
+            (verify_password(&hash, &cur), hash_password(&newpw))
+        })
+        .await
+        .map_err(Error::internal)?;
+        if !ok {
+            self.limiter.fail(&key);
+            return Err(Error::invalid("current password is incorrect"));
+        }
+        self.limiter.reset(&key);
+        let new_hash = new_hash?;
+        self.db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                set_password_hash(&tx, uid, &new_hash)?;
+                revoke_sessions(&tx, uid)?;
+                crate::audit::log(
+                    &tx,
+                    Some(uid),
+                    crate::audit::PASSWORD_CHANGE,
+                    Some("user"),
+                    Some(uid),
+                    None,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        self.issue_tokens(uid).await
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_auth(db: &Db) -> Auth {
     let keys = KeyRing::new(&crate::crypto::generate_key(), &[]).unwrap();
