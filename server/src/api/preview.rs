@@ -483,6 +483,13 @@ async fn thumb_for(
         .join(&key[..2])
         .join(format!("{key}.png"));
     if let Ok(data) = tokio::fs::read(&cache).await {
+        // Refresh the entry's age so eviction is least-recently-used.
+        let c2 = cache.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(f) = std::fs::File::options().write(true).open(&c2) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+        });
         return Ok(png(data));
     }
     let spath = source.path.clone();

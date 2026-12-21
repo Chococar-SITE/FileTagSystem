@@ -19,8 +19,8 @@ use filetag_shared::{
     ValueHit,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
 use serde_json::json;
+use std::collections::HashMap;
 
 async fn vocab_admin(state: &AppState, p: &Principal) -> ApiResult<()> {
     p.require_system(state, Action::Manage).await
@@ -376,12 +376,14 @@ pub async fn search(
                 q.cursor.unwrap_or(0),
             )?;
             // Per-item read check: a storage-wide grant may still have denied subfolders.
-                        let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
+            let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
             let mut visible = Vec::with_capacity(hits.len());
             for h in hits {
                 let r = match resolvers.entry(h.storage_id) {
                     std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?)
+                    }
                 };
                 if r.check(&h.path, Action::Read) {
                     visible.push(h);
@@ -434,7 +436,14 @@ pub async fn facets(
                     .as_ref()
                     .is_some_and(|r| r.check(path, Action::Read))
             };
-            search::facets(c, q.storage_id, &q.filters, q.inherit, per_field, &mut visible)
+            search::facets(
+                c,
+                q.storage_id,
+                &q.filters,
+                q.inherit,
+                per_field,
+                &mut visible,
+            )
         })
         .await?;
     Ok(axum::Json(facets))

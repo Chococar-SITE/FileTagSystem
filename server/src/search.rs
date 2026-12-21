@@ -227,7 +227,7 @@ pub fn facets(
         args.push(Value::Integer(s));
     }
     let sql = format!(
-                "SELECT ff.file_id, ff.field_type_id, ft.name, fv.path, f.storage_id, f.path
+        "SELECT ff.file_id, ff.field_type_id, ft.name, fv.path, f.storage_id, f.path
          FROM file_fields ff
          JOIN files f ON f.id = ff.file_id
          JOIN field_values fv ON fv.id = ff.field_value_id
@@ -237,10 +237,11 @@ pub fn facets(
     let mut st = c.prepare(&sql)?;
     let mut rows = st.query(params_from_iter(args))?;
     let mut ft_names: BTreeMap<i64, String> = BTreeMap::new();
-        let mut counts: HashMap<(i64, i64), HashSet<i64>> = HashMap::new();
+    let mut counts: HashMap<(i64, i64), HashSet<i64>> = HashMap::new();
     let mut allowed: HashMap<i64, bool> = HashMap::new();
     while let Some(r) = rows.next()? {
-        let (fid, ft, name, path): (i64, i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let (fid, ft, name, path): (i64, i64, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         let (sid, fpath): (i64, String) = (r.get(4)?, r.get(5)?);
         if !*allowed.entry(fid).or_insert_with(|| visible(sid, &fpath)) {
             continue;
@@ -270,7 +271,7 @@ fn facets_inherited(
     let mut hits = Vec::new();
     let mut cursor = 0;
     loop {
-                let (page, next) = search(c, storage, filters, true, 500, cursor)?;
+        let (page, next) = search(c, storage, filters, true, 500, cursor)?;
         hits.extend(page.into_iter().filter(|h| visible(h.storage_id, &h.path)));
         match next {
             Some(n) if hits.len() < INHERIT_FACET_CAP => cursor = n,

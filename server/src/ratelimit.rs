@@ -68,7 +68,11 @@ impl Lockout {
     /// Locks a key for `lockout` once it reaches `max` failures within one
     /// `lockout`-long window; older failures are forgotten.
     pub fn new(max: u32, lockout: Duration) -> Self {
-        Lockout { inner: Mutex::new(HashMap::new()), max, lockout }
+        Lockout {
+            inner: Mutex::new(HashMap::new()),
+            max,
+            lockout,
+        }
     }
 
     pub fn allowed(&self, key: &str) -> bool {
@@ -90,7 +94,9 @@ impl Lockout {
         // Keep the map bounded: drop idle, unlocked entries.
         if g.len() > 10_000 {
             let window = self.lockout;
-            g.retain(|_, (_, start, until)| until.is_some_and(|u| u > now) || now.duration_since(*start) < window);
+            g.retain(|_, (_, start, until)| {
+                until.is_some_and(|u| u > now) || now.duration_since(*start) < window
+            });
         }
         let e = g.entry(key.to_string()).or_insert((0, now, None));
         if now.duration_since(e.1) > self.lockout {
@@ -123,7 +129,7 @@ mod tests {
     }
 
     #[test]
-        fn failures_expire_after_the_window() {
+    fn failures_expire_after_the_window() {
         let l = Lockout::new(2, Duration::from_millis(30));
         l.fail("k");
         std::thread::sleep(Duration::from_millis(40));

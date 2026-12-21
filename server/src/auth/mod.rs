@@ -57,7 +57,7 @@ pub struct Auth {
     keys: KeyRing,
     jwt: Jwt,
     refresh_ttl: Duration,
-        /// Per user+IP pair (and 2FA / password-change attempts): the normal
+    /// Per user+IP pair (and 2FA / password-change attempts): the normal
     /// threshold. Keyed by pair, so a stranger cannot lock the real user out.
     limiter: Lockout,
     /// Per source IP, 4× the threshold: one client spraying many usernames.
@@ -84,7 +84,7 @@ impl Auth {
             keys,
             jwt: Jwt::new(jwt_key, access_ttl)?,
             refresh_ttl,
-                        limiter: Lockout::new(max_fails, lockout),
+            limiter: Lockout::new(max_fails, lockout),
             ip_limiter: Lockout::new(max_fails.saturating_mul(4), lockout),
             account_limiter: Lockout::new(max_fails.saturating_mul(20), lockout),
             issuer: "FileTagSystem".into(),
@@ -104,8 +104,11 @@ impl Auth {
     /// Password login with per-account and per-IP throttling (§7.4). Failures
     /// are generic. bcrypt runs off the write lock.
     pub async fn login(&self, username: &str, password: &str, ip: &str) -> Result<LoginOutcome> {
-                let pair = format!("{username}\u{0}{ip}");
-        if !self.limiter.allowed(&pair) || !self.ip_limiter.allowed(ip) || !self.account_limiter.allowed(username) {
+        let pair = format!("{username}\u{0}{ip}");
+        if !self.limiter.allowed(&pair)
+            || !self.ip_limiter.allowed(ip)
+            || !self.account_limiter.allowed(username)
+        {
             return Err(Error::Locked);
         }
         let uname = username.to_string();
@@ -120,7 +123,7 @@ impl Auth {
             .await
             .map_err(Error::internal)?;
         match cred {
-                        Some((id, _, true)) if ok => {
+            Some((id, _, true)) if ok => {
                 self.limiter.reset(&pair);
                 self.finish_login(id).await
             }
@@ -260,25 +263,39 @@ mod lockout_tests {
     async fn a_stranger_cannot_lock_the_owner_out() {
         let (_d, db) = test_db();
         let auth = test_auth(&db); // threshold 3
-        db.write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1")).unwrap();
+        db.write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
+            .unwrap();
         for _ in 0..3 {
-            assert!(matches!(auth.login("owner", "wrong", "6.6.6.6").await, Err(Error::InvalidCredentials)));
+            assert!(matches!(
+                auth.login("owner", "wrong", "6.6.6.6").await,
+                Err(Error::InvalidCredentials)
+            ));
         }
         // the attacker's IP is locked for this account…
-        assert!(matches!(auth.login("owner", "owner-pass-1", "6.6.6.6").await, Err(Error::Locked)));
+        assert!(matches!(
+            auth.login("owner", "owner-pass-1", "6.6.6.6").await,
+            Err(Error::Locked)
+        ));
         // …but the owner, elsewhere, still gets in
-        assert!(auth.login("owner", "owner-pass-1", "10.0.0.2").await.is_ok());
+        assert!(auth
+            .login("owner", "owner-pass-1", "10.0.0.2")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
     async fn one_ip_spraying_usernames_is_locked() {
         let (_d, db) = test_db();
         let auth = test_auth(&db); // IP threshold 12
-        db.write_sync(|c| create_user(c, "real", "r@x", "real-pass-1")).unwrap();
+        db.write_sync(|c| create_user(c, "real", "r@x", "real-pass-1"))
+            .unwrap();
         for i in 0..12 {
             let _ = auth.login(&format!("guess{i}"), "x", "7.7.7.7").await;
         }
-        assert!(matches!(auth.login("real", "real-pass-1", "7.7.7.7").await, Err(Error::Locked)));
+        assert!(matches!(
+            auth.login("real", "real-pass-1", "7.7.7.7").await,
+            Err(Error::Locked)
+        ));
         assert!(auth.login("real", "real-pass-1", "10.0.0.3").await.is_ok());
     }
 }

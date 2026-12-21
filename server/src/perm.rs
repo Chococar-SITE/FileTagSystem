@@ -133,7 +133,9 @@ impl Resolver {
                 is_deny: r.get(7)?,
             })
         })?;
-        Ok(Resolver { rows: rows.collect::<rusqlite::Result<_>>()? })
+        Ok(Resolver {
+            rows: rows.collect::<rusqlite::Result<_>>()?,
+        })
     }
 
     /// Does a rule apply to `target`? A rule on a folder (path ending in `/`)
@@ -141,13 +143,19 @@ impl Resolver {
     /// a rule on `a.txt` must not leak onto `a.txt.bak`.
     fn applies(row: &Row, target: &str) -> bool {
         match row.resource_type {
-            ResourceType::File => row.path == target || (row.path.ends_with('/') && target.starts_with(&row.path)),
+            ResourceType::File => {
+                row.path == target || (row.path.ends_with('/') && target.starts_with(&row.path))
+            }
             _ => true,
         }
     }
 
     pub fn rows_for(&self, target: &str) -> Vec<Row> {
-        self.rows.iter().filter(|r| Self::applies(r, target)).cloned().collect()
+        self.rows
+            .iter()
+            .filter(|r| Self::applies(r, target))
+            .cloned()
+            .collect()
     }
 
     pub fn check(&self, target: &str, action: Action) -> bool {
@@ -160,7 +168,13 @@ impl Resolver {
 }
 
 /// The rules that apply to `target` (see [`Resolver`]).
-pub fn fetch_rows(c: &Connection, user: i64, groups: &[i64], storage_id: i64, target: &str) -> Result<Vec<Row>> {
+pub fn fetch_rows(
+    c: &Connection,
+    user: i64,
+    groups: &[i64],
+    storage_id: i64,
+    target: &str,
+) -> Result<Vec<Row>> {
     Ok(Resolver::load(c, user, groups, storage_id)?.rows_for(target))
 }
 
@@ -480,19 +494,25 @@ mod tests {
             assert!(resolve(c, 7, &[], 1, "a/b/c.txt", Action::Read)?);
             // "ab/" must not inherit from "a/"
             assert!(!resolve(c, 7, &[], 1, "ab/x", Action::Read)?);
-                        // a LIKE wildcard in the target must not widen the match
+            // a LIKE wildcard in the target must not widen the match
             assert!(!resolve(c, 7, &[], 1, "%", Action::Read)?);
             // a rule on a FILE covers only that file, not same-prefix names
-            c.execute("INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',0)", [])?;
-            grant_raw(c, &Permission {
-                id: 0,
-                principal_type: PrincipalType::User,
-                principal_id: 8,
-                resource_type: ResourceType::File,
-                resource_id: Some(20),
-                grant: READ,
-                is_deny: false,
-            })?;
+            c.execute(
+                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',0)",
+                [],
+            )?;
+            grant_raw(
+                c,
+                &Permission {
+                    id: 0,
+                    principal_type: PrincipalType::User,
+                    principal_id: 8,
+                    resource_type: ResourceType::File,
+                    resource_id: Some(20),
+                    grant: READ,
+                    is_deny: false,
+                },
+            )?;
             assert!(resolve(c, 8, &[], 1, "a.txt", Action::Read)?);
             assert!(!resolve(c, 8, &[], 1, "a.txt.bak", Action::Read)?);
             assert!(!resolve(c, 8, &[], 1, "a.txt/x", Action::Read)?);
