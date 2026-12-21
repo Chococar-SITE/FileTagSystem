@@ -164,7 +164,9 @@ jobs:
   # Skipped build jobs are fine only for a docs-only change.
   ci:
     needs: [changes, rust, web, windows, docker]
-    if: always()
+    # Not `always()`: a run superseded by a newer push is cancelled, not failed.
+    # A single job that ends up cancelled (e.g. a timeout) still fails below.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify no job failed
