@@ -6,7 +6,6 @@ use super::{hash_password, Auth, LoginOutcome};
 use crate::error::{Error, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
-use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -40,7 +39,7 @@ pub struct Pkce {
 
 fn random_url(n: usize) -> String {
     let mut b = vec![0u8; n];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    crate::crypto::fill_random(&mut b);
     B64URL.encode(b)
 }
 
