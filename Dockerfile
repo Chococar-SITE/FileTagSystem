@@ -58,5 +58,8 @@ ENV HTTP_ADDR=0.0.0.0:8080 \
     RUST_LOG=info
 VOLUME ["/data", "/keys"]
 EXPOSE 8080
-# Liveness: GET /api/health (no shell in the image; use an HTTP probe).
+# No shell or curl in the image: the server binary probes itself.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/filetag-server", "healthcheck"]
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/filetag-server"]

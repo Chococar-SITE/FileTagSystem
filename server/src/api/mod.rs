@@ -105,11 +105,18 @@ impl AppState {
     }
 
     /// May `p` perform `action` on (storage, path)? Errors count as "no".
+    /// With `REQUIRE_ADMIN_2FA`, `admin` additionally needs 2FA on the account.
     pub async fn can(&self, p: &Principal, storage_id: i64, path: &str, action: Action) -> bool {
         let (uid, groups, path) = (p.user_id, p.groups.clone(), path.to_string());
+        let gate = action == Action::Admin && self.cfg.require_admin_2fa;
         match self
             .db
-            .read(move |c| crate::perm::resolve(c, uid, &groups, storage_id, &path, action))
+            .read(move |c| {
+                if gate && !crate::auth::Auth::has_2fa(c, uid)? {
+                    return Ok(false);
+                }
+                crate::perm::resolve(c, uid, &groups, storage_id, &path, action)
+            })
             .await
         {
             Ok(ok) => ok,
@@ -122,6 +129,27 @@ impl AppState {
 
     pub async fn can_system(&self, p: &Principal, action: Action) -> bool {
         self.can(p, 0, "", action).await
+    }
+
+    /// Refuses admin-only writes that check rights inside the store layer
+    /// (granting / revoking permissions) when the 2FA policy is unmet.
+    pub async fn admin_2fa_gate(&self, p: &Principal) -> ApiResult<()> {
+        if !self.cfg.require_admin_2fa {
+            return Ok(());
+        }
+        let uid = p.user_id;
+        if self
+            .db
+            .read(move |c| crate::auth::Auth::has_2fa(c, uid))
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(crate::error::Error::Forbidden(
+                "enable two-step verification before using admin rights".into(),
+            )
+            .into())
+        }
     }
 
     /// Seeds a system admin when the install has no users.
@@ -164,6 +192,12 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/me", get(auth::me))
         .route("/auth/password", post(auth::change_password))
+        .route("/auth/sessions", get(auth::sessions))
+        .route(
+            "/auth/sessions/revoke-others",
+            post(auth::revoke_other_sessions),
+        )
+        .route("/auth/sessions/{id}", delete(auth::revoke_session))
         .route("/auth/2fa/setup", post(auth::twofa_setup))
         .route("/auth/2fa/enable", post(auth::twofa_enable))
         .route("/auth/2fa/disable", post(auth::twofa_disable))

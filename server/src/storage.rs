@@ -97,6 +97,28 @@ impl LocalProvider {
     }
 }
 
+impl LocalProvider {
+    /// Closes the check-then-open race in `resolve()`: if a path component
+    /// was swapped for a symlink after the check, the file actually opened
+    /// lies outside the root. On Linux the kernel reports the opened file's
+    /// real path (`/proc/self/fd`), so verify that; where it is unavailable
+    /// (no procfs, other OSes) the `resolve()` checks stand alone.
+    fn verify_opened(&self, f: &File) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            if let Ok(real) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
+                if !real.starts_with(&self.real_root) {
+                    return Err(Error::PathEscape);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = f;
+        Ok(())
+    }
+}
+
 /// Lexically normalizes a root-relative path: rejects control characters and
 /// drive/root prefixes, drops `.`/empty segments, and collapses `..` against a
 /// virtual root so it can never climb out. Returns the path without leading or
@@ -228,6 +250,7 @@ impl Provider for LocalProvider {
             return Err(Error::IsDir);
         }
         let f = File::open(abs)?;
+        self.verify_opened(&f)?;
         let meta = f.metadata()?;
         if meta.is_dir() {
             return Err(Error::IsDir);
@@ -269,6 +292,22 @@ mod tests {
         std::fs::write(d.path().join("secret.txt"), b"s").unwrap();
         let p = LocalProvider::new(&root).unwrap();
         (d, p)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opened_file_outside_root_is_refused() {
+        // Simulates the race: whatever `resolve()` saw, the handle that was
+        // actually opened is judged by where it really lives.
+        let (d, p) = tree();
+        let inside = File::open(p.root().join("top.txt")).unwrap();
+        assert!(p.verify_opened(&inside).is_ok());
+        let outside = File::open(d.path().join("secret.txt")).unwrap();
+        assert!(matches!(p.verify_opened(&outside), Err(Error::PathEscape)));
+        // `root-evil` shares the root's name as a string prefix: still outside.
+        std::fs::write(d.path().join("root-evil/x"), b"x").unwrap();
+        let sibling = File::open(d.path().join("root-evil/x")).unwrap();
+        assert!(matches!(p.verify_opened(&sibling), Err(Error::PathEscape)));
     }
 
     #[test]

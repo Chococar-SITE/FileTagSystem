@@ -474,6 +474,22 @@ async fn preview_raw_range_text_thumbnail_archive() {
         )
         .await;
     assert_eq!(bad.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    // compression: JSON is gzip-encoded on request; file bytes never are
+    let gz = [("accept-encoding", "gzip")];
+    let meta = c
+        .req(
+            Method::GET,
+            &format!("/api/files/{readme}/preview"),
+            None,
+            &gz,
+        )
+        .await;
+    assert_eq!(meta.headers[header::CONTENT_ENCODING], "gzip");
+    let raw_gz = c
+        .req(Method::GET, &format!("/api/files/{readme}/raw"), None, &gz)
+        .await;
+    assert!(raw_gz.headers.get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(raw_gz.body, b"hello world");
     assert_eq!(
         c.get(&format!("/api/files/{readme}/text")).await.json()["text"],
         "hello world"
@@ -1250,4 +1266,103 @@ async fn storage_lifecycle_scan_missing_relink_cover() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn signed_in_devices_list_and_sign_out() {
+    let env = setup();
+    let mut a = Client::new(&env);
+    let r = a
+        .req(
+            Method::POST,
+            "/api/auth/login",
+            Some(json!({"username": "admin", "password": ADMIN_PASS})),
+            &[("user-agent", "Laptop/1.0")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let mut b = admin(&env).await;
+
+    let list = a.get("/api/auth/sessions").await.json();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let mine = list.iter().find(|s| s["current"] == true).unwrap();
+    assert_eq!(mine["user_agent"], "Laptop/1.0");
+    assert_eq!(mine["ip"], "10.0.0.1");
+    let other = list.iter().find(|s| s["current"] == false).unwrap();
+    let other_id = other["id"].as_str().unwrap().to_string();
+
+    // sign the other device out: its unexpired access token dies at once
+    assert_eq!(
+        a.delete(&format!("/api/auth/sessions/{other_id}"))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(b.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        b.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(a.get("/api/auth/me").await.status, StatusCode::OK);
+    // unknown / not-yours ids are not found
+    assert_eq!(
+        a.delete("/api/auth/sessions/nope").await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // "sign out everywhere else" keeps only this device
+    let mut c = admin(&env).await;
+    let r = a
+        .post("/api/auth/sessions/revoke-others", json!({}))
+        .await
+        .json();
+    assert_eq!(r["count"], 1);
+    assert_eq!(c.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
+    let list = a.get("/api/auth/sessions").await.json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    // logout ends this session too
+    assert_eq!(
+        a.post("/api/auth/logout", json!({})).await.status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn admin_rights_need_2fa_when_required() {
+    let env = setup_with(|cfg| cfg.require_admin_2fa = true);
+    let mut a = admin(&env).await;
+    let me = a.get("/api/auth/me").await.json();
+    assert_eq!(me["is_admin"], false);
+    assert_eq!(me["admin_needs_2fa"], true);
+    assert_eq!(a.get("/api/users").await.status, StatusCode::FORBIDDEN);
+    let grant = json!({"principal_type": "user", "principal_id": 1,
+        "resource_type": "system", "grant": {"read": true}});
+    assert_eq!(
+        a.post("/api/permissions", grant.clone()).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // enabling 2FA (still allowed without admin) unlocks the rights
+    let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let secret = setup["secret"].as_str().unwrap();
+    let code = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap()
+        .generate_current()
+        .to_string();
+    assert_eq!(
+        a.post("/api/auth/2fa/enable", json!({ "code": code }))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let me = a.get("/api/auth/me").await.json();
+    assert_eq!(me["is_admin"], true);
+    assert_eq!(me["admin_needs_2fa"], false);
+    assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
 }

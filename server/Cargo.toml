@@ -18,7 +18,7 @@ serde_json.workspace = true
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
-tower-http = { version = "0.7", features = ["fs", "catch-panic", "limit"] }
+tower-http = { version = "0.7", features = ["fs", "catch-panic", "limit", "compression-br", "compression-gzip"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

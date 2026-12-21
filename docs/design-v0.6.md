@@ -949,6 +949,8 @@ Server 端把結果按**具體度**排序(file 列依 `path` 長度 desc > stora
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
 - **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。
+- **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
+- **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,授予 / 撤銷權限也會被拒;啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授。
 
@@ -1254,6 +1256,9 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **權限規則比對**:資料夾規則(路徑以 `/` 結尾)涵蓋其下所有項目;**檔案規則只涵蓋該檔案本身**(舊版以字串前綴比對,對 `a.txt` 的規則會誤套到 `a.txt.bak`)。`perm::Resolver` 一次載入使用者在某儲存空間的所有規則後於記憶體判定,搜尋結果與**分面計數**都逐筆過濾不可讀的項目。
 - **登入鎖定**:一般門檻以「帳號 + IP」計(陌生人無法把帳號擁有者鎖在外面),另有每 IP 4 倍、每帳號 20 倍的寬鬆門檻;失敗次數超過鎖定時間窗即遺忘。
 - **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留)的稽核紀錄,並 `PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
+- **資料庫備份**:每日以 `VACUUM INTO` 從唯讀連線寫出一致快照到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。還原:停止伺服器,把快照複製回資料庫檔案位置。
+- **容器運維**:`filetag-server healthcheck` 對本機 `/api/health` 發請求(映像沒有 shell / curl,Dockerfile 的 `HEALTHCHECK` 用它);收到 SIGTERM(`docker stop`)會優雅關機。
+- **傳輸壓縮**:JSON 與網頁資源以 brotli / gzip 壓縮(WASM 約縮為 1/3);原檔下載(帶 `Content-Disposition`)與 Range 回應一律不壓縮,以維持位元組範圍語意。
 - **含繼承搜尋**:從最具選擇性條件的已貼標項目出發,以 `(storage_id, path)` 索引範圍取其子孫——資料夾 `A/` 涵蓋 `["A/", "A0")`(`'0'` 是 `'/'` 的下一個位元組);成本隨符合數量而非整個檔案庫大小增長。
 - **大型資料夾**:前端每次呈現 300 列(「顯示更多」)、可依名稱篩選、可全選目前顯示的項目。
 - **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,CI 必跑。

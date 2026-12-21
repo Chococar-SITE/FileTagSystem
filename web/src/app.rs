@@ -17,6 +17,8 @@ pub struct Session {
     pub user: RwSignal<Option<User>>,
     pub is_admin: RwSignal<bool>,
     pub twofa: RwSignal<bool>,
+    /// Admin rights locked until 2FA is enabled (server policy).
+    pub admin_needs_2fa: RwSignal<bool>,
 }
 
 impl Session {
@@ -27,6 +29,7 @@ impl Session {
             if let Ok(m) = api::me().await {
                 s.is_admin.set(m.is_admin);
                 s.twofa.set(m.twofa_enabled);
+                s.admin_needs_2fa.set(m.admin_needs_2fa);
             }
         });
     }
@@ -104,6 +107,7 @@ pub fn App() -> impl IntoView {
         user,
         is_admin: RwSignal::new(false),
         twofa: RwSignal::new(false),
+        admin_needs_2fa: RwSignal::new(false),
     };
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
@@ -121,6 +125,7 @@ pub fn App() -> impl IntoView {
         if let Ok(m) = api::me().await {
             session.is_admin.set(m.is_admin);
             session.twofa.set(m.twofa_enabled);
+            session.admin_needs_2fa.set(m.admin_needs_2fa);
             user.set(Some(m.user));
         }
         checked.set(true);
@@ -144,6 +149,12 @@ pub fn App() -> impl IntoView {
                 <Show when=move || user.get().is_some() fallback=|| view! { <LoginPage/> }>
                     <NavBar/>
                     <main class="main">
+                        {move || session.admin_needs_2fa.get().then(|| view! {
+                            <div class="card policy-banner">
+                                "系統要求管理員先啟用兩步驟驗證，啟用後才能使用管理功能。"
+                                <a href="/account">"前往啟用"</a>
+                            </div>
+                        })}
                         <Routes fallback=|| view! { <p class="center muted">"找不到頁面"</p> }>
                             <Route path=path!("/") view=|| view! { <Redirect path="/browser"/> }/>
                             <Route path=path!("/login") view=|| view! { <Redirect path="/browser"/> }/>

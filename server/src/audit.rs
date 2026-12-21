@@ -25,6 +25,7 @@ pub const GROUP_CHANGE: &str = "group.change";
 pub const FILE_FORGET: &str = "file.forget";
 pub const FILE_RELINK: &str = "file.relink";
 pub const COVER_SET: &str = "cover.set";
+pub const SESSION_REVOKE: &str = "session.revoke";
 
 pub fn log(
     c: &Connection,
