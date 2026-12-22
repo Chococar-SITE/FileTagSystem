@@ -1,6 +1,5 @@
 use super::*;
-use crate::db::test_db;
-use crate::db::Connection;
+use crate::db::{params, test_db, Connection};
 use crate::error::Error;
 use crate::search;
 use crate::storage::FileInfo;
@@ -504,6 +503,45 @@ fn value_search_short_long_and_injection_safe() {
         assert_eq!(search::search_values(c, "%", None, 10)?.len(), 1); // literal %
         assert_eq!(search::search_values(c, "\" OR \"", None, 10)?.len(), 0);
         assert!(search::search_values(c, "  ", None, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The items below each tag are looked up once. Checking them one by one
+/// against every folder with the other tag took minutes for this library.
+#[test]
+fn inherit_search_by_two_tags_does_not_multiply() {
+    let (_d, db) = test_db();
+    db.write_tx_sync(|c| {
+        let sid = storage(c);
+        let (work, chara) = (ft(c, "作品", false), ft(c, "角色", true));
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let amiya = create_value(c, chara, None, "阿米婭")?;
+        let mut st = c.prepare("INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)")?;
+        for d in 0..200 {
+            st.execute(params![sid, format!("A{d}/"), true])?;
+            for f in 0..100 {
+                st.execute(params![sid, format!("A{d}/{f}.png"), false])?;
+                st.execute(params![sid, format!("B{d}/{f}.png"), false])?;
+            }
+        }
+        let tag = "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
+                   SELECT id, ?, ? FROM files WHERE path LIKE ?";
+        c.execute(tag, params![work, ark.id, "A%/"])?;
+        c.execute(tag, params![chara, amiya.id, "B%.png"])?;
+        apply_by_path(c, sid, &dir("A7/7.png"), None, amiya.id)?;
+        let filters = [(work, ark.id), (chara, amiya.id)].map(|(t, v)| SearchFilter {
+            field_type_id: t,
+            field_value_id: v,
+            strict: false,
+        });
+        let start = std::time::Instant::now();
+        let (hits, _) = search::search(c, None, &filters, true, 50, 0)?;
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "A7/7.png");
         Ok(())
     })
     .unwrap();
