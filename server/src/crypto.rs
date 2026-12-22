@@ -49,6 +49,7 @@ fn key_id(key: &[u8]) -> String {
 }
 
 /// The active key plus retired keys kept for decryption.
+#[derive(Clone)]
 pub struct KeyRing {
     keys: HashMap<String, Vec<u8>>,
     active_id: String,

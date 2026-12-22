@@ -6,9 +6,10 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
+use headless_chrome::protocol::cdp::Emulation;
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -86,6 +87,23 @@ fn start_server() -> Option<Server> {
 }
 
 fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
+    let password = [("ADMIN_PASSWORD", ADMIN_PASS)];
+    launch(&[&password, env].concat(), Stdio::inherit())
+}
+
+/// A server that has not been set up, and the code to do so from its log.
+fn start_new_server() -> Option<(Server, String)> {
+    let mut server = launch(&[], Stdio::piped())?;
+    let mut log = BufReader::new(server.child.stderr.take().unwrap()).lines();
+    let code = log
+        .find_map(|l| Some(l.unwrap().split_once("設定碼:")?.1.trim().to_string()))
+        .expect("setup code");
+    // Nobody reading would block the server once the pipe is full.
+    std::thread::spawn(move || log.for_each(drop));
+    Some((server, code))
+}
+
+fn launch(env: &[(&str, &str)], stderr: Stdio) -> Option<Server> {
     let bin = std::env::var("E2E_SERVER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"));
@@ -124,14 +142,17 @@ fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
         .port();
     let base = format!("http://127.0.0.1:{port}");
     let child = Command::new(&bin)
+        .env_remove("ADMIN_PASSWORD")
+        .env_remove("DB_PATH")
+        .env_remove("DATABASE_URL")
         .env("HTTP_ADDR", format!("127.0.0.1:{port}"))
         .env("DATA_DIR", dir.path().join("data"))
         .env("APP_KEYFILE", dir.path().join("keys/master.key"))
-        .env("ADMIN_PASSWORD", ADMIN_PASS)
         .env("WEB_DIST", &web)
         .env("RUST_LOG", "warn")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .expect("start server");
     let server = Server {
@@ -634,6 +655,175 @@ fn leaving_mid_scan_filters_and_selects() {
     );
 }
 
+impl Ui {
+    /// Runs a statement in the page.
+    fn run(&self, js: &str) {
+        self.tab.evaluate(&format!("{js}; 0"), false).unwrap();
+    }
+
+    /// The button of the row with this name.
+    fn row_button(&self, name: &str, title: &str) -> headless_chrome::Element<'_> {
+        self.xpath(&format!(
+            "//div[contains(@class,'row-item')][.//button[normalize-space(.)='{name}']]//button[@title='{title}']"
+        ))
+    }
+
+    fn open(&self, folder: &str) {
+        self.xpath(&format!(
+            "//button[contains(@class,'name') and normalize-space(.)='{folder}']"
+        ))
+        .click()
+        .unwrap();
+    }
+}
+
+const FOCUS: &str =
+    "(() => { const e = document.activeElement; return e.title || e.ariaLabel; })()";
+
+/// A folder that does not answer holds up no other one, and meanwhile offers
+/// nothing of the last; every name can be opened; "back" leads back.
+#[test]
+fn getting_around() {
+    let Some(server) = start_server() else { return };
+    let odd = "50%20off & 100% #1?";
+    std::fs::create_dir_all(server.library.join(odd)).unwrap();
+    std::fs::write(server.library.join(odd).join("found.txt"), b"x").unwrap();
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    for (name, dir) in [("first", ""), ("second", "作品A")] {
+        ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": server.library.join(dir)}),
+        );
+    }
+    ui.go("/search");
+    ui.see("依分類瀏覽");
+    ui.nav("/browser");
+    ui.wait_count(".row-item", 3);
+    ui.run("history.back()");
+    ui.see("依分類瀏覽");
+    ui.wait_text("document.title", "搜尋 · FileTag");
+
+    ui.nav("/browser");
+    ui.open(odd);
+    ui.xpath("//button[normalize-space(.)='found.txt']");
+    ui.wait_text("document.title", &format!("{odd} · FileTag"));
+    ui.run("history.back()");
+    ui.wait_count(".row-item", 3);
+
+    ui.run(
+        "window.answer = fetch; window.fetch = r =>
+           /files.*path=(%E4%BD%9C%E5%93%81A%2F)?$/.test(r.url) ? new Promise(() => {}) : answer(r)",
+    );
+    ui.open("作品A");
+    ui.wait_count(".row-item", 0);
+    ui.run("window.fetch = r => /files.*A%2F$/.test(r.url) ? new Promise(() => {}) : answer(r)");
+    ui.click_text("button", "根目錄");
+    ui.open("作品B");
+    ui.xpath("//button[normalize-space(.)='cover.png']");
+}
+
+/// The keyboard gets into the preview and back out; a double click is one
+/// click; on a phone, a long page leaves the tabs their room.
+#[test]
+fn keyboard_double_click_and_phone() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.go("/browser");
+    ui.open("作品A");
+    ui.row_button("readme.txt", "預覽").focus().unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.see("<b>not html</b>");
+    ui.wait_text(FOCUS, "關閉");
+    ui.tab.press_key("Escape").unwrap();
+    ui.wait_count(".drawer", 0);
+    ui.wait_text(FOCUS, "預覽");
+    ui.row_button("readme.txt", "標籤").focus().unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(FOCUS, "項目的標籤");
+
+    let grant = |action: &str| {
+        serde_json::json!({"principal_type": "user", "principal_id": 1,
+            "resource_type": "storage", "resource_id": st["id"], "grant": {action: true}})
+    };
+    for action in ["read", "write_meta", "manage"] {
+        ui.api("POST", "/api/permissions", grant(action));
+    }
+    ui.go("/admin?tab=perms");
+    let rules = || {
+        let all = ui.api("GET", "/api/permissions", Value::Null);
+        all.as_array().expect("permissions").len()
+    };
+    let before = rules();
+    let double_click = "(async () => {
+        const { x, y } = document.querySelector('.table .actions button').getBoundingClientRect();
+        for (const detail of [1, 2]) {
+            const click = new MouseEvent('click', { detail, bubbles: true, cancelable: true });
+            document.elementFromPoint(x + 9, y + 9).dispatchEvent(click);
+            await new Promise(done => setTimeout(done, 300));
+        }
+    })()";
+    ui.wait_count(".table .actions button", before);
+    ui.tab.evaluate(double_click, true).unwrap();
+    ui.wait_count(".table .actions button", before - 1);
+    assert_eq!(rules(), before - 1);
+
+    // Nothing seems to happen, so the button is pressed again.
+    ui.go("/admin?tab=groups");
+    ui.fill("input[placeholder='新群組名稱']", "編輯");
+    ui.run(
+        "window.answer = fetch;
+         window.fetch = r => new Promise(done => setTimeout(done, 500)).then(() => answer(r))",
+    );
+    for _ in 0..2 {
+        ui.run("document.querySelector('.split form button').click()");
+    }
+    ui.xpath("//button[contains(@class,'field-item')][.='編輯']");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ui.count(".toast-err"), 0, "it has worked");
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 340, "height": 500, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/admin?tab=perms");
+    ui.wait_count(".table .actions button", before - 1);
+    for part in [".tabs", ".table"] {
+        let height = format!("String(document.querySelector('{part}').offsetHeight > 30)");
+        ui.wait_text(&height, "true");
+    }
+    // The tabs scroll sideways: the open one is in view, also after a change.
+    let in_view = "(() => {
+        const [tabs, open] = ['.tabs', '.tabs .active'].map(
+            css => document.querySelector(css).getBoundingClientRect());
+        return String(open.left >= tabs.left && open.right <= tabs.right);
+    })()";
+    ui.go("/admin?tab=audit");
+    ui.wait_text(in_view, "true");
+    ui.run("document.querySelector('.tabs a').click()");
+    ui.wait_text(
+        "document.querySelector('.tabs .active').textContent",
+        "儲存空間",
+    );
+    ui.wait_text(in_view, "true");
+}
+
 /// Someone with read access to a single folder finds it, and is offered only
 /// what they may do.
 #[test]
@@ -704,4 +894,122 @@ fn reader_of_one_folder() {
     ui.see("尚無標籤");
     assert_eq!(ui.count(".picker"), 0, "read-only: no tag picker");
     assert_eq!(ui.count(".toolbar .btn"), 0, "read-only: no scan button");
+}
+
+impl Ui {
+    /// Like `fill`, for the input or selection with this label.
+    fn answer(&self, label: &str, value: &str) {
+        let js = "function (value) {
+            this.value = value;
+            for (const e of ['input', 'change']) this.dispatchEvent(new Event(e, { bubbles: true }));
+        }";
+        self.xpath(&format!(
+            "//label[starts-with(normalize-space(.), '{label}')]//*[self::input or self::select]"
+        ))
+        .call_js_fn(js, vec![value.into()], false)
+        .unwrap();
+    }
+}
+
+/// A database made on the server for tests, and its account of the same name.
+struct Made<'a> {
+    url: &'a str,
+    name: &'a str,
+}
+
+impl Drop for Made<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new("psql")
+            .arg(self.url)
+            .args([
+                "-c",
+                &format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name),
+            ])
+            .args(["-c", &format!("DROP ROLE IF EXISTS {}", self.name)])
+            .output();
+    }
+}
+
+/// A new server is set up in the browser, and its administrator sees which
+/// database it uses. With `TEST_DATABASE_URL` it also moves to PostgreSQL and
+/// back.
+#[test]
+fn first_start_and_database() {
+    let Some((server, code)) = start_new_server() else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.see("這台伺服器是新的");
+    ui.answer("設定碼", "0123456789abcdef");
+    ui.answer("帳號", "admin");
+    ui.answer("密碼", ADMIN_PASS);
+    ui.answer("再輸入一次密碼", "something else");
+    ui.click_text("button", "完成設定");
+    ui.see("兩次輸入的密碼不一致");
+    ui.answer("再輸入一次密碼", ADMIN_PASS);
+    ui.click_text("button", "完成設定");
+    ui.see("設定碼不正確");
+    ui.answer("設定碼", &code);
+    ui.click_text("button", "完成設定");
+    // Signed in already.
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    ui.see("新增儲存空間");
+
+    ui.go("/admin?tab=database");
+    ui.see("filetag.db");
+    ui.answer("主機", "127.0.0.1");
+    ui.answer("連接埠", "1");
+    ui.answer("連線加密", "off");
+    ui.see("明文");
+    ui.answer("管理員的密碼", "wrong");
+    ui.click_text("button", "測試連線");
+    ui.see("連不上資料庫伺服器");
+
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        return;
+    };
+    // postgres://user:password@host:port/…
+    let (user, rest) = url
+        .split_once("://")
+        .and_then(|(_, r)| r.split_once(':'))
+        .expect("TEST_DATABASE_URL");
+    let (password, rest) = rest.split_once('@').expect("TEST_DATABASE_URL");
+    let address = rest.split('/').next().unwrap();
+    let (host, port) = address.rsplit_once(':').unwrap_or((address, "5432"));
+    let name = format!("ft_e2e_{}", std::process::id());
+    let _made = Made {
+        url: &url,
+        name: &name,
+    };
+    ui.answer("主機", host);
+    ui.answer("連接埠", port);
+    ui.answer("資料庫名稱", &name);
+    ui.answer("資料庫的帳號", &name);
+    ui.answer("資料庫伺服器的管理員", user);
+    ui.answer("管理員的密碼", password);
+    ui.click_text("button", "測試連線");
+    ui.see("可以建立資料庫與帳號");
+    ui.answer("您在這個網站的密碼", ADMIN_PASS);
+    ui.click_text("button", "開始搬移");
+    ui.see("搬移完成");
+    ui.xpath(&format!(
+        "//code[contains(., '{name}@{host}:{port}/{name}')]"
+    ));
+
+    ui.click_text("label", "SQLite 檔案");
+    ui.answer("您在這個網站的密碼", ADMIN_PASS);
+    ui.click_text("button", "開始搬移");
+    ui.xpath("//code[contains(., 'filetag.db')]");
+    ui.see("搬移完成");
+    // Still signed in, and both are in the log.
+    ui.go("/admin?tab=audit");
+    ui.wait_text(
+        "String([...document.querySelectorAll('td')].filter(e => e.textContent === '搬移資料庫').length)",
+        "2",
+    );
 }

@@ -4,22 +4,23 @@
 use crate::api;
 use crate::app::{notice, vocab};
 use crate::components::{ChipList, PreviewDrawer};
+use crate::latest::latest;
 use crate::util::{browse_href, build_qs, crumb_label, search_query_from};
 use filetag_shared::paths::{file_name, parent_dir};
 use filetag_shared::{SearchFilter, SearchQuery, SearchResult, ValueHit};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::hooks::{use_location, use_navigate};
+use leptos_router::hooks::{use_navigate, use_url};
 
 const PAGE: i64 = 60;
 
 #[component]
 pub fn SearchPage() -> impl IntoView {
-    let location = use_location();
+    let url = use_url();
     let navigate = use_navigate();
     let notice = notice();
     let vocab = vocab();
-    let q = Memo::new(move |_| search_query_from(&location.search.get()));
+    let q = Memo::new(move |_| url.with(|u| search_query_from(u.search())));
     let set_q = {
         let navigate = navigate.clone();
         move |mut nq: SearchQuery| {
@@ -58,14 +59,16 @@ pub fn SearchPage() -> impl IntoView {
             out
         }
     });
-    let facets = LocalResource::new(move || {
-        let q = q.get();
-        async move { api::facets(&q).await }
-    });
+    let facets = latest(
+        move || q.get(),
+        RwSignal::new(0),
+        |q| async move { api::facets(&q).await },
+    );
 
     let results = RwSignal::new(Vec::<SearchResult>::new());
     let next = RwSignal::new(None::<i64>);
     let loading = RwSignal::new(false);
+    let failed = RwSignal::new(None::<String>);
     // Answers may overtake each other when conditions change quickly; only the
     // one to the latest question counts.
     let latest = StoredValue::new(0u32);
@@ -73,6 +76,7 @@ pub fn SearchPage() -> impl IntoView {
         let turn = latest.get_value() + 1;
         latest.set_value(turn);
         let mut query = q.get_untracked();
+        failed.set(None);
         if query.filters.is_empty() {
             results.set(Vec::new());
             next.set(None);
@@ -96,7 +100,13 @@ pub fn SearchPage() -> impl IntoView {
                     }
                     next.set(r.next_cursor);
                 }
-                Err(e) => notice.err(e),
+                Err(e) if cursor.is_some() => notice.err(e),
+                // What is there answers the question before.
+                Err(e) => {
+                    results.set(Vec::new());
+                    next.set(None);
+                    failed.set(Some(e.to_string()));
+                }
             }
             loading.set(false);
         });
@@ -152,22 +162,23 @@ pub fn SearchPage() -> impl IntoView {
                             if query.filters.is_empty() {
                                 return view! { <p class="hint">"尚未選擇條件。可從上方搜尋，或點下方的分類。"</p> }.into_any();
                             }
+                            // By id: they may still be those of the conditions before.
                             let lbls = labels.get().unwrap_or_default();
                             query.filters.iter().enumerate().map(|(i, f)| {
-                                let label = lbls.get(i).cloned().flatten()
+                                let label = lbls.iter().flatten().find(|h| h.value.id == f.field_value_id)
                                     .map(|h| format!("{}：{}", h.field_type_name, crumb_label(&h.breadcrumb, &h.value.value)))
                                     .unwrap_or_else(|| format!("{}：#{}", vocab.name_of(f.field_type_id), f.field_value_id));
                                 let strict = f.strict;
                                 let (set_a, set_b) = (set_q.clone(), set_q.clone());
                                 view! {
                                     <div class="filter">
-                                        <span class="grow">{label}</span>
+                                        <span class="grow">{label.clone()}</span>
                                         <button class="toggle" class:on=strict
                                             title="開：只找剛好是這個值；關：也包含它底下的子分類"
                                             on:click=move |_| { let mut nq = q.get_untracked(); nq.filters[i].strict = !strict; set_a(nq); }>
                                             {if strict { "僅此值" } else { "含子分類" }}
                                         </button>
-                                        <button class="chip-x" title="移除條件"
+                                        <button class="chip-x" title="移除條件" aria-label=format!("移除條件 {label}")
                                             on:click=move |_| { let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
                                     </div>
                                 }
@@ -227,6 +238,19 @@ pub fn SearchPage() -> impl IntoView {
                 </section>
             </aside>
             <section class="results">
+                <p class="muted small" role="status">
+                    {move || if q.get().filters.is_empty() || failed.get().is_some() {
+                        String::new()
+                    } else if loading.get() {
+                        "搜尋中…".into()
+                    } else {
+                        format!("{} 項{}", results.with(Vec::len), if next.get().is_some() { "以上" } else { "" })
+                    }}
+                </p>
+                {move || failed.get().map(|e| view! {
+                    <p class="error" role="alert">{e}" "
+                        <button class="btn small" on:click=move |_| load(None)>"重試"</button></p>
+                })}
                 {move || {
                     if q.get().filters.is_empty() {
                         return view! { <div class="empty">
@@ -236,12 +260,11 @@ pub fn SearchPage() -> impl IntoView {
                     }
                     let rs = results.get();
                     if rs.is_empty() && next.get().is_none() {
-                        return view! { <div class="empty"><p>{if loading.get() { "搜尋中…" } else { "沒有符合的項目" }}</p>
-                            {(!q.get().inherit && !loading.get()).then(|| view! { <p class="hint">"資料夾裡的檔案只繼承標籤；可勾選「包含繼承」把它們也列出來。"</p> })}
-                        </div> }.into_any();
+                        return (!loading.get() && failed.with(Option::is_none)).then(|| view! { <div class="empty"><p>"沒有符合的項目"</p>
+                            {(!q.get().inherit).then(|| view! { <p class="hint">"資料夾裡的檔案只繼承標籤；可勾選「包含繼承」把它們也列出來。"</p> })}
+                        </div> }).into_any();
                     }
                     view! {
-                        <p class="muted small">{format!("{} 項{}", rs.len(), if next.get().is_some() { "以上" } else { "" })}</p>
                         <div class="grid">
                             {rs.into_iter().map(|r| view! { <Card r=r preview=preview/> }).collect_view()}
                         </div>
@@ -268,7 +291,8 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
     let (sid, path, is_dir) = (r.storage_id, r.path.clone(), r.is_dir);
     view! {
         <div class="card result">
-            <a class="card-thumb" href=open_href.clone()>
+            // The name below is the same link.
+            <a class="card-thumb" href=open_href.clone() tabindex="-1" aria-hidden="true">
                 {move || if failed.get() {
                     view! { <span class="icon big">{if is_dir { "📁" } else { "📄" }}</span> }.into_any()
                 } else {
@@ -278,7 +302,7 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
             <div class="card-body">
                 <a class="card-name" href=open_href title=r.path.clone()>{file_name(&r.path).to_string()}</a>
                 <p class="muted small ellipsis" title=r.path.clone()>{r.path.clone()}</p>
-                {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{v}</p> })}
+                {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{if v.is_empty() { "/".into() } else { v }}</p> })}
                 <ChipList chips=r.tags.clone() compact=true/>
                 {(!is_dir).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
             </div>

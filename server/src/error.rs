@@ -25,6 +25,9 @@ pub enum Error {
     InvalidCredentials,
     #[error("too many attempts, try again later")]
     Locked,
+    /// Everything is being moved to another database (§2.4).
+    #[error("{}", filetag_shared::MOVING)]
+    Moving,
     #[error("path escapes root")]
     PathEscape,
     #[error("is a directory")]

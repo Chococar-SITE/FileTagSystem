@@ -29,6 +29,9 @@ pub const SECRETS: &[&str] = &[
     "APP_MASTER_KEY",
     "APP_JWT_KEY",
     "ADMIN_PASSWORD",
+    "DATABASE_URL",
+    // Not ours, but in the same `.env` (docker-compose.yml).
+    "POSTGRES_PASSWORD",
     "GITHUB_OAUTH_CLIENT_SECRET",
     "GOOGLE_OAUTH_CLIENT_SECRET",
 ];
@@ -71,6 +74,10 @@ pub struct Config {
     pub http_addr: String,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
+    /// PostgreSQL, instead of the SQLite file at `db_path`; empty: not set.
+    pub database_url: String,
+    /// Something was set that says how to start, so do so without asking.
+    pub unattended: bool,
     /// APP_MASTER_KEY (base64, 32 bytes); empty → keyfile.
     pub master_key_b64: String,
     /// Out-of-tree keyfile fallback.
@@ -123,6 +130,10 @@ impl Config {
         let cfg = Config {
             http_addr: http_addr(),
             db_path,
+            database_url: env("DATABASE_URL").trim().into(),
+            unattended: ["ADMIN_PASSWORD", "DB_PATH"]
+                .iter()
+                .any(|k| !env(k).is_empty()),
             data_dir,
             master_key_b64: env("APP_MASTER_KEY"),
             keyfile_path: PathBuf::from(env_or("APP_KEYFILE", "filetag-master.key")),
@@ -167,6 +178,8 @@ impl Config {
             http_addr: "127.0.0.1:0".into(),
             data_dir: dir.to_path_buf(),
             db_path: dir.join("t.db"),
+            database_url: String::new(),
+            unattended: true,
             master_key_b64: String::new(),
             keyfile_path: dir.join("master.key"),
             access_ttl: Duration::from_secs(900),
@@ -249,9 +262,13 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
         .map(|(k, v)| {
             let v = v.trim();
             let quoted = ['"', '\''].iter().find_map(|q| {
-                let (inside, rest) = v.strip_prefix(*q)?.rsplit_once(*q)?;
-                let rest = rest.trim_start();
-                (rest.is_empty() || rest.starts_with('#')).then_some(inside)
+                let v = v.strip_prefix(*q)?;
+                // The first quote with nothing but a comment after it, which
+                // may have quotes of its own.
+                v.match_indices(*q).find_map(|(i, _)| {
+                    let rest = v[i + 1..].trim_start();
+                    (rest.is_empty() || rest.starts_with('#')).then_some(&v[..i])
+                })
             });
             let v = quoted.unwrap_or_else(|| {
                 let comment =
@@ -374,7 +391,8 @@ mod tests {
     fn env_file_lines() {
         let got = parse_env_file(
             "# comment\n\nA=1\n B = two words \nC=\"q=u#oted\"\nexport D='x'\nEMPTY=\nnonsense\n\
-             E=false # why\nF=a#b\nG= # only a comment\nH=\"a # b\" # c\nI=it's\tok\t#x\n",
+             E=false # why\nF=a#b\nG= # only a comment\nH=\"a # b\" # c\nI=it's\tok\t#x\n\
+             J=\"a\"b\" # not \"c\"\n",
         );
         let want = [
             ("A", "1"),
@@ -387,6 +405,7 @@ mod tests {
             ("G", ""),
             ("H", "a # b"),
             ("I", "it's\tok"),
+            ("J", "a\"b"),
         ];
         assert_eq!(got.len(), want.len());
         for ((k, v), (wk, wv)) in got.iter().zip(want) {

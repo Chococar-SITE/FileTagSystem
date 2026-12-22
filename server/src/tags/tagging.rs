@@ -1,21 +1,26 @@
 //! Applying values to items, and resolving inherited tags (§4.2, §5.6, §5.9).
 
 use super::vocab::{breadcrumbs, get_value};
-use crate::catalog::materialize;
+use crate::catalog::{id_list, materialize, materialize_all};
 use crate::db::placeholders;
+use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::storage::FileInfo;
 use filetag_shared::paths::ancestor_paths;
 use filetag_shared::{EffectiveField, FieldRef, TagChip};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Applies a value to a materialized item. The field type is taken from the
 /// value itself; a caller-supplied `ft` that disagrees is rejected, so a value
 /// can never be filed under the wrong field. Single-value fields replace the
 /// previous value (§4.1).
 pub fn apply(c: &Connection, file_id: i64, ft: Option<i64>, value_id: i64) -> Result<()> {
+    apply_to(c, &id_list(&[file_id]), ft, value_id)
+}
+
+/// [`apply`] for all `files` (see [`id_list`]) at once.
+fn apply_to(c: &Connection, files: &str, ft: Option<i64>, value_id: i64) -> Result<()> {
     let v = get_value(c, value_id).map_err(|e| match e {
         Error::NotFound => Error::invalid("unknown field value"),
         e => e,
@@ -30,13 +35,17 @@ pub fn apply(c: &Connection, file_id: i64, ft: Option<i64>, value_id: i64) -> Re
     )?;
     if !allow_multi {
         c.execute(
-            "DELETE FROM file_fields WHERE file_id=? AND field_type_id=? AND field_value_id<>?",
-            params![file_id, v.field_type_id, value_id],
+            "DELETE FROM file_fields WHERE field_type_id=? AND field_value_id<>?
+               AND file_id IN (SELECT value FROM json_each(?))",
+            params![v.field_type_id, value_id, files],
         )?;
     }
+    // `f.*` is the id: the column has another name in PostgreSQL.
     c.execute(
-        "INSERT INTO file_fields(file_id, field_type_id, field_value_id) VALUES (?,?,?) ON CONFLICT DO NOTHING",
-        params![file_id, v.field_type_id, value_id],
+        "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
+         SELECT f.*, ?, ? FROM (SELECT value FROM json_each(?)) AS f WHERE TRUE
+         ON CONFLICT DO NOTHING",
+        params![v.field_type_id, value_id, files],
     )?;
     Ok(())
 }
@@ -76,7 +85,9 @@ pub struct BatchOp {
     pub fi: FileInfo,
 }
 
-/// Applies/removes across many targets (§5.11). Run inside a transaction.
+/// Applies/removes across many targets (§5.11), returning their ids. How many
+/// statements that takes depends on the changes, not on the number of targets:
+/// nothing else can be written meanwhile. Run inside a transaction.
 pub fn batch(
     c: &Connection,
     ops: &[BatchOp],
@@ -84,19 +95,29 @@ pub fn batch(
     remove_fields: &[i64],
     remove_values: &[FieldRef],
 ) -> Result<Vec<i64>> {
-    let mut ids = Vec::with_capacity(ops.len());
+    let mut by_storage: BTreeMap<i64, Vec<&FileInfo>> = BTreeMap::new();
     for op in ops {
-        let fid = materialize(c, op.storage_id, &op.fi)?;
-        for ft in remove_fields {
-            remove_field(c, fid, *ft)?;
-        }
-        for r in remove_values {
-            remove_value(c, fid, r.field_type_id, r.field_value_id)?;
-        }
-        for r in apply_refs {
-            apply(c, fid, Some(r.field_type_id), r.field_value_id)?;
-        }
-        ids.push(fid);
+        by_storage.entry(op.storage_id).or_default().push(&op.fi);
+    }
+    let mut ids = Vec::with_capacity(ops.len());
+    for (sid, items) in by_storage {
+        ids.extend(materialize_all(c, sid, &items)?);
+    }
+    let files = id_list(&ids);
+    c.execute(
+        "DELETE FROM file_fields WHERE file_id IN (SELECT value FROM json_each(?))
+           AND field_type_id IN (SELECT value FROM json_each(?))",
+        [&files, &id_list(remove_fields)],
+    )?;
+    for r in remove_values {
+        c.execute(
+            "DELETE FROM file_fields WHERE field_type_id=? AND field_value_id=?
+               AND file_id IN (SELECT value FROM json_each(?))",
+            params![r.field_type_id, r.field_value_id, files],
+        )?;
+    }
+    for r in apply_refs {
+        apply_to(c, &files, Some(r.field_type_id), r.field_value_id)?;
     }
     Ok(ids)
 }

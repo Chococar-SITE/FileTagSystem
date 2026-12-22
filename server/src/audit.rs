@@ -1,9 +1,9 @@
 //! Audit log (§7.5): who did what to which resource. Callers write the entry
 //! with the same connection/transaction as the operation it records.
 
+use crate::db::{params, Connection};
 use crate::error::Result;
 pub use filetag_shared::AuditEntry as Entry;
-use rusqlite::{params, Connection};
 
 pub const LOGIN: &str = "login";
 pub const LOGIN_FAIL: &str = "login.fail";
@@ -31,6 +31,7 @@ pub const SESSION_REVOKE: &str = "session.revoke";
 pub const USER_RECOVER: &str = "user.recover";
 pub const STORAGE_CREATE: &str = "storage.create";
 pub const STORAGE_UPDATE: &str = "storage.update";
+pub const DATABASE_MOVE: &str = "database.move";
 
 pub fn log(
     c: &Connection,

@@ -8,12 +8,14 @@ mod extract;
 mod files;
 mod middleware;
 mod preview;
+mod site;
 mod storages;
 mod tags;
 mod web;
 
 pub use error::{ApiError, ApiResult};
 pub use extract::Principal;
+pub use site::Site;
 
 use crate::auth::{Auth, OAuthProvider};
 use crate::config::Config;
@@ -22,7 +24,6 @@ use crate::db::Db;
 use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
-use crate::ratelimit::TokenBucket;
 use crate::storage::{FileInfo, Provider};
 use crate::transcode::Transcoder;
 use axum::extract::DefaultBodyLimit;
@@ -37,10 +38,8 @@ pub struct AppState {
     pub db: Db,
     pub auth: Arc<Auth>,
     pub jobs: Jobs,
-    pub limiter: Arc<TokenBucket>,
-    /// Separate, 10× larger bucket for media bytes (thumbnails, raw), which
-    /// a single page requests by the dozen.
-    pub media_limiter: Arc<TokenBucket>,
+    /// The program around this state, except in tests.
+    site: Option<Arc<Site>>,
     /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
     /// (pixel-limited), so unbounded parallelism is a memory-exhaustion lever.
     pub thumb_slots: Arc<tokio::sync::Semaphore>,
@@ -96,11 +95,7 @@ impl AppState {
             );
         }
         Ok(AppState {
-            limiter: Arc::new(TokenBucket::new(cfg.api_rate_per_sec, cfg.api_rate_burst)),
-            media_limiter: Arc::new(TokenBucket::new(
-                cfg.api_rate_per_sec * 10.0,
-                cfg.api_rate_burst * 10.0,
-            )),
+            site: None,
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),
@@ -224,12 +219,12 @@ impl AppState {
     }
 
     /// Seeds a system admin when the install has no users.
-    pub fn bootstrap(&self, username: &str, password: &str) -> Result<bool> {
+    pub fn bootstrap(&self, username: &str, email: &str, password: &str) -> Result<bool> {
         self.db.write_tx_sync(|c| {
             if crate::auth::count_users(c)? > 0 {
                 return Ok(false);
             }
-            let id = crate::auth::create_user(c, username, &format!("{username}@local"), password)?;
+            let id = crate::auth::create_user(c, username, email, password)?;
             crate::perm::grant_raw(
                 c,
                 &Permission {
@@ -248,6 +243,10 @@ impl AppState {
             Ok(true)
         })
     }
+}
+
+async fn health() -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({"status": "ok"}))
 }
 
 /// Builds the router with the global middleware stack.
@@ -372,14 +371,14 @@ pub fn router(state: AppState) -> Router {
         .route("/permissions/{id}", delete(admin::revoke))
         .route("/permissions/effective", get(admin::effective))
         .route("/audit", get(admin::audit))
-        .route(
-            "/health",
-            get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
-        )
+        .route("/database", get(site::status))
+        .route("/database/check", post(site::check))
+        .route("/database/move", post(site::start_move))
+        .route("/health", get(health))
         .fallback(|| async { ApiError::from(Error::NotFound) })
         .layer(DefaultBodyLimit::max(1 << 20));
 
     let app = Router::new().nest("/api", api);
     let app = web::attach(app, &state.cfg.web_dist);
-    middleware::global(app, state.clone()).with_state(state)
+    middleware::global(app, middleware::Front::new(state.cfg.clone())).with_state(state)
 }

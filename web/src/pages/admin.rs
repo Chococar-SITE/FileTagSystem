@@ -4,6 +4,7 @@
 use crate::api;
 use crate::app::{notice, Session};
 use crate::components::ScanControl;
+use crate::pages::database::DatabaseTab;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
     AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact,
@@ -12,8 +13,8 @@ use filetag_shared::{
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::components::A;
 use leptos_router::hooks::use_query_map;
+use wasm_bindgen::JsCast;
 
 const ACTIONS: [(&str, &str, &str); 6] = [
     ("read", "讀取", "瀏覽、搜尋、預覽、下載"),
@@ -63,15 +64,27 @@ pub fn AdminPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let query = use_query_map();
     let tab = Memo::new(move |_| query.with(|q| q.get("tab").unwrap_or_else(|| "users".into())));
-    // Shared lists, refetched after any change.
+    let notice = notice();
+    // Shared lists, refetched after any change. An empty one must not claim
+    // that there are none when they could not be read.
     let version = RwSignal::new(0u32);
     let users = LocalResource::new(move || {
         version.get();
-        async move { api::users().await.unwrap_or_default() }
+        async move {
+            api::users()
+                .await
+                .map_err(|e| notice.err(e))
+                .unwrap_or_default()
+        }
     });
     let groups = LocalResource::new(move || {
         version.get();
-        async move { api::groups().await.unwrap_or_default() }
+        async move {
+            api::groups()
+                .await
+                .map_err(|e| notice.err(e))
+                .unwrap_or_default()
+        }
     });
     let ctx = AdminCtx {
         version,
@@ -79,23 +92,42 @@ pub fn AdminPage() -> impl IntoView {
         groups,
     };
     let link = move |key: &'static str, label: &'static str| {
-        view! { <A href=format!("/admin?tab={key}") attr:class=move || if tab.get() == key { "tab active" } else { "tab" }>{label}</A> }
+        let current = move || tab.get() == key;
+        // Not `<A>`, to which all of them are the current page.
+        view! { <a href=format!("/admin?tab={key}") class="tab" class:active=current
+        aria-current=move || current().then_some("page")>{label}</a> }
     };
+    // On a phone the tabs scroll sideways: bring the open one into view, once it
+    // is marked. Not `scrollIntoView`, which may move the page as well.
+    let tabs = NodeRef::<leptos::html::Nav>::new();
+    Effect::new(move |_| {
+        tab.track();
+        let Some(nav) = tabs.get() else { return };
+        request_animation_frame(move || {
+            if let Ok(Some(open)) = nav.query_selector(".active") {
+                let open: web_sys::HtmlElement = open.unchecked_into();
+                let room = nav.client_width() - open.offset_width();
+                nav.set_scroll_left(open.offset_left() - nav.offset_left() - room / 2);
+            }
+        });
+    });
     view! {
         <Show when=move || session.is_admin.get() fallback=|| view! { <p class="center muted pad">"需要系統管理員權限。"</p> }>
             <div class="page wide">
-                <nav class="tabs">
+                <nav class="tabs" aria-label="管理" node_ref=tabs>
                     {link("storages", "儲存空間")}
                     {link("users", "使用者")}
                     {link("groups", "群組")}
                     {link("perms", "權限")}
                     {link("audit", "稽核紀錄")}
+                    {link("database", "資料庫")}
                 </nav>
                 {move || match tab.get().as_str() {
                     "groups" => view! { <GroupsTab ctx=ctx/> }.into_any(),
                     "perms" => view! { <PermsTab ctx=ctx/> }.into_any(),
                     "audit" => view! { <AuditTab ctx=ctx/> }.into_any(),
                     "storages" => view! { <StoragesTab/> }.into_any(),
+                    "database" => view! { <DatabaseTab/> }.into_any(),
                     _ => view! { <UsersTab ctx=ctx/> }.into_any(),
                 }}
             </div>
@@ -388,13 +420,14 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
                     }
                     ms.into_iter().map(|u| {
                         let uid = u.id;
+                        let label = format!("將 {} 移出群組", u.username);
                         view! { <span class="chip"><span class="chip-value">{u.username}</span>
-                            <button class="chip-x" title="移出群組" on:click=move |_| remove(uid)>"×"</button></span> }
+                            <button class="chip-x" title="移出群組" aria-label=label on:click=move |_| remove(uid)>"×"</button></span> }
                     }).collect_view().into_any()
                 }}
             </div>
             <form class="row" on:submit=add>
-                <select required on:change=move |ev| pick.set(event_target_value(&ev)) prop:value=move || pick.get()>
+                <select required aria-label="使用者" on:change=move |ev| pick.set(event_target_value(&ev)) prop:value=move || pick.get()>
                     <option value="">"— 加入使用者 —"</option>
                     {move || {
                         let current: Vec<i64> = members.get().unwrap_or_default().iter().map(|u| u.id).collect();
@@ -523,7 +556,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                     </select>
                 </label>
                 <label>" "
-                    <select required on:change=move |ev| pid.set(event_target_value(&ev)) prop:value=move || pid.get()>
+                    <select required aria-label="選擇對象" on:change=move |ev| pid.set(event_target_value(&ev)) prop:value=move || pid.get()>
                         <option value="">"— 選擇 —"</option>
                         {move || match ptype.get() {
                             PrincipalType::User => ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view().into_any(),
@@ -585,7 +618,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                         view! {
                             <tr>
                                 <td>{who}</td>
-                                <td>{r.resource_label.clone()}</td>
+                                <td class="path">{r.resource_label.clone()}</td>
                                 <td>{if r.permission.is_deny { "拒絕：" } else { "" }}{action_badges(r.permission.grant, r.permission.is_deny)}</td>
                                 <td class="actions"><button class="btn small" on:click=move |_| revoke(id)>"撤銷"</button></td>
                             </tr>
@@ -632,11 +665,11 @@ fn EffectiveCard(
         <form class="card stack" on:submit=check>
             <h3>"檢查有效權限"</h3>
             <div class="row">
-                <select required on:change=move |ev| { user.set(event_target_value(&ev)); result.set(None); }>
+                <select required aria-label="使用者" on:change=move |ev| { user.set(event_target_value(&ev)); result.set(None); }>
                     <option value="">"— 使用者 —"</option>
                     {move || ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view()}
                 </select>
-                <select on:change=move |ev| { sid.set(event_target_value(&ev)); result.set(None); }>
+                <select aria-label="範圍" on:change=move |ev| { sid.set(event_target_value(&ev)); result.set(None); }>
                     <option value="">"系統層級"</option>
                     {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
                 </select>
@@ -684,6 +717,7 @@ fn action_label(a: &str) -> &str {
         "file.relink" => "重新對應路徑",
         "cover.set" => "設定封面",
         "2fa.change" => "兩步驟驗證異動",
+        "database.move" => "搬移資料庫",
         other => other,
     }
 }

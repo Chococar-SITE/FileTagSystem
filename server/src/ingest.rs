@@ -6,12 +6,11 @@
 //! misflags rows outside it.
 
 use crate::catalog;
-use crate::db::Db;
+use crate::db::{params, params_from_iter, Db, Param};
 use crate::error::{Error, Result};
 use filetag_scanner::ndjson::FileRecord;
 use filetag_scanner::scan::{walk, ScanOptions};
 use filetag_shared::{ScanSettings, ScanStatus};
-use rusqlite::params;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -35,6 +34,8 @@ pub struct Ingestor<'a> {
     scan_start: String,
     buf: Vec<FileRecord>,
     done: i64,
+    /// Of these, how many could not be stored.
+    left_out: usize,
     settings: ScanSettings,
 }
 
@@ -82,6 +83,7 @@ impl<'a> Ingestor<'a> {
             scan_start: ts(),
             buf: Vec::with_capacity(BATCH),
             done: 0,
+            left_out: 0,
             settings,
         }
     }
@@ -106,31 +108,36 @@ impl<'a> Ingestor<'a> {
         }
         let (sid, prefix, start) = (self.storage_id, &self.prefix, &self.scan_start);
         let batch = &self.buf;
-        self.db.write_tx_sync(|tx| {
-            {
-                let mut st = tx.prepare_cached(
-                    "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at_fs, last_scanned, path_status)
-                     VALUES (?,?,?,?,?,?,?, 'ok')
-                     ON CONFLICT(storage_id, path) DO UPDATE SET
-                       is_dir=excluded.is_dir, size_bytes=excluded.size_bytes,
-                       modified_at_fs=excluded.modified_at_fs, created_at_fs=excluded.created_at_fs,
-                       last_scanned=excluded.last_scanned, path_status='ok'",
-                )?;
-                for r in batch {
-                    st.execute(params![
-                        sid,
-                        format!("{prefix}{}", r.path),
-                        r.is_dir,
-                        r.size_bytes.map(|s| s as i64),
-                        r.modified_at_fs.map(crate::clock::rfc3339),
-                        r.created_at_fs.map(crate::clock::rfc3339),
-                        start,
-                    ])?;
-                }
+        let left_out = self.db.write_tx_sync(|tx| {
+            let paths = batch.iter().map(|r| (r, format!("{prefix}{}", r.path)));
+            let (fits, too_long): (Vec<_>, Vec<_>) = paths.partition(|(_, path)| tx.fits(path));
+            for (_, path) in &too_long {
+                tracing::warn!("too long for PostgreSQL, left out: {path:?}");
             }
-            Ok(())
+            let rows = fits.into_iter().map(|(r, path)| {
+                [
+                    sid.value(),
+                    path.value(),
+                    r.is_dir.value(),
+                    r.size_bytes.map(|s| s as i64).value(),
+                    r.modified_at_fs.map(crate::clock::rfc3339).value(),
+                    r.created_at_fs.map(crate::clock::rfc3339).value(),
+                    start.value(),
+                ]
+            });
+            tx.execute_many(
+                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at_fs, last_scanned, path_status)
+                 VALUES (?,?,?,?,?,?,?, 'ok')
+                 ON CONFLICT(storage_id, path) DO UPDATE SET
+                   is_dir=excluded.is_dir, size_bytes=excluded.size_bytes,
+                   modified_at_fs=excluded.modified_at_fs, created_at_fs=excluded.created_at_fs,
+                   last_scanned=excluded.last_scanned, path_status='ok'",
+                rows.map(params_from_iter),
+            )?;
+            Ok(too_long.len())
         })?;
         self.done += self.buf.len() as i64;
+        self.left_out += left_out;
         self.buf.clear();
         Ok(())
     }
@@ -142,7 +149,7 @@ impl<'a> Ingestor<'a> {
     /// left alone, since a failed read is no evidence that anything is gone.
     /// The scanned folder itself is excluded (the scanner does not emit its
     /// root), as are never-scanned rows (`last_scanned IS NULL`: tag-only rows).
-    pub fn finish(mut self, unread: &[String]) -> Result<i64> {
+    pub fn finish(mut self, unread: &[String]) -> Result<Scanned> {
         self.flush()?;
         let (sid, prefix, start) = (
             self.storage_id,
@@ -169,17 +176,24 @@ impl<'a> Ingestor<'a> {
                 })?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            for (id, path) in unseen {
-                if !excluded_by(&settings, &path) && !unknown(&path) {
-                    tx.execute("UPDATE files SET path_status='missing' WHERE id=?", [id])?;
-                }
-            }
+            let gone: Vec<i64> = unseen
+                .iter()
+                .filter(|(_, path)| !excluded_by(&settings, path) && !unknown(path))
+                .map(|(id, _)| *id)
+                .collect();
+            tx.execute(
+                "UPDATE files SET path_status='missing' WHERE id IN (SELECT value FROM json_each(?))",
+                [catalog::id_list(&gone)],
+            )?;
             if prefix.is_empty() {
                 catalog::mark_scanned(tx, sid, &ts())?;
             }
             Ok(())
         })?;
-        Ok(self.done)
+        Ok(Scanned {
+            items: self.done - self.left_out as i64,
+            unread: unread.len() + self.left_out,
+        })
     }
 }
 
@@ -270,12 +284,9 @@ pub fn run_scan(
             "the storage folder is empty; nothing was marked missing",
         ));
     }
-    let items = ing.finish(&report.unread)?;
-    progress.store(items, Ordering::Relaxed);
-    Ok(Scanned {
-        items,
-        unread: report.unread.len(),
-    })
+    let scanned = ing.finish(&report.unread)?;
+    progress.store(scanned.items, Ordering::Relaxed);
+    Ok(scanned)
 }
 
 struct Job {
@@ -347,7 +358,7 @@ impl Jobs {
                 )
             }))
             .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
-            let _ = db.checkpoint();
+            let _ = db.tidy();
             jobs.finish(storage_id, result, cancel.load(Ordering::Relaxed));
         });
         Ok(())
@@ -405,6 +416,10 @@ impl Jobs {
         self.jobs()
             .get(&id)
             .is_some_and(|j| j.status.state == "scanning")
+    }
+
+    pub fn any_running(&self) -> bool {
+        self.jobs().values().any(|j| j.status.state == "scanning")
     }
 
     /// Did a scan of the whole storage fail, or get cancelled, less than
@@ -466,7 +481,7 @@ mod tests {
         db.write_sync(|c| {
             c.execute_batch(
                 "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
-                 INSERT INTO files(storage_id,path,is_dir) VALUES (1,'tagonly/',1);",
+                 INSERT INTO files(storage_id,path,is_dir) VALUES (1,'tagonly/',TRUE);",
             )?;
             Ok(())
         })
@@ -480,7 +495,7 @@ mod tests {
         ] {
             ing.push(r).unwrap();
         }
-        assert_eq!(ing.finish(&[]).unwrap(), 4);
+        assert_eq!(ing.finish(&[]).unwrap().items, 4);
         let last: Option<String> = db
             .read_sync(|c| {
                 Ok(c.query_row(

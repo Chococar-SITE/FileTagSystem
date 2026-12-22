@@ -14,27 +14,28 @@
 |---|---|---|---|
 | 掃描器 | Rust(lib + CLI) | `scanner/` | 掃本地檔案,回傳 `FileRecord` / CLI 輸出 **NDJSON**(**不碰 DB**)|
 | 共用型別 | Rust | `shared/` | API 型別 + 純函式(路徑、查詢字串),前後端共用 |
-| API Server | Rust(axum + rusqlite) | `server/` | 網路服務、**SQLite 唯一寫者**、權限、標籤、搜尋、預覽 |
+| API Server | Rust(axum) | `server/` | 網路服務、**資料庫唯一寫者**、權限、標籤、搜尋、預覽 |
 | Web UI | Rust(Leptos CSR → WASM) | `web/` | 瀏覽 / 標籤 / 搜尋 / 分類管理;Trunk 建置 |
-| 資料庫 | SQLite | (資料目錄) | rusqlite `bundled`(含 FTS5);WAL |
+| 資料庫 | SQLite(預設)或 PostgreSQL 14+ | (資料目錄)/ 外部 | rusqlite `bundled`(含 FTS5、WAL);tokio-postgres。選擇、首次設定精靈與搬移見 §2.4(`database.rs`、`api/site.rs`)|
 | 設計文件 | — | `docs/` | 完整規格 v0.6 |
 
 ## 鐵則(違反即出 bug)
 
-1. **單一寫者**:SQLite **只由 `server/` 寫**,且只經 `Db::write*`(一條 Mutex 包住的寫連線);讀用 `Db::read*`(唯讀連線池,寫入會失敗)。掃描器只產生記錄,由 `ingest` 攝入。(§2, §3.4, §7.1)
+1. **單一寫者**:資料庫**只由 `server/` 寫**,且只經 `Db::write*`(一條 Mutex 包住的寫連線);讀用 `Db::read*`(唯讀連線池,寫入會失敗)。掃描器只產生記錄,由 `ingest` 攝入。PostgreSQL 另以 advisory lock 保證只有一台伺服器。(§2, §3.4, §7.1)
 2. **路徑格式**:`files.path` = 相對 root、正斜線、**目錄結尾帶 `/`**(如 `Projects/GameA/`)。所有 `path LIKE ? || '%'` 前綴比對都依賴它。掃描器負責正規化(Windows 的反斜線→正斜線、`\\?\` 繞長路徑;全形 ／ 與其他系統上的反斜線是檔名的一部分,原樣保留)。`resolve` 會逐層比對資料夾實際列出的名稱(大小寫等別名一律「找不到」,否則可繞過 deny),新的 provider 也要做到。**使用者給的 path 先過 `storage::clean_rel`(或 provider `stat` 回傳的正規化 path)再做權限檢查**,否則 `x/../Denied/` 可繞過 deny。(§3.2, §4.0)
-3. **每條連線必設 PRAGMA**:`foreign_keys=ON`(預設 **OFF** 且**逐連線**設定 —— 漏設則所有 FK / `ON DELETE CASCADE` 形同註解)、`journal_mode=WAL`、`busy_timeout=5000`、`synchronous=NORMAL`。集中在 `db.rs` 的 `configure()`,新增連線一律走它。(§4.0, §7.1)
+3. **每條 SQLite 連線必設 PRAGMA**:`foreign_keys=ON`(預設 **OFF** 且**逐連線**設定 —— 漏設則所有 FK / `ON DELETE CASCADE` 形同註解)、`journal_mode=WAL`、`busy_timeout=5000`、`synchronous=NORMAL`。集中在 `db.rs` 的 `configure()`,新增連線一律走它;PostgreSQL 的連線設定在 `db/pg.rs` 的 `SETUP`。(§4.0, §7.1)
 4. **標籤只存直接套用的節點**,不往下複製。**繼承在查詢時用 path 動態算**(不靠 `parent_id` 鏈、不寫庫);往上找最近(path 最長)的覆蓋值即停。(§4.2)
 5. **`field_values` 用 Materialized Path**:`path` 形如 `/1/3/5/`,查子孫 `path LIKE '/1/%'` —— **前綴務必帶尾斜線**,否則 `/1%` 誤中 `/10/`。移動節點 = 整段舊前綴→新前綴替換 + **防環**檢查。(§5.4)
 6. **Lazy materialize**:`files` 列存在 ⟺ 被掃描 **OR** 曾貼標 **OR** 設過縮圖 **OR** 指派過權限。列目錄是即時 `ListDir()` 再 `LEFT JOIN files`;**by-path 貼標前先 upsert 出 `files` 列**再寫 `file_fields`。(§2.3, §5.9)
 7. **`allow_multi=FALSE` 無法靠 PK 擋**:`tags::apply` 先清同欄位舊值;遷移 0003 另有 `BEFORE INSERT` trigger 擋單選第二值與「值不屬於該欄位」。**欄位一律由值推得**,不信任呼叫端傳的 `field_type_id`。(§4.1)
 8. **權限解析**:主體 = 使用者 ∪ 其群組;資源鏈最具體→一般(檔案 → 各層父資料夾 → storage → system);停在第一個「提到該 action」的層級,**同層 deny 勝**,整鏈沉默 = **預設拒絕**。用 path 前綴**一條 SQL** 撈完整鏈再判定(前綴比對用 `substr(target,1,length(f.path)) = f.path`,**不要用 LIKE**:資料夾名含 `_`/`%` 會變萬用字元)。**授予權限需 `admin` 且不可超授**(防提權)。(§6.3, §6.4)
 9. **missing 清掃限定掃描前綴內**:標 `missing` 的 `UPDATE` 必加前綴條件(`substr(path,1,length(:root)) = :root`),否則重掃子目錄會誤判前綴外舊列為已刪除。`files.path` 的前綴比對都用 substr;LIKE 只用在 `field_values.path`(只含數字與 `/`)。**取消 / 中斷的掃描絕不清掃**;讀不到的地方(`WalkReport.unread`)與空的根目錄也不清掃;被掃描設定排除的路徑也不標 missing(`ingest::excluded_by`)。(§3.4, §8.10)
-10. **Schema 遷移**:`PRAGMA user_version` 版本化,`server/src/db/migrations/NNNN_*.sql` 有序套用(登錄於 `db.rs` 的 `MIGRATIONS`),每版單一交易、升級前 `VACUUM INTO` 備份;**絕不在執行期臨時拼 DDL**、不改已發佈的遷移檔。(§4.4)
+10. **Schema 遷移**:**每個版本兩個檔案、同一編號**:`server/src/db/migrations/NNNN_*.sql`(SQLite,登錄於 `db.rs` 的 `MIGRATIONS`,`PRAGMA user_version`,每版單一交易、升級前 `VACUUM INTO` 備份)與 `server/src/db/postgres/NNNN_*.sql`(`PG_MIGRATIONS`,`schema_version` 表,全部同一筆交易);新資料表 / 欄位也要加進 `db/transfer.rs` 的 `TABLES`。**絕不在執行期臨時拼 DDL**、不改已發佈的遷移檔。(§4.4)
+11. **SQL 兩種資料庫都要能跑**(規則在 `db/sql.rs` 開頭):`IS NOT DISTINCT FROM ?`(不是 `IS ?`)、`TRUE` / `FALSE`(不是 1 / 0)、`ON CONFLICT DO NOTHING`(不是 `OR IGNORE`)、`FROM` 的子查詢要取名(PostgreSQL 15 以前必要);新列的 id 用 `c.insert(..)`,逐列寫入大量資料用 `c.execute_many(..)`。型別一律用 `crate::db` 的 `Connection` / `params!`,不直接用 rusqlite 的。(§4.0)
 
 ## 安全(公開 repo,務必小心)
 
-- **密鑰只走環境變數,絕不進 repo / DB / log**:`APP_MASTER_KEY`(32B、base64)。AES-256-GCM 加密欄位:`user_2fa.totp_secret`、`storage_providers.config` 內憑證、OAuth client secret;密文存 `keyid:base64(nonce‖ct)` 以利輪替。密碼走 bcrypt、備用碼走 hash。(§7.2)
+- **密鑰只走環境變數,絕不進 repo / DB / log**:`APP_MASTER_KEY`(32B、base64)。AES-256-GCM 加密欄位:`user_2fa.totp_secret`、`storage_providers.config` 內憑證、OAuth client secret、`database.json` 的資料庫密碼;密文存 `keyid:base64(nonce‖ct)` 以利輪替。密碼走 bcrypt、備用碼走 hash。(§7.2)
 - **抗量子(PQC)**:不使用 P-256 / RSA 等公開金鑰演算法。對外連線的 TLS 一律用 `tls.rs`(X25519MLKEM768、只用 TLS 1.3);自己簽發、自己驗證的東西用 HMAC,不用公開金鑰簽章。`deny.toml` 禁止相關函式庫。(§7.2)
 - **路徑穿越**:Storage Provider 單一收斂點 `resolve()` —— `filepath.Clean`+前置斜線、`EvalSymlinks`、加分隔符的前綴比對;通過後**仍要**跑 §6.3 `read` 權限。**絕不**把使用者 path 直接交給 `os.Open` / 遠端 client。(§7.3)
 - **SSRF**(SMB/FTP/S3):封鎖私網段與 `169.254.169.254`,DNS 解析後驗 IP(防 rebinding),驗 302 / 預簽名 URL 目標。(§7.3)
@@ -49,14 +50,15 @@
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
   - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。影片轉檔的測試需要 `ffmpeg`(以 `TRANSCODE=cpu` 執行,不需 GPU),同樣會略過;`FFMPEG_REQUIRED=1` 改為失敗。
+  - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。CI 跑 14、18、19。動到 SQL 時請在本機跑一次最舊的版本。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **檔案 I/O 不可佔用資料庫連線**:`catalog::provider` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
-- **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`tls`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
+- **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`tls`/`config` → `db` → `database` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
-- 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080)。
+- 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`;不設 `ADMIN_PASSWORD` 會進入首次設定精靈);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080)。
 - 部署:`Dockerfile`(`scratch` + 靜態 musl 執行檔、非 root;base image 以 digest 釘選)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像(`v*-rc1` 這類後綴 = 預覽版,不動 `latest`);在 Actions 頁手動執行 Release 是只建置不發佈的演練。CI 另有 Windows 建置/測試與 Docker 建置。
-- 機密一律環境變數,範本見 `.env.example`;**真實 `.env`、`*.db`、keyfile、`config.toml` 已被 `.gitignore` 擋下,勿提交**。
+- 機密一律環境變數,範本見 `.env.example`;**真實 `.env`、`*.db`、`database.json`、keyfile、`config.toml` 已被 `.gitignore` 擋下,勿提交**。
 - 提交前確認沒有把密鑰 / 憑證 / 個資 / 內部路徑寫進任何檔案(本 repo 公開)。
 
 ## 里程碑 (§10)

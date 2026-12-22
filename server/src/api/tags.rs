@@ -337,9 +337,12 @@ pub async fn usage(
 
 // ── search ───────────────────────────────────────────────────────────────────
 
-/// How many fully hidden pages one search request may skip (it then returns an
-/// empty page with a cursor to continue from).
-const MAX_EMPTY_PAGES: usize = 200;
+/// How many hits in a row that the caller may not see one search request skips
+/// at most (it then returns an empty page with a cursor to continue from).
+const MAX_HIDDEN: i64 = 10_000;
+
+/// The largest page `search::search` gives.
+const LARGEST_PAGE: i64 = 500;
 
 fn parse_search(pairs: &[(String, String)]) -> SearchQuery {
     SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -371,23 +374,20 @@ pub async fn search(
         .read(move |c| {
             // Per-item read check: a storage-wide grant may still have denied subfolders.
             let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
-            let mut visible = Vec::new();
+            let mut visible: Vec<search::Hit> = Vec::new();
+            let limit = q.limit.filter(|l| (1..=LARGEST_PAGE).contains(l));
+            let limit = limit.unwrap_or(50);
             let mut next = q.cursor.or(Some(0));
             // A page may consist entirely of items the caller cannot read (or
-            // that an override excludes); go on until there is something to show.
-            for _ in 0..MAX_EMPTY_PAGES {
-                let Some(cursor) = next.filter(|_| visible.is_empty()) else {
-                    break;
-                };
+            // that an override excludes); go on until there is something to
+            // show. Each page is a whole search, so the next ones are large.
+            let (mut size, mut skipped) = (limit, 0);
+            while let Some(cursor) = next.filter(|_| visible.is_empty() && skipped < MAX_HIDDEN) {
                 let hits;
-                (hits, next) = search::search(
-                    c,
-                    q.storage_id,
-                    &q.filters,
-                    q.inherit,
-                    q.limit.unwrap_or(50),
-                    cursor,
-                )?;
+                (hits, next) =
+                    search::search(c, q.storage_id, &q.filters, q.inherit, size, cursor)?;
+                skipped += size;
+                size = LARGEST_PAGE;
                 for h in hits {
                     let r = match resolvers.entry(h.storage_id) {
                         std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
@@ -395,9 +395,14 @@ pub async fn search(
                             v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?)
                         }
                     };
-                    if r.check(&h.path, Action::Read) {
-                        visible.push(h);
+                    if !r.check(&h.path, Action::Read) {
+                        continue;
                     }
+                    if visible.len() as i64 == limit {
+                        next = visible.last().map(|h| h.id);
+                        break;
+                    }
+                    visible.push(h);
                 }
             }
             let ids: Vec<i64> = visible.iter().map(|h| h.id).collect();
@@ -439,12 +444,20 @@ pub async fn facets(
         .read(move |c| {
             // Count only items the caller may read, so denied subfolders do
             // not leak through the numbers.
-            let mut resolvers: HashMap<i64, Option<crate::perm::Resolver>> = HashMap::new();
+            let storages = match q.storage_id {
+                Some(sid) => vec![sid],
+                None => crate::catalog::list_storages(c)?
+                    .iter()
+                    .map(|s| s.id)
+                    .collect(),
+            };
+            let mut resolvers = HashMap::new();
+            for sid in storages {
+                resolvers.insert(sid, crate::perm::Resolver::load(c, uid, &groups, sid)?);
+            }
             let mut visible = |sid: i64, path: &str| -> bool {
                 resolvers
-                    .entry(sid)
-                    .or_insert_with(|| crate::perm::Resolver::load(c, uid, &groups, sid).ok())
-                    .as_ref()
+                    .get(&sid)
                     .is_some_and(|r| r.check(path, Action::Read))
             };
             search::facets(

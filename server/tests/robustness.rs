@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 
 fn open(dir: &Path) -> Db {
-    let db = Db::open(&dir.join("t.db")).unwrap();
+    let db = filetag_server::db::open_for_test(dir);
     db.write_sync(|c| {
         Ok(c.execute_batch(
             "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r')",
@@ -106,13 +106,15 @@ fn deep_trees_are_walked() {
     }
     std::fs::create_dir_all(&p).unwrap();
     let db = open(d.path());
+    // PostgreSQL remembers paths of up to 2600 bytes; `d/` is two of them.
+    let depth = if db.is_postgres() { 1300 } else { budget / 2 };
     let n = std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(move || scan(&db, &root).unwrap())
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(n as usize, budget / 2);
+    assert_eq!(n as usize, depth);
 }
 
 /// One panicking request must not leave the database unwritable.
@@ -132,13 +134,7 @@ fn a_panic_does_not_disable_writes() {
     db.write_sync(|c| Ok(c.execute("INSERT INTO field_types(name) VALUES ('ok')", [])?))
         .unwrap();
     let names: String = db
-        .read_sync(|c| {
-            Ok(
-                c.query_row("SELECT group_concat(name) FROM field_types", [], |r| {
-                    r.get(0)
-                })?,
-            )
-        })
+        .read_sync(|c| Ok(c.query_row("SELECT min(name) FROM field_types", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(names, "ok", "the interrupted change was rolled back");
 }
@@ -326,16 +322,16 @@ fn large_vocabularies_can_be_searched() {
     let n = 33_000i64;
     db.write_tx_sync(|c| {
         c.execute_batch(
-            "INSERT INTO field_types(id,name,allow_multi) VALUES (1,'t',1);
+            "INSERT INTO field_types(id,name,allow_multi) VALUES (1,'t',TRUE);
              INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'root','/1/');
              INSERT INTO files(id,storage_id,path) VALUES (1,1,'a.txt');",
         )?;
         let mut v = c.prepare(
-            "INSERT INTO field_values(id,field_type_id,parent_id,value,path) VALUES (?1,1,1,'v'||?1,'/1/'||?1||'/')",
+            "INSERT INTO field_values(id,field_type_id,parent_id,value,path) VALUES (?1,1,1,'v',?2)",
         )?;
         let mut a = c.prepare("INSERT INTO file_fields VALUES (1,1,?)")?;
         for i in 2..n {
-            v.execute([i])?;
+            v.execute(filetag_server::db::params![i, format!("/1/{i}/")])?;
             if i % 2 == 0 {
                 a.execute([i])?;
             }
@@ -358,4 +354,93 @@ fn large_vocabularies_can_be_searched() {
         Ok(())
     })
     .unwrap();
+}
+
+/// Decoding a big picture takes hundreds of MiB, so only a few may be in the
+/// works at once — also those whose viewers have scrolled on.
+#[tokio::test]
+async fn a_thumbnail_is_finished_for_a_viewer_who_has_left() {
+    let one = || std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let env = setup_state(|_| {}, |s| s.thumb_slots = one());
+    let slots = env.state.thumb_slots.clone();
+    std::fs::write(Path::new(&env.root).join("big.png"), png(3000, 3000)).unwrap();
+    let mut c = admin(&env).await;
+    let url = format!(
+        "/api/storages/{}/thumbnail?path=big.png",
+        storage(&mut c, &env.root).await
+    );
+    // Leaves a little later each time, until it is while the work goes on.
+    let ms = std::time::Duration::from_millis;
+    let mut patience = ms(1);
+    while slots.available_permits() == 1 {
+        let left = tokio::time::timeout(patience, c.get(&url)).await;
+        assert!(left.is_err(), "the work never outlives the request");
+        patience = patience * 5 / 4 + ms(1);
+    }
+    while slots.available_permits() == 0 {
+        tokio::time::sleep(ms(1)).await;
+    }
+    // and it was not made in vain
+    let kept = std::fs::read_dir(env.state.cfg.data_dir.join("thumbnails")).unwrap();
+    assert_eq!(kept.count(), 1);
+}
+
+/// Many ask for one picture at once: nobody gets half of the file that another
+/// request is just writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn thumbnails_are_never_half_written() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    for round in 0..20 {
+        let name = format!("{round}.png");
+        std::fs::write(Path::new(&env.root).join(&name), png(40, 30)).unwrap();
+        let mut tries = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let mut c = Client {
+                app: c.app.clone(),
+                cookies: c.cookies.clone(),
+            };
+            let url = format!("/api/storages/{sid}/thumbnail?path={name}");
+            tries.spawn(async move { c.get(&url).await });
+        }
+        for r in tries.join_all().await {
+            assert_eq!(r.status, StatusCode::OK);
+            let img = image::load_from_memory(&r.body).expect("a whole picture");
+            assert_eq!((img.width(), img.height()), (40, 30));
+        }
+    }
+}
+
+/// A database in trouble is an error of ours: answering "not signed in" would
+/// send everybody to the login page, which cannot work either.
+#[tokio::test]
+async fn a_broken_database_signs_nobody_out() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let rename = |sql: &'static str| env.db.write_sync(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    rename("ALTER TABLE user_sessions RENAME TO out_of_order");
+    let r = c.get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    rename("ALTER TABLE out_of_order RENAME TO user_sessions");
+    assert_eq!(c.get("/api/auth/me").await.status, StatusCode::OK);
+}
+
+/// PostgreSQL cannot store the character NUL, and SQLite's search ends at it:
+/// it is refused at the door.
+#[tokio::test]
+async fn nul_characters_are_refused() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    for body in [
+        json!({"name": "a\0b"}),
+        json!({"name": "a", "description": "\0"}),
+    ] {
+        let r = c.post("/api/field-types", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    let r = c.login("a\0b", "x").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c.get("/api/field-values/search?q=abc%00def").await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, json!([])));
 }

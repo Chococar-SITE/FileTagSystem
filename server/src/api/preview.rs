@@ -620,27 +620,40 @@ async fn thumb_for(
         });
         return Ok(thumb_response(data));
     }
-    let _slot = state.thumb_slots.acquire().await.map_err(Error::internal)?;
-    let spath = source.path.clone();
-    let data = state
+    let slot = state.thumb_slots.clone().acquire_owned().await;
+    let slot = slot.map_err(Error::internal)?;
+    let thumb = state
         .files(sid, move |prov| {
-            let (file, _) = prov.open(&spath)?;
+            // Held until the work is done, also if the viewer has gone.
+            let _slot = slot;
+            // Somebody may have asked for the same one meanwhile.
+            if let Ok(data) = std::fs::read(&cache) {
+                return Ok(data);
+            }
+            let (file, _) = prov.open(&source.path)?;
             let mut buf = Vec::new();
             file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
-            Ok(buf)
+            let thumb =
+                crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
+            keep(&cache, &thumb);
+            Ok(thumb)
         })
         .await?;
-    let thumb =
-        tokio::task::spawn_blocking(move || crate::thumbnail::generate(&data, THUMB_MAX_DIM))
-            .await
-            .map_err(Error::internal)?
-            .map_err(|_| Error::NotFound)?;
-    if let Some(dir) = cache.parent() {
-        if tokio::fs::create_dir_all(dir).await.is_ok() {
-            let _ = tokio::fs::write(&cache, &thumb).await;
-        }
-    }
     Ok(thumb_response(thumb))
+}
+
+/// Puts a thumbnail in the cache, all of it at once: another request may be
+/// about to read it. Without a cache (a full disk, say) things only take longer.
+fn keep(cache: &std::path::Path, thumb: &[u8]) {
+    let part = cache.with_extension(crate::crypto::random_hex(8));
+    let written = cache
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&part, thumb))
+        .and_then(|()| std::fs::rename(&part, cache));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
 }
 
 /// Images `thumbnail` can decode: all but AVIF, which only browsers show.

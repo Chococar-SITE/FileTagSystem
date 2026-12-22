@@ -60,12 +60,12 @@ pub fn setup_state(f: impl FnOnce(&mut Config), g: impl FnOnce(&mut AppState)) -
 
     let mut cfg = Config::for_tests(dir.path());
     f(&mut cfg);
-    let db = Db::open(&cfg.db_path).unwrap();
+    let db = filetag_server::db::open_for_test(dir.path());
     let handle = db.clone();
     let keys = KeyRing::new(&generate_key(), &[]).unwrap();
     let mut state = AppState::new(cfg, db, keys, b"0123456789abcdef0123456789abcdef").unwrap();
     g(&mut state);
-    state.bootstrap("admin", ADMIN_PASS).unwrap();
+    state.bootstrap("admin", "", ADMIN_PASS).unwrap();
     let app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 5555))));
     Env {
         db: handle,

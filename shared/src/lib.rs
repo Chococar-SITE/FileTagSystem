@@ -746,6 +746,101 @@ pub struct ArchiveListing {
     pub entries: Vec<ArchiveEntry>,
 }
 
+// ── database ─────────────────────────────────────────────────────────────────
+
+/// Where a site keeps what it remembers.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DatabaseChoice {
+    /// A file in the data folder.
+    Sqlite,
+    Postgres(PostgresServer),
+}
+
+/// How to reach a PostgreSQL database.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PostgresServer {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    /// The account this site uses.
+    pub user: String,
+    /// Left empty if `admin` is given.
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub tls: TlsChoice,
+    /// With [`TlsChoice::Ca`]: the authority's certificate, in PEM.
+    #[serde(default)]
+    pub ca: String,
+    /// Have the database and the account made, with this one. It is not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<LoginRequest>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsChoice {
+    Off,
+    /// The server has a certificate from a public authority …
+    #[default]
+    Public,
+    /// … or from one's own.
+    Ca,
+}
+
+/// What was found at a [`DatabaseChoice`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseCheck {
+    /// PostgreSQL's version.
+    pub version: Option<String>,
+    /// More than 0: a site is in there already.
+    pub users: i64,
+}
+
+/// Error message of a server that has not been set up yet.
+pub const SETUP_REQUIRED: &str = "this server has not been set up yet";
+
+/// Error message for changes while everything is moved to another database.
+pub const MOVING: &str = "nothing can be changed while the database is being moved";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SetupRequest {
+    /// From the server's log: only its operator can set it up.
+    pub code: String,
+    pub database: DatabaseChoice,
+    /// The first account; not needed if the database has some.
+    #[serde(default)]
+    pub admin: Option<CreateUserRequest>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MoveRequest {
+    /// The caller's own, once more.
+    pub password: String,
+    pub database: DatabaseChoice,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    pub postgres: bool,
+    /// Which one, in words: `user@host:5432/database`, or the file's name.
+    pub place: String,
+    pub encrypted: bool,
+    /// Set with an environment variable, so it cannot be changed here.
+    pub fixed: bool,
+    pub moving: Option<MoveStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveStatus {
+    pub running: bool,
+    /// Rows.
+    pub done: i64,
+    pub total: i64,
+    pub error: Option<String>,
+}
+
 // ── misc ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

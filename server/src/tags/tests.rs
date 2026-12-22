@@ -1,10 +1,9 @@
 use super::*;
-use crate::db::test_db;
+use crate::db::{params, test_db, Connection};
 use crate::error::Error;
 use crate::search;
 use crate::storage::FileInfo;
 use filetag_shared::{FieldTypeInput, SearchFilter};
-use rusqlite::Connection;
 
 fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
     create_field_type(
@@ -22,19 +21,18 @@ fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
 fn dir(p: &str) -> FileInfo {
     FileInfo {
         path: p.into(),
-        is_dir: p.ends_with('/'),
+        is_dir: p.is_empty() || p.ends_with('/'),
         size: 0,
         modified: None,
     }
 }
 
 fn storage(c: &Connection) -> i64 {
-    c.execute(
+    c.insert(
         "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local','/r')",
         [],
     )
-    .unwrap();
-    c.last_insert_rowid()
+    .unwrap()
 }
 
 #[test]
@@ -212,7 +210,7 @@ fn apply_validates_type_and_single_value() {
         // the DB trigger is a safety net for single-value fields
         let raw = c.execute(
             "INSERT INTO file_fields(file_id, field_type_id, field_value_id) VALUES (?,?,?)",
-            rusqlite::params![fid, work, ark.id],
+            crate::db::params![fid, work, ark.id],
         );
         assert!(raw.is_err());
         // turning multi off is refused while an item has two values
@@ -236,6 +234,54 @@ fn apply_validates_type_and_single_value() {
             },
         )?;
         assert!(renamed.allow_multi);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Known and new items, some named twice, in two storages.
+#[test]
+fn a_batch_does_the_same_to_every_item() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let (s1, s2) = (storage(c), storage(c));
+        let (one, many, old) = (ft(c, "one", false), ft(c, "many", true), ft(c, "old", true));
+        let value = |t, name| create_value(c, t, None, name).map(|v| v.id);
+        let (a, b) = (value(one, "a")?, value(one, "b")?);
+        let (x, y, z) = (value(many, "x")?, value(many, "y")?, value(many, "z")?);
+        let o = value(old, "o")?;
+        let known = apply_by_path(c, s1, &dir("known/"), None, a)?;
+        for v in [x, y, o] {
+            apply(c, known, None, v)?;
+        }
+        let ops: Vec<BatchOp> = [(s2, "new"), (s1, "known/"), (s1, "new"), (s1, "known/")]
+            .map(|(storage_id, p)| BatchOp {
+                storage_id,
+                fi: dir(p),
+            })
+            .into();
+        let set = |field_type_id, field_value_id| filetag_shared::FieldRef {
+            field_type_id,
+            field_value_id,
+        };
+        // Of a single-value field, the last one counts.
+        let add = [set(one, a), set(many, z), set(one, b)];
+        let ids = batch(c, &ops, &add, &[old], &[set(many, y)])?;
+        assert_eq!(ids.len(), 4);
+        for (sid, path, want) in [
+            (s1, "known/", vec![b, x, z]),
+            (s1, "new", vec![b, z]),
+            (s2, "new", vec![b, z]),
+        ] {
+            let mut got: Vec<i64> = effective_fields(c, sid, path)?
+                .iter()
+                .map(|f| f.value_id)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "{path}");
+        }
+        let wrong = batch(c, &ops, &[set(one, x)], &[], &[]);
+        assert!(matches!(wrong, Err(Error::Invalid(_))));
         Ok(())
     })
     .unwrap();
@@ -275,6 +321,39 @@ fn inheritance_nearest_wins_and_batch_listing() {
         assert_eq!(batch["P/sub/"][0].value, "其他");
         assert!(!batch["P/sub/"][0].inherited);
         assert!(batch["Q/"].is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A tag on the storage's root (`""`) is one on a folder like any other.
+#[test]
+fn the_root_folder_hands_down_its_tags() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let work = ft(c, "作品", false);
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let other = create_value(c, work, None, "其他")?;
+        let root = apply_by_path(c, sid, &dir(""), None, ark.id)?;
+        let below = apply_by_path(c, sid, &dir("作品/"), None, other.id)?;
+        let file = catalog_row(c, sid, "\u{10fffd}.txt");
+        let from = |path: &str| {
+            let e = effective_fields(c, sid, path).unwrap().remove(0);
+            (e.value_id, e.source_path)
+        };
+        assert_eq!(from(""), (ark.id, "".into()));
+        assert_eq!(from("a/b.txt"), (ark.id, "".into()));
+        assert_eq!(from("作品/b.txt"), (other.id, "作品/".into()));
+        for (value, want) in [(ark.id, vec![root, file]), (other.id, vec![below])] {
+            let f = filetag_shared::SearchFilter {
+                field_type_id: work,
+                field_value_id: value,
+                strict: false,
+            };
+            let (hits, _) = search::search(c, None, &[f], true, 10, 0)?;
+            assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), want);
+        }
         Ok(())
     })
     .unwrap();
@@ -477,6 +556,45 @@ fn value_search_short_long_and_injection_safe() {
     .unwrap();
 }
 
+/// The items below each tag are looked up once. Checking them one by one
+/// against every folder with the other tag took minutes for this library.
+#[test]
+fn inherit_search_by_two_tags_does_not_multiply() {
+    let (_d, db) = test_db();
+    db.write_tx_sync(|c| {
+        let sid = storage(c);
+        let (work, chara) = (ft(c, "作品", false), ft(c, "角色", true));
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let amiya = create_value(c, chara, None, "阿米婭")?;
+        let mut st = c.prepare("INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)")?;
+        for d in 0..200 {
+            st.execute(params![sid, format!("A{d}/"), true])?;
+            for f in 0..100 {
+                st.execute(params![sid, format!("A{d}/{f}.png"), false])?;
+                st.execute(params![sid, format!("B{d}/{f}.png"), false])?;
+            }
+        }
+        let tag = "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
+                   SELECT id, ?, ? FROM files WHERE path LIKE ?";
+        c.execute(tag, params![work, ark.id, "A%/"])?;
+        c.execute(tag, params![chara, amiya.id, "B%.png"])?;
+        apply_by_path(c, sid, &dir("A7/7.png"), None, amiya.id)?;
+        let filters = [(work, ark.id), (chara, amiya.id)].map(|(t, v)| SearchFilter {
+            field_type_id: t,
+            field_value_id: v,
+            strict: false,
+        });
+        let start = std::time::Instant::now();
+        let (hits, _) = search::search(c, None, &filters, true, 50, 0)?;
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "A7/7.png");
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn inherit_search_scales_with_matches_not_library_size() {
     let (_d, db) = test_db();
@@ -496,10 +614,10 @@ fn inherit_search_scales_with_matches_not_library_size() {
                     2 => ("Tagged0/".to_string(), format!("f{i}.png")),
                     n => (format!("D{n}/"), format!("f{i}.png")),
                 };
-                st.execute(rusqlite::params![sid, format!("{dir}{name}"), false])?;
+                st.execute(crate::db::params![sid, format!("{dir}{name}"), false])?;
             }
             for d in ["Tagged/", "Tagged-x/", "Tagged0/"] {
-                st.execute(rusqlite::params![sid, d, true])?;
+                st.execute(crate::db::params![sid, d, true])?;
             }
         }
         tx.commit()?;
@@ -521,6 +639,9 @@ fn inherit_search_scales_with_matches_not_library_size() {
         assert_eq!(n, 1001); // the folder + its 1000 items
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "inherit search took {took:?}");
+        if c.is_postgres() {
+            return Ok(());
+        }
         // The descendant range is answered from the (storage_id, path) index.
         let plan: Vec<String> = c
             .prepare(

@@ -2,19 +2,14 @@
 //! forward slashes, and directories end with `/`.
 
 /// The target path plus each ancestor directory (with trailing slash), nearest
-/// first: `a/b/c.txt` → `["a/b/c.txt", "a/b/", "a/"]`.
+/// first and the root (`""`) last: `a/b/c.txt` → `["a/b/c.txt", "a/b/", "a/", ""]`.
 pub fn ancestor_paths(path: &str) -> Vec<String> {
-    if path.is_empty() {
-        return Vec::new();
-    }
     let mut out = vec![path.to_string()];
-    let mut trimmed = path.trim_end_matches('/');
-    while let Some(idx) = trimmed.rfind('/') {
-        let dir = &trimmed[..=idx];
-        if dir != path {
-            out.push(dir.to_string());
-        }
-        trimmed = &trimmed[..idx];
+    let mut at = path;
+    while !at.is_empty() {
+        let above = at.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+        at = &at[..above];
+        out.push(at.to_string());
     }
     out
 }
@@ -96,10 +91,13 @@ mod tests {
 
     #[test]
     fn ancestors() {
-        assert_eq!(ancestor_paths("a/b/c.txt"), vec!["a/b/c.txt", "a/b/", "a/"]);
-        assert_eq!(ancestor_paths("a/b/"), vec!["a/b/", "a/"]);
-        assert_eq!(ancestor_paths("x"), vec!["x"]);
-        assert!(ancestor_paths("").is_empty());
+        assert_eq!(
+            ancestor_paths("a/b/c.txt"),
+            vec!["a/b/c.txt", "a/b/", "a/", ""]
+        );
+        assert_eq!(ancestor_paths("a/b/"), vec!["a/b/", "a/", ""]);
+        assert_eq!(ancestor_paths("x"), vec!["x", ""]);
+        assert_eq!(ancestor_paths(""), vec![""]);
     }
 
     #[test]

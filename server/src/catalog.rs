@@ -3,20 +3,20 @@
 //! scanned, tagged, given a thumbnail, or assigned a permission (§2.3, §5.9).
 
 use crate::db::placeholders;
+use crate::db::{params, params_from_iter, Connection, Param, Row};
 use crate::error::{Error, Result};
 use crate::storage::{build_provider, FileInfo, Provider};
 use filetag_shared::{FileEntry, FileRow, ScanSettings, Storage, StorageImpact};
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 
 // ── storage sources ──────────────────────────────────────────────────────────
 
 pub fn create_storage(c: &Connection, name: &str, kind: &str, root: &str) -> Result<i64> {
-    c.execute(
+    Ok(c.insert(
         "INSERT INTO storage_providers(name, type, root_path) VALUES (?,?,?)",
         params![name, kind, root],
-    )?;
-    Ok(c.last_insert_rowid())
+    )?)
 }
 
 /// Columns read by [`storage_from_row`].
@@ -192,21 +192,51 @@ pub fn provider(st: &Storage) -> Result<Box<dyn Provider>> {
 
 // ── files ────────────────────────────────────────────────────────────────────
 
+pub fn must_fit(c: &Connection, path: &str) -> Result<()> {
+    if c.fits(path) {
+        return Ok(());
+    }
+    Err(Error::invalid("the path is too long to be remembered"))
+}
+
+/// Any number of ids (or other numbers) as ONE parameter, for `IN (SELECT value FROM json_each(?))`.
+pub fn id_list(ids: &[i64]) -> String {
+    serde_json::json!(ids).to_string()
+}
+
 /// Ensures a `files` row exists for the item, returning its id (§5.9). Call it
 /// inside the same transaction as the write that needs the id.
 pub fn materialize(c: &Connection, storage_id: i64, fi: &FileInfo) -> Result<i64> {
-    let size = if fi.is_dir { None } else { Some(fi.size) };
-    let modified = fi.modified.map(crate::clock::rfc3339);
-    c.execute(
-        "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs)
-         VALUES (?,?,?,?,?) ON CONFLICT(storage_id, path) DO NOTHING",
-        params![storage_id, fi.path, fi.is_dir, size, modified],
-    )?;
-    Ok(c.query_row(
-        "SELECT id FROM files WHERE storage_id=? AND path=?",
-        params![storage_id, fi.path],
-        |r| r.get(0),
-    )?)
+    Ok(materialize_all(c, storage_id, &[fi])?[0])
+}
+
+/// [`materialize`] for many items of one storage, a few hundred at a time.
+pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> Result<Vec<i64>> {
+    for chunk in items.chunks(500) {
+        let mut args = Vec::with_capacity(chunk.len() * 5);
+        for fi in chunk {
+            must_fit(c, &fi.path)?;
+            args.extend([
+                storage_id.value(),
+                fi.path.value(),
+                fi.is_dir.value(),
+                (!fi.is_dir).then_some(fi.size).value(),
+                fi.modified.map(crate::clock::rfc3339).value(),
+            ]);
+        }
+        let rows = vec!["(?,?,?,?,?)"; chunk.len()].join(",");
+        c.execute(
+            &format!(
+                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs)
+                 VALUES {rows} ON CONFLICT(storage_id, path) DO NOTHING"
+            ),
+            params_from_iter(args),
+        )?;
+    }
+    let paths: Vec<&str> = items.iter().map(|fi| fi.path.as_str()).collect();
+    let known = files_by_paths(c, storage_id, &paths)?;
+    let id = |p| known.get(p).map(|(id, _)| *id).ok_or(Error::NotFound);
+    paths.into_iter().map(id).collect()
 }
 
 const FILES_SELECT: &str = "SELECT id, storage_id, path, is_dir, thumbnail_path, path_status,
@@ -351,9 +381,9 @@ mod tests {
             c.execute_batch(
                 "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
                  INSERT INTO files(id,storage_id,path) VALUES (5,1,'a/');
-                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',1,'file',5,1);
-                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',1,'storage',1,1);
-                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',1,'system',NULL,1);",
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',1,'file',5,TRUE);
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',1,'storage',1,TRUE);
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',1,'system',NULL,TRUE);",
             )?;
             delete_storage(c, 1)?;
             let n: i64 = c.query_row("SELECT count(*) FROM permissions", [], |r| r.get(0))?;

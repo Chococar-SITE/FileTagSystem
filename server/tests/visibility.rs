@@ -226,8 +226,8 @@ async fn missing_items_respect_the_rules() {
         .write_sync(|c| {
             for p in ["GameA/lost.txt", "GameB/lost.txt"] {
                 c.execute(
-                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?,?,0,'missing')",
-                    rusqlite::params![sid, p],
+                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?,?,FALSE,'missing')",
+                    filetag_server::db::params![sid, p],
                 )?;
             }
             Ok(())
@@ -266,14 +266,11 @@ async fn searches_skip_past_unreadable_pages() {
                 } else {
                     format!("GameB/{i}.txt")
                 };
-                c.execute(
-                    "INSERT INTO files(storage_id,path,is_dir) VALUES (?,?,0)",
-                    rusqlite::params![sid, p],
+                let id = c.insert(
+                    "INSERT INTO files(storage_id,path,is_dir) VALUES (?,?,FALSE)",
+                    filetag_server::db::params![sid, p],
                 )?;
-                c.execute(
-                    "INSERT INTO file_fields VALUES (?,?,?)",
-                    [c.last_insert_rowid(), ft, v],
-                )?;
+                c.execute("INSERT INTO file_fields VALUES (?,?,?)", [id, ft, v])?;
             }
             Ok(())
         })

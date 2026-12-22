@@ -72,7 +72,7 @@ pub fn LoginPage() -> impl IntoView {
     };
 
     view! {
-        <div class="login-wrap">
+        <main class="login-wrap">
             <form class="card login" on:submit=submit>
                 <h1>"🏷 FileTag"</h1>
                 <p class="muted">"檔案標籤管理系統"</p>
@@ -91,7 +91,7 @@ pub fn LoginPage() -> impl IntoView {
                             prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/>
                     </label>
                 </Show>
-                {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+                {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
                 <button class="btn primary" type="submit" disabled=move || busy.get()>
                     {move || if busy.get() { "登入中…" } else { "登入" }}
                 </button>
@@ -114,6 +114,6 @@ pub fn LoginPage() -> impl IntoView {
                     })
                 }}
             </form>
-        </div>
+        </main>
     }
 }

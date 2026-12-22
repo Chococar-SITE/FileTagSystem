@@ -112,7 +112,11 @@ pub fn backup(
         .map(|e| e.path())
         .partition(|p| is_snapshot(p, ".db"));
     // Left behind if the server was killed while writing one.
-    for tmp in rest.iter().filter(|p| is_snapshot(p, ".db.tmp")) {
+    let parts = [".db.tmp", ".db.tmp-wal", ".db.tmp-shm"];
+    for tmp in rest
+        .iter()
+        .filter(|p| parts.iter().any(|end| is_snapshot(p, end)))
+    {
         let _ = std::fs::remove_file(tmp);
     }
     snaps.sort(); // stamps sort chronologically
@@ -147,10 +151,9 @@ pub fn purge(
         } else {
             0
         };
-        c.execute_batch("PRAGMA optimize;")?;
         Ok((tokens, audit))
     })?;
-    db.checkpoint()?;
+    db.tidy()?;
     Ok(res)
 }
 
@@ -316,7 +319,7 @@ mod tests {
             for (h, exp) in [("a", &past), ("b", &future)] {
                 c.execute(
                     "INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES (1,?,'f',?)",
-                    rusqlite::params![h, exp],
+                    crate::db::params![h, exp],
                 )?;
             }
             c.execute_batch(

@@ -16,6 +16,7 @@ pub fn Chip(
     } else {
         format!("{}：{}", chip.field_type_name, label)
     };
+    let remove = format!("移除 {label}");
     let shown = if compact { chip.value.clone() } else { label };
     view! {
         <span class="chip" class:inherited=chip.inherited title=title>
@@ -24,7 +25,7 @@ pub fn Chip(
                 <span class="chip-value">{shown}</span>
             </a>
             {on_remove.map(|cb| view! {
-                <button class="chip-x" title="移除" on:click=move |ev| { ev.stop_propagation(); cb.run(()) }>"×"</button>
+                <button class="chip-x" title="移除" aria-label=remove on:click=move |ev| { ev.stop_propagation(); cb.run(()) }>"×"</button>
             })}
         </span>
     }

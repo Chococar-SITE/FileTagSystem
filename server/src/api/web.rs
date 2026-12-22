@@ -3,7 +3,6 @@
 //! `index.html` for client-side routing. A strict CSP is built from the hashes
 //! of index.html's inline scripts, so no `'unsafe-inline'` is needed.
 
-use super::AppState;
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::middleware::{from_fn, Next};
 use axum::response::Response;
@@ -47,7 +46,10 @@ pub fn csp_for(html: &str) -> String {
     )
 }
 
-pub fn attach(app: Router<AppState>, dist: &Path) -> Router<AppState> {
+pub fn attach<S>(app: Router<S>, dist: &Path) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     let index = dist.join("index.html");
     let Ok(html) = std::fs::read_to_string(&index) else {
         return app; // API-only

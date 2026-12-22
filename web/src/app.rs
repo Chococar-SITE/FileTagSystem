@@ -3,13 +3,17 @@
 use crate::api;
 use crate::pages::sleep;
 use crate::pages::{
-    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, TagsPage,
+    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, SetupPage, TagsPage,
 };
-use filetag_shared::{FieldType, MeResponse, User};
+use crate::util::query_param;
+use filetag_shared::paths::file_name;
+use filetag_shared::{FieldType, MeResponse, User, SETUP_REQUIRED};
+use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
-use leptos_router::path;
+use leptos_router::hooks::use_location;
+use leptos_router::{path, NavigateOptions};
 use std::time::Duration;
 
 /// Logged-in user (None → login page) and account flags from `/auth/me`.
@@ -73,14 +77,25 @@ impl Session {
 #[derive(Clone, Copy)]
 pub struct Vocab {
     pub types: RwSignal<Vec<FieldType>>,
+    /// Until then, that there are no types says nothing.
+    pub loaded: RwSignal<bool>,
 }
 
 impl Vocab {
     pub fn reload(&self) {
-        let types = self.types;
+        let v = *self;
         spawn_local(async move {
-            if let Ok(t) = api::field_types().await {
-                types.set(t);
+            loop {
+                match api::field_types().await {
+                    Ok(t) => {
+                        v.types.set(t);
+                        v.loaded.set(true);
+                        break;
+                    }
+                    Err(e) if e.status == 401 => break,
+                    // Every page needs them, and nothing else asks again.
+                    Err(_) => sleep(3_000).await,
+                }
             }
         });
     }
@@ -138,6 +153,7 @@ pub fn App() -> impl IntoView {
     let user = RwSignal::new(None::<User>);
     let checked = RwSignal::new(false);
     let unreachable = RwSignal::new(None::<String>);
+    let new_server = RwSignal::new(false);
     let session = Session {
         user,
         is_admin: RwSignal::new(false),
@@ -148,6 +164,7 @@ pub fn App() -> impl IntoView {
     };
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
+        loaded: RwSignal::new(false),
     };
     let notice = Notice {
         msg: RwSignal::new(None),
@@ -167,6 +184,10 @@ pub fn App() -> impl IntoView {
                     break;
                 }
                 Err(e) if e.status == 401 => break,
+                Err(e) if e.message == SETUP_REQUIRED => {
+                    new_server.set(true);
+                    break;
+                }
                 // Says nothing about being signed in, so no login page either:
                 // the server is restarting, or the network is down.
                 Err(e) => unreachable.set(Some(e.to_string())),
@@ -197,9 +218,14 @@ pub fn App() -> impl IntoView {
                     {move || unreachable.get().map_or_else(|| "載入中…".to_string(), |e| format!("{e}（自動重試中…）"))}
                 </div>
             }>
-                <Show when=move || user.get().is_some() fallback=|| view! { <LoginPage/> }>
+                <Show when=move || user.get().is_some() fallback=move || if new_server.get() {
+                    view! { <SetupPage needed=new_server/> }.into_any()
+                } else {
+                    view! { <LoginPage/> }.into_any()
+                }>
                     <NavBar/>
-                    <main class="main">
+                    <main class="main" on:click:capture=one_click>
+                        <PageTitle/>
                         {move || session.admin_needs_2fa.get().then(|| view! {
                             <div class="card policy-banner">
                                 "系統要求管理員先啟用兩步驟驗證，啟用後才能使用管理功能。"
@@ -207,8 +233,8 @@ pub fn App() -> impl IntoView {
                             </div>
                         })}
                         <Routes fallback=|| view! { <p class="center muted">"找不到頁面"</p> }>
-                            <Route path=path!("/") view=|| view! { <Redirect path="/browser"/> }/>
-                            <Route path=path!("/login") view=|| view! { <Redirect path="/browser"/> }/>
+                            <Route path=path!("/") view=ToBrowser/>
+                            <Route path=path!("/login") view=ToBrowser/>
                             <Route path=path!("/browser") view=BrowserPage/>
                             <Route path=path!("/search") view=SearchPage/>
                             <Route path=path!("/tags") view=TagsPage/>
@@ -219,11 +245,74 @@ pub fn App() -> impl IntoView {
                     </main>
                 </Show>
             </Show>
-            {move || notice.msg.get().map(|(m, err)| view! {
-                <div class="toast" class:toast-err=err role="status">{m}</div>
-            })}
+            // Always there: screen readers announce what changes in such an
+            // element, not what comes with one.
+            <div role="status">
+                {move || notice.msg.get().map(|(m, err)| view! {
+                    <div class="toast" class:toast-err=err>{m}</div>
+                })}
+            </div>
         </Router>
     }
+}
+
+/// In place of the page it is for, or "back" would lead there and here again.
+#[component]
+fn ToBrowser() -> impl IntoView {
+    let options = NavigateOptions {
+        replace: true,
+        ..Default::default()
+    };
+    view! { <Redirect path="/browser" options/> }
+}
+
+/// A double click counts as one. After the first the list may have moved up,
+/// and the second would revoke the next rule as well; or it would send a form
+/// again that stays filled in.
+fn one_click(ev: MouseEvent) {
+    let target: web_sys::Element = event_target(&ev);
+    if ev.detail() > 1
+        && matches!(
+            target.closest(".actions button, [type=submit]"),
+            Ok(Some(_))
+        )
+    {
+        ev.prevent_default();
+        ev.stop_propagation();
+    }
+}
+
+/// Where we are: for the tab, the history and bookmarks, and as the heading
+/// that screen readers look for.
+#[component]
+fn PageTitle() -> impl IntoView {
+    let location = use_location();
+    let title = Memo::new(move |_| {
+        let name = match location.pathname.get().as_str() {
+            "/browser" => {
+                let path = location.search.with(|q| query_param(q, "p"));
+                let path = path.unwrap_or_default();
+                return match file_name(&path) {
+                    "" => "瀏覽".to_string(),
+                    folder => folder.to_string(),
+                };
+            }
+            "/search" => "搜尋",
+            "/tags" => "分類管理",
+            "/account" => "我的帳號",
+            "/missing" => "遺失的項目",
+            "/admin" => "管理",
+            _ => "找不到頁面",
+        };
+        name.to_string()
+    });
+    Effect::new(move |_| {
+        let title = format!("{} · FileTag", title.get());
+        // Later: the page being left would get this title in the history.
+        set_timeout(move || document().set_title(&title), Duration::ZERO);
+    });
+    on_cleanup(|| document().set_title("FileTag"));
+    view! { <h1 class="sr-only">{title}</h1> }
 }
 
 #[component]
@@ -242,7 +331,7 @@ fn NavBar() -> impl IntoView {
         });
     };
     view! {
-        <nav class="nav">
+        <nav class="nav" aria-label="主選單">
             <span class="brand">"🏷 FileTag"</span>
             <A href="/browser">"瀏覽"</A>
             <A href="/search">"搜尋"</A>

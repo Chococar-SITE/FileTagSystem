@@ -17,7 +17,7 @@ use filetag_shared::{
 use serde::Deserialize;
 use serde_json::json;
 
-async fn sys_admin(state: &AppState, p: &Principal) -> ApiResult<()> {
+pub(super) async fn sys_admin(state: &AppState, p: &Principal) -> ApiResult<()> {
     p.require_system(state, Action::Admin).await
 }
 

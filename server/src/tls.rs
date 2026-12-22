@@ -1,4 +1,4 @@
-//! TLS for the connections we make (sign-in with GitHub or Google).
+//! TLS for the connections we make (sign-in with GitHub or Google, PostgreSQL).
 //!
 //! What is sent today can be recorded and read once there are quantum
 //! computers, if the key was agreed on with elliptic curves alone. So we agree
@@ -11,6 +11,7 @@
 
 use crate::error::{Error, Result};
 use rustls::crypto::{aws_lc_rs, CryptoProvider};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use rustls::{version, ClientConfig, RootCertStore};
 use std::sync::Arc;
 
@@ -34,6 +35,20 @@ fn config(roots: RootCertStore) -> Result<ClientConfig> {
         .map_err(Error::internal)?
         .with_root_certificates(roots)
         .with_no_client_auth())
+}
+
+/// For servers with a certificate from an authority of one's own (PEM).
+pub fn private(authority: &[u8]) -> Result<ClientConfig> {
+    let invalid = |_| Error::invalid("the CA certificate cannot be read; it must be in PEM format");
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(authority) {
+        let cert = cert.map_err(|_| invalid(()))?;
+        roots.add(cert).map_err(|_| invalid(()))?;
+    }
+    if roots.is_empty() {
+        return Err(invalid(()));
+    }
+    config(roots)
 }
 
 /// For servers with a certificate from a public authority.

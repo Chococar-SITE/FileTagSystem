@@ -3,12 +3,17 @@
 use crate::api;
 use crate::app::{notice, vocab, Session};
 use crate::components::{Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
-use crate::util::{browse_href, group_fields, union_chips};
+use crate::latest::latest;
+use crate::util::{browse_href, group_fields, query_param, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
 use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, TagChip, ValueHit};
+use leptos::ev::MouseEvent;
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::hooks::{use_navigate, use_query_map};
+use leptos_router::hooks::{use_navigate, use_url};
+use leptos_router::NavigateOptions;
+use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort {
@@ -44,12 +49,17 @@ fn is_image(path: &str) -> bool {
 
 #[component]
 pub fn BrowserPage() -> impl IntoView {
-    let query = use_query_map();
+    let url = use_url();
     let navigate = use_navigate();
     let session = expect_context::<Session>();
-    let storage =
-        Memo::new(move |_| query.with(|q| q.get("s").and_then(|s| s.parse::<i64>().ok())));
-    let path = Memo::new(move |_| query.with(|q| q.get("p").unwrap_or_default()));
+    let storage = Memo::new(move |_| {
+        url.with(|u| query_param(u.search(), "s"))
+            .and_then(|s| s.parse::<i64>().ok())
+    });
+    let path = Memo::new(move |_| {
+        url.with(|u| query_param(u.search(), "p"))
+            .unwrap_or_default()
+    });
     let version = RwSignal::new(0u32);
     let selected = RwSignal::new(Vec::<String>::new());
     let focus = RwSignal::new(None::<FileEntry>);
@@ -66,22 +76,30 @@ pub fn BrowserPage() -> impl IntoView {
             if storage.get().is_none() {
                 if let Some(Ok(list)) = storages.get() {
                     if let Some(first) = list.first() {
-                        navigate(&browse_href(first.id, ""), Default::default());
+                        // In place of this page in the history, or "back" would
+                        // lead here and straight on again. After a click on a
+                        // link, the page before is still the one shown there.
+                        let shown = window().location().pathname();
+                        let options = NavigateOptions {
+                            replace: shown.is_ok_and(|p| p == "/browser"),
+                            ..Default::default()
+                        };
+                        navigate(&browse_href(first.id, ""), options);
                     }
                 }
             }
         });
     }
-    let listing = LocalResource::new(move || {
-        let (s, p) = (storage.get(), path.get());
-        version.get();
-        async move {
+    let listing = latest(
+        move || (storage.get(), path.get()),
+        version,
+        |(s, p)| async move {
             match s {
                 Some(s) => api::list_files(s, &p).await.map(Some),
                 None => Ok(None),
             }
-        }
-    });
+        },
+    );
     // Big folders render in pages; a name filter narrows the list.
     const PAGE: usize = 300;
     let name_filter = RwSignal::new(String::new());
@@ -142,14 +160,24 @@ pub fn BrowserPage() -> impl IntoView {
             });
         }
     };
-    // Leaving a directory clears selection, focus and the filter.
-    Effect::new(move |_| {
+    // Leaving a directory clears selection, focus and the filter, and starts
+    // at the top of the next one.
+    let list = NodeRef::<html::Div>::new();
+    Effect::new(move |left: Option<()>| {
         path.track();
         storage.track();
         selected.set(Vec::new());
         focus.set(None);
         name_filter.set(String::new());
         shown.set(PAGE);
+        if let Some(list) = list.get_untracked() {
+            list.set_scroll_top(0);
+            // The rows are about to go, and with them the place of someone
+            // using the keyboard.
+            if left.is_some() && list.contains(document().active_element().as_deref()) {
+                let _ = list.focus();
+            }
+        }
     });
 
     let go = {
@@ -199,6 +227,15 @@ pub fn BrowserPage() -> impl IntoView {
             }
         }
     });
+
+    // Without the button, reloading the page would be the only way on once the
+    // server is back.
+    let failed = move |e: &api::ApiError| {
+        view! {
+            <p class="error pad">{e.to_string()}" "
+                <button class="btn small" on:click=move |_| version.update(|v| *v += 1)>"重試"</button></p>
+        }
+    };
 
     let crumbs = move || {
         let p = path.get();
@@ -268,13 +305,15 @@ pub fn BrowserPage() -> impl IntoView {
 
             {move || match storages.get() {
                 Some(Ok(list)) if list.is_empty() && session.can_manage.get() => view! { <AddStorage on_added=Callback::new(move |_| version.update(|v| *v += 1))/> }.into_any(),
+                // Without them no folder is asked for, whose error would be shown.
+                Some(Err(e)) if storage.get().is_none() => failed(&e).into_any(),
                 Some(Ok(list)) if list.is_empty() => view! { <div class="empty"><p>"目前沒有您可以瀏覽的內容。"</p><p class="hint">"請聯絡管理員授予儲存空間或資料夾的「讀取」權限。"</p></div> }.into_any(),
                 _ => ().into_any(),
             }}
 
             <div class="browser-main">
-                <div class="listing">
-                    <Show when=move || matches!(listing.get(), Some(Ok(Some(_))))>
+                <div class="listing" node_ref=list tabindex="-1">
+                    <Show when=move || storage.get().is_some() && listing.with(|l| !matches!(l, Some(Err(_))))>
                         <div class="list-head">
                             <input type="checkbox" title="全選目前顯示的項目" aria-label="全選" prop:checked=all_selected on:change=toggle_all/>
                             <input type="search" class="list-filter" placeholder="篩選此資料夾…" aria-label="篩選此資料夾"
@@ -289,14 +328,16 @@ pub fn BrowserPage() -> impl IntoView {
                                     <option value=key prop:selected=move || sort.get() == s>{label}</option>
                                 }).collect_view()}
                             </select>
-                            <span class="muted small">{move || format!("{} 項", filtered.with(Vec::len))}</span>
+                            <span class="muted small" role="status">
+                                {move || listing.with(Option::is_some).then(|| format!("{} 項", filtered.with(Vec::len)))}
+                            </span>
                         </div>
                     </Show>
                     {
                         let go = go.clone();
                         move || match listing.get() {
-                            None => view! { <p class="hint pad">"載入中…"</p> }.into_any(),
-                            Some(Err(e)) => view! { <p class="error pad">{e.to_string()}</p> }.into_any(),
+                            None => view! { <p class="hint pad soon">"載入中…"</p> }.into_any(),
+                            Some(Err(e)) => failed(&e).into_any(),
                             Some(Ok(None)) => ().into_any(),
                             Some(Ok(Some(l))) if l.entries.is_empty() => view! { <p class="hint pad">"此資料夾是空的"</p> }.into_any(),
                             Some(Ok(Some(_))) => {
@@ -337,6 +378,21 @@ pub fn BrowserPage() -> impl IntoView {
     }
 }
 
+fn focus_on(css: &str) {
+    if let Ok(Some(el)) = document().query_selector(css) {
+        let _ = el.unchecked_into::<web_sys::HtmlElement>().focus();
+    }
+}
+
+/// The panel comes after all rows of the list: too far to tab to. A click with
+/// the mouse (`detail` counts those) leaves the focus alone.
+fn follow_to_panel(ev: &MouseEvent) {
+    if ev.detail() == 0 {
+        // Once it is there.
+        request_animation_frame(|| focus_on(".side"));
+    }
+}
+
 #[component]
 fn Row(
     entry: FileEntry,
@@ -372,17 +428,21 @@ fn Row(
     };
     let open = {
         let e = entry.clone();
-        move |_| {
+        move |ev| {
             if e.is_dir {
                 go.run(e.path.clone());
             } else {
                 focus.set(Some(e.clone()));
+                follow_to_panel(&ev);
             }
         }
     };
     let tag_btn = {
         let e = entry.clone();
-        move |_| focus.set(Some(e.clone()))
+        move |ev| {
+            focus.set(Some(e.clone()));
+            follow_to_panel(&ev);
+        }
     };
     let pv = {
         let p = path.clone();
@@ -405,8 +465,8 @@ fn Row(
             <span class="spacer"></span>
             <span class="muted small nowrap">{entry.modified_at_fs.as_deref().and_then(local_date)}</span>
             <span class="muted small nowrap size">{entry.size_bytes.map(format_size).unwrap_or_default()}</span>
-            <button class="icon-btn" class:none=is_dir title="預覽" on:click=pv>"👁"</button>
-            <button class="icon-btn" title="標籤" on:click=tag_btn>"🏷"</button>
+            <button class="icon-btn" class:none=is_dir title="預覽" aria-label=format!("預覽 {name}") on:click=pv>"👁"</button>
+            <button class="icon-btn tag-btn" title="標籤" aria-label=format!("{name} 的標籤") on:click=tag_btn>"🏷"</button>
         </div>
     }
 }
@@ -432,6 +492,12 @@ fn TagPanel(
             async move { api::effective_tags(sid, &p).await }
         }
     });
+    let close = move |ev: MouseEvent| {
+        if ev.detail() == 0 {
+            focus_on(".row-item.focused .tag-btn");
+        }
+        focus.set(None);
+    };
     let refresh = move || {
         local.update(|v| *v += 1);
         version.update(|v| *v += 1);
@@ -464,10 +530,10 @@ fn TagPanel(
         }
     };
     view! {
-        <aside class="side">
+        <aside class="side" tabindex="-1" aria-label="項目的標籤">
             <header class="side-head">
                 <h3 title=path.clone()>{if entry.is_dir { "📁 " } else { "📄 " }}{file_name(&path).to_string()}</h3>
-                <button class="btn ghost" on:click=move |_| focus.set(None) aria-label="關閉">"×"</button>
+                <button class="btn ghost" on:click=close aria-label="關閉">"×"</button>
             </header>
             <section>
                 <h4>"標籤"</h4>

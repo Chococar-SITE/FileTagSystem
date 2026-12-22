@@ -5,10 +5,11 @@
 //! with ONE query (§6.3.5) and decided in memory.
 
 use crate::db::placeholders;
+use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 /// One permission row relevant to a target.
 #[derive(Debug, Clone, PartialEq)]
@@ -141,13 +142,15 @@ impl Resolver {
         })
     }
 
-    /// Does a rule apply to `target`? A rule on a folder (path ending in `/`)
-    /// covers everything below it; a rule on a file covers only that file —
-    /// a rule on `a.txt` must not leak onto `a.txt.bak`.
+    /// Does a rule apply to `target`? A rule on a folder (path ending in `/`,
+    /// or `""` for the storage's root) covers everything below it; a rule on a
+    /// file covers only that file — a rule on `a.txt` must not leak onto
+    /// `a.txt.bak`.
     fn applies(row: &Row, target: &str) -> bool {
         match row.resource_type {
             ResourceType::File => {
-                row.path == target || (row.path.ends_with('/') && target.starts_with(&row.path))
+                let folder = row.path.is_empty() || row.path.ends_with('/');
+                row.path == target || (folder && target.starts_with(&row.path))
             }
             _ => true,
         }
@@ -231,7 +234,7 @@ pub fn resolve_effective(
 // ── administration ───────────────────────────────────────────────────────────
 
 fn insert(c: &Connection, p: &Permission) -> Result<i64> {
-    c.execute(
+    Ok(c.insert(
         "INSERT INTO permissions(principal_type, principal_id, resource_type, resource_id,
             can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode)
          VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -248,8 +251,7 @@ fn insert(c: &Connection, p: &Permission) -> Result<i64> {
             p.is_deny,
             p.grant.transcode
         ],
-    )?;
-    Ok(c.last_insert_rowid())
+    )?)
 }
 
 /// Inserts with NO authorization check — bootstrap/seed only.
@@ -363,7 +365,7 @@ pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
     ))
 }
 
-fn perm_from_row(r: &rusqlite::Row) -> rusqlite::Result<Permission> {
+fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {
     let pt: String = r.get(1)?;
     let rt: String = r.get(3)?;
     Ok(Permission {
@@ -393,7 +395,7 @@ pub fn list_resource(
     let mut st = c.prepare(
         "SELECT id, principal_type, principal_id, resource_type, resource_id,
                 can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
-         FROM permissions WHERE resource_type=? AND resource_id IS ? ORDER BY id",
+         FROM permissions WHERE resource_type=? AND resource_id IS NOT DISTINCT FROM ? ORDER BY id",
     )?;
     let rows = st.query_map(params![rt.as_str(), resource_id], perm_from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -420,7 +422,7 @@ pub fn list_views(
          LEFT JOIN storage_providers s ON p.resource_type='storage' AND s.id=p.resource_id
          LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id
          LEFT JOIN storage_providers fs ON fs.id=f.storage_id
-         WHERE (?1 IS NULL OR p.resource_type=?1) AND (?2 IS NULL OR p.resource_id=?2)
+         WHERE (p.resource_type=?1 OR ?1 IS NULL) AND (p.resource_id=?2 OR ?2 IS NULL)
          ORDER BY p.resource_type, p.resource_id, p.id",
     )?;
     let rows = st.query_map(params![rt.map(|r| r.as_str()), resource_id], |r| {
@@ -539,7 +541,7 @@ mod tests {
     fn seed(c: &Connection) {
         c.execute_batch(
             "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
-             INSERT INTO files(id,storage_id,path,is_dir) VALUES (10,1,'a/',1),(11,1,'a/b/',1),(12,1,'ab/',1);",
+             INSERT INTO files(id,storage_id,path,is_dir) VALUES (10,1,'a/',TRUE),(11,1,'a/b/',TRUE),(12,1,'ab/',TRUE);",
         )
         .unwrap();
     }
@@ -568,7 +570,7 @@ mod tests {
             assert!(!resolve(c, 7, &[], 1, "%", Action::Read)?);
             // a rule on a FILE covers only that file, not same-prefix names
             c.execute(
-                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',0)",
+                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',FALSE)",
                 [],
             )?;
             grant_raw(
@@ -711,6 +713,54 @@ mod tests {
                 ),
                 Err(Error::Invalid(_))
             ));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The root folder's path is `""`, without the slash other folders end in;
+    /// a rule on it covers the whole storage all the same.
+    #[test]
+    fn a_rule_on_the_root_folder_covers_everything() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            let root = "INSERT INTO files(id,storage_id,path,is_dir) VALUES (13,1,'',TRUE)";
+            c.execute(root, [])?;
+            let read = |path: &str| resolve(c, 7, &[], 1, path, Action::Read);
+            grant_raw(c, &p(7, ResourceType::Storage, Some(1), READ, false))?;
+            assert!(read("a/b/c.txt")?);
+            grant_raw(c, &p(7, ResourceType::File, Some(13), READ, true))?;
+            for path in ["", "a/", "a/b/c.txt", "z.txt"] {
+                assert!(!read(path)?, "{path:?}");
+            }
+            // and what is nearer still wins
+            grant_raw(c, &p(7, ResourceType::File, Some(11), READ, false))?;
+            assert!(read("a/b/c.txt")?);
+            assert!(!read("a/")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn revoking_requires_admin_and_no_lifting_beyond_ones_own() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            let storage = |who, grant, deny| p(who, ResourceType::Storage, Some(1), grant, deny);
+            grant_raw(c, &p(1, ResourceType::System, None, ADMIN, false))?;
+            let root = "INSERT INTO users(id,username,email,password_hash) VALUES (1,'root','','')";
+            c.execute(root, [])?;
+            grant_raw(c, &storage(10, ADMIN, false))?;
+            grant_raw(c, &storage(11, READ, false))?;
+            let given = grant_raw(c, &storage(20, READ, false))?;
+            let denied = grant_raw(c, &p(10, ResourceType::File, Some(10), READ, true))?;
+            let forbidden = |r| matches!(r, Err(Error::Forbidden(_)));
+            assert!(forbidden(revoke(c, 11, &[], given)), "a reader");
+            assert!(forbidden(revoke(c, 10, &[], denied)), "their own deny");
+            assert_eq!(revoke(c, 10, &[], given)?.principal_id, 20);
+            assert_eq!(revoke(c, 1, &[], denied)?.principal_id, 10);
             Ok(())
         })
         .unwrap();

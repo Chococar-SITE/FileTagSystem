@@ -3,8 +3,9 @@
 
 use super::tokens::hash_token;
 use super::Auth;
+use crate::db::params;
 use crate::error::{Error, Result};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::OptionalExtension;
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
 /// What people type for a code, reduced to its characters: apps show
@@ -48,9 +49,9 @@ impl Auth {
             .write(move |c| {
                 // Never replaces a secret that is in use.
                 let n = c.execute(
-                    "INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (?,?,0)
+                    "INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (?,?,FALSE)
                      ON CONFLICT(user_id) DO UPDATE SET totp_secret=excluded.totp_secret
-                     WHERE is_enabled=0",
+                     WHERE NOT user_2fa.is_enabled",
                     params![uid, enc],
                 )?;
                 if n == 0 {
@@ -81,9 +82,9 @@ impl Auth {
     }
 
     /// Cheap check (no decryption) for per-request policy decisions.
-    pub fn has_2fa(c: &rusqlite::Connection, uid: i64) -> Result<bool> {
+    pub fn has_2fa(c: &crate::db::Connection, uid: i64) -> Result<bool> {
         Ok(c.query_row(
-            "SELECT COALESCE((SELECT is_enabled FROM user_2fa WHERE user_id=?), 0)",
+            "SELECT COALESCE((SELECT is_enabled FROM user_2fa WHERE user_id=?), FALSE)",
             [uid],
             |r| r.get(0),
         )?)
@@ -140,7 +141,7 @@ impl Auth {
         let hashes: Vec<String> = codes.iter().map(|c| hash_token(c)).collect();
         self.db
             .write_tx(move |c| {
-                c.execute("UPDATE user_2fa SET is_enabled=1 WHERE user_id=?", [uid])?;
+                c.execute("UPDATE user_2fa SET is_enabled=TRUE WHERE user_id=?", [uid])?;
                 c.execute("DELETE FROM user_backup_codes WHERE user_id=?", [uid])?;
                 for h in &hashes {
                     c.execute(
@@ -176,15 +177,9 @@ impl Auth {
         uid: i64,
         check: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<()> {
-        let key = format!("2fa:{uid}");
-        if !self.limiter.allowed(&key) {
-            return Err(Error::Locked);
-        }
-        if check.await? {
-            self.limiter.reset(&key);
+        if self.throttled(&format!("2fa:{uid}"), check).await? {
             Ok(())
         } else {
-            self.limiter.fail(&key);
             Err(Error::invalid("invalid code"))
         }
     }
@@ -217,7 +212,7 @@ impl Auth {
     }
 }
 
-fn audit_change(c: &rusqlite::Connection, uid: i64, enabled: bool) -> Result<()> {
+fn audit_change(c: &crate::db::Connection, uid: i64, enabled: bool) -> Result<()> {
     crate::audit::log(
         c,
         Some(uid),
@@ -281,7 +276,7 @@ mod tests {
         }
 
         // Setting up again cannot switch off what is in use.
-        db.write_sync(|c| Ok(c.execute("UPDATE user_2fa SET is_enabled=1", [])?))
+        db.write_sync(|c| Ok(c.execute("UPDATE user_2fa SET is_enabled=TRUE", [])?))
             .unwrap();
         assert!(auth.setup_twofa(uid, "alice").await.is_err());
         assert!(auth.twofa_enabled(uid).await.unwrap());

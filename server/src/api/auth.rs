@@ -86,7 +86,7 @@ fn with_tokens(
 /// Notes where a newly signed-in session comes from (IP, browser), for the
 /// owner's device list. Best effort: a failure here never fails the login.
 async fn describe(state: &AppState, refresh: &str, headers: &HeaderMap, peer: SocketAddr) {
-    let ip = client_ip(state, headers, Some(peer));
+    let ip = client_ip(&state.cfg, headers, Some(peer));
     let ua = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -110,7 +110,7 @@ async fn record(
     mut detail: serde_json::Value,
     (headers, peer): (&HeaderMap, SocketAddr),
 ) -> ApiResult<()> {
-    detail["ip"] = client_ip(state, headers, Some(peer)).into();
+    detail["ip"] = client_ip(&state.cfg, headers, Some(peer)).into();
     Ok(state
         .db
         .write(move |c| audit::log(c, user, action, None, None, Some(detail)))
@@ -130,7 +130,7 @@ pub async fn login(
     jar: CookieJar,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    let ip = client_ip(&state, &headers, Some(peer));
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
     let sec = secure(&state, &headers);
     match state.auth.login(&req.username, &req.password, &ip).await {
         Ok(out) => {
