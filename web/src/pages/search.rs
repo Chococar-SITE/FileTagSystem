@@ -302,7 +302,7 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
             <div class="card-body">
                 <a class="card-name" href=open_href title=r.path.clone()>{file_name(&r.path).to_string()}</a>
                 <p class="muted small ellipsis" title=r.path.clone()>{r.path.clone()}</p>
-                {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{v}</p> })}
+                {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{if v.is_empty() { "/".into() } else { v }}</p> })}
                 <ChipList chips=r.tags.clone() compact=true/>
                 {(!is_dir).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
             </div>
