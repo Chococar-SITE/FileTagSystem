@@ -216,6 +216,7 @@ async fn set_up(
         // Before anything is made: it is easy to get wrong.
         if let Some(a) = &req.admin {
             auth::validate_username(&a.username)?;
+            auth::validate_email(&a.email)?;
             auth::validate_password(&a.password)?;
         }
         let prepared = database::prepare(&req.database)?;

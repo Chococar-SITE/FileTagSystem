@@ -1264,3 +1264,60 @@ async fn forgetting_an_item_lifts_no_deny() {
     let r = a.post(&forget, json!({ "ids": [ids[0]] })).await;
     assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(1)));
 }
+
+/// PostgreSQL cannot index names of any length. Longer ones from before the
+/// limit go on as they are.
+#[tokio::test]
+async fn names_and_addresses_have_a_limit() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let person = |name: &str, email: &str| json!({"username": name, "email": email, "password": "password123"});
+    for (len, status) in [(254, 201), (255, 400), (100_000, 400)] {
+        let name = format!("u{len}");
+        let r = a.post("/api/users", person(&name, &"é".repeat(len))).await;
+        assert_eq!(r.status, status, "e-mail of {len}");
+        if status == 400 {
+            assert_eq!(r.json()["error"], "email too long");
+        }
+    }
+    for (len, status) in [(200, 201), (201, 400), (100_000, 400)] {
+        let r = a
+            .post("/api/groups", json!({"name": "組".repeat(len)}))
+            .await;
+        assert_eq!(r.status, status, "group of {len}");
+        if status == 400 {
+            assert_eq!(r.json()["error"], "name too long");
+        }
+    }
+    env.db
+        .write_sync(|c| {
+            c.execute(
+                "UPDATE users SET email=? WHERE username='u254'",
+                ["x".repeat(2000)],
+            )?;
+            c.execute("UPDATE groups SET name=?", ["g".repeat(2000)])?;
+            Ok(())
+        })
+        .unwrap();
+    let users = a.get("/api/users").await.json();
+    let id = users[1]["id"].as_i64().unwrap();
+    let group = a.get("/api/groups").await.json()[0]["id"].as_i64().unwrap();
+    let r = a
+        .post(
+            &format!("/api/groups/{group}/members"),
+            json!({"user_id": id}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = a
+        .put(
+            &format!("/api/users/{id}"),
+            json!({"password": "password456"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let mut c = Client::new(&env);
+    assert_eq!(c.login("u254", "password456").await.status, StatusCode::OK);
+    // Nor can it look for a NUL character.
+    assert_eq!(c.delete("/api/auth/sessions/%00").await.status, 404);
+}
