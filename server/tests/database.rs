@@ -662,3 +662,33 @@ async fn stopping_cancels_scans() {
         .unwrap();
     assert_eq!(gone, 0);
 }
+
+/// A mistyped `DB_PATH` during a restore must not end in an empty site.
+#[test]
+fn a_file_to_restore_that_is_not_there_is_an_error() {
+    let Some(pg) = postgres() else {
+        return;
+    };
+    let name = pg.new["database"].as_str().unwrap();
+    pg.admin()
+        .execute_batch(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
+    let mut cfg = Config::for_tests(d.path());
+    cfg.database_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+    cfg.db_path_set = true;
+    let place = database::configured(&cfg, &keys).unwrap().unwrap();
+    let e = database::open(&place, &cfg, &keys).err().unwrap();
+    assert!(e.to_string().contains("t.db"), "{e}");
+    // Nobody has named the default one: this is simply a new server.
+    cfg.db_path_set = false;
+    let db = database::open(&place, &cfg, &keys).unwrap();
+    db.write_sync(|c| filetag_server::auth::create_group(c, "one"))
+        .unwrap();
+    drop(db);
+    // Once there is something in the database, the file does not matter.
+    cfg.db_path_set = true;
+    database::open(&place, &cfg, &keys).unwrap();
+}

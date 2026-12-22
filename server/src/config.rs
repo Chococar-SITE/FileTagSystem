@@ -74,6 +74,8 @@ pub struct Config {
     pub http_addr: String,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
+    /// `db_path` was set, and is not just the default.
+    pub db_path_set: bool,
     /// PostgreSQL, instead of the SQLite file at `db_path`; empty: not set.
     pub database_url: String,
     /// Something was set that says how to start, so do so without asking.
@@ -122,18 +124,16 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let mut e = Env::default();
         let data_dir = PathBuf::from(env_or("DATA_DIR", "./data"));
-        let db_path = std::env::var("DB_PATH")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("filetag.db"));
+        let db_path_set = !env("DB_PATH").is_empty();
         let cfg = Config {
             http_addr: http_addr(),
-            db_path,
+            db_path: match db_path_set {
+                true => env("DB_PATH").into(),
+                false => data_dir.join("filetag.db"),
+            },
+            db_path_set,
             database_url: env("DATABASE_URL").trim().into(),
-            unattended: ["ADMIN_PASSWORD", "DB_PATH"]
-                .iter()
-                .any(|k| !env(k).is_empty()),
+            unattended: db_path_set || !env("ADMIN_PASSWORD").is_empty(),
             data_dir,
             master_key_b64: env("APP_MASTER_KEY"),
             keyfile_path: PathBuf::from(env_or("APP_KEYFILE", "filetag-master.key")),
@@ -178,6 +178,7 @@ impl Config {
             http_addr: "127.0.0.1:0".into(),
             data_dir: dir.to_path_buf(),
             db_path: dir.join("t.db"),
+            db_path_set: false,
             database_url: String::new(),
             unattended: true,
             master_key_b64: String::new(),

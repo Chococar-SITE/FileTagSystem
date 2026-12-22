@@ -206,7 +206,7 @@ PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫�
 
 舊資料庫保留不動,也不會再寫入。搬回 SQLite 時,若已有舊檔案,連同 `-wal`、`-shm` 改名為 `filetag.db.old-<時間>`。
 
-**第一次以 `DATABASE_URL` 啟動**:PostgreSQL 是空的時,先把到目前為止使用的資料庫複製過去,舊的保留:有 `database.json` 就是它指向的 PostgreSQL,否則是 `DB_PATH` 的檔案。讀不到舊的就拒絕啟動,以免網站看起來像是全部清空了。
+**第一次以 `DATABASE_URL` 啟動**:PostgreSQL 是空的時,先把到目前為止使用的資料庫複製過去,舊的保留:有 `database.json` 就是它指向的 PostgreSQL,否則是 `DB_PATH` 的檔案。讀不到舊的,或設了 `DB_PATH` 但沒有這個檔案(例如還原時打錯路徑)就拒絕啟動,以免網站看起來像是全部清空了;沒設 `DB_PATH` 且預設的檔案不存在,則是全新的網站。
 
 **匯出**:`filetag-server export-database <檔案>` 把使用中的資料庫寫成一個完整的新 SQLite 檔案,伺服器執行中也可以;不覆寫既有檔案。寫入期間的暫存檔(`<檔案>.tmp`)一開始就只有擁有者能讀,失敗時會刪除。它與 `recover-admin` 只使用版本相符的 PostgreSQL,不會替它升級。
 

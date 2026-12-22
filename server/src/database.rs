@@ -97,6 +97,14 @@ fn bring_along(db: &Db, target: &Target, cfg: &Config, keys: &KeyRing) -> Result
         Some(t) if t.to_string() == target.to_string() => return Ok(()),
         Some(t) => Place::Postgres(Box::new(t)),
         None if cfg.db_path.exists() => Place::File(cfg.db_path.clone()),
+        // Mistyped while restoring a backup? An empty site would look as if
+        // everything were lost.
+        None if cfg.db_path_set => {
+            return Err(Error::internal(format!(
+                "DATABASE_URL names an empty database, and DB_PATH a file that is not there: {}. Correct DB_PATH, or remove it to start with nothing",
+                cfg.db_path.display()
+            )))
+        }
         None => return Ok(()),
     };
     let name = describe(&old).0;
