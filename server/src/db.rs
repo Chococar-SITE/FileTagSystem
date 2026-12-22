@@ -547,6 +547,40 @@ mod tests {
     }
 
     #[test]
+    fn a_long_answer_can_be_interrupted_by_other_questions() {
+        let (_d, db) = test_db();
+        let n = 2500;
+        db.write_tx_sync(|c| {
+            for i in 0..n {
+                c.execute("INSERT INTO groups(name) VALUES (?)", [format!("g{i}")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.read_sync(|c| {
+            let mut st = c.prepare("SELECT id FROM groups ORDER BY id")?;
+            let mut rows = st.query([])?;
+            let mut last = 0;
+            for i in 0..n {
+                let id: i64 = rows.next()?.expect("a row").get(0)?;
+                assert!(id > last);
+                last = id;
+                if i % 600 == 5 {
+                    let sql = "SELECT name FROM groups WHERE id=?";
+                    let name: String = c.query_row(sql, [id], |r| r.get(0))?;
+                    assert_eq!(name, format!("g{i}"));
+                }
+            }
+            assert!(rows.next()?.is_none());
+            // Nor does it matter if nobody reads the rest.
+            let first: i64 = c.query_row("SELECT id FROM groups ORDER BY id", [], |r| r.get(0))?;
+            assert!(first > 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn nothing_is_written_once_replaced() {
         let (_d, db) = file_db();
         let add = |name: &str| db.write_sync(|c| crate::auth::create_group(c, name));

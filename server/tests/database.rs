@@ -400,31 +400,116 @@ async fn a_site_can_move_there_and_back() {
         .contains(pg.new["admin"]["password"].as_str().unwrap()));
 }
 
-/// With `DATABASE_URL` set for the first time, what was in the file comes along.
-#[test]
-fn a_database_address_brings_the_file_along() {
+/// What was copied, or made, is removed when the last step fails, so that the
+/// next try works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_can_be_tried_again() {
     let Some(pg) = postgres() else { return };
-    let name = pg.new["database"].as_str().unwrap();
-    pg.admin()
-        .execute_batch(&format!("CREATE DATABASE {name}"))
-        .unwrap();
     let d = tempfile::tempdir().unwrap();
-    let mut cfg = Config::for_tests(d.path());
-    let file = Db::open(&cfg.db_path).unwrap();
-    file.write_sync(|c| filetag_server::auth::create_user(c, "ann", "", "password123"))
+    let new = new_server(d.path());
+    let mut c = new.set_up(&json!({"kind": "sqlite"})).await;
+    let name = pg.new["database"].as_str().unwrap();
+    // An administrator like that of a hosted database: no superuser.
+    let admin = format!("{name}_admin");
+    pg.admin()
+        .execute_batch(&format!(
+            "CREATE ROLE {admin} LOGIN CREATEROLE CREATEDB PASSWORD 'x'"
+        ))
         .unwrap();
-    drop(file);
+    let mut make = pg.new.clone();
+    make["admin"] = json!({"username": admin, "password": "x"});
+    // And a database made by hand.
+    let ready = postgres().unwrap();
+    let own = ready.new["database"].as_str().unwrap();
+    for sql in [
+        format!("CREATE ROLE {own} LOGIN PASSWORD 'y'"),
+        format!("CREATE DATABASE {own} OWNER {own}"),
+    ] {
+        ready.admin().execute_batch(&sql).unwrap();
+    }
+    let mut use_it = ready.new.clone();
+    use_it["admin"] = Value::Null;
+    use_it["password"] = "y".into();
+
+    let settings = d.path().join("database.json");
+    for database in [make, use_it] {
+        // The settings cannot be saved.
+        std::fs::create_dir(&settings).unwrap();
+        let s = moved(&mut c, &database).await;
+        assert_eq!(s["moving"]["error"], "internal error", "{s}");
+        assert_eq!(s["postgres"], false);
+        std::fs::remove_dir(&settings).unwrap();
+        let s = moved(&mut c, &database).await;
+        assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+        assert_eq!(s["postgres"], true);
+        let s = moved(&mut c, &json!({"kind": "sqlite"})).await;
+        assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+    }
+    drop(pg); // with the role that its administrator made
+    let _ = ready
+        .admin()
+        .execute_batch(&format!("DROP ROLE IF EXISTS {admin}"));
+}
+
+/// With `DATABASE_URL` set for the first time, what the server used until now
+/// comes along: the file, or the database chosen in the web UI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_address_brings_everything_along() {
+    let (Some(pg), Some(second)) = (postgres(), postgres()) else {
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let mut c = new.set_up(&json!({"kind": "sqlite"})).await;
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let (server, _) = url.rsplit_once('/').unwrap();
+    let start_with = |to: &Pg| {
+        let name = to.new["database"].as_str().unwrap();
+        to.admin()
+            .execute_batch(&format!("CREATE DATABASE {name}"))
+            .unwrap();
+        let mut cfg = new.cfg.clone();
+        cfg.database_url = format!("{server}/{name}");
+        let place = database::configured(&cfg, &new.keys).unwrap().unwrap();
+        // The second time there is something in it already.
+        for _ in 0..2 {
+            database::open(&place, &cfg, &new.keys).unwrap();
+        }
+        let db = database::open(&place, &cfg, &new.keys).unwrap();
+        let groups = db.read_sync(filetag_server::auth::list_groups).unwrap();
+        groups.into_iter().map(|g| g.name).collect::<Vec<_>>()
+    };
+    let add = async |c: &mut Client, name: &str| {
+        let r = c.post("/api/groups", json!({"name": name})).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    };
+    add(&mut c, "one").await;
+    assert_eq!(start_with(&second), ["one"]);
+
+    let s = moved(&mut c, &pg.new).await;
+    assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+    add(&mut c, "two").await;
+    let third = postgres().unwrap();
+    // Not while a server is using it.
+    let name = third.new["database"].as_str().unwrap().to_string();
+    third
+        .admin()
+        .execute_batch(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let mut cfg = new.cfg.clone();
     cfg.database_url = format!("{server}/{name}");
-    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
-    let place = database::configured(&cfg, &keys).unwrap().unwrap();
-    for _ in 0..2 {
-        let db = database::open(&place, &cfg).unwrap();
-        let users = db.read_sync(filetag_server::auth::list_users).unwrap();
-        assert_eq!(users.len(), 1);
-        assert_eq!(users[0].username, "ann");
-    }
+    let place = database::configured(&cfg, &new.keys).unwrap().unwrap();
+    let e = database::open(&place, &cfg, &new.keys).err().unwrap();
+    assert!(e.to_string().contains("another server"), "{e}");
+    // As if it had been stopped.
+    let end = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+               WHERE datname = CAST(? AS TEXT)";
+    pg.admin()
+        .query_row(end, [pg.new["database"].as_str().unwrap()], |_| Ok(()))
+        .unwrap();
+    let db = database::open(&place, &cfg, &new.keys).unwrap();
+    let groups = db.read_sync(filetag_server::auth::list_groups).unwrap();
+    assert_eq!(groups.len(), 2, "not the old file");
 }
 
 /// With `TEST_DATABASE_CA`: a file with the authority of the server's

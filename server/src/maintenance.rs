@@ -112,7 +112,11 @@ pub fn backup(
         .map(|e| e.path())
         .partition(|p| is_snapshot(p, ".db"));
     // Left behind if the server was killed while writing one.
-    for tmp in rest.iter().filter(|p| is_snapshot(p, ".db.tmp")) {
+    let parts = [".db.tmp", ".db.tmp-wal", ".db.tmp-shm"];
+    for tmp in rest
+        .iter()
+        .filter(|p| parts.iter().any(|end| is_snapshot(p, end)))
+    {
         let _ = std::fs::remove_file(tmp);
     }
     snaps.sort(); // stamps sort chronologically

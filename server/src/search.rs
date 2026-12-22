@@ -14,6 +14,7 @@ use crate::tags::{breadcrumbs, effective_fields_batch, enrich_hits, query_values
 use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{Facet, FacetValue, SearchFilter, ValueHit};
 use rusqlite::types::Value;
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,30 +30,19 @@ pub struct Hit {
 
 /// Expands one filter to the value ids it matches.
 pub fn expand(c: &Connection, f: &SearchFilter) -> Result<Vec<i64>> {
-    if f.strict {
-        let ok = c
-            .query_row(
-                "SELECT 1 FROM field_values WHERE id=? AND field_type_id=?",
-                [f.field_value_id, f.field_type_id],
-                |_| Ok(()),
-            )
-            .is_ok();
-        return Ok(if ok {
-            vec![f.field_value_id]
-        } else {
-            Vec::new()
-        });
-    }
     let path: Option<String> = c
         .query_row(
             "SELECT path FROM field_values WHERE id=? AND field_type_id=?",
             [f.field_value_id, f.field_type_id],
             |r| r.get(0),
         )
-        .ok();
+        .optional()?;
     let Some(path) = path else {
         return Ok(Vec::new());
     };
+    if f.strict {
+        return Ok(vec![f.field_value_id]);
+    }
     let mut st =
         c.prepare("SELECT id FROM field_values WHERE field_type_id=? AND path LIKE ? || '%'")?;
     let rows = st.query_map(crate::db::params![f.field_type_id, path], |r| r.get(0))?;
@@ -93,6 +83,8 @@ pub fn search(
         }
         sets.push(ids);
     }
+    // Most selective set first so the others converge early (§5.4 C).
+    sets.sort_by_key(Vec::len);
 
     let mut args: Vec<Value> = Vec::new();
     let mut sql = String::from(
@@ -100,34 +92,35 @@ pub fn search(
     );
     if inherit {
         // Candidates: items that are, or sit below, an item carrying a value of
-        // EVERY filter. Driven from the most selective filter's tagged items;
-        // "below a folder" is an index range on (storage_id, path): a folder
-        // `A/` covers exactly the paths in ["A/", "A0") since '0' is the byte
-        // after '/', and the root (`''`) covers all. A tagged file covers only
-        // itself. Nearest-wins overrides are checked afterwards
-        // (apply_overrides).
-        sets.sort_by_key(Vec::len);
-        const COVER: &str = "CASE WHEN a.path = '' THEN '\u{10ffff}' WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || '\u{1}' END";
-        let first = &sets[0];
-        let mut parts = vec![format!(
-            "f.id IN (SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id
-                      JOIN files t ON t.storage_id = a.storage_id AND t.path >= a.path AND t.path < ({})
-                      WHERE ff.field_value_id IN ({}))",
-            COVER,
-            in_clause(first, &mut args)
-        )];
-        for ids in &sets[1..] {
-            parts.push(format!(
-                "EXISTS (SELECT 1 FROM file_fields ff JOIN files a ON a.id = ff.file_id
-                         WHERE ff.field_value_id IN ({}) AND a.storage_id = f.storage_id
-                           AND f.path >= a.path AND f.path < ({COVER}))",
-                in_clause(ids, &mut args)
-            ));
-        }
+        // EVERY filter. "Below a folder" is an index range on (storage_id,
+        // path): a folder `A/` covers exactly the paths in ["A/", "A0") since
+        // '0' is the byte after '/', and the root (`''`) covers all. A tagged
+        // file covers only itself. Nearest-wins overrides are checked
+        // afterwards (apply_overrides).
+        const BELOW: &str = "t.storage_id = a.storage_id AND t.path >= a.path AND t.path <
+            (CASE WHEN a.path = '' THEN '\u{10ffff}'
+                  WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0'
+                  ELSE a.path || '\u{1}' END)";
+        // PostgreSQL cannot tell how few items such a range holds, and would
+        // rather compare every file with every tagged item. `OFFSET 0` keeps it
+        // from turning this back into a plain join.
+        let below = if c.is_postgres() {
+            format!("CROSS JOIN LATERAL (SELECT t.id FROM files t WHERE {BELOW} OFFSET 0) t")
+        } else {
+            format!("JOIN files t ON {BELOW}")
+        };
+        let parts: Vec<String> = sets
+            .iter()
+            .map(|ids| {
+                format!(
+                    "f.id IN (SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id {below}
+                              WHERE ff.field_value_id IN ({}))",
+                    in_clause(ids, &mut args)
+                )
+            })
+            .collect();
         sql.push_str(&parts.join(" AND "));
     } else {
-        // Most selective set first so INTERSECT converges early (§5.4 C).
-        sets.sort_by_key(Vec::len);
         let subs: Vec<String> = sets
             .iter()
             .map(|ids| {
