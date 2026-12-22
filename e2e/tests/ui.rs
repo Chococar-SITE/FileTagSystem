@@ -1260,7 +1260,7 @@ fn back_closes_the_preview() {
         serde_json::json!({"name": "lib", "root_path": server.library}),
     );
     let shown = |name: &str| {
-        let title = "document.querySelector('.drawer[open] h3')?.textContent ?? ''";
+        let title = "document.querySelector('.drawer[open] h2')?.textContent ?? ''";
         ui.wait_text(title, name);
     };
     let in_folder = |rows: usize| {
@@ -1556,7 +1556,7 @@ impl Ui {
     /// A button on the card with this heading.
     fn card_button(&self, heading: &str, text: &str) -> headless_chrome::Element<'_> {
         self.xpath(&format!(
-            "//div[contains(@class,'card')][.//h3[contains(., '{heading}')]]//button[contains(., '{text}')]"
+            "//div[contains(@class,'card')][.//h2[contains(., '{heading}')]]//button[contains(., '{text}')]"
         ))
     }
 }
@@ -1660,7 +1660,7 @@ fn storage_settings_survive_a_scan() {
     for name in ["second", "first"] {
         ui.card_button(name, "⟳ 掃描").click().unwrap();
         ui.xpath(&format!(
-            "//div[contains(@class,'card')][.//h3[contains(., '{name}')]]/p[contains(., '上次完整掃描：2')]"
+            "//div[contains(@class,'card')][.//h2[contains(., '{name}')]]/p[contains(., '上次完整掃描：2')]"
         ));
         assert_eq!(ui.text_of(typed), "/half/typed,5", "after scanning {name}");
     }
@@ -1678,7 +1678,7 @@ fn storage_settings_survive_a_scan() {
     ui.answer("名稱", "third");
     ui.answer("根目錄", root);
     ui.click_text("button", "新增並掃描");
-    ui.xpath("//h3[contains(., 'third')]");
+    ui.xpath("//h2[contains(., 'third')]");
     ui.wait_count("form", 0);
     ui.click_text("button", "＋ 新增儲存空間");
     ui.wait_text(typed, ",");
@@ -2013,7 +2013,7 @@ fn the_focus_moves_on() {
         ));
         ui.see(answer);
         ui.wait_text(
-            "document.querySelector('.side h3').textContent",
+            "document.querySelector('.side h2').textContent",
             "已選 1 項",
         );
     }
@@ -2037,4 +2037,133 @@ fn the_focus_moves_on() {
     press(&of_bob("確定刪除"));
     ui.wait_count("tbody tr", 2);
     ui.wait_text(row, "重設密碼 alice");
+}
+
+impl Ui {
+    /// From now on, answers to requests that match take a second and a half.
+    fn slow(&self, requests: &str) {
+        self.run(&format!(
+            "window.answer ??= fetch;
+             window.fetch = r => {requests}.test(r.method + ' ' + r.url)
+                 ? new Promise(done => setTimeout(done, 1500)).then(() => answer(r)) : answer(r)"
+        ));
+    }
+}
+
+/// An answer that comes late says nothing about what is asked by then, and does
+/// nothing to a page that is gone.
+#[test]
+fn late_answers() {
+    let Some(server) = start_server() else { return };
+    for i in 0..300 {
+        std::fs::create_dir_all(server.library.join(format!("Many/d{i:03}"))).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "alice", "password": "some-pass-1"}),
+    );
+    let ft = ui.field("角色", &["b", "c"]);
+    let apply = serde_json::json!([{"field_type_id": ft, "field_value_id": 1}]);
+    let targets: Vec<_> = (0..60)
+        .map(|i| serde_json::json!({"storage_id": st["id"], "path": format!("Many/d{i:03}/")}))
+        .collect();
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": targets, "apply": apply}),
+    );
+    let late = || std::thread::sleep(Duration::from_millis(1700));
+
+    // Another user's rights.
+    ui.go("/admin?tab=perms");
+    let of_user = |id: i64| {
+        ui.wait_count(
+            &format!("select[aria-label=使用者] option[value='{id}']"),
+            1,
+        );
+        ui.select("select[aria-label=使用者]", id);
+    };
+    ui.slow("/user_id=1/");
+    of_user(1);
+    ui.xpath("//button[.='檢查']").click().unwrap();
+    of_user(2);
+    late();
+    assert_eq!(ui.count("form .badge"), 0, "the answer about admin");
+    ui.xpath("//button[.='檢查']").click().unwrap();
+    ui.wait_count("form .badge.deny", 6);
+
+    // The form of another line, and the next of several names.
+    ui.go(&format!("/tags?ft={ft}"));
+    ui.slow("/PUT|POST/");
+    ui.xpath("//button[@aria-label='重新命名：b']")
+        .click()
+        .unwrap();
+    ui.fill(".node-action input", "bx");
+    ui.click_text("button", "確定");
+    ui.xpath("//button[@aria-label='新增子值：c']")
+        .click()
+        .unwrap();
+    ui.fill(".node-action input", "c1");
+    ui.see("bx");
+    let typed = "document.querySelector('.node-action input')?.value ?? 'closed'";
+    ui.wait_text(typed, "c1");
+    ui.click_text("button", "確定");
+    ui.fill(".node-action input", "c2");
+    ui.wait_count(".tree-row", 3);
+    ui.wait_text(typed, "c2");
+
+    // Pages that are gone.
+    let failures = "(window.failures ?? ['none are recorded']).join()";
+    let record = || {
+        ui.run("window.failures = []; addEventListener('error', e => failures.push(e.message))");
+    };
+    ui.go("/browser?s=1&p=Many/");
+    ui.wait_count(".row-item", 300);
+    record();
+    ui.row_button("d000", "標籤").click().unwrap();
+    ui.select(".side select", ft);
+    ui.fill(".side input[type=search]", "new");
+    ui.xpath("//button[contains(., '＋ 在「角色」新增「new」')]");
+    ui.slow("/POST/");
+    ui.run("document.querySelector('.pick-item.create').click()");
+    ui.nav("/tags");
+    late();
+    assert_eq!(ui.text_of(failures), "", "after adding a value");
+
+    let search = format!("/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]=1");
+    for (page, list, shown) in [
+        ("/browser?s=1&p=Many/", ".listing", ".row-item"),
+        (&search, ".results", ".result"),
+    ] {
+        ui.go(page);
+        ui.wait_count(shown, if shown == ".result" { 60 } else { 300 });
+        record();
+        ui.run(&format!("document.querySelector('{list}').scrollTop = 500"));
+        std::thread::sleep(Duration::from_millis(100));
+        ui.nav("/account");
+        ui.see("變更密碼");
+        // Drawing is slow, and the next click comes before.
+        ui.run(
+            "window.draw ??= requestAnimationFrame;
+             window.requestAnimationFrame = f => setTimeout(() => draw(f), 700);
+             history.back()",
+        );
+        ui.wait_count(shown, if shown == ".result" { 60 } else { 300 });
+        ui.nav("/account");
+        ui.see("變更密碼");
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(ui.text_of(failures), "", "after leaving {page}");
+    }
 }

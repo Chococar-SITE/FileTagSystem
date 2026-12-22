@@ -2,6 +2,7 @@
 
 pub use filetag_shared::enc;
 use filetag_shared::{EffectiveField, SearchFilter, SearchQuery, TagChip};
+use leptos::prelude::*;
 
 /// Decodes `%XX` and `+` in a query component.
 pub fn dec(s: &str) -> String {
@@ -351,6 +352,18 @@ pub fn is_local_database(place: &str) -> bool {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Empties a form's field after it was sent, unless something else has been
+/// typed into it since: the next name of several, on a slow line.
+pub fn clear_sent(field: RwSignal<String>, sent: &str) {
+    field.maybe_update(|now| {
+        let same = now == sent;
+        if same {
+            now.clear();
+        }
+        same
+    });
 }
 
 #[cfg(test)]

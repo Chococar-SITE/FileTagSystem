@@ -3,6 +3,7 @@
 
 use crate::api;
 use crate::app::{notice, Session};
+use crate::latest::latest;
 use filetag_shared::{SessionInfo, TwoFaSetup};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
@@ -238,15 +239,14 @@ fn device_label(ua: Option<&str>) -> String {
 #[component]
 fn SessionsCard(devices: RwSignal<u32>) -> impl IntoView {
     let notice = notice();
-    let list = RwSignal::new(Vec::<SessionInfo>::new());
-    Effect::new(move |_| {
-        devices.track();
-        spawn_local(async move {
-            match api::sessions().await {
-                Ok(v) => list.set(v),
-                Err(e) => notice.err(e),
-            }
-        })
+    let answer = latest(
+        || (),
+        devices,
+        move |()| async move { api::sessions().await.map_err(|e| notice.err(e)) },
+    );
+    let list = Memo::new(move |old: Option<&Vec<SessionInfo>>| match answer.get() {
+        Some(Ok(new)) => new,
+        _ => old.cloned().unwrap_or_default(),
     });
     let load = move || devices.update(|v| *v += 1);
     let sign_out = move |id: String| {

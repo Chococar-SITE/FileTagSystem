@@ -118,9 +118,10 @@ pub fn PostgresFields(
                 }
                 None => api::check_database(&database).await,
             };
-            // The form may be gone by now.
-            let _ = f.found.try_set(Some(found.map_err(|e| e.to_string())));
-            let _ = testing.try_set(false);
+            // Otherwise this form is gone, and SQLite may have been chosen.
+            if testing.try_set(false).is_none() {
+                f.found.set(Some(found.map_err(|e| e.to_string())));
+            }
         });
     };
     let explained = move |c: DatabaseCheck| {

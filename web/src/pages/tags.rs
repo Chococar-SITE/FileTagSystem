@@ -4,6 +4,7 @@
 use crate::api;
 use crate::app::{notice, vocab, Session};
 use crate::focus::{focus_in, focus_lost, focus_on};
+use crate::util::clear_sent;
 use filetag_shared::{FieldType, FieldTypeInput, TreeNode};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -65,7 +66,7 @@ pub fn TagsPage() -> impl IntoView {
                 {move || match current() {
                     Some(ft) if can_manage() => view! { <FieldEditor ft=ft.clone()/><ValueTree ft=ft/> }.into_any(),
                     Some(ft) => view! {
-                        <div class="card"><h3>{ft.name.clone()}</h3><p class="hint">{ft.description.clone()}</p></div>
+                        <div class="card"><h2>{ft.name.clone()}</h2><p class="hint">{ft.description.clone()}</p></div>
                         <ValueTree ft=ft/>
                     }.into_any(),
                     None => view! { <p class="hint pad">"從左側選擇一個欄位。"</p> }.into_any(),
@@ -133,15 +134,15 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
     };
     view! {
         <header class="side-head">
-            <h3>"欄位"</h3>
+            <h2>"欄位"</h2>
             <Show when=can_manage>
                 <button class="btn small" node_ref=opener on:click=move |_| creating.update(|c| *c = !*c)>"＋ 新增"</button>
             </Show>
         </header>
         <Show when=move || creating.get()>
             <form class="card stack" node_ref=form on:submit=submit>
-                <input placeholder="欄位名稱（如：角色）" required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
-                <input placeholder="說明（放什麼？可留空）" prop:value=move || desc.get() on:input=move |ev| desc.set(event_target_value(&ev))/>
+                <input aria-label="欄位名稱" placeholder="欄位名稱（如：角色）" required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                <input aria-label="欄位說明" placeholder="說明（放什麼？可留空）" prop:value=move || desc.get() on:input=move |ev| desc.set(event_target_value(&ev))/>
                 <label class="check"><input type="checkbox" prop:checked=move || multi.get() on:change=move |_| multi.update(|m| *m = !*m)/>"可多選（一個項目可有多個值）"</label>
                 <div class="row"><button class="btn primary" type="submit">"建立"</button>
                     <button class="btn ghost" type="button" on:click=move |_| close()>"取消"</button></div>
@@ -217,7 +218,10 @@ fn FieldEditor(ft: FieldType) -> impl IntoView {
                 Ok(()) => {
                     notice.ok("已刪除欄位");
                     vocab.reload();
-                    navigate("/tags", Default::default());
+                    // Otherwise something else is open by now.
+                    if !confirm.is_disposed() {
+                        navigate("/tags", Default::default());
+                    }
                 }
                 Err(e) => notice.err(e),
             }
@@ -418,7 +422,7 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
         spawn_local(async move {
             match api::create_value(ctx.ft, None, &v).await {
                 Ok(_) => {
-                    new_root.set(String::new());
+                    clear_sent(new_root, &v);
                     ctx.version.update(|x| *x += 1);
                 }
                 Err(e) => notice.err(e),
@@ -429,10 +433,10 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
         <div class="card">
             <div class="row">
                 <form class="row grow" on:submit=add_root hidden=move || !can_manage()>
-                    <input placeholder="新增最上層的值…" required prop:value=move || new_root.get() on:input=move |ev| new_root.set(event_target_value(&ev))/>
+                    <input aria-label="新增最上層的值" placeholder="新增最上層的值…" required prop:value=move || new_root.get() on:input=move |ev| new_root.set(event_target_value(&ev))/>
                     <button class="btn" type="submit">"新增"</button>
                 </form>
-                <input type="search" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| { ctx.filter.set(event_target_value(&ev)); limit.set(PAGE); }/>
+                <input type="search" aria-label="篩選標籤值" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| { ctx.filter.set(event_target_value(&ev)); limit.set(PAGE); }/>
             </div>
             {move || can_manage().then(|| view! {
                 <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
@@ -540,12 +544,13 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
             focus_first(&f);
         }
     };
-    let done = move |msg: &'static str| {
+    let done = move |msg: &'static str, sent: &str| {
         notice.ok(msg);
         if act == Act::AddChild {
-            text.set(String::new());
+            clear_sent(text, sent);
             refocus();
-        } else {
+        } else if ctx.active.try_get_untracked().flatten() == Some((id, act)) {
+            // Otherwise another form is open by now.
             ctx.close();
         }
         ctx.version.update(|v| *v += 1);
@@ -597,7 +602,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
                 },
                 Act::Aliases => match api::add_alias(id, &t).await {
                     Ok(_) => {
-                        text.set(String::new());
+                        clear_sent(text, &t);
                         refocus();
                         aliases.refetch();
                         ctx.version.update(|v| *v += 1);
@@ -608,7 +613,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
                 Act::Delete => api::delete_value(id).await.map(|_| "已刪除"),
             };
             match r {
-                Ok(msg) => done(msg),
+                Ok(msg) => done(msg, &t),
                 Err(e) => notice.err(e),
             }
         });
@@ -648,7 +653,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
                         })>"×"</button></span> }
                 }).collect_view()}
             </div>
-            <input placeholder="新增別名（同義詞、外文名…）" prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))/>
+            <input aria-label="新增別名" placeholder="新增別名（同義詞、外文名…）" prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))/>
             <button class="btn" type="submit">"加入"</button>
         }
         .into_any(),

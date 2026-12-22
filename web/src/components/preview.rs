@@ -140,7 +140,7 @@ fn Drawer(
         <dialog class="drawer" aria-label="預覽" node_ref=dialog
             on:click=beside on:close=closed>
             <header class="drawer-head">
-                <h3>{move || target.get().map(|(_, p)| file_name(&p).to_string()).unwrap_or_default()}</h3>
+                <h2>{move || target.get().map(|(_, p)| file_name(&p).to_string()).unwrap_or_default()}</h2>
                 <button class="btn ghost" on:click=move |_| close() aria-label="關閉">"×"</button>
             </header>
             <div class="drawer-body">{children()}</div>
