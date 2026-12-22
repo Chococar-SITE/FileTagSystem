@@ -24,6 +24,8 @@ config.local.*
 # Database & runtime data (may contain encrypted credentials / user data)
 # ─────────────────────────────────────────────────────────────
 *.db
+*.db.*
+database.json
 *.db-journal
 *.sqlite
 *.sqlite3
