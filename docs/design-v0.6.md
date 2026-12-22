@@ -614,7 +614,7 @@ Schema 會隨功能演進,需要可重複套用的版本化遷移,而非手動�
 
 - 以 `PRAGMA user_version` 記錄目前 schema 版本;啟動時讀取,逐一套用「版本 N → N+1」的有序遷移腳本到最新。
 - 每個遷移在單一交易內執行,失敗即整體 rollback;遷移前先備份 SQLite 檔(`<db>.bak-v<N>`;先寫暫存檔再改名,升級可重試)。資料庫版本比程式新時拒絕啟動。
-- **PostgreSQL**:版本記在 `schema_version` 表,編號與意義和 SQLite 相同。它從第 8 版開始(`postgres/0008_init.sql` = SQLite 0001–0008 的結果),登錄於 `PG_FIRST` 與 `PG_MIGRATIONS`。所有待套用的版本在同一筆交易內完成,失敗則資料庫維持原狀;因此升級前不另外備份(每日備份照常,§8.11)。
+- **PostgreSQL**:版本記在 `schema_version` 表,編號與意義和 SQLite 相同。它從第 9 版開始(`postgres/0009_init.sql` = SQLite 0001–0009 的結果),登錄於 `PG_FIRST` 與 `PG_MIGRATIONS`。所有待套用的版本在同一筆交易內完成,失敗則資料庫維持原狀;因此升級前不另外備份(每日備份照常,§8.11)。
 - **新增遷移時兩邊各寫一個檔案**,編號相同:`db/migrations/NNNN_*.sql` 與 `db/postgres/NNNN_*.sql`。新的資料表或欄位也要加進 `transfer.rs` 的 `TABLES`,否則搬移時會遺漏(有測試把關)。
 - 遷移腳本納入版本控制、隨程式一起散布;**絕不在執行期臨時拼 DDL**。
 - 破壞性變更(改欄位型別 / 拆表)在 SQLite 走標準的「建新表 → 搬資料 → 換名」流程。

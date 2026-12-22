@@ -60,6 +60,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0008_transcode.sql",
         include_str!("db/migrations/0008_transcode.sql"),
     ),
+    (
+        9,
+        "0009_indexes.sql",
+        include_str!("db/migrations/0009_indexes.sql"),
+    ),
 ];
 
 /// The versions after [`PG_FIRST`], for PostgreSQL. Numbers and meaning are the
@@ -68,9 +73,9 @@ const PG_MIGRATIONS: &[(i64, &str, &str)] = &[];
 
 /// PostgreSQL starts here, not with version 1.
 const PG_FIRST: (i64, &str, &str) = (
-    8,
-    "0008_init.sql",
-    include_str!("db/postgres/0008_init.sql"),
+    9,
+    "0009_init.sql",
+    include_str!("db/postgres/0009_init.sql"),
 );
 
 /// The oldest PostgreSQL this is tested with.
@@ -544,6 +549,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn both_schemas_have_the_same_indexes() {
+        let (_d, db) = file_db();
+        let sql = "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL";
+        let mut lite: Vec<String> = db
+            .read_sync(|c| {
+                let mut st = c.prepare(sql)?;
+                let names = st.query_map([], |r| r.get(0))?;
+                Ok(names.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let mut pg: Vec<_> = std::iter::once(&PG_FIRST)
+            .chain(PG_MIGRATIONS)
+            .flat_map(|(.., sql)| sql.split("INDEX ").skip(1))
+            .map(|rest| rest.split(' ').next().unwrap())
+            .collect();
+        lite.sort();
+        pg.sort();
+        assert_eq!(lite, pg);
     }
 
     #[test]
