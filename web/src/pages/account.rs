@@ -114,9 +114,10 @@ fn TwoFaCard() -> impl IntoView {
             }
         })
     };
-    let code_input = move || {
+    // Backup codes have letters, so no numeric keyboard where one may be typed.
+    let code_input = move |mode: &'static str, hint: &'static str| {
         view! {
-            <input inputmode="numeric" autocomplete="one-time-code" required placeholder="6 位數驗證碼"
+            <input inputmode=mode autocomplete="one-time-code" autocapitalize="none" required placeholder=hint
                 prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/>
         }
     };
@@ -135,7 +136,7 @@ fn TwoFaCard() -> impl IntoView {
                 view! {
                     <p>"狀態："<span class="badge on">"已啟用"</span></p>
                     <form class="row" on:submit=disable>
-                        {code_input()}
+                        {code_input("text", "驗證碼或備用碼")}
                         <button class="btn danger" type="submit">"停用"</button>
                     </form>
                     <p class="hint">"停用需要輸入目前的驗證碼或一組備用碼。"</p>
@@ -151,7 +152,7 @@ fn TwoFaCard() -> impl IntoView {
                     <QrCode data=s.otpauth_url.clone()/>
                     <p class="small"><a href=s.otpauth_url.clone()>"在此裝置的驗證器中開啟"</a></p>
                     <form class="row" on:submit=enable>
-                        {code_input()}
+                        {code_input("numeric", "6 位數驗證碼")}
                         <button class="btn primary" type="submit">"啟用"</button>
                         <button class="btn ghost" type="button" on:click=move |_| setup.set(None)>"取消"</button>
                     </form>

@@ -137,7 +137,10 @@ async fn a_right_on_one_folder_is_reachable() {
         .get(&format!("/api/files?storage_id={}&path=", w.sid))
         .await
         .json();
-    assert_eq!(r["entries"][0]["tags"], json!([]), "on the way: name only");
+    let on_the_way = &r["entries"][0];
+    assert_eq!(on_the_way["tags"], json!([]), "on the way: name only");
+    assert_eq!(on_the_way["id"], json!(null));
+    assert_eq!(on_the_way["modified_at_fs"], json!(null));
     assert_eq!(w.bob_lists("GameA/").await, ["GameA/art/"]);
     assert_eq!(w.bob_lists("GameA/art/").await, ["GameA/art/pic.png"]);
     for denied in ["GameB/", "GameB"] {
@@ -190,6 +193,27 @@ async fn listings_carry_the_callers_rights() {
     );
     assert_eq!(w.bob.get("/api/auth/me").await.json()["can_manage"], false);
     assert_eq!(w.admin.get("/api/auth/me").await.json()["can_manage"], true);
+}
+
+/// A folder's picture is the first image that can be shown: not one the caller
+/// may not see, and not one the server cannot decode.
+#[tokio::test]
+async fn the_cover_is_the_first_image_that_can_be_shown() {
+    let mut w = world().await;
+    let dir = std::path::Path::new(&w.env.root).join("GameB");
+    std::fs::write(dir.join("1.avif"), b"only browsers show these").unwrap();
+    std::fs::write(dir.join("2.png"), png(300, 300)).unwrap();
+    std::fs::write(dir.join("3.png"), png(20, 10)).unwrap();
+    w.tag("GameB/2.png").await;
+    w.rule(None, false).await;
+    w.rule(Some("GameB/2.png"), true).await;
+    let url = format!("/api/storages/{}/thumbnail?path=GameB/", w.sid);
+    for (c, want) in [(&mut w.admin, (256, 256)), (&mut w.bob, (20, 10))] {
+        let r = c.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let img = image::load_from_memory(&r.body).unwrap();
+        assert_eq!((img.width(), img.height()), want);
+    }
 }
 
 /// Missing items of a folder that is off limits are neither listed nor counted.

@@ -1212,6 +1212,7 @@ dependencies = [
  "headless_chrome",
  "serde_json",
  "tempfile",
+ "totp-rs",
 ]
 
 [[package]]

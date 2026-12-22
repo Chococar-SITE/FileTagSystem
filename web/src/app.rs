@@ -137,6 +137,7 @@ pub fn vocab() -> Vocab {
 pub fn App() -> impl IntoView {
     let user = RwSignal::new(None::<User>);
     let checked = RwSignal::new(false);
+    let unreachable = RwSignal::new(None::<String>);
     let session = Session {
         user,
         is_admin: RwSignal::new(false),
@@ -158,9 +159,19 @@ pub fn App() -> impl IntoView {
 
     api::set_on_unauthorized(move || user.set(None));
     spawn_local(async move {
-        if let Ok(m) = api::me().await {
-            session.set_flags(&m);
-            user.set(Some(m.user));
+        loop {
+            match api::me().await {
+                Ok(m) => {
+                    session.set_flags(&m);
+                    user.set(Some(m.user));
+                    break;
+                }
+                Err(e) if e.status == 401 => break,
+                // Says nothing about being signed in, so no login page either:
+                // the server is restarting, or the network is down.
+                Err(e) => unreachable.set(Some(e.to_string())),
+            }
+            sleep(3_000).await;
         }
         checked.set(true);
     });
@@ -181,7 +192,11 @@ pub fn App() -> impl IntoView {
 
     view! {
         <Router>
-            <Show when=move || checked.get() fallback=|| view! { <div class="center muted">"載入中…"</div> }>
+            <Show when=move || checked.get() fallback=move || view! {
+                <div class="center muted pad" role="status">
+                    {move || unreachable.get().map_or_else(|| "載入中…".to_string(), |e| format!("{e}（自動重試中…）"))}
+                </div>
+            }>
                 <Show when=move || user.get().is_some() fallback=|| view! { <LoginPage/> }>
                     <NavBar/>
                     <main class="main">
@@ -214,10 +229,16 @@ pub fn App() -> impl IntoView {
 #[component]
 fn NavBar() -> impl IntoView {
     let session = expect_context::<Session>();
+    let notice = notice();
     let logout = move |_| {
         spawn_local(async move {
-            let _ = api::logout().await;
-            session.user.set(None);
+            match api::logout().await {
+                Ok(()) => session.user.set(None),
+                Err(e) if e.status == 401 => session.user.set(None),
+                // Still signed in: showing the login page would hide that from
+                // someone leaving a shared computer.
+                Err(e) => notice.err(format!("登出失敗，您仍在登入狀態：{e}")),
+            }
         });
     };
     view! {

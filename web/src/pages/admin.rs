@@ -6,8 +6,8 @@ use crate::app::{notice, Session};
 use crate::components::ScanControl;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
-    CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact, StorageInput,
-    UpdateUserRequest, User,
+    AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact,
+    StorageInput, UpdateUserRequest, User,
 };
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
@@ -683,7 +683,31 @@ fn action_label(a: &str) -> &str {
 
 #[component]
 fn AuditTab(ctx: AdminCtx) -> impl IntoView {
-    let entries = LocalResource::new(|| async { api::audit(300).await });
+    const PAGE: usize = 200;
+    let entries = RwSignal::new(Vec::<AuditEntry>::new());
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let more = RwSignal::new(false);
+    let load = move || {
+        busy.set(true);
+        let before = entries.with_untracked(|es| es.last().map(|e| e.id));
+        spawn_local(async move {
+            let r = api::audit(PAGE, before).await;
+            // The tab may be gone by now.
+            let _ = busy.try_set(false);
+            match r {
+                Ok(page) => {
+                    let _ = more.try_set(page.len() == PAGE);
+                    let _ = error.try_set(None);
+                    entries.try_update(|es| es.extend(page));
+                }
+                Err(e) => {
+                    let _ = error.try_set(Some(e.to_string()));
+                }
+            }
+        });
+    };
+    load();
     let name_of = move |id: Option<i64>| match id {
         None => "—".to_string(),
         Some(id) => ctx
@@ -694,25 +718,29 @@ fn AuditTab(ctx: AdminCtx) -> impl IntoView {
             .unwrap_or_else(|| format!("#{id}")),
     };
     view! {
-        <p class="hint">"最近 300 筆敏感操作（UTC 時間）。"</p>
+        <p class="hint">"敏感操作，新的在前（UTC 時間）。"</p>
         <table class="table">
             <thead><tr><th>"時間"</th><th>"使用者"</th><th>"操作"</th><th>"對象"</th><th>"細節"</th></tr></thead>
             <tbody>
-                {move || match entries.get() {
-                    None => view! { <tr><td colspan="5" class="hint">"載入中…"</td></tr> }.into_any(),
-                    Some(Err(e)) => view! { <tr><td colspan="5" class="error">{e.to_string()}</td></tr> }.into_any(),
-                    Some(Ok(es)) => es.into_iter().map(|e| view! {
-                        <tr class:warn=e.action == "login.fail">
-                            <td class="nowrap small">{e.created_at.clone()}</td>
-                            <td>{name_of(e.user_id)}</td>
-                            <td>{action_label(&e.action).to_string()}</td>
-                            <td class="small">{e.resource_type.clone().map(|t| format!("{t} #{}", e.resource_id.map(|i| i.to_string()).unwrap_or_default())).unwrap_or_default()}</td>
-                            <td><code class="small">{e.detail.clone().unwrap_or_default()}</code></td>
-                        </tr>
-                    }).collect_view().into_any(),
-                }}
+                <For each=move || entries.get() key=|e| e.id let(e)>
+                    <tr class:warn=e.action == "login.fail">
+                        <td class="nowrap small">{e.created_at.clone()}</td>
+                        <td>{move || name_of(e.user_id)}</td>
+                        <td>{action_label(&e.action).to_string()}</td>
+                        <td class="small">{e.resource_type.clone().map(|t| format!("{t} #{}", e.resource_id.map(|i| i.to_string()).unwrap_or_default())).unwrap_or_default()}</td>
+                        <td><code class="small">{e.detail.clone().unwrap_or_default()}</code></td>
+                    </tr>
+                </For>
             </tbody>
         </table>
+        {move || error.get().map(|e| view! { <p class="error">{e}</p> })}
+        {move || if busy.get() {
+            view! { <p class="hint center">"載入中…"</p> }.into_any()
+        } else if more.get() || error.with(Option::is_some) {
+            view! { <p class="center"><button class="btn" on:click=move |_| load()>"載入更早的紀錄"</button></p> }.into_any()
+        } else {
+            ().into_any()
+        }}
     }
 }
 

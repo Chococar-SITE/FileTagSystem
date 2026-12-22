@@ -10,6 +10,31 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Name,
+    Modified,
+    Size,
+}
+
+const SORTS: [(&str, Sort, &str); 3] = [
+    ("name", Sort::Name, "名稱"),
+    ("time", Sort::Modified, "最近修改"),
+    ("size", Sort::Size, "由大到小"),
+];
+
+/// The day of an RFC 3339 time, where the user is.
+fn local_date(rfc3339: &str) -> Option<String> {
+    let d = js_sys::Date::new(&rfc3339.into());
+    let day = format!(
+        "{:04}-{:02}-{:02}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date()
+    );
+    (!d.get_time().is_nan()).then_some(day)
+}
+
 fn is_image(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
     [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"]
@@ -61,6 +86,8 @@ pub fn BrowserPage() -> impl IntoView {
     const PAGE: usize = 300;
     let name_filter = RwSignal::new(String::new());
     let shown = RwSignal::new(PAGE);
+    // Kept while moving between folders.
+    let sort = RwSignal::new(Sort::Name);
     let filtered = Memo::new(move |_| {
         let q = name_filter.get().trim().to_lowercase();
         listing
@@ -68,10 +95,24 @@ pub fn BrowserPage() -> impl IntoView {
             .and_then(|r| r.ok())
             .flatten()
             .map(|l| {
-                l.entries
+                let mut v = l
+                    .entries
                     .into_iter()
                     .filter(|e| q.is_empty() || file_name(&e.path).to_lowercase().contains(&q))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                // The server sorts by name, folders first; a stable sort
+                // keeps that among equals.
+                match sort.get() {
+                    Sort::Name => {}
+                    // RFC 3339 in UTC: the text sorts like the time.
+                    Sort::Modified => v.sort_by(|a, b| {
+                        (b.is_dir, &b.modified_at_fs).cmp(&(a.is_dir, &a.modified_at_fs))
+                    }),
+                    Sort::Size => v.sort_by_key(|e| {
+                        std::cmp::Reverse((e.is_dir, e.size_bytes.filter(|_| !e.is_dir)))
+                    }),
+                }
+                v
             })
             .unwrap_or_default()
     });
@@ -232,13 +273,22 @@ pub fn BrowserPage() -> impl IntoView {
             }}
 
             <div class="browser-main">
-                                <div class="listing">
+                <div class="listing">
                     <Show when=move || matches!(listing.get(), Some(Ok(Some(_))))>
                         <div class="list-head">
                             <input type="checkbox" title="全選目前顯示的項目" aria-label="全選" prop:checked=all_selected on:change=toggle_all/>
                             <input type="search" class="list-filter" placeholder="篩選此資料夾…" aria-label="篩選此資料夾"
                                 prop:value=move || name_filter.get()
                                 on:input=move |ev| { name_filter.set(event_target_value(&ev)); shown.set(PAGE); }/>
+                            <select aria-label="排序" on:change=move |ev| {
+                                let v = event_target_value(&ev);
+                                sort.set(SORTS.iter().find(|s| s.0 == v).map_or(Sort::Name, |s| s.1));
+                                shown.set(PAGE);
+                            }>
+                                {SORTS.map(|(key, s, label)| view! {
+                                    <option value=key prop:selected=move || sort.get() == s>{label}</option>
+                                }).collect_view()}
+                            </select>
                             <span class="muted small">{move || format!("{} 項", filtered.with(Vec::len))}</span>
                         </div>
                     </Show>
@@ -353,8 +403,9 @@ fn Row(
             <button class="name link" on:click=open title=if is_dir { "開啟資料夾" } else { "查看標籤" }>{name.clone()}</button>
             <ChipList chips=entry.tags.clone() compact=true/>
             <span class="spacer"></span>
-            <span class="muted small">{entry.size_bytes.map(format_size).unwrap_or_default()}</span>
-            {(!is_dir).then(|| view! { <button class="icon-btn" title="預覽" on:click=pv>"👁"</button> })}
+            <span class="muted small nowrap">{entry.modified_at_fs.as_deref().and_then(local_date)}</span>
+            <span class="muted small nowrap size">{entry.size_bytes.map(format_size).unwrap_or_default()}</span>
+            <button class="icon-btn" class:none=is_dir title="預覽" on:click=pv>"👁"</button>
             <button class="icon-btn" title="標籤" on:click=tag_btn>"🏷"</button>
         </div>
     }

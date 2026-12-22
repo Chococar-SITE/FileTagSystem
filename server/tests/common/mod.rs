@@ -38,6 +38,11 @@ pub fn png(w: u32, h: u32) -> Vec<u8> {
 }
 
 pub fn setup_with(f: impl FnOnce(&mut Config)) -> Env {
+    setup_state(f, |_| {})
+}
+
+/// Also changes the state before the server starts.
+pub fn setup_state(f: impl FnOnce(&mut Config), g: impl FnOnce(&mut AppState)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("library");
     std::fs::create_dir_all(root.join("GameA/art")).unwrap();
@@ -58,7 +63,8 @@ pub fn setup_with(f: impl FnOnce(&mut Config)) -> Env {
     let db = Db::open(&cfg.db_path).unwrap();
     let handle = db.clone();
     let keys = KeyRing::new(&generate_key(), &[]).unwrap();
-    let state = AppState::new(cfg, db, keys, b"0123456789abcdef0123456789abcdef").unwrap();
+    let mut state = AppState::new(cfg, db, keys, b"0123456789abcdef0123456789abcdef").unwrap();
+    g(&mut state);
     state.bootstrap("admin", ADMIN_PASS).unwrap();
     let app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 5555))));
     Env {

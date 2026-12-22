@@ -2,6 +2,7 @@
 
 use crate::db::placeholders;
 use crate::error::{Error, Result};
+use filetag_shared::paths::natural_cmp;
 use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{Alias, DryRun, FieldType, FieldTypeInput, FieldValue, TreeNode, ValueHit};
 use rusqlite::types::Value;
@@ -453,11 +454,8 @@ pub fn enrich_hits(c: &Connection, values: Vec<FieldValue>) -> Result<Vec<ValueH
 /// (direct, and distinct items across the subtree), in three queries.
 pub fn value_tree(c: &Connection, ft: i64) -> Result<Vec<TreeNode>> {
     get_field_type(c, ft)?;
-    let values = query_values(
-        c,
-        &format!("{FV_SELECT} WHERE field_type_id=? ORDER BY value"),
-        [ft],
-    )?;
+    let mut values = query_values(c, &format!("{FV_SELECT} WHERE field_type_id=?"), [ft])?;
+    values.sort_by(|a, b| natural_cmp(&a.value, &b.value));
     let aliases = aliases_by_value(c, "fv.field_type_id=?", vec![Value::Integer(ft)])?;
 
     // (value, file) applications → direct counts and subtree distinct-file sets.

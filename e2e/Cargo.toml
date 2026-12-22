@@ -12,3 +12,4 @@ description = "Browser end-to-end tests: real server binary + built web UI + hea
 headless_chrome = "1.0.22"
 serde_json.workspace = true
 tempfile = "3"
+totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }

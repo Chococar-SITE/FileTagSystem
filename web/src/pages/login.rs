@@ -3,16 +3,22 @@ use crate::app::Session;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::hooks::use_query_map;
+use leptos_router::hooks::{use_navigate, use_query_map};
+use leptos_router::NavigateOptions;
 
 #[component]
 pub fn LoginPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let query = use_query_map();
+    let navigate = use_navigate();
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let code = RwSignal::new(String::new());
     let twofa = RwSignal::new(query.with_untracked(|q| q.get("twofa").is_some()));
+    let code_input = NodeRef::<leptos::html::Input>::new();
+    code_input.on_load(|el| {
+        let _ = el.focus();
+    });
     let busy = RwSignal::new(false);
     let error = RwSignal::new(query.with_untracked(|q| match q.get("error").as_deref() {
         Some("email_unverified") => Some("此第三方帳號的 Email 尚未驗證，無法登入。".to_string()),
@@ -37,9 +43,11 @@ pub fn LoginPage() -> impl IntoView {
             match res {
                 Ok(r) if r.twofa_required => twofa.set(true),
                 Ok(r) => session.user.set(r.user),
+                // The same answer for a wrong code and for a sign-in started
+                // too long ago; the way back below helps with the latter.
                 Err(e) if e.status == 401 => error.set(Some(
                     if second_step {
-                        "驗證碼錯誤"
+                        "驗證碼錯誤，或等候太久。多試幾次仍不行的話，請重新登入。"
                     } else {
                         "帳號或密碼錯誤"
                     }
@@ -48,6 +56,19 @@ pub fn LoginPage() -> impl IntoView {
                 Err(e) => error.set(Some(e.to_string())),
             }
         });
+    };
+
+    let start_over = move |_| {
+        twofa.set(false);
+        code.set(String::new());
+        password.set(String::new());
+        error.set(None);
+        // Drop `?twofa=1` (from an OAuth sign-in), or a reload leads back.
+        let replace = NavigateOptions {
+            replace: true,
+            ..Default::default()
+        };
+        navigate("/login", replace);
     };
 
     view! {
@@ -65,7 +86,8 @@ pub fn LoginPage() -> impl IntoView {
                     }
                 >
                     <label>"兩步驟驗證碼（或備用碼）"
-                        <input inputmode="numeric" autocomplete="one-time-code" required
+                        // Not inputmode="numeric": backup codes have letters.
+                        <input autocomplete="one-time-code" autocapitalize="none" required node_ref=code_input
                             prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/>
                     </label>
                 </Show>
@@ -73,6 +95,12 @@ pub fn LoginPage() -> impl IntoView {
                 <button class="btn primary" type="submit" disabled=move || busy.get()>
                     {move || if busy.get() { "登入中…" } else { "登入" }}
                 </button>
+                {
+                    let start_over = start_over.clone();
+                    move || twofa.get().then(|| view! {
+                        <button class="btn ghost" type="button" on:click=start_over.clone()>"← 改用其他帳號或重新登入"</button>
+                    })
+                }
                 {move || {
                     let ps = providers.get().unwrap_or_default();
                     (!ps.is_empty() && !twofa.get()).then(|| view! {

@@ -1047,6 +1047,8 @@ func (p *LocalProvider) resolve(rel string) (string, error) {
 要點與延伸:
 
 - `filepath.Clean` 配前置斜線消掉 `../`;`EvalSymlinks` 擋符號連結逃逸;前綴比對補上分隔符避免 `/root-evil` 誤判為 `/root` 內。
+- **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
+- **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
 - 雲端 provider(S3 key、FTP path)在組遠端路徑前套用**相同的 Clean + 前綴檢查**。
 - **路徑防護與授權是兩層,都要做**:resolve 通過後,仍須跑 §6.3 的 `read` 權限檢查;絕不把使用者傳入的 path 直接丟給 `os.Open` 或遠端 client。
 - **遠端來源的 SSRF 防護**(SMB / FTP / S3 階段):provider host 由使用者指定,連線前須**封鎖私網段與雲端 metadata 端點**(127.0.0.0/8、10/8、172.16/12、192.168/16、169.254.169.254 等),DNS 解析後再驗 IP(防 rebinding);並驗證 `Link()` 302 / 預簽名 URL 的目標主機,避免被導向內網。
@@ -1248,6 +1250,7 @@ POST   /api/files/:id/relink              {path}:把標籤、封面、權限接�
 PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料夾封面
 ```
 
+- **權限規則不隨管理權限搬移**:`relink` / `forget` 需要該項目(relink 另含目的地)的 `manage`;若項目或其下帶有權限規則,還需要兩端的 `admin`——否則只有 `manage` 的人就能把 deny 搬離原資料夾,或把 grant 接到別的資料夾。
 - **掃描設定**存於 `storage_providers.config` 的 `"scan"`:`skip_hidden`、`exclude`(名稱,預設含 `.git`、`node_modules`、`@eaDir`、`Thumbs.db` 等)、`max_depth`、`rescan_hours`(背景每 5 分鐘檢查,依 `last_scan_at` 到期即重掃)。
 - **掃描串流化**:掃描器以 visitor 逐筆交出記錄,Server 每 1000 筆提交一次,記憶體不隨檔案數成長;取消會立即生效,**取消或中斷的掃描不做 missing 清掃**。讀不到的地方(權限、網路磁碟斷線)由掃描器列入 `WalkReport.unread`,其下的既有紀錄維持原狀;整個根目錄是空的(磁碟沒掛載)時掃描以錯誤結束,同樣不標記。失敗或被取消的排程掃描等到下一個間隔才重試。走訪使用明確的堆疊而非遞迴,極深的目錄樹不會讓程序崩潰。被排除設定涵蓋的既有紀錄也不會被標為 missing。
 - **遺失項目的建議位置**:同名(檔案另需同大小)的現存項目;資料夾改名時改以「底下檔案出現在哪裡」投票推斷。
@@ -1264,6 +1267,9 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **傳輸壓縮**:JSON 與網頁資源以 brotli / gzip 壓縮(WASM 約縮為 1/3);原檔下載(帶 `Content-Disposition`)與 Range 回應一律不壓縮,以維持位元組範圍語意。
 - **含繼承搜尋**:從最具選擇性條件的已貼標項目出發,以 `(storage_id, path)` 索引範圍取其子孫——資料夾 `A/` 涵蓋 `["A/", "A0")`(`'0'` 是 `'/'` 的下一個位元組);成本隨符合數量而非整個檔案庫大小增長。
 - **大型資料夾**:前端每次呈現 300 列(「顯示更多」)、可依名稱篩選、可全選目前顯示的項目。
+- **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
+- **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
+- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤),第三方登入同樣記錄;`GET /api/audit?limit=&before=<id>` 逐頁往前翻。
 - **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,CI 必跑。
 
 ---
@@ -1303,7 +1309,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 | 影片 `video` | 以 HTTP **Range** 串流（支援 seek）;非瀏覽器原生編碼僅提供下載 | 原生 `<video>` 播放器 |
 | 聲音 `audio` | HTTP **Range** 串流 | 原生 `<audio>` 播放器,顯示檔名 / 時長;可選波形 |
 | 文字 `text` | 僅串流**前 N KB**（預設上限,避免巨檔吃滿記憶體）;偵測編碼（UTF-8 / BOM）| 語法高亮;Markdown 可切換「原始碼 / 渲染」;CSV 可表格化 |
-| Office `office` | 第一版以前端 JS 套件**唯讀渲染**（docx→mammoth、xlsx→SheetJS、pptx→唯讀 viewer）;或接外部 Office viewer（OnlyOffice / Collabora,需該服務）| 內嵌唯讀檢視;線上「編輯」列為預留 |
+| Office `office` | **現況:僅提供下載**。預留:前端唯讀渲染,或接外部 Office viewer（OnlyOffice / Collabora,需該服務）| 顯示「此格式無法線上預覽」與下載鈕 |
 | PDF `pdf` | 串流;由瀏覽器內建或 pdf.js 呈現 | 內嵌 PDF 檢視器 |
 | 壓縮檔 `archive` | **不解壓**,只讀目錄結構回傳（zip 可僅讀 central directory）;選看單一內含檔再串流該 entry | 樹狀列出壓縮檔內容;點選 entry 可預覽 / 下載（進階）|
 
@@ -1360,7 +1366,7 @@ GET /api/files/:id/archive/entry?path=...     串流壓縮檔內單一 entry（�
 | 照片、文字、PDF | ✅ | — |
 | 影片、音訊（瀏覽器原生編碼）| ✅ | 非原生編碼之伺服器端轉碼（ffmpeg）|
 | 壓縮檔 | 列目錄（zip）| rar / 7z 列目錄、內含單檔串流 |
-| Office | 前端唯讀渲染 | 外部 viewer 整合、線上編輯 |
+| Office | 僅下載 | 唯讀渲染、外部 viewer 整合、線上編輯 |
 
 ### 9.8 縮圖產生流程
 

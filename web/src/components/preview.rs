@@ -22,8 +22,11 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
         }
     });
     on_cleanup(move || on_key.remove());
+    // The browser says it cannot show the image or play the file.
+    let unplayable = RwSignal::new(false);
     let body = move || {
         let (sid, path) = target.get()?;
+        unplayable.set(false);
         let raw = api::raw_url(sid, &path);
         Some(match info.get() {
             None => view! { <p class="hint">"載入中…"</p> }.into_any(),
@@ -32,10 +35,18 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
             Some(Ok(Some(i))) => {
                 let meta = format!("{} · {}", i.mime, format_size(i.size));
                 let content = match i.kind.as_str() {
-                    "image" => view! { <img class="pv-media" src=raw.clone() alt=""/> }.into_any(),
-                    "video" => view! { <video class="pv-media" controls src=raw.clone()></video> }
-                        .into_any(),
-                    "audio" => view! { <audio controls src=raw.clone()></audio> }.into_any(),
+                    "image" => view! {
+                        <img class="pv-media" src=raw.clone() alt="" on:error=move |_| unplayable.set(true)/>
+                    }
+                    .into_any(),
+                    "video" => view! {
+                        <video class="pv-media" controls src=raw.clone() on:error=move |_| unplayable.set(true)></video>
+                    }
+                    .into_any(),
+                    "audio" => {
+                        view! { <audio controls src=raw.clone() on:error=move |_| unplayable.set(true)></audio> }
+                            .into_any()
+                    }
                     "pdf" => {
                         view! { <iframe class="pv-frame" src=raw.clone() title="PDF"></iframe> }
                             .into_any()
@@ -49,6 +60,7 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
                 view! {
                     <p class="muted small">{meta}</p>
                     {content}
+                    {move || unplayable.get().then(|| view! { <p class="hint">"瀏覽器無法顯示這個檔案（可能是不支援的編碼，或檔案已損壞）。可以下載後用其他程式開啟。"</p> })}
                     <p><a class="btn" href=raw download=file_name(&path).to_string()>"下載"</a></p>
                 }
                 .into_any()
