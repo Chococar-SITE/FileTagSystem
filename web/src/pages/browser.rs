@@ -236,6 +236,14 @@ pub fn BrowserPage() -> impl IntoView {
         }
     });
 
+    // Other rows, or in another order: the place in the list means nothing now.
+    let from_the_top = move || {
+        shown.set(PAGE);
+        if let Some(list) = list.get_untracked() {
+            list.set_scroll_top(0);
+        }
+    };
+
     let go = {
         let navigate = navigate.clone();
         move |dir: String| {
@@ -385,11 +393,11 @@ pub fn BrowserPage() -> impl IntoView {
                             <input type="checkbox" title="全選目前顯示的項目" aria-label="全選" prop:checked=all_selected on:change=toggle_all/>
                             <input type="search" class="list-filter" placeholder="篩選此資料夾…" aria-label="篩選此資料夾"
                                 prop:value=move || name_filter.get()
-                                on:input=move |ev| { name_filter.set(event_target_value(&ev)); shown.set(PAGE); }/>
+                                on:input=move |ev| { name_filter.set(event_target_value(&ev)); from_the_top(); }/>
                             <select aria-label="排序" on:change=move |ev| {
                                 let v = event_target_value(&ev);
                                 sort.set(SORTS.iter().find(|s| s.0 == v).map_or(Sort::Name, |s| s.1));
-                                shown.set(PAGE);
+                                from_the_top();
                             }>
                                 {SORTS.map(|(key, s, label)| view! {
                                     <option value=key prop:selected=move || sort.get() == s>{label}</option>

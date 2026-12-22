@@ -418,6 +418,21 @@ fn large_folder_pages_and_filter() {
     ui.wait_count(".row-item", 300);
     ui.click_text("button", "顯示更多（還有 400 項）");
     ui.wait_count(".row-item", 600);
+    // Another order, or fewer rows, are seen from the start.
+    let top = "String(document.querySelector('.listing').scrollTop)";
+    let scroll = || {
+        ui.run("document.querySelector('.listing').scrollTop = 6000");
+        ui.wait_text(top, "6000");
+    };
+    scroll();
+    ui.run(
+        "(e => { e.value = e.options[1].value; e.dispatchEvent(new Event('change', { bubbles: true })) })(document.querySelector('.list-head select'))",
+    );
+    ui.wait_count(".row-item", 300);
+    ui.wait_text(top, "0");
+    scroll();
+    ui.fill(".list-filter", "f");
+    ui.wait_text(top, "0");
     ui.fill(".list-filter", "f69");
     ui.wait_count(".row-item", 10); // f690..f699
     ui.fill(".list-filter", "");
