@@ -12,7 +12,8 @@ use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
 
-const MAX_NAME: usize = 200;
+/// Longest name of a field, value or alias.
+pub const MAX_NAME: usize = 200;
 
 /// Trims and validates a user-supplied label.
 pub fn clean_label(s: &str, what: &str) -> Result<String> {

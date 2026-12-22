@@ -10,7 +10,9 @@
 use crate::db::escape_like;
 use crate::db::{params_from_iter, Connection};
 use crate::error::{Error, Result};
-use crate::tags::{breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT};
+use crate::tags::{
+    breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT, MAX_NAME,
+};
 use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{Facet, FacetValue, SearchFilter, ValueHit};
 use rusqlite::types::Value;
@@ -266,21 +268,26 @@ pub fn facets(
     if inherit && !filters.is_empty() {
         return facets_inherited(c, storage, filters, per_field, visible);
     }
-    let mut args: Vec<Value> = Vec::new();
-    let mut matched = String::from("SELECT f.id FROM files f WHERE 1=1");
-    for f in filters {
-        let ids = expand(c, f)?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        matched.push_str(&format!(
-            " AND f.id IN (SELECT file_id FROM file_fields WHERE field_value_id IN ({}))",
-            in_clause(&ids, &mut args)
-        ));
+    let sets = expand_all(c, filters)?;
+    if sets.iter().any(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    let (mut args, mut within) = (Vec::new(), Vec::new());
+    if !sets.is_empty() {
+        // Not one `IN (…)` for each: PostgreSQL would take seconds to plan that.
+        let having = |ids: &Vec<i64>| {
+            let ids = in_clause(ids, &mut args);
+            format!("SELECT file_id FROM file_fields WHERE field_value_id IN ({ids})")
+        };
+        let subs: Vec<String> = sets.iter().map(having).collect();
+        within.push(format!("ff.file_id IN ({})", subs.join(" INTERSECT ")));
     }
     if let Some(s) = storage {
-        matched.push_str(" AND f.storage_id = ?");
+        within.push("f.storage_id = ?".into());
         args.push(Value::Integer(s));
+    }
+    if within.is_empty() {
+        within.push("TRUE".into());
     }
     let sql = format!(
         "SELECT ff.file_id, ff.field_type_id, ft.name, fv.path, f.storage_id, f.path
@@ -288,7 +295,8 @@ pub fn facets(
          JOIN files f ON f.id = ff.file_id
          JOIN field_values fv ON fv.id = ff.field_value_id
          JOIN field_types ft ON ft.id = ff.field_type_id
-         WHERE ff.file_id IN ({matched})"
+         WHERE {}",
+        within.join(" AND ")
     );
     let mut st = c.prepare(&sql)?;
     let mut rows = st.query(params_from_iter(args))?;
@@ -444,8 +452,9 @@ pub fn search_values(
     limit: i64,
 ) -> Result<Vec<ValueHit>> {
     let keyword = keyword.trim();
-    // No value has a NUL in it, and the database would call it an error.
-    if keyword.is_empty() || keyword.contains('\0') {
+    // No value has a NUL in it, and the database would call it an error. Nor is
+    // any so long, but SQLite may take minutes to find that out.
+    if keyword.is_empty() || keyword.contains('\0') || keyword.chars().count() > MAX_NAME {
         return Ok(Vec::new());
     }
     let limit = if (1..=200).contains(&limit) {

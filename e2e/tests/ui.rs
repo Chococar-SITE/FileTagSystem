@@ -1439,6 +1439,16 @@ fn tagging_many() {
     ui.double_click(".facet-item");
     ui.wait_count(".filter", 1);
     ui.wait_count(".facet-item", 1);
+
+    // More conditions than the server takes.
+    let filters = (0..21).map(|i| {
+        let value = i + 1;
+        format!("filters[{i}][field_type_id]={ft}&filters[{i}][field_value_id]={value}")
+    });
+    let filters: Vec<String> = filters.collect();
+    ui.go(&format!("/search?{}", filters.join("&")));
+    ui.see("條件最多 20 個");
+    ui.wait_count(".filter", 21);
 }
 
 /// "Back" leads to the place in the list one came from; a click starts at the

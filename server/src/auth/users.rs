@@ -31,6 +31,19 @@ pub fn validate_username(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// Longest accepted e-mail address (that is as long as any can be) and group
+/// name. PostgreSQL cannot index more than about 2700 bytes.
+const MAX_EMAIL: usize = 254;
+const MAX_GROUP_NAME: usize = 200;
+
+pub fn validate_email(email: &str) -> Result<&str> {
+    let email = email.trim();
+    if email.chars().count() > MAX_EMAIL {
+        return Err(Error::invalid("email too long"));
+    }
+    Ok(email)
+}
+
 /// Validates, hashes (slow by design — see [`insert_user`]) and inserts.
 pub fn create_user(c: &Connection, username: &str, email: &str, password: &str) -> Result<i64> {
     validate_password(password)?;
@@ -42,7 +55,7 @@ pub fn create_user(c: &Connection, username: &str, email: &str, password: &str) 
 /// becomes `<username>@local`, an address no OAuth provider can verify.
 pub fn insert_user(c: &Connection, username: &str, email: &str, hash: &str) -> Result<i64> {
     let username = validate_username(username)?;
-    let email = match email.trim() {
+    let email = match validate_email(email)? {
         "" => format!("{username}@local"),
         e => e.to_string(),
     };
@@ -267,6 +280,9 @@ pub fn create_group(c: &Connection, name: &str) -> Result<i64> {
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::invalid("name required"));
+    }
+    if name.chars().count() > MAX_GROUP_NAME {
+        return Err(Error::invalid("name too long"));
     }
     c.insert("INSERT INTO groups(name) VALUES (?)", [name])
         .map_err(|e| match e {

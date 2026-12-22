@@ -1467,3 +1467,114 @@ async fn recordings_are_told_from_typescript() {
         );
     }
 }
+
+/// One request may not ask for so much that nobody else gets an answer.
+#[tokio::test]
+async fn lists_in_a_request_have_a_limit() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let mut field = async |name: &str, multi: bool| {
+        let body = json!({"name": name, "allow_multi": multi});
+        let ft = c.post("/api/field-types", body).await.json()["id"].clone();
+        let mut refs = Vec::new();
+        for i in 0..51 {
+            let body = json!({"field_type_id": ft, "value": format!("{name} {i}")});
+            let v = c.post("/api/field-values", body).await.json()["id"].clone();
+            refs.push(json!({"field_type_id": ft, "field_value_id": v}));
+        }
+        refs
+    };
+    let (many, one) = (field("many", true).await, field("one", false).await);
+
+    let targets = json!([{"storage_id": sid, "path": "GameA"}]);
+    let batch = |what: Value| {
+        let mut body = json!({"targets": targets});
+        body.as_object_mut()
+            .unwrap()
+            .extend(what.as_object().unwrap().clone());
+        body
+    };
+    let url = "/api/tags/batch";
+    for too_many in [
+        json!({"apply": many}),
+        json!({"remove_values": many}),
+        json!({"remove": (0..51).collect::<Vec<_>>()}),
+        json!({"apply": many[..30], "remove_values": many[30..]}),
+    ] {
+        let r = c.post(url, batch(too_many)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["error"], "at most 50 changes per batch");
+    }
+    let r = c.post(url, batch(json!({"apply": many[..50]}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    // Repeats do not count. Of a single-choice field, the last one stays.
+    let mut again: Vec<Value> = one[..2].iter().cycle().take(500).cloned().collect();
+    again.push(one[0].clone());
+    let r = c.post(url, batch(json!({"apply": again}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let tags = c
+        .get(&format!("/api/storages/{sid}/tags?path=GameA"))
+        .await
+        .json();
+    let tags = tags.as_array().unwrap();
+    assert_eq!(tags.len(), 51);
+    let single = tags.iter().find(|t| t["field_type_name"] == "one");
+    assert_eq!(single.unwrap()["value"], "one 0");
+
+    let query = |refs: &mut dyn Iterator<Item = &Value>| {
+        let pair = |(i, r): (usize, &Value)| {
+            let (ft, v) = (&r["field_type_id"], &r["field_value_id"]);
+            format!(
+                "filters%5B{i}%5D%5Bfield_type_id%5D={ft}&filters%5B{i}%5D%5Bfield_value_id%5D={v}"
+            )
+        };
+        refs.enumerate().map(pair).collect::<Vec<_>>().join("&")
+    };
+    for url in [
+        "/api/search?",
+        "/api/search/facets?",
+        "/api/search/facets?inherit=1&",
+    ] {
+        let r = c
+            .get(&format!("{url}{}", query(&mut many[..21].iter())))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url}");
+        assert_eq!(r.json()["error"], "at most 20 filters");
+        let twenty = c
+            .get(&format!("{url}{}", query(&mut many[..20].iter())))
+            .await;
+        assert_eq!(twenty.status, StatusCode::OK, "{url}");
+        assert!(twenty.body.len() > 50, "{url}");
+        let repeated = query(&mut many[..20].iter().cycle().take(500));
+        let repeated = c.get(&format!("{url}{repeated}")).await;
+        assert_eq!(repeated.json(), twenty.json(), "{url}");
+    }
+}
+
+/// Nothing is called that, so there is no need to look for it for minutes.
+#[tokio::test]
+async fn looking_for_a_very_long_name_takes_no_time() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let body = json!({"name": "field"});
+    let ft = c.post("/api/field-types", body).await.json()["id"]
+        .as_i64()
+        .unwrap();
+    env.db
+        .write_tx_sync(move |c| {
+            for i in 0..2000 {
+                let name = format!("{}{i}", "a".repeat(190));
+                filetag_server::tags::create_value(c, ft, None, &name)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    for (len, found) in [(190, 50), (20_000, 0)] {
+        let url = format!("/api/field-values/search?q={}", "a".repeat(len));
+        let hits = c.get(&url).await.json();
+        assert_eq!(hits.as_array().unwrap().len(), found, "{len}");
+    }
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}

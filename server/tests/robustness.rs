@@ -638,3 +638,86 @@ fn what_a_scan_passes_over_is_found_again() {
     scan(&db, &root).unwrap();
     assert_eq!(missing(&db), left);
 }
+
+/// Whoever may tag one folder can ask for any path below it. Finding out what
+/// is there must not take a look at each of thousands of folders that are not.
+#[cfg(unix)]
+#[test]
+fn a_deep_path_that_leads_nowhere_costs_little() {
+    use filetag_server::error::{Error, Result};
+    use filetag_server::storage::{stat_permitted, FileInfo, LocalProvider, Provider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting(LocalProvider, AtomicUsize);
+    impl Provider for Counting {
+        fn kind(&self) -> &'static str {
+            self.0.kind()
+        }
+        fn root(&self) -> &Path {
+            self.0.root()
+        }
+        fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
+            self.0.list_dir(rel)
+        }
+        fn stat(&self, rel: &str) -> Result<FileInfo> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.stat(rel)
+        }
+        fn open(&self, rel: &str) -> Result<(std::fs::File, FileInfo)> {
+            self.0.open(rel)
+        }
+        fn link(&self, rel: &str) -> Result<Option<String>> {
+            self.0.link(rel)
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("Real/a")).unwrap();
+    std::os::unix::fs::symlink("Real", d.path().join("link")).unwrap();
+    let prov = Counting(LocalProvider::new(d.path()).unwrap(), AtomicUsize::new(0));
+    let deep = "/x".repeat(5000);
+    for (above, real) in [("", None), ("Real/a", None), ("link/a", Some("Real/a"))] {
+        let path = format!("{above}{deep}");
+        let path = path.trim_start_matches('/');
+        prov.1.store(0, Ordering::Relaxed);
+        let found = stat_permitted(&prov, path, |fi| {
+            assert_eq!((fi.path.as_str(), real.is_some()), (path, true));
+            assert_eq!(fi.real, real.map(|r| format!("{r}{deep}")));
+            false
+        });
+        match real {
+            // Not even that there is nothing, where a rule may forbid it.
+            Some(_) => assert!(matches!(found, Err(Error::Forbidden(_)))),
+            None => assert!(matches!(found, Err(Error::NotFound))),
+        }
+        let looks = prov.1.load(Ordering::Relaxed);
+        assert!(looks < 20, "{above}: {looks}");
+    }
+}
+
+/// Paths no disk can hold, and links that lead to themselves: not there.
+#[tokio::test]
+async fn overlong_paths_and_circular_links_are_not_found() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let tags = format!("/api/storages/{sid}/tags");
+    let tag = |path: &str| json!({"path": path, "field_type_id": 1, "field_value_id": 1});
+    let r = c.post(&tags, tag(&"x/".repeat(100_000))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("self", format!("{}/self", env.root)).unwrap();
+        for path in ["self", "self/x"] {
+            assert_eq!(c.post(&tags, tag(path)).await.status, 404, "{path}");
+            for url in [
+                format!("/api/files?storage_id={sid}&path={path}"),
+                format!("{tags}?path={path}"),
+                format!("/api/storages/{sid}/raw?path={path}"),
+            ] {
+                assert_eq!(c.get(&url).await.status, 404, "{url}");
+            }
+        }
+    }
+}

@@ -107,6 +107,9 @@ pub fn list_sessions(
 
 /// Signs out one of the user's own sessions; `NotFound` for anyone else's.
 pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<()> {
+    if sid.contains('\0') {
+        return Err(Error::NotFound); // PostgreSQL would call it an error
+    }
     let owner: Option<i64> = c
         .query_row("SELECT user_id FROM user_sessions WHERE id=?", [sid], |r| {
             r.get(0)

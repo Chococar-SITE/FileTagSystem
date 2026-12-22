@@ -37,6 +37,7 @@ pub async fn create_user(
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
     auth::validate_username(&req.username)?;
+    auth::validate_email(&req.email)?;
     let hash = hash_new_password(req.password.clone()).await?;
     let uid = p.user_id;
     let id = state

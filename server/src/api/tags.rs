@@ -343,8 +343,16 @@ pub async fn usage(
 
 // ── search ───────────────────────────────────────────────────────────────────
 
-fn parse_search(pairs: &[(String, String)]) -> SearchQuery {
-    SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+/// Conditions one search may have. Each takes about as long as a search with
+/// that one alone, and the planning of the database is on top.
+const MAX_FILTERS: usize = 20;
+
+fn parse_search(pairs: &[(String, String)]) -> Result<SearchQuery> {
+    let q = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if q.filters.len() > MAX_FILTERS {
+        return Err(Error::invalid(format!("at most {MAX_FILTERS} filters")));
+    }
+    Ok(q)
 }
 
 /// A search must be bounded by something readable: one storage, or system-wide.
@@ -383,7 +391,7 @@ pub async fn search(
     p: Principal,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> ApiResult<axum::Json<SearchResponse>> {
-    let q = parse_search(&pairs);
+    let q = parse_search(&pairs)?;
     if q.filters.is_empty() {
         return Err(Error::invalid("at least one filter is required").into());
     }
@@ -431,7 +439,7 @@ pub async fn facets(
     p: Principal,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> ApiResult<axum::Json<Vec<Facet>>> {
-    let q = parse_search(&pairs);
+    let q = parse_search(&pairs)?;
     search_scope(&state, &p, &q).await?;
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;
     let facets = state
