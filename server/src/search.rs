@@ -75,6 +75,18 @@ pub fn search(
     } else {
         50
     };
+    matches(c, storage, filters, inherit, limit, cursor)
+}
+
+/// [`search`], with any limit.
+fn matches(
+    c: &Connection,
+    storage: Option<i64>,
+    filters: &[SearchFilter],
+    inherit: bool,
+    limit: i64,
+    cursor: i64,
+) -> Result<(Vec<Hit>, Option<i64>)> {
     let mut sets = Vec::with_capacity(filters.len());
     for f in filters {
         let ids = expand(c, f)?;
@@ -279,7 +291,9 @@ fn facets_inherited(
     let mut hits = Vec::new();
     let mut cursor = 0;
     loop {
-        let (page, next) = search(c, storage, filters, true, 500, cursor)?;
+        // All at once: finding the next ones takes as long as the first.
+        let most = INHERIT_FACET_CAP as i64;
+        let (page, next) = matches(c, storage, filters, true, most, cursor)?;
         hits.extend(page.into_iter().filter(|h| visible(h.storage_id, &h.path)));
         match next {
             Some(n) if hits.len() < INHERIT_FACET_CAP => cursor = n,
