@@ -144,11 +144,18 @@ location / {
 
 Caddy(`reverse_proxy 127.0.0.1:8080`)與 Traefik 的預設值即可使用。前面串了多層代理時,把 `TRUST_PROXY` 改成層數。
 
+**抗量子加密(PQC)**:瀏覽器到伺服器的 HTTPS 由代理負責。只要代理支援 TLS 1.3 的 `X25519MLKEM768`,目前的主流瀏覽器就會自動使用:
+
+- Caddy 2.10 以上:預設啟用。
+- nginx:搭配 OpenSSL 3.5 以上時預設啟用(`nginx -V` 可看版本;Debian 13 起內建)。設定檔若有舊的 `ssl_ecdh_curve`,請刪掉或把 `X25519MLKEM768` 放在最前面,否則會蓋掉預設值。
+- 確認方法:`openssl s_client -connect <網域>:443 -groups X25519MLKEM768 </dev/null | grep group`(需 OpenSSL 3.5 以上)。
+
 ### 安全
 
 詳見 [SECURITY.md](SECURITY.md)。要點:
 
 - 主金鑰 `APP_MASTER_KEY` **一律由環境變數注入**,不入庫、不入 repo;敏感欄位以 AES-256-GCM 加密。
+- **抗量子**:儲存的資料與登入憑證只用 256 位元對稱金鑰;伺服器對外的 TLS 以 ML-KEM 混合金鑰交換(X25519MLKEM768)。
 - 遺失主金鑰 = 2FA 與各儲存來源憑證需重新設定(這是正確的安全姿態)。
 - 路徑穿越 / SSRF 防護、JWT 演算法鎖定、預覽內容沙箱化、登入限流與稽核紀錄,皆已納入設計。
 
@@ -264,9 +271,11 @@ Videos that browsers cannot play can be converted by the server. That takes **ff
 
 Set `TRUST_PROXY=true` and `COOKIE_SECURE=true`, and have the proxy append the client address and pass the original host (see the nginx example above; the defaults of Caddy and Traefik work as they are). With several proxies in a row, set `TRUST_PROXY` to their number.
 
+**Post-quantum encryption**: HTTPS between browsers and the server is the proxy's part. Current browsers use `X25519MLKEM768` whenever the proxy offers it: Caddy does since 2.10, nginx when built with OpenSSL 3.5 or later (as in Debian 13), unless an old `ssl_ecdh_curve` line in its configuration says otherwise.
+
 ### Security
 
-See [SECURITY.md](SECURITY.md). The master key `APP_MASTER_KEY` is **always injected via environment variable** — never stored in the DB or the repo; sensitive fields are encrypted with AES-256-GCM. Losing the master key means 2FA and storage credentials must be re-set (the correct security posture). Path-traversal/SSRF guards, JWT algorithm pinning, sandboxed preview, login rate-limiting and audit logging are all part of the design.
+See [SECURITY.md](SECURITY.md). The master key `APP_MASTER_KEY` is **always injected via environment variable** — never stored in the DB or the repo; sensitive fields are encrypted with AES-256-GCM. Stored data and session tokens use 256-bit symmetric keys only, and outgoing TLS a hybrid ML-KEM key exchange (X25519MLKEM768), so neither can be broken later by a quantum computer. Losing the master key means 2FA and storage credentials must be re-set (the correct security posture). Path-traversal/SSRF guards, JWT algorithm pinning, sandboxed preview, login rate-limiting and audit logging are all part of the design.
 
 ### Documentation
 

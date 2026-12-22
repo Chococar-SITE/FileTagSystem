@@ -96,6 +96,7 @@ impl Auth {
             issuer: "FileTagSystem".into(),
             oauth: BTreeMap::new(),
             http: reqwest::Client::builder()
+                .use_preconfigured_tls(crate::tls::public()?)
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

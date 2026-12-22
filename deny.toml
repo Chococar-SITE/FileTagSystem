@@ -22,7 +22,6 @@ allow = [
     "MIT-0",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-    "BSD-1-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
     "CC0-1.0",
@@ -40,6 +39,16 @@ multiple-versions = "allow"
 # No `*` requirements (workspace path deps are fine).
 wildcards = "deny"
 allow-wildcard-paths = true
+# A quantum computer breaks elliptic curves and RSA. Ours is symmetric, and TLS
+# uses ML-KEM from AWS-LC (server/src/tls.rs), which `ring` does not have.
+deny = [
+    { name = "ring" },
+    { name = "openssl" },
+    { name = "native-tls" },
+    { name = "rsa" },
+    { name = "elliptic-curve", reason = "p256, p384, k256, …" },
+    { name = "curve25519-dalek", reason = "ed25519-dalek, x25519-dalek" },
+]
 
 [sources]
 # crates.io only: no git or alternative registries can sneak in.
