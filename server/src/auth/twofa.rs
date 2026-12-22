@@ -32,7 +32,8 @@ impl Auth {
             .with_step_duration(30)
             .with_secret(secret)
             .with_issuer(Some(self.issuer.clone()))
-            .with_account_name(account.to_string())
+            // Just a label in the app, which may not contain a colon.
+            .with_account_name(account.replace(':', "_"))
             .build()
             .map_err(Error::internal)
     }
@@ -303,7 +304,9 @@ mod tests {
         let uid = db
             .write_sync(|c| create_user(c, "alice", "a@x", "password123"))
             .unwrap();
-        let (secret, _) = auth.setup_twofa(uid, "alice").await.unwrap();
+        // The app shows the name after a colon, so it cannot have one itself.
+        let (secret, url) = auth.setup_twofa(uid, "corp:alice").await.unwrap();
+        assert!(url.contains("corp_alice"), "{url}");
         let code = auth
             .totp(&secret, "alice")
             .unwrap()
