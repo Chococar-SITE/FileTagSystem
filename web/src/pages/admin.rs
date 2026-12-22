@@ -243,6 +243,12 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
         });
         now
     });
+    // Unless something else is being asked by now.
+    let answered = move |ask: Ask| {
+        if asking.try_get_untracked().flatten() == Some(ask) {
+            asking.set(None);
+        }
+    };
     let active = u.is_active;
     let toggle = move |_| {
         spawn_local(async move {
@@ -267,7 +273,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             match api::update_user(
                 id,
                 &UpdateUserRequest {
-                    password: Some(p),
+                    password: Some(p.clone()),
                     ..Default::default()
                 },
             )
@@ -275,8 +281,11 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             {
                 Ok(()) => {
                     notice.ok("已重設密碼，該使用者的登入已全部登出");
-                    asking.set(None);
-                    pw.set(String::new());
+                    clear_sent(pw, &p);
+                    // Otherwise the next one is being typed.
+                    if pw.try_with_untracked(String::is_empty) == Some(true) {
+                        answered(Ask::Password);
+                    }
                 }
                 Err(e) => notice.err(e),
             }
@@ -291,7 +300,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             match api::update_user(id, &req).await {
                 Ok(()) => {
                     notice.ok("已移除該使用者的兩步驟驗證，並登出所有裝置");
-                    asking.set(None);
+                    answered(Ask::Reset2fa);
                 }
                 Err(e) => notice.err(e),
             }
@@ -359,12 +368,16 @@ fn GroupsTab(ctx: AdminCtx) -> impl IntoView {
     let create = move |ev: SubmitEvent| {
         ev.prevent_default();
         let n = name.get_untracked();
+        let shown = selected.get_untracked();
         spawn_local(async move {
             match api::create_group(&n).await {
                 Ok(r) => {
                     clear_sent(name, &n);
                     ctx.bump();
-                    selected.set(Some(r.id));
+                    // Otherwise another one has been chosen by now.
+                    if selected.try_get_untracked() == Some(shown) {
+                        selected.set(Some(r.id));
+                    }
                 }
                 Err(e) => notice.err(e),
             }
@@ -416,7 +429,7 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
         spawn_local(async move {
             match api::add_member(gid, uid).await {
                 Ok(()) => {
-                    pick.set(String::new());
+                    clear_sent(pick, &uid.to_string());
                     local.update(|v| *v += 1);
                 }
                 Err(e) => notice.err(e),

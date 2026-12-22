@@ -82,14 +82,22 @@ pub struct Vocab {
     pub types: RwSignal<Vec<FieldType>>,
     /// Until then, that there are no types says nothing.
     pub loaded: RwSignal<bool>,
+    /// Counts the reloads: only the newest one's answer is of use.
+    turn: StoredValue<u32>,
 }
 
 impl Vocab {
     pub fn reload(&self) {
         let v = *self;
+        let this = v.turn.get_value().wrapping_add(1);
+        v.turn.set_value(this);
         spawn_local(async move {
             loop {
-                match api::field_types().await {
+                let answer = api::field_types().await;
+                if v.turn.get_value() != this {
+                    break;
+                }
+                match answer {
                     Ok(t) => {
                         v.types.set(t);
                         v.loaded.set(true);
@@ -168,6 +176,7 @@ pub fn App() -> impl IntoView {
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
         loaded: RwSignal::new(false),
+        turn: StoredValue::new(0),
     };
     let notice = Notice {
         msg: RwSignal::new(None),

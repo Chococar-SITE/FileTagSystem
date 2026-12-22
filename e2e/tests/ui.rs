@@ -2277,3 +2277,107 @@ fn late_answers() {
         assert_eq!(ui.text_of(failures), "", "after leaving {page}");
     }
 }
+
+/// What is chosen while an answer is on its way stays chosen, and what was
+/// asked for is done to what was chosen then.
+#[test]
+fn choices_made_before_the_answer() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let lib = serde_json::json!({"name": "lib", "root_path": server.library});
+    let st = ui.api("POST", "/api/storages", lib)["id"].clone();
+    let user = serde_json::json!({"username": "alice", "password": "some-pass-1"});
+    ui.api("POST", "/api/users", user);
+    for name in ["甲組", "乙組"] {
+        ui.api("POST", "/api/groups", serde_json::json!({ "name": name }));
+    }
+    let ft = ui.field("角色", &["b"]);
+    let late = || std::thread::sleep(Duration::from_millis(1700));
+
+    // A new value goes to the items that were selected when it was added.
+    ui.go("/browser");
+    ui.tick("作品A");
+    ui.select(".side select", ft);
+    ui.fill(".side input[type=search]", "new");
+    ui.xpath("//button[contains(., '＋ 在「角色」新增「new」')]");
+    ui.slow("/POST .*field-values/");
+    ui.run("document.querySelector('.pick-item.create').click()");
+    ui.tick("作品B");
+    ui.tick("作品A");
+    ui.see("已選 1 項");
+    ui.see("已為 1 個項目套用「new」");
+    let tags = |path: &str| {
+        let url = format!("/api/storages/{st}/tags?path={path}");
+        ui.api("GET", &url, Value::Null).to_string()
+    };
+    assert!(tags("作品A").contains("new"), "{}", tags("作品A"));
+    assert!(!tags("作品B").contains("new"), "{}", tags("作品B"));
+
+    // A new group, and a new field, while looking at another one.
+    let active =
+        "document.querySelector('.field-item.active')?.innerText.trim().split('\\n')[0] ?? ''";
+    ui.go("/admin?tab=groups");
+    ui.wait_count(".field-item", 2);
+    ui.slow("/POST/");
+    ui.fill("input[placeholder='新群組名稱']", "丙組");
+    ui.click_text("button", "新增");
+    ui.click_text("button", "乙組");
+    ui.wait_count(".field-item", 3);
+    late();
+    ui.wait_text(active, "乙組");
+
+    ui.go("/tags");
+    ui.wait_count(".field-item", 1);
+    let add_field = |name: &str| {
+        ui.click_text("button", "＋ 新增");
+        ui.fill("input[aria-label=欄位名稱]", name);
+        ui.click_text("button", "建立");
+    };
+    // Two in a row: the list with the first alone arrives last.
+    ui.run(
+        "window.answer ??= fetch; let first = true;
+         window.fetch = async r => {
+             const a = await answer(r);
+             if (r.url.endsWith('/field-types') && r.method === 'GET' && first) {
+                 first = false;
+                 await new Promise(done => window.release = done);
+             }
+             return a;
+         }",
+    );
+    for (name, n) in [("作品", 1), ("場景", 3)] {
+        add_field(name);
+        ui.wait_count(".tags-side form", 0);
+        ui.wait_count(".field-item", n);
+    }
+    ui.run("release()");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ui.count(".field-item"), 3);
+    ui.slow("/POST/");
+    add_field("畫師");
+    ui.click_text("button", "角色");
+    ui.wait_count(".field-item", 4);
+    late();
+    ui.wait_text(active, "角色");
+
+    // A password that was reset closes only its own question.
+    ui.go("/admin?tab=users");
+    let of_alice = |button: &str| {
+        let css = format!("//tr[contains(., 'alice')]//button[.='{button}']");
+        ui.xpath(&css).click().unwrap();
+    };
+    ui.slow("/PUT/");
+    of_alice("重設密碼");
+    ui.fill("td.actions input", "other-pass-1");
+    of_alice("確定");
+    of_alice("取消");
+    of_alice("刪除");
+    ui.see("已重設密碼");
+    late();
+    ui.see("刪除後無法復原");
+}

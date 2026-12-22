@@ -118,15 +118,27 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
             allow_multi: Some(multi.get_untracked()),
             description: Some(desc.get_untracked()),
         };
+        let shown = selected.get_untracked();
         spawn_local(async move {
             match api::create_field_type(&input).await {
                 Ok(ft) => {
-                    name.set(String::new());
-                    desc.set(String::new());
-                    multi.set(false);
-                    close();
                     vocab.reload();
-                    on_select.try_run(ft.id);
+                    // Otherwise the page is gone, or something else has been
+                    // chosen by now, which then keeps the focus, too.
+                    let here = selected.try_get_untracked() == Some(shown);
+                    clear_sent(name, &input.name.unwrap_or_default());
+                    // Otherwise the next one is being typed.
+                    if name.try_with_untracked(String::is_empty) == Some(true) {
+                        desc.set(String::new());
+                        multi.set(false);
+                        match here {
+                            true => close(),
+                            false => creating.set(false),
+                        }
+                    }
+                    if here {
+                        on_select.try_run(ft.id);
+                    }
                 }
                 Err(e) => notice.err(e),
             }

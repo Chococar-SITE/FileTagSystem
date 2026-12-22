@@ -1025,7 +1025,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 針對 §6.1 / §6.2 的 token 與 OAuth 流程補上必要防護:
 
-- **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供,未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它等於登出所有人。
+- **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供(少於 32 個字元時伺服器拒絕啟動),未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它等於登出所有人。
 - **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
@@ -1093,7 +1093,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 其他規則:
 
 - API 回應與日誌都不含憑證,也不含解密後的明文。
-- **錯誤回應不外洩內部細節**:不把 SQL 錯誤、stack trace、檔案系統路徑回給客戶端(資訊洩漏);對外用通用錯誤碼,細節只寫伺服器端日誌,且日誌同樣不含 token / 明文憑證。
+- **錯誤回應不外洩內部細節**:不把 SQL 錯誤、stack trace、檔案系統路徑回給客戶端(資訊洩漏);對外用通用錯誤碼,細節只寫伺服器端日誌(寫入時所指的項目剛被別人刪除,即外鍵違反,回 404,不算伺服器錯誤),且日誌同樣不含 token / 明文憑證。
 - **遺失主金鑰 = 2FA 需重新設定**(`database.json` 見上)。已啟用 2FA 的帳號仍可用備用碼登入並停用 2FA,或由管理員重設。
 
 #### 抗量子(PQC)
@@ -1132,7 +1132,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 要點與延伸:
 
-- **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
+- **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀;同一次查詢或列目錄中,每個資料夾最多讀一次)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
 - **儲存空間內的符號連結**:可以使用,權限由連結所在的路徑決定,但實際位置的規則若明確拒絕,仍然拒絕(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`、`storage::open_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。「明確拒絕」是指那裡的規則對該動作的判定為 deny,或沒提到該動作而 `admin` 的判定為 deny(§6.3.4)。實際位置的規則沒有提到時不算拒絕,因此可以用連結集合一份選集,只授權連結所在的資料夾;換句話說,授權一個資料夾,也就開放了其中連結所指的內容。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
 - **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
 - 雲端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。

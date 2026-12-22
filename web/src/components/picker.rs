@@ -29,9 +29,14 @@ fn hit_from_node(n: &TreeNode, ft: i64, ft_name: &str, crumb: &[String]) -> Valu
     }
 }
 
+/// What is to be done with the value that is picked.
+pub type Apply = Box<dyn FnOnce(ValueHit)>;
+
+/// `on_pick` is asked at the click what that means: a new value takes a while to
+/// create, and something else may be selected by then.
 #[component]
 pub fn TagPicker(
-    on_pick: Callback<ValueHit>,
+    on_pick: Callback<(), Apply>,
     #[prop(optional, into)] action_label: Option<String>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -66,8 +71,7 @@ pub fn TagPicker(
 
     let picker = NodeRef::<html::Div>::new();
     let input = NodeRef::<html::Input>::new();
-    let pick = move |h: ValueHit, keyboard: bool| {
-        on_pick.run(h);
+    let picked = move |keyboard: bool| {
         // Even setting it to the same would draw the tree anew.
         if !query.with_untracked(String::is_empty) {
             query.set(String::new());
@@ -80,6 +84,10 @@ pub fn TagPicker(
             };
         }
     };
+    let pick = move |h: ValueHit, keyboard: bool| {
+        on_pick.run(())(h);
+        picked(keyboard);
+    };
 
     let create = move |ev: MouseEvent| {
         let keyboard = ev.detail() == 0;
@@ -87,22 +95,21 @@ pub fn TagPicker(
             return;
         };
         let ft_name = vocab.name_of(ft);
+        let apply = on_pick.run(());
         spawn_local(async move {
             match api::create_value(ft, None, q.trim()).await {
                 Ok(v) => {
                     version.update(|v| *v += 1);
-                    let hit = ValueHit {
+                    apply(ValueHit {
                         breadcrumb: vec![v.value.clone()],
                         value: v,
                         field_type_name: ft_name,
                         aliases: vec![],
-                    };
+                    });
                     // Otherwise the page is gone, or something else is being
                     // looked for by now.
                     if query.try_get_untracked().as_ref() == Some(&q) {
-                        pick(hit, keyboard);
-                    } else {
-                        on_pick.try_run(hit);
+                        picked(keyboard);
                     }
                 }
                 Err(e) if e.status == 403 => notice.err("新增標籤值需要「分類管理」權限"),

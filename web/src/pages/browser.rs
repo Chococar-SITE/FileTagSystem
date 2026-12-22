@@ -2,7 +2,7 @@
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
-use crate::components::{Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
+use crate::components::{Apply, Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
 use crate::focus::{focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
@@ -585,17 +585,19 @@ fn TagPanel(
     };
     let add = {
         let p = path.clone();
-        Callback::new(move |h: ValueHit| {
+        Callback::new(move |()| -> Apply {
             let p = p.clone();
-            spawn_local(async move {
-                match api::tag_path(sid, &p, h.value.field_type_id, h.value.id).await {
-                    Ok(_) => {
-                        notice.ok(format!("已套用 {}：{}", h.field_type_name, h.value.value));
-                        refresh();
+            Box::new(move |h: ValueHit| {
+                spawn_local(async move {
+                    match api::tag_path(sid, &p, h.value.field_type_id, h.value.id).await {
+                        Ok(_) => {
+                            notice.ok(format!("已套用 {}：{}", h.field_type_name, h.value.value));
+                            refresh();
+                        }
+                        Err(e) => notice.err(e),
                     }
-                    Err(e) => notice.err(e),
-                }
-            });
+                })
+            })
         })
     };
     let remove = {
@@ -715,19 +717,22 @@ fn BatchPanel(
             version.update(|v| *v += 1);
         });
     };
-    let apply = Callback::new(move |h: ValueHit| {
-        let n = selected.get_untracked().len();
-        run(
-            BatchTagRequest {
-                targets: targets(),
-                apply: vec![FieldRef {
-                    field_type_id: h.value.field_type_id,
-                    field_value_id: h.value.id,
-                }],
-                ..Default::default()
-            },
-            format!("已為 {n} 個項目套用「{}」", h.value.value),
-        );
+    let apply = Callback::new(move |()| -> Apply {
+        let targets = targets();
+        Box::new(move |h: ValueHit| {
+            let n = targets.len();
+            run(
+                BatchTagRequest {
+                    targets,
+                    apply: vec![FieldRef {
+                        field_type_id: h.value.field_type_id,
+                        field_value_id: h.value.id,
+                    }],
+                    ..Default::default()
+                },
+                format!("已為 {n} 個項目套用「{}」", h.value.value),
+            );
+        })
     });
     let clear = move |ev: MouseEvent| {
         if ev.detail() == 0 {
