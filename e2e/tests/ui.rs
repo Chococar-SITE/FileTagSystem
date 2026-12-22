@@ -219,7 +219,15 @@ impl Ui {
     fn xpath(&self, xp: &str) -> headless_chrome::Element<'_> {
         self.tab
             .wait_for_xpath_with_custom_timeout(xp, Duration::from_secs(20))
-            .unwrap_or_else(|e| panic!("element not found: {xp}: {e}"))
+            .unwrap_or_else(|e| {
+                let page = self.tab.evaluate(
+                    "location.href + ' focus: ' + document.activeElement.outerHTML.slice(0, 200)
+                     + '\\n' + document.body.innerText.slice(0, 2000)",
+                    false,
+                );
+                let page = page.ok().and_then(|r| r.value).unwrap_or_default();
+                panic!("element not found: {xp}: {e}\n{page}")
+            })
     }
 
     fn click_text(&self, tag: &str, text: &str) {
