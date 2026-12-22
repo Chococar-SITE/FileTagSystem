@@ -556,6 +556,13 @@ fn lost_connections_are_made_again() {
             |c| Ok(c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?),
         )
     };
+    // The other way round: what a killed server was doing does not go on.
+    let check = |c: &Connection| -> Result<String> {
+        let sql = "SELECT current_setting('client_connection_check_interval')";
+        Ok(c.query_row(sql, [], |r| r.get(0))?)
+    };
+    assert_eq!(db.read_sync(check).unwrap(), "5s");
+    assert_eq!(db.write_sync(|c| check(c)).unwrap(), "5s");
     add("one").unwrap();
     assert_eq!(count().unwrap(), 1);
     let cut = |c: &Connection| -> Result<()> {

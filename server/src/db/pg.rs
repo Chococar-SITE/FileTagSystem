@@ -240,7 +240,7 @@ enum Progress {
 
 /// Settings of every connection. Compiling a query takes longer than ours run.
 /// The last ones have the server notice soon that we are gone, and with us our
-/// lock.
+/// lock, even in the middle of a query (not possible if it runs on Windows).
 const SETUP: &str = "SET search_path = public;
     SET client_min_messages = warning;
     SET standard_conforming_strings = on;
@@ -248,7 +248,11 @@ const SETUP: &str = "SET search_path = public;
     SET jit = off;
     SET tcp_keepalives_idle = 30;
     SET tcp_keepalives_interval = 10;
-    SET tcp_keepalives_count = 3;";
+    SET tcp_keepalives_count = 3;
+    DO $$ BEGIN
+        PERFORM set_config('client_connection_check_interval', '5s', false);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END $$;";
 
 /// Of those that read: somebody is waiting, or has given up long ago. And what
 /// a query looks for matters for how it is best run, more than the time to
