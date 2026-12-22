@@ -9,16 +9,7 @@ use encoding_rs::Encoding;
 /// `bytes` is only the beginning, so its last character may be incomplete.
 pub fn decode(bytes: &[u8], cut: bool) -> String {
     if let Some((enc, bom)) = Encoding::for_bom(bytes) {
-        let body = &bytes[bom..];
-        // Half a UTF-16 unit at the cut would show up as a stray character.
-        let body = if cut && enc != encoding_rs::UTF_8 {
-            &body[..body.len() / 2 * 2]
-        } else if cut {
-            whole_utf8(body)
-        } else {
-            body
-        };
-        return enc.decode_without_bom_handling(body).0.into_owned();
+        return decode_as(enc, &bytes[bom..], cut);
     }
     let body = if cut { whole_utf8(bytes) } else { bytes };
     match std::str::from_utf8(body) {
@@ -117,11 +108,17 @@ mod tests {
                 assert!(got.chars().count() > 60);
             }
         }
+        // UTF-16 can be cut inside a unit, and between the two of one character.
+        let long = "字😀".repeat(20);
         let utf16: Vec<u8> = [0xff, 0xfe]
             .into_iter()
             .chain(long.encode_utf16().flat_map(u16::to_le_bytes))
             .collect();
-        assert!(long.starts_with(&decode(&utf16[..101], true)));
+        for end in 90..102 {
+            let got = decode(&utf16[..end], true);
+            assert!(long.starts_with(&got), "{end}: {got}");
+            assert!(got.chars().count() >= 28);
+        }
     }
 
     #[test]

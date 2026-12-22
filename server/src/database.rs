@@ -9,12 +9,13 @@ use crate::db::{self, Connection, Db, Target, Tls};
 use crate::error::{Error, Result};
 use filetag_shared::{DatabaseCheck, DatabaseChoice, LoginRequest, PostgresServer, TlsChoice};
 use rusqlite::ErrorCode;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub enum Place {
     File(PathBuf),
-    Postgres(Target),
+    Postgres(Box<Target>),
 }
 
 fn settings_file(cfg: &Config) -> PathBuf {
@@ -26,16 +27,21 @@ pub fn configured(cfg: &Config, keys: &KeyRing) -> Result<Option<Place>> {
     if !cfg.database_url.is_empty() {
         let target = Target::parse(&cfg.database_url)
             .map_err(|e| Error::internal(format!("DATABASE_URL: {e}")))?;
-        return Ok(Some(Place::Postgres(target)));
+        return Ok(Some(Place::Postgres(Box::new(target))));
     }
-    let file = settings_file(cfg);
-    if let Some(server) = load(&file, keys)
-        .map_err(|e| Error::internal(format!("database settings {}: {e}", file.display())))?
-    {
-        return Ok(Some(Place::Postgres(target(&server)?)));
+    if let Some(target) = chosen(cfg, keys)? {
+        return Ok(Some(Place::Postgres(Box::new(target))));
     }
     let known = cfg.unattended || cfg.db_path.exists();
     Ok(known.then(|| Place::File(cfg.db_path.clone())))
+}
+
+/// The one chosen in the web UI.
+fn chosen(cfg: &Config, keys: &KeyRing) -> Result<Option<Target>> {
+    let file = settings_file(cfg);
+    let server = load(&file, keys)
+        .map_err(|e| Error::internal(format!("database settings {}: {e}", file.display())))?;
+    server.map(|s| target(&s)).transpose()
 }
 
 fn load(file: &Path, keys: &KeyRing) -> Result<Option<PostgresServer>> {
@@ -63,14 +69,14 @@ fn save(file: &Path, server: &PostgresServer, keys: &KeyRing) -> Result<()> {
 
 /// Opens the database for the server, waiting a while for one that is only
 /// just starting (as after a reboot, or with Docker Compose).
-pub fn open(place: &Place, cfg: &Config) -> Result<Db> {
+pub fn open(place: &Place, cfg: &Config, keys: &KeyRing) -> Result<Db> {
     let target = match place {
         Place::File(path) => return Db::open(path),
         Place::Postgres(target) => target,
     };
     let start = Instant::now();
     let db = loop {
-        match Db::connect(target.clone(), true) {
+        match Db::connect((**target).clone(), true) {
             Err(e) if unreachable(&e) && start.elapsed() < Duration::from_secs(60) => {
                 tracing::warn!("waiting for the database: {e}");
                 std::thread::sleep(Duration::from_secs(3));
@@ -79,13 +85,36 @@ pub fn open(place: &Place, cfg: &Config) -> Result<Db> {
         }
     };
     // Now with DATABASE_URL, but not before: bring along what there is.
-    if !cfg.database_url.is_empty() && cfg.db_path.exists() && db.read_sync(transfer::is_empty)? {
-        tracing::info!("copying {} to PostgreSQL", cfg.db_path.display());
-        let old = Db::open(&cfg.db_path)?;
-        db.write_sync(|to| old.read_sync(|from| transfer::copy(from, to, |_| ())))?;
-        tracing::info!("copied; the old file stays where it is, unused");
+    if !cfg.database_url.is_empty() && db.read_sync(transfer::is_empty)? {
+        bring_along(&db, target, cfg, keys)?;
     }
     Ok(db)
+}
+
+/// Copies what the server used until now to `db`, which is empty.
+fn bring_along(db: &Db, target: &Target, cfg: &Config, keys: &KeyRing) -> Result<()> {
+    let old = match chosen(cfg, keys)? {
+        Some(t) if t.to_string() == target.to_string() => return Ok(()),
+        Some(t) => Place::Postgres(Box::new(t)),
+        None if cfg.db_path.exists() => Place::File(cfg.db_path.clone()),
+        None => return Ok(()),
+    };
+    let name = describe(&old).0;
+    tracing::info!("copying everything from {name}");
+    let old = match old {
+        Place::File(path) => Db::open(&path),
+        Place::Postgres(t) => Db::connect(*t, true),
+    }
+    // Starting without it would look as if everything were lost.
+    .map_err(|e| {
+        Error::internal(format!(
+            "DATABASE_URL names an empty database, and {name}, used until now, cannot be read: {e}. To start with nothing, move it (or {}) away",
+            settings_file(cfg).display()
+        ))
+    })?;
+    db.write_sync(|to| old.read_sync(|from| transfer::copy(from, to, |_| ())))?;
+    tracing::info!("copied; the old database stays as it is, unused");
+    Ok(())
 }
 
 fn unreachable(e: &Error) -> bool {
@@ -214,6 +243,8 @@ fn version(c: &Connection) -> Result<String> {
 pub struct Prepared {
     choice: DatabaseChoice,
     made: Option<Made>,
+    /// Has everything been copied to it?
+    filled: Cell<bool>,
 }
 
 /// What had to be made for it, so that it can be removed if it was in vain.
@@ -229,6 +260,7 @@ pub fn prepare(choice: &DatabaseChoice) -> Result<Prepared> {
             return Ok(Prepared {
                 choice: DatabaseChoice::Sqlite,
                 made: None,
+                filled: Cell::default(),
             })
         }
         DatabaseChoice::Postgres(server) => trimmed(server)?,
@@ -237,6 +269,7 @@ pub fn prepare(choice: &DatabaseChoice) -> Result<Prepared> {
         return Ok(Prepared {
             choice: DatabaseChoice::Postgres(server),
             made: None,
+            filled: Cell::default(),
         });
     };
     let mut own = PostgresServer {
@@ -251,6 +284,7 @@ pub fn prepare(choice: &DatabaseChoice) -> Result<Prepared> {
             admin: admin.clone(),
         }),
         choice: DatabaseChoice::Postgres(own),
+        filled: Cell::default(),
     })
 }
 
@@ -258,7 +292,7 @@ impl Prepared {
     pub fn place(&self, cfg: &Config) -> Result<Place> {
         Ok(match &self.choice {
             DatabaseChoice::Sqlite => Place::File(cfg.db_path.clone()),
-            DatabaseChoice::Postgres(server) => Place::Postgres(target(server)?),
+            DatabaseChoice::Postgres(server) => Place::Postgres(Box::new(target(server)?)),
         })
     }
 
@@ -272,9 +306,10 @@ impl Prepared {
         let place = self.place(cfg)?;
         match (&place, from) {
             (Place::Postgres(target), from) => {
-                let db = Db::connect(target.clone(), true).map_err(explained)?;
+                let db = Db::connect((**target).clone(), true).map_err(explained)?;
                 if let Some(from) = from {
                     db.write_sync(|to| transfer::copy(from, to, step))?;
+                    self.filled.set(true);
                 }
                 Ok(db)
             }
@@ -301,19 +336,21 @@ impl Prepared {
         }
     }
 
-    /// Removes what [`prepare`] made. Call it when the database is not used
-    /// after all, or a second try would find the names taken.
+    /// Leaves everything as it was before [`prepare`]. Call it when the
+    /// database is not used after all, or a second try would find it taken.
     pub fn undo(self) {
-        let Some(made) = self.made else { return };
-        let undo = || -> Result<()> {
-            let c = administer(&made.server, &made.admin)?;
-            let (db, user) = (quoted(&made.server.database), quoted(&made.server.user));
-            c.execute_batch(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"))?;
-            c.execute_batch(&format!("DROP ROLE IF EXISTS {user}"))?;
-            Ok(())
+        let undo = || match (&self.made, &self.choice) {
+            (Some(made), _) => {
+                let c = administer(&made.server, &made.admin)?;
+                remove(&c, &made.server)
+            }
+            (None, DatabaseChoice::Postgres(server)) if self.filled.get() => {
+                transfer::clear(&db::connection(target(server)?))
+            }
+            _ => Ok(()),
         };
         if let Err(e) = undo() {
-            tracing::warn!("cannot remove the new database again: {e}");
+            tracing::warn!("cannot remove what is in the new database: {e}");
         }
     }
 }
@@ -322,8 +359,7 @@ impl Prepared {
 /// kept, but under another name.
 fn set_aside(path: &Path) -> Result<()> {
     let stamp = crate::clock::file_stamp(crate::clock::now());
-    // The log first: it must never end up beside another database.
-    for end in ["-wal", "-shm", ""] {
+    for end in ["", "-wal", "-shm"] {
         let name = |s: &str| {
             let mut p = path.as_os_str().to_owned();
             p.push(s);
@@ -396,33 +432,42 @@ fn provision(server: &PostgresServer, admin: &LoginRequest, password: String) ->
     let hash = postgres_protocol::password::scram_sha_256(password.as_bytes());
     c.execute_batch(&format!("CREATE ROLE {user} LOGIN PASSWORD '{hash}'"))?;
     let make = || {
-        let superuser = is_superuser(&c)?;
-        if !superuser {
-            // Needed to hand something over to another account.
-            c.execute_batch(&format!("GRANT {user} TO CURRENT_USER"))?;
-        }
+        belong(&c, &user, true)?;
         c.execute_batch(&format!(
             "CREATE DATABASE {name} OWNER {user} ENCODING 'UTF8' TEMPLATE template0"
         ))?;
-        let private = || -> Result<()> {
-            if !superuser {
-                c.execute_batch(&format!("REVOKE {user} FROM CURRENT_USER"))?;
-            }
-            let own = target(&PostgresServer {
-                password: password.clone(),
-                admin: None,
-                ..server.clone()
-            })?;
-            db::connection(own)
-                .execute_batch(&format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC"))?;
-            Ok(())
-        };
-        private().inspect_err(|_| {
-            let _ = c.execute_batch(&format!("DROP DATABASE {name} WITH (FORCE)"));
-        })
+        belong(&c, &user, false)?;
+        let own = target(&PostgresServer {
+            password: password.clone(),
+            admin: None,
+            ..server.clone()
+        })?;
+        db::connection(own).execute_batch(&format!("REVOKE ALL ON DATABASE {name} FROM PUBLIC"))?;
+        Ok(password.clone())
     };
-    make().inspect_err(|_| {
-        let _ = c.execute_batch(&format!("DROP ROLE {user}"));
-    })?;
-    Ok(password)
+    make().inspect_err(|_: &Error| {
+        let _ = remove(&c, server);
+    })
+}
+
+/// Has the administrator be a member of the account's role, or not. Needed to
+/// hand something over to another account, or to remove what it owns, unless
+/// they are a superuser.
+fn belong(c: &Connection, user: &str, member: bool) -> Result<()> {
+    if !is_superuser(c)? {
+        c.execute_batch(&match member {
+            true => format!("GRANT {user} TO CURRENT_USER"),
+            false => format!("REVOKE {user} FROM CURRENT_USER"),
+        })?;
+    }
+    Ok(())
+}
+
+/// Removes the database and account that [`provision`] made.
+fn remove(c: &Connection, server: &PostgresServer) -> Result<()> {
+    let (name, user) = (quoted(&server.database), quoted(&server.user));
+    belong(c, &user, true)?;
+    c.execute_batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?;
+    c.execute_batch(&format!("DROP ROLE IF EXISTS {user}"))?;
+    Ok(())
 }

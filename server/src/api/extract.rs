@@ -7,6 +7,7 @@ use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum_extra::extract::CookieJar;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 pub const COOKIE_ACCESS: &str = "ft_access";
 pub const COOKIE_REFRESH: &str = "ft_refresh";
@@ -57,7 +58,11 @@ impl FromRequestParts<AppState> for Principal {
                 ))
             })
             .await
-            .map_err(|_| Error::Unauthorized)?;
+            .map_err(|e| match e {
+                Error::NotFound => Error::Unauthorized, // the account is gone
+                // A database in trouble is no reason to sign everybody out.
+                e => e,
+            })?;
         // Sessions revoked after this token was issued (password change or
         // reset, deactivation, signing this device out) end immediately, not
         // when the token expires.
@@ -92,18 +97,30 @@ impl Principal {
 }
 
 /// JSON body extractor whose rejection is a generic 400 (no parser detail).
+/// It lets no NUL character in: PostgreSQL has no way to store one.
 pub struct Json<T>(pub T);
+
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
+}
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match axum::Json::<T>::from_request(req, state).await {
-            Ok(axum::Json(v)) => Ok(Json(v)),
+        let invalid = || Error::invalid("invalid request body");
+        match axum::Json::<Value>::from_request(req, state).await {
+            Ok(axum::Json(v)) if has_nul(&v) => Err(invalid().into()),
+            Ok(axum::Json(v)) => Ok(Json(serde_json::from_value(v).map_err(|_| invalid())?)),
             Err(JsonRejection::MissingJsonContentType(_)) => {
                 Err(Error::invalid("expected application/json").into())
             }
-            Err(_) => Err(Error::invalid("invalid request body").into()),
+            Err(_) => Err(invalid().into()),
         }
     }
 }

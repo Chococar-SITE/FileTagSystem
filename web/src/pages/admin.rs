@@ -4,6 +4,7 @@
 use crate::api;
 use crate::app::{notice, Session};
 use crate::components::ScanControl;
+use crate::pages::database::DatabaseTab;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
     AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact,
@@ -119,12 +120,14 @@ pub fn AdminPage() -> impl IntoView {
                     {link("groups", "群組")}
                     {link("perms", "權限")}
                     {link("audit", "稽核紀錄")}
+                    {link("database", "資料庫")}
                 </nav>
                 {move || match tab.get().as_str() {
                     "groups" => view! { <GroupsTab ctx=ctx/> }.into_any(),
                     "perms" => view! { <PermsTab ctx=ctx/> }.into_any(),
                     "audit" => view! { <AuditTab ctx=ctx/> }.into_any(),
                     "storages" => view! { <StoragesTab/> }.into_any(),
+                    "database" => view! { <DatabaseTab/> }.into_any(),
                     _ => view! { <UsersTab ctx=ctx/> }.into_any(),
                 }}
             </div>
@@ -714,6 +717,7 @@ fn action_label(a: &str) -> &str {
         "file.relink" => "重新對應路徑",
         "cover.set" => "設定封面",
         "2fa.change" => "兩步驟驗證異動",
+        "database.move" => "搬移資料庫",
         other => other,
     }
 }

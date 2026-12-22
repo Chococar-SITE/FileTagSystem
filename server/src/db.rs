@@ -60,6 +60,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0008_transcode.sql",
         include_str!("db/migrations/0008_transcode.sql"),
     ),
+    (
+        9,
+        "0009_indexes.sql",
+        include_str!("db/migrations/0009_indexes.sql"),
+    ),
 ];
 
 /// The versions after [`PG_FIRST`], for PostgreSQL. Numbers and meaning are the
@@ -68,9 +73,9 @@ const PG_MIGRATIONS: &[(i64, &str, &str)] = &[];
 
 /// PostgreSQL starts here, not with version 1.
 const PG_FIRST: (i64, &str, &str) = (
-    8,
-    "0008_init.sql",
-    include_str!("db/postgres/0008_init.sql"),
+    9,
+    "0009_init.sql",
+    include_str!("db/postgres/0009_init.sql"),
 );
 
 /// The oldest PostgreSQL this is tested with.
@@ -149,9 +154,10 @@ impl ReadPool {
 pub struct Db {
     write: Arc<Mutex<Connection>>,
     read: Arc<ReadPool>,
-    /// Everything has moved to another database: nothing may be written here
-    /// any more, as nobody would see it.
-    replaced: Arc<AtomicBool>,
+    /// Everything is being moved to another database, or has been: what was
+    /// written here now would be lost.
+    closed: Arc<AtomicBool>,
+    postgres: bool,
 }
 
 impl Db {
@@ -172,8 +178,8 @@ impl Db {
         Ok(Db::new(writer, readers))
     }
 
-    /// Connects to and migrates a PostgreSQL database. With `sole`, refuses if
-    /// a server is using it already.
+    /// Connects to a PostgreSQL database: as the server, which migrates it and
+    /// refuses if another one is using it, or just beside one (`sole` = false).
     pub fn connect(target: Target, sole: bool) -> Result<Db> {
         let target = Arc::new(target);
         let role = if sole {
@@ -183,7 +189,16 @@ impl Db {
         };
         let writer = pg::Session::new(target.clone(), role);
         let mut writer = Connection(Backend::Pg(writer));
-        migrate(&mut writer)?;
+        if sole {
+            migrate(&mut writer)?;
+        } else {
+            let (is, wanted) = (schema_version(&writer)?, latest_version());
+            if is != wanted {
+                return Err(Error::internal(format!(
+                    "the database has schema v{is}, not v{wanted}; start the server of this version with it first"
+                )));
+            }
+        }
         let readers = (0..READERS)
             .map(|_| pg::Session::new(target.clone(), pg::Role::Reader))
             .map(|s| Connection(Backend::Pg(s)))
@@ -192,13 +207,15 @@ impl Db {
     }
 
     fn new(writer: Connection, readers: Vec<Connection>) -> Db {
+        let postgres = writer.is_postgres();
         Db {
             write: Arc::new(Mutex::new(writer)),
             read: Arc::new(ReadPool {
                 conns: Mutex::new(readers),
                 available: Condvar::new(),
             }),
-            replaced: Arc::default(),
+            closed: Arc::default(),
+            postgres,
         }
     }
 
@@ -209,32 +226,43 @@ impl Db {
 
     /// Runs `f` on the single write connection (blocking).
     pub fn write_sync<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        // Before and after waiting for the connection: it can take a while.
+        self.must_be_open()?;
         // A panic elsewhere while holding the lock rolled its transaction back
         // during unwinding, so the connection is sound. Refusing it would turn
         // one bug in one request into "nothing can be saved until a restart".
         let mut conn = self.write.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_replaced() {
-            return Err(Error::internal("the site has moved to another database"));
-        }
+        self.must_be_open()?;
         f(&mut conn)
     }
 
-    /// Runs `f` (which copies everything to another database) while nothing
-    /// else can write; if it succeeds, nothing ever will again.
+    fn must_be_open(&self) -> Result<()> {
+        match self.closed.load(Ordering::Acquire) {
+            true => Err(Error::Moving),
+            false => Ok(()),
+        }
+    }
+
+    /// Runs `f`, which copies everything to another database, while nothing
+    /// can be written here. If it succeeds, nothing ever can again.
     pub fn replace_with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        struct Reopen<'a>(&'a AtomicBool);
+        impl Drop for Reopen<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         self.write_sync(|c| {
+            self.closed.store(true, Ordering::Release);
+            let reopen = Reopen(&self.closed);
             let out = f(c)?;
-            self.replaced.store(true, Ordering::Release);
+            std::mem::forget(reopen);
             Ok(out)
         })
     }
 
     pub fn is_postgres(&self) -> bool {
-        self.read.with(|c| c.is_postgres())
-    }
-
-    pub fn is_replaced(&self) -> bool {
-        self.replaced.load(Ordering::Acquire)
+        self.postgres
     }
 
     /// Runs `f` on a read connection off the async runtime.
@@ -521,6 +549,80 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn both_schemas_have_the_same_indexes() {
+        let (_d, db) = file_db();
+        let sql = "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL";
+        let mut lite: Vec<String> = db
+            .read_sync(|c| {
+                let mut st = c.prepare(sql)?;
+                let names = st.query_map([], |r| r.get(0))?;
+                Ok(names.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let mut pg: Vec<_> = std::iter::once(&PG_FIRST)
+            .chain(PG_MIGRATIONS)
+            .flat_map(|(.., sql)| sql.split("INDEX ").skip(1))
+            .map(|rest| rest.split(' ').next().unwrap())
+            .collect();
+        lite.sort();
+        pg.sort();
+        assert_eq!(lite, pg);
+    }
+
+    #[test]
+    fn a_long_answer_can_be_interrupted_by_other_questions() {
+        let (_d, db) = test_db();
+        let n = 2500;
+        db.write_tx_sync(|c| {
+            for i in 0..n {
+                c.execute("INSERT INTO groups(name) VALUES (?)", [format!("g{i}")])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.read_sync(|c| {
+            let mut st = c.prepare("SELECT id FROM groups ORDER BY id")?;
+            let mut rows = st.query([])?;
+            let mut last = 0;
+            for i in 0..n {
+                let id: i64 = rows.next()?.expect("a row").get(0)?;
+                assert!(id > last);
+                last = id;
+                if i % 600 == 5 {
+                    let sql = "SELECT name FROM groups WHERE id=?";
+                    let name: String = c.query_row(sql, [id], |r| r.get(0))?;
+                    assert_eq!(name, format!("g{i}"));
+                }
+            }
+            assert!(rows.next()?.is_none());
+            // Nor does it matter if nobody reads the rest.
+            let first: i64 = c.query_row("SELECT id FROM groups ORDER BY id", [], |r| r.get(0))?;
+            assert!(first > 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn nothing_is_written_once_replaced() {
+        let (_d, db) = file_db();
+        let add = |name: &str| db.write_sync(|c| crate::auth::create_group(c, name));
+        let closed = |r: Result<i64>| assert!(matches!(r, Err(Error::Moving)), "{r:?}");
+        let failed = db.replace_with(|_| {
+            closed(add("during")); // Refused at once, not after waiting.
+            Err::<(), _>(Error::internal("failed"))
+        });
+        assert!(matches!(failed, Err(Error::Internal(_))));
+        add("after a failure").unwrap();
+        db.replace_with(|_| Ok(())).unwrap();
+        closed(add("too late"));
+        let n = |c: &Connection| {
+            Ok(c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?)
+        };
+        assert_eq!(db.read_sync(n).unwrap(), 1);
     }
 
     #[test]

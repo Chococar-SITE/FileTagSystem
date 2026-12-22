@@ -27,7 +27,7 @@ impl std::fmt::Display for ApiError {
             (404, "not found") => "找不到項目".to_string(),
             (429, _) => "請求太頻繁，請稍後再試".to_string(),
             (0, _) => "連不上伺服器，請檢查網路後再試".to_string(),
-            (s, _) if s >= 500 => "伺服器發生錯誤，請稍後再試".to_string(),
+            (s, m) if s >= 500 && m != MOVING => "伺服器發生錯誤，請稍後再試".to_string(),
             (_, m) => crate::util::zh_error(m),
         };
         f.write_str(&friendly)
@@ -686,6 +686,30 @@ pub async fn effective_path(user: i64, storage: i64, path: &str) -> ApiResult<Ef
 pub async fn audit(limit: usize, before: Option<i64>) -> ApiResult<Vec<AuditEntry>> {
     let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
     json(M::Get, &format!("/api/audit?limit={limit}{before}"), None).await
+}
+
+// ── database ─────────────────────────────────────────────────────────────────
+
+/// For a server that has not been set up yet, like [`set_up`].
+pub async fn check_for_setup(req: &SetupRequest) -> ApiResult<DatabaseCheck> {
+    json(M::Post, "/api/setup/check", to_value(req)).await
+}
+
+pub async fn set_up(req: &SetupRequest) -> ApiResult<()> {
+    empty(M::Post, "/api/setup", to_value(req)).await
+}
+
+pub async fn database() -> ApiResult<DatabaseStatus> {
+    json(M::Get, "/api/database", None).await
+}
+
+pub async fn check_database(choice: &DatabaseChoice) -> ApiResult<DatabaseCheck> {
+    json(M::Post, "/api/database/check", to_value(choice)).await
+}
+
+/// Only starts it; [`database`] tells how it goes.
+pub async fn move_database(req: &MoveRequest) -> ApiResult<()> {
+    empty(M::Post, "/api/database/move", to_value(req)).await
 }
 
 // ── search ───────────────────────────────────────────────────────────────────

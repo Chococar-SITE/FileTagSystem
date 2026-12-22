@@ -1,6 +1,5 @@
 use super::*;
-use crate::db::test_db;
-use crate::db::Connection;
+use crate::db::{params, test_db, Connection};
 use crate::error::Error;
 use crate::search;
 use crate::storage::FileInfo;
@@ -22,7 +21,7 @@ fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
 fn dir(p: &str) -> FileInfo {
     FileInfo {
         path: p.into(),
-        is_dir: p.ends_with('/'),
+        is_dir: p.is_empty() || p.ends_with('/'),
         size: 0,
         modified: None,
     }
@@ -279,6 +278,39 @@ fn inheritance_nearest_wins_and_batch_listing() {
     .unwrap();
 }
 
+/// A tag on the storage's root (`""`) is one on a folder like any other.
+#[test]
+fn the_root_folder_hands_down_its_tags() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let work = ft(c, "作品", false);
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let other = create_value(c, work, None, "其他")?;
+        let root = apply_by_path(c, sid, &dir(""), None, ark.id)?;
+        let below = apply_by_path(c, sid, &dir("作品/"), None, other.id)?;
+        let file = catalog_row(c, sid, "\u{10fffd}.txt");
+        let from = |path: &str| {
+            let e = effective_fields(c, sid, path).unwrap().remove(0);
+            (e.value_id, e.source_path)
+        };
+        assert_eq!(from(""), (ark.id, "".into()));
+        assert_eq!(from("a/b.txt"), (ark.id, "".into()));
+        assert_eq!(from("作品/b.txt"), (other.id, "作品/".into()));
+        for (value, want) in [(ark.id, vec![root, file]), (other.id, vec![below])] {
+            let f = filetag_shared::SearchFilter {
+                field_type_id: work,
+                field_value_id: value,
+                strict: false,
+            };
+            let (hits, _) = search::search(c, None, &[f], true, 10, 0)?;
+            assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), want);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn governance_merge_usage_unused_tree() {
     let (_d, db) = test_db();
@@ -471,6 +503,45 @@ fn value_search_short_long_and_injection_safe() {
         assert_eq!(search::search_values(c, "%", None, 10)?.len(), 1); // literal %
         assert_eq!(search::search_values(c, "\" OR \"", None, 10)?.len(), 0);
         assert!(search::search_values(c, "  ", None, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The items below each tag are looked up once. Checking them one by one
+/// against every folder with the other tag took minutes for this library.
+#[test]
+fn inherit_search_by_two_tags_does_not_multiply() {
+    let (_d, db) = test_db();
+    db.write_tx_sync(|c| {
+        let sid = storage(c);
+        let (work, chara) = (ft(c, "作品", false), ft(c, "角色", true));
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let amiya = create_value(c, chara, None, "阿米婭")?;
+        let mut st = c.prepare("INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)")?;
+        for d in 0..200 {
+            st.execute(params![sid, format!("A{d}/"), true])?;
+            for f in 0..100 {
+                st.execute(params![sid, format!("A{d}/{f}.png"), false])?;
+                st.execute(params![sid, format!("B{d}/{f}.png"), false])?;
+            }
+        }
+        let tag = "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
+                   SELECT id, ?, ? FROM files WHERE path LIKE ?";
+        c.execute(tag, params![work, ark.id, "A%/"])?;
+        c.execute(tag, params![chara, amiya.id, "B%.png"])?;
+        apply_by_path(c, sid, &dir("A7/7.png"), None, amiya.id)?;
+        let filters = [(work, ark.id), (chara, amiya.id)].map(|(t, v)| SearchFilter {
+            field_type_id: t,
+            field_value_id: v,
+            strict: false,
+        });
+        let start = std::time::Instant::now();
+        let (hits, _) = search::search(c, None, &filters, true, 50, 0)?;
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "A7/7.png");
         Ok(())
     })
     .unwrap();

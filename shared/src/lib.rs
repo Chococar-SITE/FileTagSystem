@@ -801,6 +801,9 @@ pub struct DatabaseCheck {
 /// Error message of a server that has not been set up yet.
 pub const SETUP_REQUIRED: &str = "this server has not been set up yet";
 
+/// Error message for changes while everything is moved to another database.
+pub const MOVING: &str = "nothing can be changed while the database is being moved";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetupRequest {
     /// From the server's log: only its operator can set it up.

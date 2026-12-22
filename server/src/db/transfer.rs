@@ -54,14 +54,14 @@ pub fn is_empty(c: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-/// Copies everything in `from` to `to`, which must be empty. Either all of it
+/// Copies everything in `from` to `target`, which must be empty. Either all of it
 /// arrives, or nothing. Copied is what is in `from` at the start.
-pub fn copy(from: &Connection, to: &mut Connection, step: impl Fn(Progress)) -> Result<()> {
+pub fn copy(from: &Connection, target: &mut Connection, step: impl Fn(Progress)) -> Result<()> {
     let from = &*from.snapshot()?;
-    if schema_version(from)? != latest_version() || schema_version(to)? != latest_version() {
+    if schema_version(from)? != latest_version() || schema_version(target)? != latest_version() {
         return Err(Error::internal("the databases are not of the same version"));
     }
-    let to = to.transaction()?;
+    let to = target.transaction()?;
     if !is_empty(&to)? {
         return Err(Error::conflict("the new database already has data in it"));
     }
@@ -83,7 +83,7 @@ pub fn copy(from: &Connection, to: &mut Connection, step: impl Fn(Progress)) -> 
             step(progress);
         })
         .map_err(|e| match e {
-            Error::Db(e) => Error::internal(format!("copying {}: {e}", table.0)),
+            Error::Db(e) => Error::invalid(format!("database: copying {}: {e}", table.0)),
             e => e,
         })?;
         if count(&to, table.0)? != progress.done - before {
@@ -104,6 +104,16 @@ pub fn copy(from: &Connection, to: &mut Connection, step: impl Fn(Progress)) -> 
         }
     }
     to.commit()?;
+    if let Err(e) = target.execute_batch("ANALYZE") {
+        tracing::warn!("cannot have the new database look at its data: {e}");
+    }
+    Ok(())
+}
+
+/// Removes what [`copy`] has copied to PostgreSQL.
+pub fn clear(c: &Connection) -> Result<()> {
+    let tables: Vec<_> = TABLES.iter().map(|t| t.0).collect();
+    c.raw_batch(&format!("TRUNCATE {} RESTART IDENTITY", tables.join(", ")))?;
     Ok(())
 }
 
@@ -131,9 +141,17 @@ fn copy_table(
         let rows = st.query_map(params_from_iter(last.iter().flatten()), |r| {
             (0..names.len()).map(|i| r.get(i)).collect()
         })?;
-        let rows = rows.collect::<rusqlite::Result<Vec<Vec<Value>>>>()?;
+        let mut rows = rows.collect::<rusqlite::Result<Vec<Vec<Value>>>>()?;
         if table == "files" {
             refuse_long_paths(to, &rows)?;
+        }
+        if to.is_postgres() {
+            // It has no way to store these, and SQLite let some in.
+            for v in rows.iter_mut().flatten() {
+                if let Value::Text(t) = v {
+                    t.retain(|c| c != '\0');
+                }
+            }
         }
         let n = rows.len();
         last = rows.last().map(|r| r[..key].to_vec());
@@ -258,6 +276,37 @@ mod tests {
         // Nothing is ever overwritten.
         let again = b.write_sync(|to| lite.read_sync(|from| copy(from, to, |_| ())));
         assert!(matches!(again, Err(Error::Conflict(_))));
+    }
+
+    #[test]
+    fn a_copy_can_be_removed_again() {
+        let (_d, a) = test_db();
+        fill(&a);
+        let (_d2, b) = test_db();
+        if !b.is_postgres() {
+            return;
+        }
+        for _ in 0..2 {
+            b.write_sync(|to| a.read_sync(|from| copy(from, to, |_| ())))
+                .unwrap();
+            b.write_sync(|c| clear(c)).unwrap();
+            assert!(b.read_sync(is_empty).unwrap());
+        }
+    }
+
+    #[test]
+    fn nul_characters_do_not_stop_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Db::open(&dir.path().join("a.db")).unwrap();
+        a.write_sync(|c| crate::auth::create_group(c, "a\0b"))
+            .unwrap();
+        let (_d, b) = test_db();
+        b.write_sync(|to| a.read_sync(|from| copy(from, to, |_| ())))
+            .unwrap();
+        let name: String = b
+            .read_sync(|c| Ok(c.query_row("SELECT name FROM groups", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(name.replace('\0', ""), "ab");
     }
 
     #[test]

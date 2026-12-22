@@ -9,7 +9,7 @@
 use headless_chrome::protocol::cdp::Emulation;
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -87,6 +87,23 @@ fn start_server() -> Option<Server> {
 }
 
 fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
+    let password = [("ADMIN_PASSWORD", ADMIN_PASS)];
+    launch(&[&password, env].concat(), Stdio::inherit())
+}
+
+/// A server that has not been set up, and the code to do so from its log.
+fn start_new_server() -> Option<(Server, String)> {
+    let mut server = launch(&[], Stdio::piped())?;
+    let mut log = BufReader::new(server.child.stderr.take().unwrap()).lines();
+    let code = log
+        .find_map(|l| Some(l.unwrap().split_once("設定碼:")?.1.trim().to_string()))
+        .expect("setup code");
+    // Nobody reading would block the server once the pipe is full.
+    std::thread::spawn(move || log.for_each(drop));
+    Some((server, code))
+}
+
+fn launch(env: &[(&str, &str)], stderr: Stdio) -> Option<Server> {
     let bin = std::env::var("E2E_SERVER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"));
@@ -125,14 +142,17 @@ fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
         .port();
     let base = format!("http://127.0.0.1:{port}");
     let child = Command::new(&bin)
+        .env_remove("ADMIN_PASSWORD")
+        .env_remove("DB_PATH")
+        .env_remove("DATABASE_URL")
         .env("HTTP_ADDR", format!("127.0.0.1:{port}"))
         .env("DATA_DIR", dir.path().join("data"))
         .env("APP_KEYFILE", dir.path().join("keys/master.key"))
-        .env("ADMIN_PASSWORD", ADMIN_PASS)
         .env("WEB_DIST", &web)
         .env("RUST_LOG", "warn")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .expect("start server");
     let server = Server {
@@ -874,4 +894,122 @@ fn reader_of_one_folder() {
     ui.see("尚無標籤");
     assert_eq!(ui.count(".picker"), 0, "read-only: no tag picker");
     assert_eq!(ui.count(".toolbar .btn"), 0, "read-only: no scan button");
+}
+
+impl Ui {
+    /// Like `fill`, for the input or selection with this label.
+    fn answer(&self, label: &str, value: &str) {
+        let js = "function (value) {
+            this.value = value;
+            for (const e of ['input', 'change']) this.dispatchEvent(new Event(e, { bubbles: true }));
+        }";
+        self.xpath(&format!(
+            "//label[starts-with(normalize-space(.), '{label}')]//*[self::input or self::select]"
+        ))
+        .call_js_fn(js, vec![value.into()], false)
+        .unwrap();
+    }
+}
+
+/// A database made on the server for tests, and its account of the same name.
+struct Made<'a> {
+    url: &'a str,
+    name: &'a str,
+}
+
+impl Drop for Made<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new("psql")
+            .arg(self.url)
+            .args([
+                "-c",
+                &format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name),
+            ])
+            .args(["-c", &format!("DROP ROLE IF EXISTS {}", self.name)])
+            .output();
+    }
+}
+
+/// A new server is set up in the browser, and its administrator sees which
+/// database it uses. With `TEST_DATABASE_URL` it also moves to PostgreSQL and
+/// back.
+#[test]
+fn first_start_and_database() {
+    let Some((server, code)) = start_new_server() else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.see("這台伺服器是新的");
+    ui.answer("設定碼", "0123456789abcdef");
+    ui.answer("帳號", "admin");
+    ui.answer("密碼", ADMIN_PASS);
+    ui.answer("再輸入一次密碼", "something else");
+    ui.click_text("button", "完成設定");
+    ui.see("兩次輸入的密碼不一致");
+    ui.answer("再輸入一次密碼", ADMIN_PASS);
+    ui.click_text("button", "完成設定");
+    ui.see("設定碼不正確");
+    ui.answer("設定碼", &code);
+    ui.click_text("button", "完成設定");
+    // Signed in already.
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    ui.see("新增儲存空間");
+
+    ui.go("/admin?tab=database");
+    ui.see("filetag.db");
+    ui.answer("主機", "127.0.0.1");
+    ui.answer("連接埠", "1");
+    ui.answer("連線加密", "off");
+    ui.see("明文");
+    ui.answer("管理員的密碼", "wrong");
+    ui.click_text("button", "測試連線");
+    ui.see("連不上資料庫伺服器");
+
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        return;
+    };
+    // postgres://user:password@host:port/…
+    let (user, rest) = url
+        .split_once("://")
+        .and_then(|(_, r)| r.split_once(':'))
+        .expect("TEST_DATABASE_URL");
+    let (password, rest) = rest.split_once('@').expect("TEST_DATABASE_URL");
+    let address = rest.split('/').next().unwrap();
+    let (host, port) = address.rsplit_once(':').unwrap_or((address, "5432"));
+    let name = format!("ft_e2e_{}", std::process::id());
+    let _made = Made {
+        url: &url,
+        name: &name,
+    };
+    ui.answer("主機", host);
+    ui.answer("連接埠", port);
+    ui.answer("資料庫名稱", &name);
+    ui.answer("資料庫的帳號", &name);
+    ui.answer("資料庫伺服器的管理員", user);
+    ui.answer("管理員的密碼", password);
+    ui.click_text("button", "測試連線");
+    ui.see("可以建立資料庫與帳號");
+    ui.answer("您在這個網站的密碼", ADMIN_PASS);
+    ui.click_text("button", "開始搬移");
+    ui.see("搬移完成");
+    ui.xpath(&format!(
+        "//code[contains(., '{name}@{host}:{port}/{name}')]"
+    ));
+
+    ui.click_text("label", "SQLite 檔案");
+    ui.answer("您在這個網站的密碼", ADMIN_PASS);
+    ui.click_text("button", "開始搬移");
+    ui.xpath("//code[contains(., 'filetag.db')]");
+    ui.see("搬移完成");
+    // Still signed in, and both are in the log.
+    ui.go("/admin?tab=audit");
+    ui.wait_text(
+        "String([...document.querySelectorAll('td')].filter(e => e.textContent === '搬移資料庫').length)",
+        "2",
+    );
 }

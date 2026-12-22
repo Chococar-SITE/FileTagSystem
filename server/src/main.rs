@@ -38,7 +38,7 @@ fn open_beside() -> std::result::Result<Db, String> {
             key => crypto::parse_key(key)?,
         };
         match database::configured(&cfg, &KeyRing::new(&key, &[])?)? {
-            Some(Place::Postgres(target)) => Db::connect(target, false),
+            Some(Place::Postgres(target)) => Db::connect(*target, false),
             Some(Place::File(path)) if path.exists() => Db::open(&path),
             _ => Err(Error::internal(format!(
                 "no database at {}",
@@ -55,8 +55,12 @@ fn open_beside() -> std::result::Result<Db, String> {
 fn export_database(file: Option<String>) -> i32 {
     let run = || -> std::result::Result<String, String> {
         let file = file.ok_or("which file?")?;
-        if Path::new(&file).exists() {
-            return Err(format!("{file} exists already"));
+        // Nor beside the log of an earlier database: SQLite would take that for
+        // the new one's, and write old pages over it.
+        for end in ["", "-wal", "-shm"] {
+            if Path::new(&format!("{file}{end}")).exists() {
+                return Err(format!("{file}{end} exists already"));
+            }
         }
         open_beside()?
             .read_sync(|c| db::snapshot(c, Path::new(&file)))
@@ -200,9 +204,9 @@ async fn run() -> Result<()> {
     ));
 
     let place = database::configured(&cfg, &keys)?;
-    let site = Site::new(cfg.clone(), keys, jwt_key);
+    let site = Site::new(cfg.clone(), keys.clone(), jwt_key);
     match place {
-        Some(place) => start(&site, place, &cfg)?,
+        Some(place) => start(&site, place, &cfg, &keys)?,
         None => {
             let code = site.ask();
             // Like a password: on the terminal only.
@@ -249,10 +253,10 @@ async fn run() -> Result<()> {
 }
 
 /// Opens the database and puts the server in charge.
-fn start(site: &Arc<Site>, place: Place, cfg: &Config) -> Result<()> {
+fn start(site: &Arc<Site>, place: Place, cfg: &Config, keys: &KeyRing) -> Result<()> {
     let db = match &place {
-        Place::File(path) => at("database", path, database::open(&place, cfg))?,
-        Place::Postgres(_) => database::open(&place, cfg).map_err(|e| {
+        Place::File(path) => at("database", path, database::open(&place, cfg, keys))?,
+        Place::Postgres(_) => database::open(&place, cfg, keys).map_err(|e| {
             let name = database::describe(&place).0;
             Error::internal(format!("database {name}: {e}"))
         })?,

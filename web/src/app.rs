@@ -3,11 +3,11 @@
 use crate::api;
 use crate::pages::sleep;
 use crate::pages::{
-    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, TagsPage,
+    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, SetupPage, TagsPage,
 };
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
-use filetag_shared::{FieldType, MeResponse, User};
+use filetag_shared::{FieldType, MeResponse, User, SETUP_REQUIRED};
 use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -153,6 +153,7 @@ pub fn App() -> impl IntoView {
     let user = RwSignal::new(None::<User>);
     let checked = RwSignal::new(false);
     let unreachable = RwSignal::new(None::<String>);
+    let new_server = RwSignal::new(false);
     let session = Session {
         user,
         is_admin: RwSignal::new(false),
@@ -183,6 +184,10 @@ pub fn App() -> impl IntoView {
                     break;
                 }
                 Err(e) if e.status == 401 => break,
+                Err(e) if e.message == SETUP_REQUIRED => {
+                    new_server.set(true);
+                    break;
+                }
                 // Says nothing about being signed in, so no login page either:
                 // the server is restarting, or the network is down.
                 Err(e) => unreachable.set(Some(e.to_string())),
@@ -213,7 +218,11 @@ pub fn App() -> impl IntoView {
                     {move || unreachable.get().map_or_else(|| "載入中…".to_string(), |e| format!("{e}（自動重試中…）"))}
                 </div>
             }>
-                <Show when=move || user.get().is_some() fallback=|| view! { <LoginPage/> }>
+                <Show when=move || user.get().is_some() fallback=move || if new_server.get() {
+                    view! { <SetupPage needed=new_server/> }.into_any()
+                } else {
+                    view! { <LoginPage/> }.into_any()
+                }>
                     <NavBar/>
                     <main class="main" on:click:capture=one_click>
                         <PageTitle/>

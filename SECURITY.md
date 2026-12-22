@@ -19,12 +19,21 @@ This project is in early development; only the latest `main` is supported.
 
 - The master key comes from the environment (`APP_MASTER_KEY`) or, if that is unset, from a generated 0600 key file **outside the data directory** (`APP_KEYFILE`) — never stored in the database or committed to the repository. Back the key file up separately.
   主金鑰由環境變數 `APP_MASTER_KEY` 提供;未設定時自動產生 0600 金鑰檔,放在**資料目錄之外**(`APP_KEYFILE`)。不入庫、不進 repo;金鑰檔請另外備份。
-- Sensitive fields (2FA secrets, storage credentials, OAuth client secrets) are encrypted with **AES-256-GCM**; passwords use bcrypt; backup codes are hashed.
-  敏感欄位以 **AES-256-GCM** 加密;密碼用 bcrypt;備用碼以 hash 儲存。
-- **Post-quantum**: data at rest and session tokens (HMAC-SHA256) use 256-bit symmetric keys; outgoing TLS (OAuth) agrees on keys with X25519MLKEM768, TLS 1.3 only. HTTPS to the browser depends on your reverse proxy, see the README. Certificates are still signed with ECDSA/RSA, as public authorities issue no others yet.
-  **抗量子**:儲存的資料與登入憑證(HMAC-SHA256)使用 256 位元對稱金鑰;對外 TLS(OAuth)以 X25519MLKEM768 協商金鑰、只用 TLS 1.3。瀏覽器端的 HTTPS 取決於您的反向代理(見 README)。憑證本身仍以 ECDSA/RSA 簽署,因為公開憑證機構尚未簽發其他種類。
+- Sensitive fields (2FA secrets, storage credentials, OAuth client secrets, the password of a PostgreSQL database chosen in the web UI) are encrypted with **AES-256-GCM**; passwords use bcrypt; backup codes are hashed.
+  敏感欄位(包括在網頁上選擇的 PostgreSQL 的密碼)以 **AES-256-GCM** 加密;密碼用 bcrypt;備用碼以 hash 儲存。
+- **Post-quantum**: data at rest and session tokens (HMAC-SHA256) use 256-bit symmetric keys; outgoing TLS (OAuth, PostgreSQL) agrees on keys with X25519MLKEM768, TLS 1.3 only. A PostgreSQL server only does that with `ssl_groups = 'X25519MLKEM768:X25519'` (version 18 or later, OpenSSL 3.5 or later); by default it uses X25519. HTTPS to the browser depends on your reverse proxy, see the README. Certificates are still signed with ECDSA/RSA, as public authorities issue no others yet.
+  **抗量子**:儲存的資料與登入憑證(HMAC-SHA256)使用 256 位元對稱金鑰;對外 TLS(OAuth、PostgreSQL)以 X25519MLKEM768 協商金鑰、只用 TLS 1.3。PostgreSQL 伺服器要設 `ssl_groups = 'X25519MLKEM768:X25519'`(18 以上,搭配 OpenSSL 3.5 以上)才會使用它,預設只用 X25519。瀏覽器端的 HTTPS 取決於您的反向代理(見 README)。憑證本身仍以 ECDSA/RSA 簽署,因為公開憑證機構尚未簽發其他種類。
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.
   `.env`、`*.db`、key 檔與本地 `config.toml` 均已被 git 忽略,提交前請再次確認。
+
+## PostgreSQL
+
+- With `DATABASE_URL`, the connection is encrypted and the certificate checked, unless the database is on the same machine or you add `sslmode=disable`. Without encryption, anybody on the way can read and change everything: only do that on a private network.
+  使用 `DATABASE_URL` 時,連線會加密並驗證憑證,除非資料庫就在本機或加上 `sslmode=disable`。不加密時,途中的人能讀取並竄改所有內容,只能用在私有網路。
+- Give the server an account that owns its own database and nothing else. The web UI makes one if you sign in as an administrator there; that password is used once and not stored.
+  請給伺服器一個只擁有自己資料庫的帳號。在網頁上提供管理者帳號時,會自動建立這樣的帳號;管理者密碼只用一次,不會儲存。
+- A new server can only be set up with the code it prints to its terminal or log.
+  全新的伺服器只有輸入它印在終端機(或紀錄)的設定碼才能設定。
 
 ## Video Conversion · 影片轉檔
 

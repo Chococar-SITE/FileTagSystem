@@ -11,6 +11,7 @@
 - **分類系統修正**:多選欄位在查閱 / 繼承時會完整顯示所有值(舊版只留一個);套用時以「值所屬欄位」為準,拒絕把 A 欄位的值掛到 B 欄位;欄位更新改為部分更新(改名不再意外關閉多選);同一父節點下值名稱唯一(不分大小寫);新增 DB trigger 守住單選與欄位一致性(§4.1);別名 API 回傳 id 以便刪除。
 - **分類系統新功能**(§5.12):欄位說明、整棵標籤樹含使用次數(直接 / 含子分類)、跨欄位關鍵字找值(含麵包屑與別名)、搜尋分面(drill-down,樹狀上卷計數,含繼承模式時依「有效標籤」計數)、「含繼承」搜尋依最近覆蓋規則判定、列目錄直接顯示有效標籤、依路徑查有效標籤、資料夾自動封面(未指定時取資料夾內第一張圖)。
 - **安全強化**:權限鏈與 missing 清掃的前綴比對改用 `substr(...)=` 精確比對,資料夾名稱含 `_` / `%` 不再被 LIKE 當萬用字元而誤授權;權限檢查前先把路徑做詞法正規化(`x/../Denied/` 無法繞過 deny);搜尋結果逐筆再驗 `read`;變更型請求檢查 `Origin`(SameSite 之外的 CSRF 縱深防禦);稽核與操作同交易;前端 CSP 以 inline script 的 SHA-256 雜湊組成,不需 `'unsafe-inline'`;預覽可依路徑讀取,不會為了「讀」而 materialize `files` 列。
+- **資料庫可選 PostgreSQL**:SQLite 仍是預設;PostgreSQL 14 以上可取代它,之後也能互換。首次啟動改由網頁精靈設定(§2.4;SQL 的寫法與遷移見 §4.0、§4.4,連線與寫入見 §7.1)。
 
 ---
 
@@ -94,11 +95,11 @@
 | 模組 | 語言 / 技術 | 理由 |
 |------|-------------|------|
 | 檔案掃描器 | Rust | 大量 I/O、效能敏感,邊界案例處理 |
-| API Server | Rust(axum + rusqlite) | 網路服務、並發處理;與掃描器同語言、單一執行檔 |
+| API Server | Rust(axum;rusqlite、tokio-postgres) | 網路服務、並發處理;與掃描器同語言、單一執行檔 |
 | Web UI | Rust(Leptos → WebAssembly) | 互動式檔案瀏覽與標籤管理;與後端共用 API 型別 |
-| 資料庫 | SQLite | 輕量、單一檔案、不需伺服器 |
+| 資料庫 | SQLite(預設)或 PostgreSQL 14+ | SQLite 輕量、單一檔案、不需伺服器;PostgreSQL 給已有資料庫伺服器的環境(§2.4) |
 
-> **寫入模型**:SQLite 由 **API Server 單一進程**負責所有寫入,掃描器僅產生資料供 Server 攝入(見 §7.1)。rusqlite 以 `bundled` 靜態連結 SQLite(含 FTS5),跨平台散布只需一個執行檔加前端靜態檔。
+> **寫入模型**:資料庫由 **API Server 單一進程**負責所有寫入,掃描器僅產生資料供 Server 攝入(見 §7.1)。rusqlite 以 `bundled` 靜態連結 SQLite(含 FTS5),跨平台散布只需一個執行檔加前端靜態檔。
 
 ---
 
@@ -123,14 +124,14 @@
 │  │   Local / SMB / FTP / S3     │   │
 │  └──────────────────────────────┘   │
 └─────────────┬───────────────────────┘
-              │  Server = SQLite 唯一寫者
-         ┌────▼─────┐   FileRecord    ┌───────────────┐
-         │  SQLite  │◄─ 由 Server 攝入 ─│  Rust Scanner │
-         │  標籤 DB  │  (函式庫/NDJSON) │  (不碰 DB)    │
-         └──────────┘                 └───────────────┘
+              │  Server = 資料庫唯一寫者
+       ┌──────▼─────┐   FileRecord    ┌───────────────┐
+       │ SQLite 或  │◄─ 由 Server 攝入 ─│  Rust Scanner │
+       │ PostgreSQL │  (函式庫/NDJSON) │  (不碰 DB)    │
+       └────────────┘                 └───────────────┘
 ```
 
-掃描器**不直接寫資料庫**:它把掃描結果以 NDJSON 輸出,由 API Server 以單一寫者身分批次攝入(詳見 §7.1)。這讓 SQLite 的寫入路徑只有一條,避免跨進程同時寫入造成鎖競爭。
+掃描器**不直接寫資料庫**:它把掃描結果以 NDJSON 輸出,由 API Server 以單一寫者身分批次攝入(詳見 §7.1)。這讓資料庫的寫入路徑只有一條,避免跨進程同時寫入造成鎖競爭。
 
 ### 2.2 Storage Provider 抽象層
 
@@ -161,7 +162,7 @@ type StorageProvider interface {
 
 | 資料 | 策略 | 說明 |
 |------|------|------|
-| 標籤 / 欄位 | 持久化索引 | 存 SQLite,搜尋的核心 |
+| 標籤 / 欄位 | 持久化索引 | 存資料庫,搜尋的核心 |
 | 資料夾 metadata | 持久化索引 | 路徑、大小、縮圖等,掃描時建立 |
 | 檔案列表 | 即時抓取 | 進入資料夾才即時列目錄（像 Alist）|
 | 檔案下載 | 直連 / 代理 | 本地走代理,雲端用 `Link()` 回傳 302 |
@@ -169,6 +170,58 @@ type StorageProvider interface {
 這樣標籤搜尋有索引的速度,又不需要為了顯示檔案列表預先掃描並儲存所有檔案,子內容多時也不會讓資料庫膨脹。
 
 > **`files` 列的存在條件**:正因為列表是即時抓取,`files` 表**只存「真正需要被記住的項目」**——即「被掃描過 **或** 曾被貼標 **或** 設過縮圖 **或** 被指派過權限」的項目。其餘檔案不進 DB,要對它操作時再 lazy materialize(見 §5.9)。
+
+### 2.4 資料庫的選擇、首次設定與搬移
+
+SQLite(一個檔案)是預設。也可以把**全部**資料放在 PostgreSQL 14 以上(編碼須為 UTF8);兩者功能相同。縮圖快取、每日備份與金鑰檔不在資料庫裡,位置不變。
+
+**啟動時用哪一個**(`database.rs` 的 `configured`),由上而下取第一個有的:
+
+1. `DATABASE_URL`:PostgreSQL。設了它,網頁上就不能更換。
+2. `<DATA_DIR>/database.json`:先前在網頁上選的 PostgreSQL(權限 0600,密碼以主金鑰加密)。選 SQLite 時沒有這個檔案。
+3. SQLite 檔案 `DB_PATH`(預設 `<DATA_DIR>/filetag.db`)已存在,或設了 `DB_PATH` / `ADMIN_PASSWORD`。
+4. 以上皆無:這是新的伺服器,由網頁詢問(下述)。
+
+PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫常比較晚就緒),之後才以錯誤結束。憑證或加密方式不合時不重試,因為再試也一樣。
+
+**首次設定**:伺服器只提供網頁與 `/api/setup*`、`/api/health`,其他 API 一律回 `503`。畫面會詢問資料庫與第一個管理員(選到已有資料的資料庫時不需要),並要求輸入**設定碼**:每次啟動重新產生,只印在伺服器的終端機(stderr,Docker 為 `docker compose logs`),證明設定的人看得到伺服器的輸出。完成後立即可用,不必重新啟動。
+
+**由系統建立資料庫**:選 PostgreSQL 時可以給一個現成的空資料庫與帳號,或提供管理者帳號(superuser,或同時有 `CREATEROLE` 與 `CREATEDB`)由系統建立:
+
+- 新帳號只能登入,是新資料庫的擁有者;其他帳號不能連到這個資料庫。
+- 密碼為隨機產生,以 SCRAM 雜湊送出,不會出現在資料庫伺服器的紀錄裡。
+- 管理者密碼只用在這一次,不寫入檔案、紀錄或稽核。
+- 同名的帳號或資料庫已存在時拒絕;中途失敗會把已建立的移除。
+
+現成的資料庫請以該帳號為擁有者(`CREATE DATABASE … OWNER …`;PostgreSQL 15 起,其他帳號預設不能在 `public` 建立資料表)。裡面已有別的程式的資料表時會拒絕使用。
+
+**之後搬移**(管理 → 資料庫,系統管理員,需再次輸入密碼):SQLite ↔ PostgreSQL,或搬到另一個 PostgreSQL。
+
+1. 有掃描在執行時拒絕,請先取消。
+2. 先試連新的資料庫,再鎖住寫入(讀取照常;需要寫入的請求立刻回 `503`,不等待),在同一個時間點的快照上把所有資料表複製到空的新資料庫(`transfer.rs`),一筆交易,並核對每張表的筆數。
+3. 寫入稽核(`database.move`)、更新 `database.json`,把之後的請求交給新的資料庫;登入狀態不受影響。
+4. 任何一步失敗都維持原狀,原因顯示在畫面上;已複製或建立的東西會移除,可以直接再試。
+
+舊資料庫保留不動,也不會再寫入。搬回 SQLite 時,若已有舊檔案,連同 `-wal`、`-shm` 改名為 `filetag.db.old-<時間>`。
+
+**第一次以 `DATABASE_URL` 啟動**:PostgreSQL 是空的時,先把到目前為止使用的資料庫複製過去,舊的保留:有 `database.json` 就是它指向的 PostgreSQL,否則是 `DB_PATH` 的檔案。讀不到舊的就拒絕啟動,以免網站看起來像是全部清空了。
+
+**匯出**:`filetag-server export-database <檔案>` 把使用中的資料庫寫成一個完整的新 SQLite 檔案,伺服器執行中也可以;不覆寫既有檔案。它與 `recover-admin` 只使用版本相符的 PostgreSQL,不會替它升級。
+
+| 情況 | 做法 |
+|---|---|
+| 從 `DATABASE_URL` 換回 SQLite(沒有 `database.json` 時)| 停止伺服器 → `export-database <DATA_DIR>/filetag-new.db` → 拿掉 `DATABASE_URL`、設 `DB_PATH` 為該檔案 → 啟動。沒有舊的 `filetag.db`(及 `-wal`、`-shm`)時,直接匯出成這個名稱就不需要 `DB_PATH` |
+| 把備份還原到 PostgreSQL | 停止伺服器 → 建立新的空資料庫 → 移走 `database.json`(若有)→ 以 `DATABASE_URL` 指向它、`DB_PATH` 指向備份,啟動一次 → 之後可拿掉 `DB_PATH` |
+| 網頁上選的 PostgreSQL 壞了,改用備份 | 停止伺服器 → 移走 `database.json` 與舊的 `filetag.db*` → 把備份複製成 `filetag.db` → 啟動;需要時再從網頁搬移 |
+
+備份裡的兩步驟驗證密鑰與儲存來源憑證以主金鑰加密,還原時需要同一把主金鑰(§7.2)。
+
+**限制**
+
+- 一個資料庫只能給一台伺服器使用(工作階段層級的 advisory lock);重新啟動時,新的程序最多等前一個 10 秒。
+- 必須直接連線,不能經過 transaction 模式的連線池(PgBouncer 等):鎖、連線設定與 prepared statement 都屬於連線。
+- 路徑超過 2600 位元組的項目無法存入 PostgreSQL(索引單列的上限):掃描時略過並在紀錄中警告;搬移時若遇到則中止。
+- 加密連線需要 PostgreSQL 18 以上,見 §7.2。
 
 ---
 
@@ -251,7 +304,9 @@ Server 端的攝入與「外部刪除偵測」流程:
 
 這同時讓**全掃與增量掃描共用同一條攝入路徑**:沒被這次掃描碰到的舊列自動被標為 missing。
 
-> **範圍限定**:missing 清掃**必須**侷限於本次掃描的 path 前綴內(全掃時前綴即 root,行為不變)。否則只重掃某子目錄時,前綴外的舊列會因 `last_scanned` 過舊而被全部誤判為已刪除。實作上在第 3 步的 `UPDATE` 加上 `AND path LIKE :scan_root || '%'`。
+> **範圍限定**:missing 清掃**必須**侷限於本次掃描的 path 前綴內(全掃時前綴即 root,行為不變)。否則只重掃某子目錄時,前綴外的舊列會因 `last_scanned` 過舊而被全部誤判為已刪除。實作上在第 3 步的 `UPDATE` 加上 `AND substr(path, 1, length(:scan_root)) = :scan_root`(不用 LIKE:資料夾名稱裡的 `_`、`%` 會變成萬用字元)。
+
+> 存不進資料庫的項目(PostgreSQL 的路徑長度上限,§2.4)不計入處理數,而與讀不到的地方一起計入 `unread`。
 
 ---
 
@@ -259,13 +314,29 @@ Server 端的攝入與「外部刪除偵測」流程:
 
 ### 4.0 路徑與完整性約定
 
-整個 schema 建立在三個前提上,實作前務必先確立:
+整個 schema 建立在四個前提上,實作前務必先確立:
 
 1. **路徑格式**:`files.path` 一律為**相對 root 的正斜線路徑,目錄結尾帶 `/`**(例如 `Projects/GameA/`)。後續大量 `path LIKE ? || '%'` 的前綴比對正確性都依賴這個約定。
 2. **外鍵預設是關的**:SQLite 的 `PRAGMA foreign_keys` 預設 **OFF**,且為**每條連線**設定、不能在交易中切換。所有連線都必須執行 `PRAGMA foreign_keys = ON`,否則下方所有 `REFERENCES` / `ON DELETE CASCADE` 形同註解。
 3. **WAL 模式**:寫入連線採 `journal_mode = WAL`,讓讀者在寫入時不被阻塞(見 §7.1)。
+4. **兩種資料庫,一份 SQL**:SQL 只寫一次,用 SQLite 與 PostgreSQL 都接受的寫法(規則在 `db/sql.rs` 開頭),兩邊結果必須相同。
+
+第 2、3 點只與 SQLite 有關;PostgreSQL 的外鍵一律有效,讀寫本來就互不阻塞。
+
+剩下的差異集中在 `db/sql.rs`(與 rusqlite 相同形狀的介面)與 `db/pg.rs`,其他程式碼不需要知道用的是哪一種:
+
+| 主題 | 做法 |
+|---|---|
+| 語法 | `pg::translate` 把 `?` 換成 `$1`、`CURRENT_TIMESTAMP` 換成 `utc_now()`、`LIKE` 換成 `ILIKE`、`lower()` 換成只處理 ASCII 字母的 `ascii_lower()`,使意義與 SQLite 相同 |
+| 要自己注意的 | 寫 `IS NOT DISTINCT FROM ?`(不是 `IS ?`)、`TRUE` / `FALSE`(不是 1 / 0)、`ON CONFLICT DO NOTHING`(不是 `OR IGNORE`),`FROM` 裡的子查詢要取名 |
+| 新列的 id | `c.insert(..)`(PostgreSQL 為 `RETURNING id`),沒有 `last_insert_rowid` |
+| 大量寫入 | `c.execute_many(..)`:PostgreSQL 一次送出整批,不逐列等待來回 |
+| 排序與比較 | PostgreSQL 的文字欄位為 `COLLATE "C"`(依碼位),時間同樣存 UTC 文字 |
+| 錯誤 | 兩者都轉成 rusqlite 的錯誤型別 |
 
 ### 4.1 完整 Schema
+
+以下為 SQLite 的寫法。PostgreSQL 的在 `server/src/db/postgres/`,資料表與欄位完全相同(`INTEGER` → `BIGINT`,`DATETIME` → `TEXT`),只少了 §5.5 的全文索引;有測試核對沒有遺漏。
 
 #### `storage_providers` — 儲存來源
 
@@ -543,8 +614,10 @@ Schema 會隨功能演進,需要可重複套用的版本化遷移,而非手動�
 
 - 以 `PRAGMA user_version` 記錄目前 schema 版本;啟動時讀取,逐一套用「版本 N → N+1」的有序遷移腳本到最新。
 - 每個遷移在單一交易內執行,失敗即整體 rollback;遷移前先備份 SQLite 檔(`<db>.bak-v<N>`;先寫暫存檔再改名,升級可重試)。資料庫版本比程式新時拒絕啟動。
+- **PostgreSQL**:版本記在 `schema_version` 表,編號與意義和 SQLite 相同。它從第 9 版開始(`postgres/0009_init.sql` = SQLite 0001–0009 的結果),登錄於 `PG_FIRST` 與 `PG_MIGRATIONS`。所有待套用的版本在同一筆交易內完成,失敗則資料庫維持原狀;因此升級前不另外備份(每日備份照常,§8.11)。
+- **新增遷移時兩邊各寫一個檔案**,編號相同:`db/migrations/NNNN_*.sql` 與 `db/postgres/NNNN_*.sql`。新的資料表或欄位也要加進 `transfer.rs` 的 `TABLES`,否則搬移時會遺漏(有測試把關)。
 - 遷移腳本納入版本控制、隨程式一起散布;**絕不在執行期臨時拼 DDL**。
-- 破壞性變更(改欄位型別 / 拆表)走 SQLite 標準的「建新表 → 搬資料 → 換名」流程。
+- 破壞性變更(改欄位型別 / 拆表)在 SQLite 走標準的「建新表 → 搬資料 → 換名」流程。
 
 > 開源、可自部署的專案尤其需要這層:使用者各自持有不同版本的 DB,升級時必須能自動、安全地遷移到當前 schema。
 
@@ -681,6 +754,8 @@ WHERE fv.value LIKE '%關鍵字%'
 找到符合的 `field_value id` 後,後續模糊展開與 `file_fields` 查詢流程不變。
 
 > **效能注意**:`LIKE '%關鍵字%'` 的前置萬用字元用不到 B-tree 索引,標籤詞庫一大就會全表掃描——而這是系統核心路徑。詞庫成長後改用 **FTS5 虛擬表**(對 value + alias 建全文索引)或 **trigram 索引**,把文字比對從 O(n) 掃描降為索引查詢;此步只換掉「找出符合的 `field_value id`」這一段,後續展開與查詢流程不變。
+
+> **現況**:SQLite 在關鍵字滿 3 個字時用 FTS5(trigram)索引 `field_value_fts`,較短時用 `LIKE`。PostgreSQL 沒有這個索引,一律以 `LIKE` 掃過 value 與 alias:詞庫是詞彙而不是檔案,數量有限。唯一的差別是非 ASCII 字母的大小寫(如 `É` / `é`):FTS5 視為相同,`LIKE` 不會。
 
 ### 5.6 標籤查閱顯示
 
@@ -964,9 +1039,9 @@ Server 端把結果按**具體度**排序(file 列依 `path` 長度 desc > stora
 
 ### 7.1 資料庫並發模型
 
-**核心原則:SQLite 由 API Server 單一進程負責所有寫入。** 掃描器只產生 NDJSON,由 Server 攝入(§3.4),寫入路徑因此只有一條。
+**核心原則:資料庫由 API Server 單一進程負責所有寫入。** 掃描器只產生 NDJSON,由 Server 攝入(§3.4),寫入路徑因此只有一條。SQLite 與 PostgreSQL 都是一條寫連線 + 4 條唯讀連線。
 
-每條連線必設的 PRAGMA:
+SQLite 每條連線必設的 PRAGMA:
 
 ```sql
 PRAGMA journal_mode = WAL;      -- 寫入時讀者不被擋（單寫多讀）
@@ -987,7 +1062,9 @@ readDB.SetMaxOpenConns(N)
 
 > **WAL 維護**:WAL 檔會隨寫入成長,需定期 `PRAGMA wal_checkpoint(TRUNCATE)`(或調整 `wal_autocheckpoint` 門檻)回收,否則檔案膨脹、讀者也會變慢;在低載時段或攝入批次結束後執行較佳。
 
-> **吞吐天花板**:單寫者讓寫入完全序列化——本機單實例足夠,但「多人同時貼標 / 大量攝入」會排隊。WAL + `busy_timeout` 可吸收尖峰;若要更高寫入併發或水平擴展多實例,需改用 Postgres(並把 §5.4 的記憶體快取換成共享快取或跨實例失效——該快取目前僅在單實例成立)。
+> **吞吐天花板**:單寫者讓寫入完全序列化——本機單實例足夠,但「多人同時貼標 / 大量攝入」會排隊。WAL + `busy_timeout` 可吸收尖峰;PostgreSQL 目前也只用一條寫連線,不會因此變快;要更高的寫入併發或水平擴展多實例,還需把 §5.4 的記憶體快取、掃描工作與登入限流改為跨實例共享——目前都只在單實例成立。
+
+> **PostgreSQL 的連線**(`db/pg.rs`):在自己的小型 tokio runtime 上執行,對其他程式碼仍是同步介面。唯讀連線設 `default_transaction_read_only`。寫連線持有工作階段層級的 advisory lock,第二台伺服器會被拒絕(§2.4)。連線中斷時,進行中的交易整筆失敗,下一個請求自動重新連線;keepalive 讓雙方在一分鐘左右發現對方已消失。伺服器旁的指令(`export-database`、`recover-admin`)不取得這個鎖,可與伺服器同時執行。
 
 攝入採批次 UPSERT(交易內每數百~千筆 commit 一次),搭配 §3.4 的 `scan_start` 機制偵測外部刪除:
 
@@ -1003,11 +1080,12 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 ### 7.2 密鑰管理
 
-**主金鑰(KEK)由環境變數注入,絕不與 SQLite 檔放在一起。**
+**主金鑰(KEK)由環境變數注入,絕不與資料庫放在一起。**
 
 - `APP_MASTER_KEY`:32 bytes,base64 編碼,經環境變數提供。首次啟動若不存在,產生一把並寫到 operator 指定、**資料目錄之外**的 keyfile(權限 `0600`)。
 - 敏感欄位以 **AES-256-GCM** 加密,存成 `keyid : base64(nonce‖ciphertext)`。
-- **加密欄位清單**:`user_2fa.totp_secret`、`storage_providers.config` 內的儲存憑證、OAuth client secret。
+- **加密欄位清單**:`user_2fa.totp_secret`、`storage_providers.config` 內的儲存憑證、OAuth client secret,以及 `database.json` 裡的 PostgreSQL 密碼(§2.4)。
+- 換了主金鑰就讀不出 `database.json`,伺服器會拒絕啟動並說明原因。改用 `DATABASE_URL` 指定同一個資料庫即可(由系統建立的帳號,先以 `ALTER ROLE … PASSWORD` 設定新密碼)。
 - **不加密**(以單向 hash 處理):`users.password_hash`(bcrypt)、`user_backup_codes.code_hash`。
 
 加解密輔助介面(`keyid` 前綴是為了金鑰輪替——保留舊 key 解舊資料,讀到時 lazy 重新加密):
@@ -1032,11 +1110,18 @@ func Decrypt(blob string, keys map[string][]byte) ([]byte, error)  // 依 keyid 
 | 資料庫敏感欄位 | AES-256-GCM | 256 位元對稱金鑰,已抗量子 |
 | 登入憑證 | HMAC-SHA256(金鑰 ≥ 32 位元組)| 只有伺服器自己簽發與驗證,不需要公開金鑰簽章。用 ML-DSA 不會更安全,憑證卻會大到放不進 cookie |
 | refresh token、備用碼、PKCE | 256 位元亂數與 SHA-256 | 已抗量子 |
-| 伺服器對外的 TLS(OAuth)| **X25519MLKEM768**(RFC 10024;ML-KEM 為 FIPS 203)| `tls.rs`:只用 TLS 1.3;對方不支援 ML-KEM 時退回 X25519,不使用 P-256 |
+| 伺服器對外的 TLS(OAuth、PostgreSQL)| **X25519MLKEM768**(RFC 10024;ML-KEM 為 FIPS 203)| `tls.rs`:只用 TLS 1.3;對方不支援 ML-KEM 時退回 X25519,不使用 P-256 |
 | 使用者連到伺服器的 TLS | 由反向代理決定 | README 列出各代理啟用的條件 |
 
 - 做不到的部分:網站憑證仍以 ECDSA / RSA 簽署,因為公開的憑證機構還沒有簽發抗量子憑證。偽造它必須在連線當下就有量子電腦,無法事後破解。TOTP(RFC 6238)固定用 HMAC-SHA1,否則多數驗證器 App 不相容;同樣是對稱式。
 - `deny.toml` 禁止 `p256`、`rsa`、`ring` 等函式庫再經由其他依賴進來。
+
+**到 PostgreSQL 的 TLS**:
+
+- `DATABASE_URL` 預設加密並完整驗證憑證與主機名稱,除非主機就是本機(loopback 或 Unix socket)。`sslmode` 只有 `disable`(關閉)與 `require` / `verify-ca` / `verify-full`(三者都完整驗證);沒有 `prefer`,因為它會在對方聲稱不支援加密時改用明文。`sslrootcert` 指定自己的 CA;否則只信任公開的憑證機構。
+- **加密連線需要 PostgreSQL 18 以上。** 17 以前的伺服器只提供 `ssl_ecdh_curve` 指定的一條曲線,預設為 P-256;它不能設為 X25519(「could not create key」),因此沒有雙方都接受的選項。18 起改為 `ssl_groups`,可列出多個,預設 `X25519:prime256v1`。
+- 預設值不抗量子。搭配 OpenSSL 3.5 以上時設 `ssl_groups = 'X25519MLKEM768:X25519'`(官方 `postgres:18` 映像符合);也需要連線的其他程式若只會 P-256,再加上 `:prime256v1`。
+- 17 以前的版本請放在同一台機器或私有網路(`sslmode=disable`),或走 VPN / SSH 通道。
 
 ### 7.3 路徑穿越防護
 
@@ -1077,7 +1162,7 @@ func (p *LocalProvider) resolve(rel string) (string, error) {
 - **登入速率限制**:對 `/api/auth/login`、`/api/auth/2fa/verify` 等做 per-IP 與 per-account 限流;連續失敗達閾值後指數退避或暫時鎖定該帳號。
 - **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」;OAuth 與密碼重設流程同理。
 - **一般限流**:其餘 API 套用較寬鬆的 per-token 限流,避免被當免費後端濫用。
-- 失敗計數與鎖定狀態可存記憶體(單實例)或 SQLite;鎖定與失敗登入事件寫入 §7.5 稽核紀錄。
+- 失敗計數與鎖定狀態可存記憶體(單實例)或資料庫;鎖定與失敗登入事件寫入 §7.5 稽核紀錄。
 
 ### 7.5 稽核紀錄
 
@@ -1278,8 +1363,8 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 
 - **權限規則比對**:資料夾規則(路徑以 `/` 結尾)涵蓋其下所有項目;**檔案規則只涵蓋該檔案本身**(舊版以字串前綴比對,對 `a.txt` 的規則會誤套到 `a.txt.bak`)。`perm::Resolver` 一次載入使用者在某儲存空間的所有規則後於記憶體判定,搜尋結果與**分面計數**都逐筆過濾不可讀的項目。
 - **登入鎖定**:一般門檻以「帳號 + IP」計(陌生人無法把帳號擁有者鎖在外面),另有每 IP 4 倍、每帳號 20 倍的寬鬆門檻;失敗次數超過鎖定時間窗即遺忘。
-- **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留)的稽核紀錄,並 `PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
-- **資料庫備份**:每日以 `VACUUM INTO` 從唯讀連線寫出一致快照到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。以最新快照的時間判斷是否該備份,因此反覆重啟不會用幾分鐘內的副本洗掉歷史。還原:停止伺服器,刪除舊的 `-wal` / `-shm`(屬於舊資料庫,留著會損毀還原後的檔案),再把快照複製回資料庫檔案位置。
+- **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留)的稽核紀錄,並(SQLite)`PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
+- **資料庫備份**:每日從唯讀連線寫出一致快照(SQLite 用 `VACUUM INTO`;PostgreSQL 在一個快照交易中匯出成 SQLite 檔案)到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。以最新快照的時間判斷是否該備份,因此反覆重啟不會用幾分鐘內的副本洗掉歷史。還原:停止伺服器,刪除舊的 `-wal` / `-shm`(屬於舊資料庫,留著會損毀還原後的檔案),再把快照複製回資料庫檔案位置;還原到 PostgreSQL 見 §2.4。
 - **容器運維**:`filetag-server healthcheck` 對本機 `/api/health` 發請求(映像沒有 shell / curl,Dockerfile 的 `HEALTHCHECK` 用它);收到 SIGTERM(`docker stop`)會優雅關機。
 - **傳輸壓縮**:JSON 與網頁資源以 brotli / gzip 壓縮(WASM 約縮為 1/3);原檔下載(帶 `Content-Disposition`)與 Range 回應一律不壓縮,以維持位元組範圍語意。
 - **含繼承搜尋**:從最具選擇性條件的已貼標項目出發,以 `(storage_id, path)` 索引範圍取其子孫——資料夾 `A/` 涵蓋 `["A/", "A0")`(`'0'` 是 `'/'` 的下一個位元組);成本隨符合數量而非整個檔案庫大小增長。
@@ -1287,7 +1372,21 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
 - **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤),第三方登入同樣記錄;`GET /api/audit?limit=&before=<id>` 逐頁往前翻。
-- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,CI 必跑。
+- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,CI 必跑。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 以 PostgreSQL 14、18、19 各跑一次。
+
+### 8.12 資料庫的設定與搬移(§2.4)
+
+```
+POST   /api/setup              首次設定     {code, database, admin?}
+POST   /api/setup/check        試連,不改動  {code, database}
+GET    /api/database           使用中的資料庫、是否加密、搬移進度(系統管理員,下同)
+POST   /api/database/check     試連,不改動  {kind, …}
+POST   /api/database/move      開始搬移     {password, database}
+```
+
+- `database` 為 `{"kind":"sqlite"}`,或 `{"kind":"postgres", host, port, database, user, password, tls, ca, admin?}`;`tls` 為 `off`、`public`、`ca`。給了 `admin`(`{username, password}`)就由系統建立資料庫與帳號。
+- `/api/setup*` 只在首次設定時存在。設定碼錯誤回 `403`。
+- PostgreSQL 的錯誤訊息會原樣回給設定的人(§7.2 通用錯誤碼的例外):沒有它就無法排除連線問題,而能呼叫的只有持有設定碼的人與系統管理員。
 
 ---
 

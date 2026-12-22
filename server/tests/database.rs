@@ -10,7 +10,7 @@ use filetag_server::config::Config;
 use filetag_server::crypto::{generate_key, random_hex, KeyRing};
 use filetag_server::database::{self, Place};
 use filetag_server::db::{self, Connection, Db, Target};
-use filetag_server::error::Error;
+use filetag_server::error::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -201,7 +201,7 @@ async fn databases_and_accounts_are_made() {
     };
     let password = String::from_utf8(t.config.get_password().unwrap().to_vec()).unwrap();
     assert!(password.len() > 30 && !saved.contains(&password));
-    let users = Db::connect(t, false)
+    let users = Db::connect(*t, false)
         .unwrap()
         .read_sync(filetag_server::auth::count_users)
         .unwrap();
@@ -317,7 +317,8 @@ async fn a_site_can_move_there_and_back() {
         .await;
     assert!(r.status.is_success(), "{}", text(&r));
     let look = async |c: &mut Client| {
-        let q = format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
+        let q =
+            format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
         let found = c.get(&q).await;
         assert_eq!(found.status, StatusCode::OK, "{}", text(&found));
         let users = c.get("/api/users").await.json();
@@ -399,31 +400,146 @@ async fn a_site_can_move_there_and_back() {
         .contains(pg.new["admin"]["password"].as_str().unwrap()));
 }
 
-/// With `DATABASE_URL` set for the first time, what was in the file comes along.
-#[test]
-fn a_database_address_brings_the_file_along() {
+/// What was copied, or made, is removed when the last step fails, so that the
+/// next try works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_can_be_tried_again() {
     let Some(pg) = postgres() else { return };
-    let name = pg.new["database"].as_str().unwrap();
-    pg.admin()
-        .execute_batch(&format!("CREATE DATABASE {name}"))
-        .unwrap();
     let d = tempfile::tempdir().unwrap();
-    let mut cfg = Config::for_tests(d.path());
-    let file = Db::open(&cfg.db_path).unwrap();
-    file.write_sync(|c| filetag_server::auth::create_user(c, "ann", "", "password123"))
+    let new = new_server(d.path());
+    let mut c = new.set_up(&json!({"kind": "sqlite"})).await;
+    let name = pg.new["database"].as_str().unwrap();
+    // An administrator like that of a hosted database: no superuser.
+    let admin = format!("{name}_admin");
+    pg.admin()
+        .execute_batch(&format!(
+            "CREATE ROLE {admin} LOGIN CREATEROLE CREATEDB PASSWORD 'x'"
+        ))
         .unwrap();
-    drop(file);
+    let mut make = pg.new.clone();
+    make["admin"] = json!({"username": admin, "password": "x"});
+    // And a database made by hand.
+    let ready = postgres().unwrap();
+    let own = ready.new["database"].as_str().unwrap();
+    for sql in [
+        format!("CREATE ROLE {own} LOGIN PASSWORD 'y'"),
+        format!("CREATE DATABASE {own} OWNER {own}"),
+    ] {
+        ready.admin().execute_batch(&sql).unwrap();
+    }
+    let mut use_it = ready.new.clone();
+    use_it["admin"] = Value::Null;
+    use_it["password"] = "y".into();
+
+    let settings = d.path().join("database.json");
+    for database in [make, use_it] {
+        // The settings cannot be saved.
+        std::fs::create_dir(&settings).unwrap();
+        let s = moved(&mut c, &database).await;
+        assert_eq!(s["moving"]["error"], "internal error", "{s}");
+        assert_eq!(s["postgres"], false);
+        std::fs::remove_dir(&settings).unwrap();
+        let s = moved(&mut c, &database).await;
+        assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+        assert_eq!(s["postgres"], true);
+        let s = moved(&mut c, &json!({"kind": "sqlite"})).await;
+        assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+    }
+    drop(pg); // with the role that its administrator made
+    let _ = ready
+        .admin()
+        .execute_batch(&format!("DROP ROLE IF EXISTS {admin}"));
+}
+
+/// With `DATABASE_URL` set for the first time, what the server used until now
+/// comes along: the file, or the database chosen in the web UI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_address_brings_everything_along() {
+    let (Some(pg), Some(second)) = (postgres(), postgres()) else {
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let mut c = new.set_up(&json!({"kind": "sqlite"})).await;
     let url = std::env::var("TEST_DATABASE_URL").unwrap();
     let (server, _) = url.rsplit_once('/').unwrap();
+    let start_with = |to: &Pg| {
+        let name = to.new["database"].as_str().unwrap();
+        to.admin()
+            .execute_batch(&format!("CREATE DATABASE {name}"))
+            .unwrap();
+        let mut cfg = new.cfg.clone();
+        cfg.database_url = format!("{server}/{name}");
+        let place = database::configured(&cfg, &new.keys).unwrap().unwrap();
+        // The second time there is something in it already.
+        for _ in 0..2 {
+            database::open(&place, &cfg, &new.keys).unwrap();
+        }
+        let db = database::open(&place, &cfg, &new.keys).unwrap();
+        let groups = db.read_sync(filetag_server::auth::list_groups).unwrap();
+        groups.into_iter().map(|g| g.name).collect::<Vec<_>>()
+    };
+    let add = async |c: &mut Client, name: &str| {
+        let r = c.post("/api/groups", json!({"name": name})).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    };
+    add(&mut c, "one").await;
+    assert_eq!(start_with(&second), ["one"]);
+
+    let s = moved(&mut c, &pg.new).await;
+    assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+    add(&mut c, "two").await;
+    let third = postgres().unwrap();
+    // Not while a server is using it.
+    let name = third.new["database"].as_str().unwrap().to_string();
+    third
+        .admin()
+        .execute_batch(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let mut cfg = new.cfg.clone();
     cfg.database_url = format!("{server}/{name}");
-    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
-    let place = database::configured(&cfg, &keys).unwrap().unwrap();
-    for _ in 0..2 {
-        let db = database::open(&place, &cfg).unwrap();
-        let users = db.read_sync(filetag_server::auth::list_users).unwrap();
-        assert_eq!(users.len(), 1);
-        assert_eq!(users[0].username, "ann");
+    let place = database::configured(&cfg, &new.keys).unwrap().unwrap();
+    let e = database::open(&place, &cfg, &new.keys).err().unwrap();
+    assert!(e.to_string().contains("another server"), "{e}");
+    // As if it had been stopped.
+    let end = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+               WHERE datname = CAST(? AS TEXT)";
+    pg.admin()
+        .query_row(end, [pg.new["database"].as_str().unwrap()], |_| Ok(()))
+        .unwrap();
+    let db = database::open(&place, &cfg, &new.keys).unwrap();
+    let groups = db.read_sync(filetag_server::auth::list_groups).unwrap();
+    assert_eq!(groups.len(), 2, "not the old file");
+}
+
+/// With `TEST_DATABASE_CA`: a file with the authority of the server's
+/// certificate, which must be for the host in `TEST_DATABASE_URL`.
+#[test]
+fn connections_can_be_encrypted() {
+    let Ok(ca) = std::env::var("TEST_DATABASE_CA") else {
+        return;
+    };
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let encrypted = |options: &str| -> Result<bool> {
+        let c = db::connection(Target::parse(&format!("{url}?{options}"))?);
+        let sql = "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+        Ok(c.query_row(sql, [], |r| r.get(0))?)
+    };
+    assert!(!encrypted("sslmode=disable").unwrap());
+    let version = "SELECT CAST(current_setting('server_version_num') AS BIGINT)";
+    let version: i64 = db::connection(Target::parse(&url).unwrap())
+        .query_row(version, [], |r| r.get(0))
+        .unwrap();
+    let private = encrypted(&format!("sslrootcert={ca}"));
+    if version < 180_000 {
+        let e = private.unwrap_err().to_string();
+        assert!(e.contains("P-256"), "{e}");
+        return;
     }
+    assert!(private.unwrap());
+    // Not with a certificate that no public authority vouches for.
+    let e = encrypted("sslmode=require").unwrap_err().to_string();
+    assert!(e.contains("UnknownIssuer"), "{e}");
 }
 
 /// The database server restarts: requests fail in between, not afterwards.
@@ -440,28 +556,31 @@ fn lost_connections_are_made_again() {
             |c| Ok(c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?),
         )
     };
+    // The other way round: what a killed server was doing does not go on.
+    let check = |c: &Connection| -> Result<String> {
+        let sql = "SELECT current_setting('client_connection_check_interval')";
+        Ok(c.query_row(sql, [], |r| r.get(0))?)
+    };
+    assert_eq!(db.read_sync(check).unwrap(), "5s");
+    assert_eq!(db.write_sync(|c| check(c)).unwrap(), "5s");
     add("one").unwrap();
     assert_eq!(count().unwrap(), 1);
-    let cut = |c: &Connection| {
+    let cut = |c: &Connection| -> Result<()> {
         c.query_row(
             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
              WHERE datname = current_database() AND pid <> pg_backend_pid()",
             [],
             |_| Ok(()),
-        )
-        .unwrap();
+        )?;
         std::thread::sleep(Duration::from_millis(200));
+        Ok(())
     };
-    db.write_sync(|c| Ok(cut(c))).unwrap(); // the readers'
+    db.write_sync(|c| cut(c)).unwrap(); // the readers'
     assert_eq!(count().unwrap(), 1);
     // The writer's, in the middle of a change: that is undone as a whole.
     let r = db.write_tx_sync(|c| {
         filetag_server::auth::create_group(c, "two")?;
-        db.read_sync(|r| {
-            // Readers may do this to connections of the same account.
-            cut(r);
-            Ok(())
-        })?;
+        db.read_sync(cut)?; // Readers may do this to their own account.
         filetag_server::auth::create_group(c, "three")
     });
     assert!(r.is_err());
