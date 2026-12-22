@@ -5,8 +5,9 @@ use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
 
 /// Decodes the content of a text file: by its byte-order mark, as UTF-8 if it
-/// is valid, else by the most plausible legacy encoding. `cut` says that
-/// `bytes` is only the beginning, so its last character may be incomplete.
+/// is valid (but for a damaged spot), else by the most plausible legacy
+/// encoding. `cut` says that `bytes` is only the beginning, so its last
+/// character may be incomplete.
 pub fn decode(bytes: &[u8], cut: bool) -> String {
     if let Some((enc, bom)) = Encoding::for_bom(bytes) {
         return decode_as(enc, &bytes[bom..], cut);
@@ -14,6 +15,7 @@ pub fn decode(bytes: &[u8], cut: bool) -> String {
     let body = if cut { whole_utf8(bytes) } else { bytes };
     match std::str::from_utf8(body) {
         Ok(s) => s.to_string(),
+        Err(_) if mostly_utf8(body) => String::from_utf8_lossy(body).into_owned(),
         Err(_) => decode_as(guess(bytes, !cut), bytes, cut),
     }
 }
@@ -56,10 +58,22 @@ fn decode_as(enc: &'static Encoding, bytes: &[u8], cut: bool) -> String {
 
 /// `bytes` without an incomplete UTF-8 sequence at the end.
 fn whole_utf8(bytes: &[u8]) -> &[u8] {
-    match std::str::from_utf8(bytes) {
-        Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
+    let tail = bytes.utf8_chunks().last().map_or(&[][..], |c| c.invalid());
+    match std::str::from_utf8(tail) {
+        Err(e) if e.error_len().is_none() => &bytes[..bytes.len() - tail.len()],
         _ => bytes,
     }
+}
+
+/// Is this UTF-8 with a few broken bytes in it? In other encodings, next to
+/// none of the characters beyond ASCII look like UTF-8.
+fn mostly_utf8(bytes: &[u8]) -> bool {
+    let (mut good, mut bad) = (0, 0);
+    for chunk in bytes.utf8_chunks() {
+        good += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += usize::from(!chunk.invalid().is_empty());
+    }
+    good > 10 * bad
 }
 
 #[cfg(test)]
@@ -119,6 +133,24 @@ mod tests {
             assert!(long.starts_with(&got), "{end}: {got}");
             assert!(got.chars().count() >= 28);
         }
+    }
+
+    #[test]
+    fn a_broken_byte_does_not_garble_the_rest() {
+        let long = ZH_TW.repeat(20);
+        let mut bytes = long.clone().into_bytes();
+        bytes.push(0xff);
+        bytes.extend(long.as_bytes());
+        assert_eq!(decode(&bytes, false), format!("{long}\u{fffd}{long}"));
+        // Cut as well: no second broken character at the end.
+        let want = format!("{long}\u{fffd}{long}");
+        let got = decode(&bytes[..bytes.len() - 1], true);
+        assert!(want.starts_with(&got) && got.len() > 2 * long.len() - 4);
+        // Too little UTF-8 for that: "Ã©" by chance, in Western text.
+        let western = "Déjà vu : le garçon a été très naïf à l'hôtel, Ã©";
+        let (bytes, _, lossy) = encoding_rs::WINDOWS_1252.encode(western);
+        assert!(!lossy);
+        assert_eq!(decode(&bytes, false), western);
     }
 
     #[test]
