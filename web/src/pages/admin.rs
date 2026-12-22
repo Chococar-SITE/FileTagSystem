@@ -13,6 +13,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_query_map;
+use wasm_bindgen::JsCast;
 
 const ACTIONS: [(&str, &str, &str); 6] = [
     ("read", "讀取", "瀏覽、搜尋、預覽、下載"),
@@ -95,10 +96,24 @@ pub fn AdminPage() -> impl IntoView {
         view! { <a href=format!("/admin?tab={key}") class="tab" class:active=current
         aria-current=move || current().then_some("page")>{label}</a> }
     };
+    // On a phone the tabs scroll sideways: bring the open one into view, once it
+    // is marked. Not `scrollIntoView`, which may move the page as well.
+    let tabs = NodeRef::<leptos::html::Nav>::new();
+    Effect::new(move |_| {
+        tab.track();
+        let Some(nav) = tabs.get() else { return };
+        request_animation_frame(move || {
+            if let Ok(Some(open)) = nav.query_selector(".active") {
+                let open: web_sys::HtmlElement = open.unchecked_into();
+                let room = nav.client_width() - open.offset_width();
+                nav.set_scroll_left(open.offset_left() - nav.offset_left() - room / 2);
+            }
+        });
+    });
     view! {
         <Show when=move || session.is_admin.get() fallback=|| view! { <p class="center muted pad">"需要系統管理員權限。"</p> }>
             <div class="page wide">
-                <nav class="tabs" aria-label="管理">
+                <nav class="tabs" aria-label="管理" node_ref=tabs>
                     {link("storages", "儲存空間")}
                     {link("users", "使用者")}
                     {link("groups", "群組")}
@@ -600,7 +615,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                         view! {
                             <tr>
                                 <td>{who}</td>
-                                <td>{r.resource_label.clone()}</td>
+                                <td class="path">{r.resource_label.clone()}</td>
                                 <td>{if r.permission.is_deny { "拒絕：" } else { "" }}{action_badges(r.permission.grant, r.permission.is_deny)}</td>
                                 <td class="actions"><button class="btn small" on:click=move |_| revoke(id)>"撤銷"</button></td>
                             </tr>

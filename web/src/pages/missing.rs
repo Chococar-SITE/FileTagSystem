@@ -120,7 +120,7 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
     let has_data = !it.tags.is_empty() || !kept.is_empty();
     view! {
         <tr>
-            <td>
+            <td class="path">
                 <span>{if it.file.is_dir { "📁 " } else { "📄 " }}{it.file.path.clone()}</span>
                 <br/><a class="small" href=browse_href(sid, &parent_dir(&it.file.path))>"開啟原本的上層資料夾"</a>
             </td>
