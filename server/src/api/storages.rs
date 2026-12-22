@@ -437,36 +437,45 @@ pub async fn relink_file(
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
     let is_dir = target.is_dir;
-    let count = state
-        .db
-        .write_tx(move |c| {
-            let may =
-                |rule: &Permission, from: &str, to: &str| admin && rules.may_move(rule, from, to);
-            let n = relink::relink(c, fid, &target, &may)? as i64;
-            audit::log(
-                c,
-                Some(uid),
-                audit::FILE_RELINK,
-                Some("file"),
-                Some(fid),
-                Some(json!({"from": from, "to": target.path})),
-            )?;
-            Ok(n)
-        })
-        .await?;
-    if is_dir {
-        // The scan may take long, or not start.
-        if let Err(ApiError(e)) = find_missing(&state, sid, to.clone()).await {
-            tracing::warn!("checking the relinked folder: {e}");
+    // Also to its end if nobody waits for the answer any more: the items would
+    // stay listed as missing.
+    let moved = tokio::spawn(async move {
+        let count = state
+            .db
+            .write_tx(move |c| {
+                let may = |rule: &Permission, from: &str, to: &str| {
+                    admin && rules.may_move(rule, from, to)
+                };
+                let n = relink::relink(c, fid, &target, &may)? as i64;
+                audit::log(
+                    c,
+                    Some(uid),
+                    audit::FILE_RELINK,
+                    Some("file"),
+                    Some(fid),
+                    Some(json!({"from": from, "to": target.path})),
+                )?;
+                Ok(n)
+            })
+            .await?;
+        if is_dir {
+            // The scan may take long, or not start.
+            if let Err(ApiError(e)) = find_missing(&state, sid, to.clone()).await {
+                tracing::warn!("checking the relinked folder: {e}");
+            }
         }
-    }
-    if is_dir && !state.jobs.is_running(sid) {
-        let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
-        let t2 = to.clone();
-        if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
-            let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
+        if is_dir && !state.jobs.is_running(sid) {
+            let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
+            let t2 = to.clone();
+            if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
+                let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
+            }
         }
-    }
+        ApiResult::Ok(count)
+    });
+    let count = moved
+        .await
+        .map_err(|e| Error::Internal(format!("relink: {e}")))??;
     Ok(axum::Json(CountResponse { count }))
 }
 

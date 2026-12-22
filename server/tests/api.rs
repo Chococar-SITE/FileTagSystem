@@ -1696,3 +1696,55 @@ async fn a_relinked_folder_is_there_with_what_is_in_it() {
     let left: Vec<_> = left.map(|i| i["file"]["path"].as_str().unwrap()).collect();
     assert_eq!(left, ["V/Album/2.txt"]);
 }
+
+/// The same if the browser is gone before the answer: a page is easily reloaded
+/// while the folder is looked through.
+#[tokio::test(flavor = "multi_thread")]
+async fn relinking_goes_on_without_the_browser() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    std::fs::create_dir_all(lib.join("W/Alb")).unwrap();
+    for i in 0..3000 {
+        std::fs::write(lib.join(format!("W/Alb/{i}.txt")), "").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    std::fs::create_dir(lib.join("V")).unwrap();
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    a.post(&scan, json!({"path": "W/"})).await;
+    wait_scan(&mut a, sid).await;
+    let count = |of: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM files WHERE {of}");
+        env.db
+            .read_sync(|c| Ok(c.query_row(&sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let id: i64 = env
+        .db
+        .read_sync(|c| {
+            Ok(c.query_row("SELECT id FROM files WHERE path='W/Alb/'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let relink = format!("/api/files/{id}/relink");
+    tokio::select! {
+        biased;
+        r = a.post(&relink, json!({"path": "V/Album/"})) => {
+            assert_eq!(r.status, StatusCode::OK, "too quick to be left");
+        }
+        _ = async {
+            while count("path='V/Album/'") == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    for _ in 0..400 {
+        if count("path_status='missing'") == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{} are still missing", count("path_status='missing'"));
+}

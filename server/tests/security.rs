@@ -839,8 +839,10 @@ async fn the_audit_log_says_what_went_along() {
     let field = json!({"name": "角色", "allow_multi": true});
     let field = a.post("/api/field-types", field).await.json()["id"].clone();
     let mut values = Vec::new();
-    for name in ["old", "new"] {
-        let v = json!({"field_type_id": field, "value": name});
+    let above = json!({"field_type_id": field, "value": "above"});
+    let above = a.post("/api/field-values", above).await.json()["id"].clone();
+    for parent in [json!(null), above] {
+        let v = json!({"field_type_id": field, "value": "name", "parent_id": parent});
         values.push(a.post("/api/field-values", v).await.json()["id"].clone());
     }
     let eve = new_user(&mut a, "eve").await;
@@ -893,7 +895,8 @@ async fn the_audit_log_says_what_went_along() {
     assert_eq!(r.json()["count"], 331);
 
     let log = audited(&mut a, before).await;
-    let merged = json!({"field": "角色", "value": "old", "into": values[1], "into_value": "new"});
+    let merged =
+        json!({"field": "角色", "value": "name", "into": values[1], "into_value": "above / name"});
     assert_eq!(log[0], ("field_value.merge".into(), merged));
     let detail = json!({"add_user": eve, "username": "eve"});
     assert_eq!(log[1], ("group.change".into(), detail));
