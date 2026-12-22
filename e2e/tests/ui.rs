@@ -1013,3 +1013,235 @@ fn first_start_and_database() {
         "2",
     );
 }
+
+impl Ui {
+    /// A button on the card with this heading.
+    fn card_button(&self, heading: &str, text: &str) -> headless_chrome::Element<'_> {
+        self.xpath(&format!(
+            "//div[contains(@class,'card')][.//h3[contains(., '{heading}')]]//button[contains(., '{text}')]"
+        ))
+    }
+}
+
+/// Changing one member or user leaves alone what was chosen or typed for
+/// another, and a list that could not be read is not shown as empty.
+#[test]
+fn choices_survive_other_changes() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let [alice, _, carol] = ["alice", "bob", "carol"].map(|name| {
+        let user = ui.api(
+            "POST",
+            "/api/users",
+            serde_json::json!({"username": name, "email": "", "password": "some-pass-1"}),
+        );
+        user["id"].as_i64().expect("user")
+    });
+    let group = ui.api("POST", "/api/groups", serde_json::json!({"name": "編輯組"}));
+    let members = format!("/api/groups/{}/members", group["id"]);
+    ui.api("POST", &members, serde_json::json!({"user_id": alice}));
+
+    ui.go("/admin?tab=groups");
+    ui.click_text("button", "編輯組");
+    let chosen = "document.querySelector('select').selectedOptions[0].textContent";
+    let choose = |id: i64| {
+        ui.wait_count(&format!("option[value='{id}']"), 1);
+        ui.run(&format!(
+            "(e => {{ e.value = {id}; e.dispatchEvent(new Event('change', {{ bubbles: true }})) }})(document.querySelector('select'))"
+        ));
+    };
+    ui.xpath("//button[@aria-label='將 alice 移出群組']");
+    choose(carol);
+    ui.xpath("//button[@aria-label='將 alice 移出群組']")
+        .click()
+        .unwrap();
+    ui.see("尚無成員");
+    ui.wait_count(&format!("option[value='{alice}']"), 1);
+    assert_eq!(ui.text_of(chosen), "carol");
+    ui.click_text("button", "加入");
+    ui.xpath("//button[@aria-label='將 carol 移出群組']");
+    ui.wait_text(chosen, "— 加入使用者 —");
+    let now = ui.api("GET", &members, Value::Null);
+    assert_eq!(now.as_array().unwrap().len(), 1, "{now}");
+    assert_eq!(now[0]["username"], "carol");
+
+    ui.go("/admin?tab=groups");
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.endsWith('/members')
+           ? Promise.resolve(new Response('', { status: 500 })) : answer(r)",
+    );
+    ui.click_text("button", "編輯組");
+    ui.wait_count(".chips .error", 1);
+    ui.wait_count(".chips .hint", 0);
+
+    ui.go("/admin?tab=users");
+    ui.xpath("//tr[contains(., 'bob')]//button[normalize-space(.)='重設密碼']")
+        .click()
+        .unwrap();
+    ui.fill("td input[type=password]", "half-typed");
+    ui.xpath("//tr[contains(., 'carol')]//button[normalize-space(.)='停用']")
+        .click()
+        .unwrap();
+    ui.xpath("//tr[contains(., 'carol')]//button[normalize-space(.)='啟用']");
+    ui.wait_text(
+        "document.querySelector('td input[type=password]')?.value ?? 'gone'",
+        "half-typed",
+    );
+}
+
+/// A scan that ends leaves the open settings alone; closing them drops what
+/// was typed.
+#[test]
+fn storage_settings_survive_a_scan() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let root = server.library.to_str().unwrap();
+    for name in ["first", "second"] {
+        ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": root}),
+        );
+    }
+
+    ui.go("/admin?tab=storages");
+    ui.card_button("first", "設定").click().unwrap();
+    ui.answer("根目錄", "/half/typed");
+    ui.answer("最大深度", "5");
+    let typed = "[...document.querySelectorAll('form input:is([placeholder], [type=number])')].map(e => e.value).join()";
+    for name in ["second", "first"] {
+        ui.card_button(name, "⟳ 掃描").click().unwrap();
+        ui.xpath(&format!(
+            "//div[contains(@class,'card')][.//h3[contains(., '{name}')]]/p[contains(., '上次完整掃描：2')]"
+        ));
+        assert_eq!(ui.text_of(typed), "/half/typed,5", "after scanning {name}");
+    }
+    ui.click_text("button", "取消");
+    ui.wait_count("form", 0);
+    ui.card_button("first", "設定").click().unwrap();
+    ui.wait_text(typed, &format!("{root},"));
+    ui.answer("最大深度", "5");
+    ui.card_button("first", "儲存").click().unwrap();
+    ui.see("深度 ≤ 5");
+    ui.wait_count("form", 0);
+
+    // The form for a new one starts empty each time, and its scan is followed.
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.answer("名稱", "third");
+    ui.answer("根目錄", root);
+    ui.click_text("button", "新增並掃描");
+    ui.xpath("//h3[contains(., 'third')]");
+    ui.wait_count("form", 0);
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.wait_text(typed, ",");
+    assert_eq!(ui.text_of("document.querySelector('form input').value"), "");
+}
+
+/// Clearing one missing item keeps the path being typed for another.
+#[test]
+fn missing_items_keep_input() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let scan = || {
+        ui.go("/admin?tab=storages");
+        ui.card_button("lib", "⟳ 掃描").click().unwrap();
+        ui.see("掃描完成");
+    };
+    scan();
+    for f in ["作品A/角色甲/02.png", "作品B/cover.png"] {
+        std::fs::remove_file(server.library.join(f)).unwrap();
+    }
+    scan();
+    ui.go(&format!("/missing?s={}", st["id"]));
+    ui.wait_count("td input", 2);
+    ui.run(
+        "(e => { e.value = '作品A/new.png'; e.dispatchEvent(new Event('input', { bubbles: true })) })(document.querySelectorAll('td input')[1])",
+    );
+    ui.xpath("//tr[contains(., '02.png')]//button[normalize-space(.)='清除']")
+        .click()
+        .unwrap();
+    ui.wait_count("td input", 1);
+    ui.see("共 1 項");
+    assert_eq!(
+        ui.text_of("document.querySelector('td input').value"),
+        "作品A/new.png"
+    );
+}
+
+/// The device list follows a password change, and a tag is not offered for
+/// deletion before it is known what that would remove.
+#[test]
+fn devices_after_password_change_and_unknown_impact() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.wait_count("input[autocomplete=username][autocapitalize=none]", 1);
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/auth/login",
+        serde_json::json!({"username": "admin", "password": ADMIN_PASS}),
+    );
+    ui.go("/account");
+    ui.wait_count("tbody tr", 2);
+    ui.answer("目前密碼", ADMIN_PASS);
+    ui.answer("新密碼", "e2e-admin-pass-2");
+    ui.answer("再輸入一次", "e2e-admin-pass-2");
+    ui.click_text("button", "更新密碼");
+    ui.wait_count("tbody tr", 1);
+    ui.see("目前這台");
+
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": ft["id"], "value": "陳"}),
+    );
+    ui.go(&format!("/tags?ft={}", ft["id"]));
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('dry_run')
+           ? Promise.resolve(new Response('', { status: 500 })) : answer(r)",
+    );
+    let delete = || {
+        ui.xpath("//button[@aria-label='刪除：陳']")
+            .click()
+            .unwrap();
+    };
+    delete();
+    ui.wait_count(".node-action .error", 1);
+    ui.wait_count(".node-action .btn.danger", 0);
+    delete();
+    ui.run("window.fetch = answer");
+    delete();
+    ui.see("將刪除 1 個值");
+    ui.click_text("button", "確定刪除");
+    ui.wait_count(".tree-row", 0);
+}
