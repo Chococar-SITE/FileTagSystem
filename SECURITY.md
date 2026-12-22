@@ -17,8 +17,8 @@ This project is in early development; only the latest `main` is supported.
 
 ## Secret Management · 密鑰管理
 
-- The master key `APP_MASTER_KEY` is injected **via environment variable only** — never stored in the database or committed to the repository.
-  主金鑰 `APP_MASTER_KEY` **僅由環境變數注入**,不入庫、不進 repo。
+- The master key comes from the environment (`APP_MASTER_KEY`) or, if that is unset, from a generated 0600 key file **outside the data directory** (`APP_KEYFILE`) — never stored in the database or committed to the repository. Back the key file up separately.
+  主金鑰由環境變數 `APP_MASTER_KEY` 提供;未設定時自動產生 0600 金鑰檔,放在**資料目錄之外**(`APP_KEYFILE`)。不入庫、不進 repo;金鑰檔請另外備份。
 - Sensitive fields (2FA secrets, storage credentials, OAuth client secrets) are encrypted with **AES-256-GCM**; passwords use bcrypt; backup codes are hashed.
   敏感欄位以 **AES-256-GCM** 加密;密碼用 bcrypt;備用碼以 hash 儲存。
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.

@@ -116,6 +116,141 @@ async fn disabling_2fa_is_throttled() {
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// Every sign-in leaves a trace: which account, how far it got, from where.
+#[tokio::test]
+async fn sign_ins_are_audited() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(setup["secret"].as_str().unwrap());
+    let codes = a
+        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .await
+        .json();
+    let backup = codes["backup_codes"][0].as_str().unwrap().to_string();
+
+    let mut c = Client::new(&env);
+    c.login("admin", "wrong").await;
+    c.login("admin", ADMIN_PASS).await;
+    for (code, want) in [("123", 401), (backup.as_str(), 200)] {
+        let r = c
+            .post("/api/auth/2fa/verify", json!({ "code": code }))
+            .await;
+        assert_eq!(r.status, want);
+    }
+    let log = c.get("/api/audit?limit=4").await.json();
+    let got: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["action"].as_str().unwrap(), e["user_id"].as_i64()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("login", Some(1)),
+            ("login.fail", Some(1)),
+            ("login.pending", Some(1)),
+            ("login.fail", None),
+        ]
+    );
+    for e in log.as_array().unwrap() {
+        assert!(e["detail"].as_str().unwrap().contains("10.0.0.1"), "{e}");
+    }
+    // Older entries follow page by page, without gaps or repeats.
+    let all = c.get("/api/audit?limit=1000").await.json();
+    let last = log[3]["id"].as_i64().unwrap();
+    let next = c.get(&format!("/api/audit?limit=2&before={last}")).await;
+    assert_eq!(
+        next.json().as_array().unwrap()[..],
+        all.as_array().unwrap()[4..6]
+    );
+}
+
+/// Signing in through a provider ends on a page, never on raw JSON, and is
+/// audited like any other sign-in.
+#[tokio::test]
+async fn oauth_sign_in_round_trip() {
+    use axum::routing::{get, post};
+    let provider = axum::Router::new()
+        .route(
+            "/token",
+            post(|| async { axum::Json(json!({"access_token": "t"})) }),
+        )
+        .route(
+            "/user",
+            get(|| async {
+                axum::Json(json!({"sub": "77", "email": "Bob@X.com", "email_verified": true}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, provider).await });
+    let env = setup_state(
+        |_| {},
+        |s| {
+            let auth = std::sync::Arc::get_mut(&mut s.auth).unwrap();
+            auth.register_oauth(
+                "google",
+                filetag_server::auth::OAuthProvider {
+                    kind: "google".into(),
+                    client_id: "id".into(),
+                    client_secret: "secret".into(),
+                    auth_url: format!("{base}/authorize"),
+                    token_url: format!("{base}/token"),
+                    user_url: format!("{base}/user"),
+                    emails_url: None,
+                    redirect_url: "http://localhost/cb".into(),
+                    scopes: vec!["email".into()],
+                },
+            );
+        },
+    );
+    let mut a = admin(&env).await;
+    async fn sign_in(c: &mut Client) -> String {
+        let r = c.get("/api/auth/oauth/google").await;
+        let to = r.headers["location"].to_str().unwrap().to_string();
+        let state = to
+            .split(['?', '&'])
+            .find_map(|p| p.strip_prefix("state="))
+            .unwrap();
+        let r = c
+            .get(&format!(
+                "/api/auth/oauth/google/callback?code=c&state={state}"
+            ))
+            .await;
+        r.headers["location"].to_str().unwrap().to_string()
+    }
+    let mut c = Client::new(&env);
+    assert_eq!(sign_in(&mut c).await, "/login?error=no_account");
+    let bob = a
+        .post(
+            "/api/users",
+            json!({"username": "bob", "password": "password-1", "email": "bob@x.com"}),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(sign_in(&mut c).await, "/");
+    assert_eq!(
+        c.get("/api/auth/me").await.json()["user"]["username"],
+        "bob"
+    );
+    let e = &a.get("/api/audit?limit=1").await.json()[0];
+    assert_eq!(
+        (&e["action"], &e["user_id"]),
+        (&json!("login"), &json!(bob))
+    );
+    assert!(e["detail"].as_str().unwrap().contains("google"), "{e}");
+
+    a.put(&format!("/api/users/{bob}"), json!({"is_active": false}))
+        .await;
+    let mut c = Client::new(&env);
+    assert_eq!(sign_in(&mut c).await, "/login?error=oauth");
+    assert_eq!(c.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
+}
+
 /// Several accounts may be created without an e-mail address.
 #[tokio::test]
 async fn email_is_optional() {
@@ -313,7 +448,7 @@ async fn moving_or_forgetting_items_does_not_move_permissions() {
         .as_str()
         .unwrap()
         .contains("permission rules"));
-    // Secret/ exists, Nowhere/ does not: the same answer.
+    // One exists, the other does not: the same answer.
     for to in ["Secret/", "Secret/nothing"] {
         let (url, body) = relink(gone, to);
         assert_eq!(

@@ -37,6 +37,21 @@ fn storage(c: &Connection) -> i64 {
     c.last_insert_rowid()
 }
 
+#[test]
+fn values_are_listed_in_natural_order() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "話數", false);
+        for v in ["第10話", "第2話", "b", "A", "第1話"] {
+            create_value(c, t, None, v)?;
+        }
+        let names: Vec<_> = value_tree(c, t)?.into_iter().map(|n| n.value).collect();
+        assert_eq!(names, ["A", "b", "第1話", "第2話", "第10話"]);
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// 32 levels at most, whether by adding or by moving a branch below another;
 /// a deeper tree from an earlier version can still be made flatter.
 #[test]

@@ -51,12 +51,13 @@ pub fn MissingPage() -> impl IntoView {
                 Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
                 Some(Ok(m)) if m.total == 0 => view! { <div class="empty"><p>"✓ 沒有遺失的項目"</p></div> }.into_any(),
                 Some(Ok(m)) => {
+                    let truncated = m.total as usize > m.items.len();
                     let unused = m.items.iter().filter(|i| i.tags.is_empty() && i.permissions == 0 && i.file.thumbnail_path.is_none()).count();
                     view! {
                         <div class="row">
-                            <span class="muted">{format!("共 {} 項{}", m.total, if m.total as usize > m.items.len() { format!("（顯示前 {} 項）", m.items.len()) } else { String::new() })}</span>
+                            <span class="muted">{format!("共 {} 項{}", m.total, if truncated { format!("（顯示前 {} 項）", m.items.len()) } else { String::new() })}</span>
                             <span class="spacer"></span>
-                            {(unused > 0).then(|| view! {
+                            {(unused > 0 || truncated).then(|| view! {
                                 <button class="btn" on:click=forget_unused title="只清除沒有標籤、封面或權限的紀錄">"清除所有沒有標籤的紀錄"</button>
                             })}
                         </div>
@@ -95,7 +96,8 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
             }
         })
     };
-    let forget = move |_| {
+    let asking = RwSignal::new(false);
+    let forget = move || {
         spawn_local(async move {
             match api::forget(sid, vec![id], false).await {
                 Ok(_) => {
@@ -144,7 +146,20 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
                         </span>
                     }.into_any()
                 }}
-                <button class="btn small danger" on:click=forget title="刪除這筆紀錄與它的標籤">"清除"</button>
+                {move || if asking.get() {
+                    view! {
+                        <span class="row">
+                            <span class="small">"保留的資料會一併刪除，無法復原。"</span>
+                            <button class="btn small danger" on:click=move |_| forget()>"確定清除"</button>
+                            <button class="btn small ghost" on:click=move |_| asking.set(false)>"取消"</button>
+                        </span>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button class="btn small danger" title="刪除這筆紀錄與它的標籤"
+                            on:click=move |_| if has_data { asking.set(true) } else { forget() }>"清除"</button>
+                    }.into_any()
+                }}
             </td>
         </tr>
     }

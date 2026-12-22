@@ -22,7 +22,7 @@
 ## 鐵則(違反即出 bug)
 
 1. **單一寫者**:SQLite **只由 `server/` 寫**,且只經 `Db::write*`(一條 Mutex 包住的寫連線);讀用 `Db::read*`(唯讀連線池,寫入會失敗)。掃描器只產生記錄,由 `ingest` 攝入。(§2, §3.4, §7.1)
-2. **路徑格式**:`files.path` = 相對 root、正斜線、**目錄結尾帶 `/`**(如 `Projects/GameA/`)。所有 `path LIKE ? || '%'` 前綴比對都依賴它。掃描器負責正規化(反斜線→正斜線、過濾全形 ／、`\\?\` 繞長路徑)。**使用者給的 path 先過 `storage::clean_rel`(或 provider `stat` 回傳的正規化 path)再做權限檢查**,否則 `x/../Denied/` 可繞過 deny。(§3.2, §4.0)
+2. **路徑格式**:`files.path` = 相對 root、正斜線、**目錄結尾帶 `/`**(如 `Projects/GameA/`)。所有 `path LIKE ? || '%'` 前綴比對都依賴它。掃描器負責正規化(Windows 的反斜線→正斜線、`\\?\` 繞長路徑;全形 ／ 與其他系統上的反斜線是檔名的一部分,原樣保留)。`resolve` 會逐層比對資料夾實際列出的名稱(大小寫等別名一律「找不到」,否則可繞過 deny),新的 provider 也要做到。**使用者給的 path 先過 `storage::clean_rel`(或 provider `stat` 回傳的正規化 path)再做權限檢查**,否則 `x/../Denied/` 可繞過 deny。(§3.2, §4.0)
 3. **每條連線必設 PRAGMA**:`foreign_keys=ON`(預設 **OFF** 且**逐連線**設定 —— 漏設則所有 FK / `ON DELETE CASCADE` 形同註解)、`journal_mode=WAL`、`busy_timeout=5000`、`synchronous=NORMAL`。集中在 `db.rs` 的 `configure()`,新增連線一律走它。(§4.0, §7.1)
 4. **標籤只存直接套用的節點**,不往下複製。**繼承在查詢時用 path 動態算**(不靠 `parent_id` 鏈、不寫庫);往上找最近(path 最長)的覆蓋值即停。(§4.2)
 5. **`field_values` 用 Materialized Path**:`path` 形如 `/1/3/5/`,查子孫 `path LIKE '/1/%'` —— **前綴務必帶尾斜線**,否則 `/1%` 誤中 `/10/`。移動節點 = 整段舊前綴→新前綴替換 + **防環**檢查。(§5.4)

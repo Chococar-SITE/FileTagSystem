@@ -22,7 +22,7 @@ impl std::fmt::Display for ApiError {
             (401, _) => "請重新登入".to_string(),
             (404, "not found") => "找不到項目".to_string(),
             (429, _) => "請求太頻繁，請稍後再試".to_string(),
-            (0, m) => format!("網路錯誤：{m}"),
+            (0, _) => "連不上伺服器，請檢查網路後再試".to_string(),
             (s, _) if s >= 500 => "伺服器發生錯誤，請稍後再試".to_string(),
             (_, m) => crate::util::zh_error(m),
         };
@@ -620,8 +620,10 @@ pub async fn effective_path(user: i64, storage: i64, path: &str) -> ApiResult<Ef
     json(M::Get, &url, None).await
 }
 
-pub async fn audit(limit: i64) -> ApiResult<Vec<AuditEntry>> {
-    json(M::Get, &format!("/api/audit?limit={limit}"), None).await
+/// The newest entries, or the newest older than entry `before`.
+pub async fn audit(limit: usize, before: Option<i64>) -> ApiResult<Vec<AuditEntry>> {
+    let before = before.map(|id| format!("&before={id}")).unwrap_or_default();
+    json(M::Get, &format!("/api/audit?limit={limit}{before}"), None).await
 }
 
 // ── search ───────────────────────────────────────────────────────────────────

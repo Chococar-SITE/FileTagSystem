@@ -49,11 +49,14 @@ pub async fn list(
         .read(move |c| {
             let mut entries = catalog::describe(c, sid, found)?;
             // Folders merely on the way to something readable show their name only.
-            let paths: Vec<String> = entries
-                .iter()
-                .filter(|e| rules.check(&e.path, Action::Read))
-                .map(|e| e.path.clone())
-                .collect();
+            let mut paths = Vec::new();
+            for e in &mut entries {
+                if rules.check(&e.path, Action::Read) {
+                    paths.push(e.path.clone());
+                } else {
+                    (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
+                }
+            }
             let mut chips = tags::effective_chips_batch(c, sid, &paths)?;
             for e in &mut entries {
                 e.tags = chips.remove(&e.path).unwrap_or_default();

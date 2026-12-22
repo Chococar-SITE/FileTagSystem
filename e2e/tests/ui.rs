@@ -435,6 +435,58 @@ fn expired_access_token_does_not_sign_out() {
     assert_eq!(ui.count("input[autocomplete=current-password]"), 0);
 }
 
+/// The second step takes a backup code however it is typed, and leads back to
+/// the first; signing out is only shown when it happened.
+#[test]
+fn second_step_and_signing_out() {
+    let Some(mut server) = start_server() else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let none = serde_json::json!({});
+    let setup = ui.api("POST", "/api/auth/2fa/setup", none);
+    let secret = setup["secret"].as_str().expect("secret");
+    let code = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap()
+        .generate_current()
+        .to_string();
+    let codes = ui.api(
+        "POST",
+        "/api/auth/2fa/enable",
+        serde_json::json!({ "code": code }),
+    );
+    let backup = codes["backup_codes"][0].as_str().expect("backup code");
+
+    ui.click_text("button", "登出");
+    let password = |ui: &Ui| {
+        ui.fill("input[autocomplete=username]", "admin");
+        ui.fill("input[autocomplete=current-password]", ADMIN_PASS);
+        ui.click_text("button", "登入");
+        ui.wait_count("input[autocomplete=one-time-code]", 1);
+    };
+    password(&ui);
+    ui.click_text("button", "重新登入");
+    ui.wait_count("input[autocomplete=one-time-code]", 0);
+    password(&ui);
+    let typed = backup.replace('-', " ").to_uppercase();
+    ui.fill("input[autocomplete=one-time-code]", &typed);
+    ui.click_text("button", "登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    ui.click_text("button", "登出");
+    ui.see("登出失敗");
+    assert_eq!(ui.count("nav"), 2, "navigation bar and breadcrumbs");
+}
+
 /// Pages keep working when left mid-scan, and controls show the real state.
 #[test]
 fn leaving_mid_scan_filters_and_selects() {

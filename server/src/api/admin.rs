@@ -460,6 +460,7 @@ pub async fn effective(
 #[derive(Deserialize)]
 pub struct AuditQuery {
     limit: Option<i64>,
+    before: Option<i64>,
 }
 
 pub async fn audit(
@@ -470,6 +471,9 @@ pub async fn audit(
     sys_admin(&state, &p).await?;
     let limit = q.limit.unwrap_or(100);
     Ok(axum::Json(
-        state.db.read(move |c| audit::list(c, limit)).await?,
+        state
+            .db
+            .read(move |c| audit::list(c, limit, q.before))
+            .await?,
     ))
 }

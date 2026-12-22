@@ -134,7 +134,7 @@ pub fn TagPicker(
                             <p class="hint">{if session.can_manage.get() { "此欄位還沒有值；輸入名稱即可新增。" } else { "此欄位還沒有值。" }}</p>
                         }.into_any(),
                         Some(Ok(nodes)) => view! {
-                            <ul class="pick-tree">{render_nodes(nodes, ft, ft_name, vec![], Callback::new(pick), action)}</ul>
+                            <PickTree nodes=nodes ft=ft ft_name=ft_name pick=Callback::new(pick) action=action/>
                         }.into_any(),
                     };
                 }
@@ -177,33 +177,57 @@ pub fn TagPicker(
     }
 }
 
-fn render_nodes(
+/// Values in tree order, each with its level and how many items carry it.
+fn flatten(
+    nodes: &[TreeNode],
+    ft: i64,
+    ft_name: &str,
+    crumb: &[String],
+    out: &mut Vec<(usize, i64, ValueHit)>,
+) {
+    for n in nodes {
+        let hit = hit_from_node(n, ft, ft_name, crumb);
+        let path = hit.breadcrumb.clone();
+        out.push((crumb.len(), n.subtree, hit));
+        flatten(&n.children, ft, ft_name, &path, out);
+    }
+}
+
+/// A field's whole tree, drawn a page at a time.
+#[component]
+fn PickTree(
     nodes: Vec<TreeNode>,
     ft: i64,
     ft_name: String,
-    crumb: Vec<String>,
     pick: Callback<ValueHit>,
     action: String,
-) -> AnyView {
-    nodes
-        .into_iter()
-        .map(|n| {
-            let hit = hit_from_node(&n, ft, &ft_name, &crumb);
-            let mut child_crumb = crumb.clone();
-            child_crumb.push(n.value.clone());
-            let kids = (!n.children.is_empty()).then(|| {
-                view! { <ul>{render_nodes(n.children.clone(), ft, ft_name.clone(), child_crumb, pick, action.clone())}</ul> }
-            });
-            view! {
-                <li>
-                    <button class="pick-item" title=action.clone() on:click=move |_| pick.run(hit.clone())>
-                        {n.value.clone()}
-                        <span class="muted small">{format!(" {}", n.subtree)}</span>
-                    </button>
-                    {kids}
-                </li>
-            }
-        })
-        .collect_view()
-        .into_any()
+) -> impl IntoView {
+    const PAGE: usize = 200;
+    let mut all = Vec::new();
+    flatten(&nodes, ft, &ft_name, &[], &mut all);
+    let total = all.len();
+    let all = StoredValue::new(all);
+    let limit = RwSignal::new(PAGE);
+    view! {
+        <ul class="pick-tree">
+            <For each=move || 0..limit.get().min(total) key=|i| *i let(i)>
+                {
+                    let (depth, items, hit) = all.with_value(|a| a[i].clone());
+                    let label = hit.value.value.clone();
+                    view! {
+                        <li style:--depth=depth.to_string()>
+                            <button class="pick-item" title=action.clone() on:click=move |_| pick.run(hit.clone())>
+                                {label}<span class="muted small">{format!(" {items}")}</span>
+                            </button>
+                        </li>
+                    }
+                }
+            </For>
+            {move || (limit.get() < total).then(|| view! {
+                <li style:--depth="0"><button class="pick-item create" on:click=move |_| limit.update(|n| *n += PAGE)>
+                    {format!("顯示更多（還有 {} 個；輸入文字可直接搜尋）", total - limit.get())}
+                </button></li>
+            })}
+        </ul>
+    }
 }

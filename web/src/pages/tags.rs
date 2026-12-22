@@ -235,12 +235,53 @@ fn flatten(
     }
 }
 
-fn matches(n: &TreeNode, q: &str) -> bool {
-    q.is_empty()
-        || n.value.to_lowercase().contains(q)
-        || n.aliases.iter().any(|a| a.to_lowercase().contains(q))
-        || n.children.iter().any(|c| matches(c, q))
+/// One line of the tree; everything it shows, so that a line whose content
+/// did not change is left alone.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Line {
+    depth: usize,
+    id: i64,
+    value: String,
+    aliases: Vec<String>,
+    direct: i64,
+    subtree: i64,
+    has_kids: bool,
 }
+
+/// The lines to show: what matches `q` (lower case) with the way there, or
+/// without a filter everything outside the `collapsed` branches. Returns
+/// whether anything was added.
+fn lines(
+    nodes: &[TreeNode],
+    depth: usize,
+    q: &str,
+    collapsed: &HashSet<i64>,
+    out: &mut Vec<Line>,
+) -> bool {
+    let start = out.len();
+    for n in nodes {
+        let at = out.len();
+        out.push(Line {
+            depth,
+            id: n.id,
+            value: n.value.clone(),
+            aliases: n.aliases.clone(),
+            direct: n.direct,
+            subtree: n.subtree,
+            has_kids: !n.children.is_empty(),
+        });
+        let below = (!q.is_empty() || !collapsed.contains(&n.id))
+            && lines(&n.children, depth + 1, q, collapsed, out);
+        let hit = |s: &String| s.to_lowercase().contains(q);
+        if !(q.is_empty() || below || hit(&n.value) || n.aliases.iter().any(hit)) {
+            out.truncate(at);
+        }
+    }
+    out.len() > start
+}
+
+/// Lines drawn at first, and by each "more".
+const PAGE: usize = 200;
 
 #[derive(Clone, Copy)]
 struct TreeCtx {
@@ -271,13 +312,40 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
         ctx.version.get();
         async move { api::tree(ctx.ft).await }
     });
+    // The last tree that arrived; it stays while a newer one is on its way.
+    let nodes = RwSignal::new(None::<Vec<TreeNode>>);
     Effect::new(move |_| {
-        if let Some(Ok(nodes)) = tree.get() {
+        if let Some(Ok(new)) = tree.get() {
             let mut out = Vec::new();
-            flatten(&nodes, &[], &[], &mut out);
+            flatten(&new, &[], &[], &mut out);
+            // A big tree starts folded up, as an overview.
+            if nodes.with_untracked(Option::is_none) && out.len() > PAGE {
+                let parents = out.iter().filter_map(|(_, _, ids)| ids.iter().rev().nth(1));
+                ctx.collapsed.set(parents.copied().collect());
+            }
             ctx.all.set(out);
+            nodes.set(Some(new));
         }
     });
+    let limit = RwSignal::new(PAGE);
+    let shown = Memo::new(move |_| {
+        let q = ctx.filter.with(|f| f.trim().to_lowercase());
+        let mut out = Vec::new();
+        nodes.with(|n| {
+            if let Some(n) = n {
+                ctx.collapsed.with(|c| lines(n, 0, &q, c, &mut out));
+            }
+        });
+        out
+    });
+    let state = Memo::new(
+        move |_| match (tree.get(), nodes.with(|n| n.as_ref().map(Vec::len))) {
+            (Some(Err(e)), _) => Loaded::Failed(e.to_string()),
+            (_, None) => Loaded::No,
+            (_, Some(0)) => Loaded::Empty,
+            _ => Loaded::Yes,
+        },
+    );
     let new_root = RwSignal::new(String::new());
     let add_root = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -299,62 +367,84 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
                     <input placeholder="新增最上層的值…" required prop:value=move || new_root.get() on:input=move |ev| new_root.set(event_target_value(&ev))/>
                     <button class="btn" type="submit">"新增"</button>
                 </form>
-                <input type="search" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| ctx.filter.set(event_target_value(&ev))/>
+                <input type="search" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| { ctx.filter.set(event_target_value(&ev)); limit.set(PAGE); }/>
             </div>
             <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
-            {move || match tree.get() {
-                None => view! { <p class="hint">"載入中…"</p> }.into_any(),
-                Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                Some(Ok(nodes)) if nodes.is_empty() => view! { <p class="hint">"這個欄位還沒有值。"</p> }.into_any(),
-                Some(Ok(nodes)) => view! { <ul class="tree">{render(nodes, ctx)}</ul> }.into_any(),
+            {move || match state.get() {
+                Loaded::No => view! { <p class="hint">"載入中…"</p> }.into_any(),
+                Loaded::Failed(e) => view! { <p class="error">{e}</p> }.into_any(),
+                Loaded::Empty => view! { <p class="hint">"這個欄位還沒有值。"</p> }.into_any(),
+                Loaded::Yes => view! {
+                    <ul class="tree">
+                        <For each=move || shown.with(|v| v.iter().take(limit.get()).cloned().collect::<Vec<_>>()) key=Line::clone let(l)>
+                            <TreeLine l=l ctx=ctx/>
+                        </For>
+                    </ul>
+                    {move || {
+                        let rest = shown.with(Vec::len).saturating_sub(limit.get());
+                        (rest > 0).then(|| view! {
+                            <p class="center"><button class="btn" on:click=move |_| limit.update(|n| *n += PAGE)>
+                                {format!("顯示更多（還有 {rest} 個）")}
+                            </button></p>
+                        })
+                    }}
+                    {move || shown.with(Vec::is_empty).then(|| view! { <p class="hint">"沒有符合的值"</p> })}
+                }.into_any(),
             }}
         </div>
     }
 }
 
-fn render(nodes: Vec<TreeNode>, ctx: TreeCtx) -> AnyView {
-    // Tracked: typing in the filter re-renders every level.
-    let q = ctx.filter.get().to_lowercase();
-    nodes
-        .into_iter()
-        .filter(|n| matches(n, q.trim()))
-        .map(|n| {
-            let id = n.id;
-            let has_kids = !n.children.is_empty();
-            let open = move || !ctx.collapsed.with(|c| c.contains(&id)) || !ctx.filter.get().is_empty();
-            let kids = n.children.clone();
-            let act = move |a: Act| {
-                ctx.active.update(|cur| *cur = if *cur == Some((id, a)) { None } else { Some((id, a)) });
-            };
-            let unused = n.subtree == 0;
-            let alias_note = (!n.aliases.is_empty()).then(|| format!("別名：{}", n.aliases.join("、")));
-            view! {
-                <li>
-                    <div class="tree-row" class:unused=unused>
-                        <button class="twisty" disabled=!has_kids
-                            on:click=move |_| ctx.collapsed.update(|c| if !c.remove(&id) { c.insert(id); })>
-                            {move || if !has_kids { "·" } else if open() { "▾" } else { "▸" }}
-                        </button>
-                        <span class="tree-label" title=alias_note.clone().unwrap_or_default()>{n.value.clone()}</span>
-                        {alias_note.map(|_| view! { <span class="badge">{format!("別名 {}", n.aliases.len())}</span> })}
-                        <span class="count" title="直接 · 含子分類">{format!("{} · {}", n.direct, n.subtree)}</span>
-                        <span class="spacer"></span>
-                        <span class="tree-actions" hidden=move || !ctx.editable.get()>
-                            <button class="icon-btn" title="新增子值" on:click=move |_| act(Act::AddChild)>"＋"</button>
-                            <button class="icon-btn" title="重新命名" on:click=move |_| act(Act::Rename)>"✏️"</button>
-                            <button class="icon-btn" title="別名" on:click=move |_| act(Act::Aliases)>"≈"</button>
-                            <button class="icon-btn" title="移動到…" on:click=move |_| act(Act::Move)>"↕"</button>
-                            <button class="icon-btn" title="合併到…" on:click=move |_| act(Act::Merge)>"⇢"</button>
-                            <button class="icon-btn" title="刪除" on:click=move |_| act(Act::Delete)>"🗑"</button>
-                        </span>
-                    </div>
-                    {move || ctx.active.get().filter(|(a, _)| *a == id).map(|(_, a)| view! { <NodeAction id=id value=n.value.clone() act=a ctx=ctx/> })}
-                    {move || (has_kids && open()).then(|| view! { <ul>{render(kids.clone(), ctx)}</ul> })}
-                </li>
+/// What there is to show; compared, so that a reload keeps the list in place.
+#[derive(Clone, PartialEq)]
+enum Loaded {
+    No,
+    Failed(String),
+    Empty,
+    Yes,
+}
+
+#[component]
+fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
+    let (id, has_kids, depth) = (l.id, l.has_kids, l.depth);
+    let open = move || {
+        !ctx.collapsed.with(|c| c.contains(&id)) || ctx.filter.with(|f| !f.trim().is_empty())
+    };
+    let act = move |a: Act| {
+        ctx.active.update(|cur| {
+            *cur = if *cur == Some((id, a)) {
+                None
+            } else {
+                Some((id, a))
             }
-        })
-        .collect_view()
-        .into_any()
+        });
+    };
+    let alias_note = (!l.aliases.is_empty()).then(|| format!("別名：{}", l.aliases.join("、")));
+    let value = l.value.clone();
+    view! {
+        <li style:--depth=depth.to_string()>
+            <div class="tree-row" class:unused=l.subtree == 0>
+                <button class="twisty" disabled=!has_kids
+                    aria-label=move || if open() { "收合" } else { "展開" }
+                    on:click=move |_| ctx.collapsed.update(|c| if !c.remove(&id) { c.insert(id); })>
+                    {move || if !has_kids { "·" } else if open() { "▾" } else { "▸" }}
+                </button>
+                <span class="tree-label" title=alias_note.clone().unwrap_or_default()>{l.value.clone()}</span>
+                {alias_note.map(|_| view! { <span class="badge">{format!("別名 {}", l.aliases.len())}</span> })}
+                <span class="count" title="直接 · 含子分類">{format!("{} · {}", l.direct, l.subtree)}</span>
+                <span class="spacer"></span>
+                <span class="tree-actions" hidden=move || !ctx.editable.get()>
+                    <button class="icon-btn" title="新增子值" on:click=move |_| act(Act::AddChild)>"＋"</button>
+                    <button class="icon-btn" title="重新命名" on:click=move |_| act(Act::Rename)>"✏️"</button>
+                    <button class="icon-btn" title="別名" on:click=move |_| act(Act::Aliases)>"≈"</button>
+                    <button class="icon-btn" title="移動到…" on:click=move |_| act(Act::Move)>"↕"</button>
+                    <button class="icon-btn" title="合併到…" on:click=move |_| act(Act::Merge)>"⇢"</button>
+                    <button class="icon-btn" title="刪除" on:click=move |_| act(Act::Delete)>"🗑"</button>
+                </span>
+            </div>
+            {move || ctx.active.get().filter(|(a, _)| *a == id).map(|(_, a)| view! { <NodeAction id=id value=value.clone() act=a ctx=ctx/> })}
+        </li>
+    }
 }
 
 #[component]

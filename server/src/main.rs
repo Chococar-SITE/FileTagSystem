@@ -122,6 +122,12 @@ async fn serve() {
 
 async fn run() -> Result<()> {
     let cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
+    for (name, o) in [("GITHUB", &cfg.github), ("GOOGLE", &cfg.google)] {
+        let set = [&o.client_id, &o.client_secret, &o.redirect_url].map(|v| !v.is_empty());
+        if set[0] != set[1] || (set[0] && !set[2]) {
+            tracing::warn!("{name}_OAUTH_* is incomplete: CLIENT_ID, CLIENT_SECRET and REDIRECT_URL are all needed");
+        }
+    }
     let made = std::fs::create_dir_all(&cfg.data_dir).map_err(Into::into);
     at("DATA_DIR", &cfg.data_dir, made)?;
 

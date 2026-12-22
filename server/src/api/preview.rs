@@ -497,15 +497,15 @@ async fn thumb_for(
                     .map(|cover| cover.path))
             })
             .await?;
+        let rules = state.resolver(p, sid).await?;
         let cover = state
             .files(sid, move |prov| {
                 if let Some(fi) = chosen.and_then(|p| prov.stat(&p).ok()) {
                     return Ok(Some(fi));
                 }
-                Ok(prov
-                    .list_dir(&dir)?
-                    .into_iter()
-                    .find(|e| !e.is_dir && kind_for(&e.path).kind == "image"))
+                Ok(prov.list_dir(&dir)?.into_iter().find(|e| {
+                    !e.is_dir && has_thumbnail(&e.path) && rules.check(&e.path, Action::Read)
+                }))
             })
             .await?;
         let cover = cover.ok_or(Error::NotFound)?;
@@ -514,7 +514,7 @@ async fn thumb_for(
     } else {
         fi
     };
-    if kind_for(&source.path).kind != "image" {
+    if !has_thumbnail(&source.path) {
         return Err(ApiError(Error::NotFound));
     }
     // Cache key covers path + mtime + size, so edits invalidate naturally;
@@ -560,6 +560,12 @@ async fn thumb_for(
         }
     }
     Ok(thumb_response(thumb))
+}
+
+/// Images `thumbnail` can decode: all but AVIF, which only browsers show.
+fn has_thumbnail(path: &str) -> bool {
+    let k = kind_for(path);
+    k.kind == "image" && k.mime != "image/avif"
 }
 
 fn thumb_response(data: Vec<u8>) -> Response {

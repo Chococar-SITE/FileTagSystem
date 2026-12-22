@@ -47,7 +47,8 @@ pub fn log(
     Ok(())
 }
 
-pub fn list(c: &Connection, limit: i64) -> Result<Vec<Entry>> {
+/// The newest entries, or the newest older than entry `before`.
+pub fn list(c: &Connection, limit: i64, before: Option<i64>) -> Result<Vec<Entry>> {
     let limit = if (1..=1000).contains(&limit) {
         limit
     } else {
@@ -55,9 +56,9 @@ pub fn list(c: &Connection, limit: i64) -> Result<Vec<Entry>> {
     };
     let mut st = c.prepare(
         "SELECT id, user_id, action, resource_type, resource_id, detail, created_at
-         FROM audit_log ORDER BY id DESC LIMIT ?",
+         FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?",
     )?;
-    let rows = st.query_map([limit], |r| {
+    let rows = st.query_map([before.unwrap_or(i64::MAX), limit], |r| {
         Ok(Entry {
             id: r.get(0)?,
             user_id: r.get(1)?,
