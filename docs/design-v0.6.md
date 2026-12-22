@@ -182,7 +182,7 @@ SQLite(一個檔案)是預設。也可以把**全部**資料放在 PostgreSQL 14
 3. SQLite 檔案 `DB_PATH`(預設 `<DATA_DIR>/filetag.db`)已存在,或設了 `DB_PATH` / `ADMIN_PASSWORD`。
 4. 以上皆無:這是新的伺服器,由網頁詢問(下述)。
 
-PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫常比較晚就緒),之後才以錯誤結束。
+PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫常比較晚就緒),之後才以錯誤結束。憑證或加密方式不合時不重試,因為再試也一樣。
 
 **首次設定**:伺服器只提供網頁與 `/api/setup*`、`/api/health`,其他 API 一律回 `503`。畫面會詢問資料庫與第一個管理員(選到已有資料的資料庫時不需要),並要求輸入**設定碼**:每次啟動重新產生,只印在伺服器的終端機(stderr,Docker 為 `docker compose logs`),證明設定的人看得到伺服器的輸出。完成後立即可用,不必重新啟動。
 
@@ -198,20 +198,20 @@ PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫�
 **之後搬移**(管理 → 資料庫,系統管理員,需再次輸入密碼):SQLite ↔ PostgreSQL,或搬到另一個 PostgreSQL。
 
 1. 有掃描在執行時拒絕,請先取消。
-2. 鎖住寫入(讀取照常),在同一個時間點的快照上把所有資料表複製到空的新資料庫(`transfer.rs`),一筆交易,並核對每張表的筆數。
+2. 先試連新的資料庫,再鎖住寫入(讀取照常;需要寫入的請求立刻回 `503`,不等待),在同一個時間點的快照上把所有資料表複製到空的新資料庫(`transfer.rs`),一筆交易,並核對每張表的筆數。
 3. 寫入稽核(`database.move`)、更新 `database.json`,把之後的請求交給新的資料庫;登入狀態不受影響。
-4. 任何一步失敗都維持原狀,原因顯示在畫面上。
+4. 任何一步失敗都維持原狀,原因顯示在畫面上;已複製或建立的東西會移除,可以直接再試。
 
 舊資料庫保留不動,也不會再寫入。搬回 SQLite 時,若已有舊檔案,連同 `-wal`、`-shm` 改名為 `filetag.db.old-<時間>`。
 
-**第一次以 `DATABASE_URL` 啟動**:PostgreSQL 是空的而 `DB_PATH` 的檔案存在時,先把檔案的內容複製過去,檔案保留。複製的一定是這個檔案,不是 `database.json` 指向的資料庫;PostgreSQL 之間請用網頁搬移。
+**第一次以 `DATABASE_URL` 啟動**:PostgreSQL 是空的時,先把到目前為止使用的資料庫複製過去,舊的保留:有 `database.json` 就是它指向的 PostgreSQL,否則是 `DB_PATH` 的檔案。讀不到舊的就拒絕啟動,以免網站看起來像是全部清空了。
 
 **匯出**:`filetag-server export-database <檔案>` 把使用中的資料庫寫成一個完整的新 SQLite 檔案,伺服器執行中也可以;不覆寫既有檔案。它與 `recover-admin` 只使用版本相符的 PostgreSQL,不會替它升級。
 
 | 情況 | 做法 |
 |---|---|
 | 從 `DATABASE_URL` 換回 SQLite(沒有 `database.json` 時)| 停止伺服器 → `export-database <DATA_DIR>/filetag-new.db` → 拿掉 `DATABASE_URL`、設 `DB_PATH` 為該檔案 → 啟動。沒有舊的 `filetag.db`(及 `-wal`、`-shm`)時,直接匯出成這個名稱就不需要 `DB_PATH` |
-| 把備份還原到 PostgreSQL | 停止伺服器 → 建立新的空資料庫 → 以 `DATABASE_URL` 指向它、`DB_PATH` 指向備份,啟動一次 → 之後可拿掉 `DB_PATH` |
+| 把備份還原到 PostgreSQL | 停止伺服器 → 建立新的空資料庫 → 移走 `database.json`(若有)→ 以 `DATABASE_URL` 指向它、`DB_PATH` 指向備份,啟動一次 → 之後可拿掉 `DB_PATH` |
 | 網頁上選的 PostgreSQL 壞了,改用備份 | 停止伺服器 → 移走 `database.json` 與舊的 `filetag.db*` → 把備份複製成 `filetag.db` → 啟動;需要時再從網頁搬移 |
 
 備份裡的兩步驟驗證密鑰與儲存來源憑證以主金鑰加密,還原時需要同一把主金鑰(§7.2)。
