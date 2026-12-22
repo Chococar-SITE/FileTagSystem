@@ -561,6 +561,7 @@ mod tests {
             let files = c
                 .prepare("SELECT id, path, path_status, COALESCE(thumbnail_path, '') FROM files WHERE parent_id IS NULL ORDER BY path")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            real: None,
                 .collect::<rusqlite::Result<Vec<(i64, String, String, String)>>>()?;
             let want = [
                 (20, "A/", "ok", "file:21"),

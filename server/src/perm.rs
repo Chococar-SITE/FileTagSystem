@@ -8,6 +8,7 @@ use crate::db::placeholders;
 use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
+use crate::storage::FileInfo;
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
 
@@ -212,6 +213,27 @@ pub fn resolve(
     user: i64,
     groups: &[i64],
     storage_id: i64,
+
+    /// [`check`](Self::check) for an item on disk: a symlink opens nothing
+    /// that is off limits where it leads.
+    pub fn check_item(&self, fi: &FileInfo, action: Action) -> bool {
+        let at = |path: &str| self.check(path, action);
+        at(&fi.path) && fi.real.as_deref().is_none_or(at)
+    }
+
+    /// [`can_see`](Self::can_see) for an item on disk.
+    pub fn can_see_item(&self, fi: &FileInfo) -> bool {
+        self.can_see(&fi.path) && fi.real.as_deref().is_none_or(|r| self.can_see(r))
+    }
+
+    /// [`effective`](Self::effective) for an item on disk.
+    pub fn effective_item(&self, fi: &FileInfo) -> PermSet {
+        let set = self.effective(&fi.path);
+        match &fi.real {
+            Some(real) => set.and(&self.effective(real)),
+            None => set,
+        }
+    }
     target: &str,
     action: Action,
 ) -> Result<bool> {

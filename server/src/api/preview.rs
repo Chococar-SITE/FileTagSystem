@@ -193,7 +193,11 @@ async fn info_at(
     let k = kind_for(&path);
     let transcode = if k.kind != "video" || state.transcoder().await.is_none() {
         Transcode::Unavailable
-    } else if state.can(p, sid, &path, Action::Transcode).await {
+    } else if state
+        .stat_for(p, sid, &path, Action::Transcode)
+        .await
+        .is_ok()
+    {
         Transcode::Allowed
     } else {
         Transcode::Denied
@@ -375,7 +379,8 @@ pub async fn video_by_path(
     Query(q): Query<VideoQuery>,
 ) -> ApiResult<Response> {
     let (sid, path) = target(&state, &p, sid, &q.path).await?;
-    if !state.can(&p, sid, &path, Action::Transcode).await {
+    let may = state.stat_for(&p, sid, &path, Action::Transcode).await;
+    if may.is_err() {
         return Err(Error::Forbidden("you may not have videos converted".into()).into());
     }
     if kind_for(&path).kind != "video"
@@ -585,13 +590,12 @@ async fn thumb_for(
                     return Ok(Some(fi));
                 }
                 Ok(prov.list_dir(&dir)?.into_iter().find(|e| {
-                    !e.is_dir && has_thumbnail(&e.path) && rules.check(&e.path, Action::Read)
+                    !e.is_dir && has_thumbnail(&e.path) && rules.check_item(e, Action::Read)
                 }))
             })
             .await?;
         let cover = cover.ok_or(Error::NotFound)?;
-        p.require(state, sid, &cover.path, Action::Read).await?;
-        cover
+        state.stat_for(p, sid, &cover.path, Action::Read).await?
     } else {
         fi
     };

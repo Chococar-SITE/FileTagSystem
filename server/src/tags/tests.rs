@@ -24,6 +24,7 @@ fn dir(p: &str) -> FileInfo {
         is_dir: p.is_empty() || p.ends_with('/'),
         size: 0,
         modified: None,
+        real: None,
     }
 }
 

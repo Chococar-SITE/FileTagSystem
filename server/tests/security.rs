@@ -633,3 +633,113 @@ async fn changes_and_their_audit_record_are_atomic() {
         .unwrap();
     assert_eq!((tags, values, storages), (0, 2, 1));
 }
+
+/// A symlink in the library leads nowhere the rules do not.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_do_not_lead_around_a_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Secret/Plans")).unwrap();
+    std::fs::create_dir_all(root.join("Public")).unwrap();
+    std::fs::write(root.join("Secret/Plans/budget.txt"), b"secret").unwrap();
+    std::fs::write(root.join("Secret/film.mp4"), b"secret").unwrap();
+    std::fs::write(root.join("Secret/p.png"), png(9, 9)).unwrap();
+    for (to, name) in [
+        ("../Secret", "link"),
+        ("../Secret/p.png", "top.png"),
+        ("../Secret/film.mp4", "film.mp4"),
+        ("../GameA", "game"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join("Public").join(name)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let mut rule = json!({"principal_type": "user", "principal_id": bob_id,
+        "grant": {"read": true, "write_meta": true, "manage": true, "transcode": true},
+        "resource_type": "storage", "resource_id": sid});
+    let r = a.post("/api/permissions", rule.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tag = |path: &str| json!({"path": path, "field_type_id": ft, "field_value_id": v});
+    let tags = format!("/api/storages/{sid}/tags");
+    let mut ids = Vec::new();
+    for path in ["Public/top.png", "Public/link/Plans/budget.txt"] {
+        let r = a.post(&tags, tag(path)).await;
+        ids.push(r.json()["file_id"].as_i64().unwrap());
+    }
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let public = format!("/api/files?storage_id={sid}&path=Public");
+    let names = |list: serde_json::Value| -> Vec<String> {
+        let entries = list["entries"].as_array().unwrap().iter();
+        entries
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut gets = vec![format!("{public}/link"), format!("{public}/link/Plans")];
+    for path in ["Public/top.png", "Public/link/Plans/budget.txt"] {
+        for what in ["raw", "preview", "text", "tags"] {
+            gets.push(format!("/api/storages/{sid}/{what}?path={path}"));
+        }
+    }
+    gets.push(format!("/api/storages/{sid}/thumbnail?path=Public/top.png"));
+    for id in &ids {
+        for what in ["", "/raw", "/preview", "/text", "/fields"] {
+            gets.push(format!("/api/files/{id}{what}"));
+        }
+    }
+    gets.push(format!("/api/files/{}/thumbnail", ids[0]));
+    // Who may read both sees no difference.
+    for url in &gets {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    assert_eq!(names(bob.get(&public).await.json()).len(), 4);
+
+    rule["is_deny"] = true.into();
+    rule["resource_type"] = "file".into();
+    rule["storage_id"] = sid.into();
+    rule["path"] = "Secret/".into();
+    let r = a.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    // Nor does he learn what is not there.
+    gets.push(format!("{public}/link/nothing"));
+    gets.push(format!("/api/storages/{sid}/raw?path=Public/link/nothing"));
+    gets.push(format!("/api/storages/{sid}/video?path=Public/film.mp4"));
+    for url in &gets {
+        assert_eq!(bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    let r = bob.get(&format!("{public}/nothing")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    for path in ["Public/top.png", "Public/link", "Public/link/nothing"] {
+        let r = bob.post(&tags, tag(path)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        let body = json!({"targets": [{"storage_id": sid, "path": path}],
+            "apply": [{"field_type_id": ft, "field_value_id": v}]});
+        let r = bob.post("/api/tags/batch", body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let field = json!({"field_type_id": ft, "field_value_id": v});
+    let url = format!("/api/files/{}/fields", ids[0]);
+    assert_eq!(bob.post(&url, field).await.status, StatusCode::FORBIDDEN);
+    let scan = format!("/api/storages/{sid}/scan");
+    let r = bob.post(&scan, json!({"path": "Public/link"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The other link still works, and has the rights of both places.
+    assert_eq!(names(bob.get(&public).await.json()), ["Public/game/"]);
+    let game = bob.get(&format!("{public}/game")).await.json();
+    assert_eq!(names(game.clone()).len(), 3);
+    assert_eq!(game["can"]["write_meta"], true);
+    let explain = "/api/permissions/effective?resource_type=file";
+    let url = format!("{explain}&user_id={bob_id}&storage_id={sid}&path=Public/link");
+    assert_eq!(a.get(&url).await.json()["effective"]["read"], false);
+
+    // What is gone can still be looked up by its number.
+    std::fs::remove_file(root.join("Public/top.png")).unwrap();
+    let url = format!("/api/files/{}", ids[0]);
+    assert_eq!(bob.get(&url).await.status, StatusCode::OK);
+}

@@ -3,7 +3,7 @@
 //! (or stronger) permission on top (§6.3).
 
 use crate::error::{Error, Result};
-use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
+use filetag_shared::paths::{ancestor_paths, file_name, natural_cmp, normalize_dir};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -20,6 +20,10 @@ pub struct FileInfo {
     pub is_dir: bool,
     pub size: i64,
     pub modified: Option<time::OffsetDateTime>,
+    /// Where it really is, in the form of `path`, if a symlink leads there.
+    /// The rules of both places apply (see [`crate::perm::Resolver::check_item`]):
+    /// a deny on a folder must hold whichever way one gets into it.
+    pub real: Option<String>,
 }
 
 /// The server's own files — database, backups, thumbnails, key files. If a
@@ -94,6 +98,32 @@ pub trait Provider: Send + Sync {
     }
 }
 
+/// [`Provider::stat`] for someone who only `may` know about certain paths:
+/// wherever `rel` leads by way of a symlink, they must know about, too. Where
+/// they may not, they do not learn either that there is no such item.
+pub fn stat_permitted(
+    prov: &dyn Provider,
+    rel: &str,
+    may: impl Fn(&str) -> bool,
+) -> Result<FileInfo> {
+    let found = prov.stat(rel);
+    let ok = match &found {
+        Ok(fi) => may(&fi.path) && fi.real.as_deref().is_none_or(may),
+        Err(_) => {
+            let mut above = ancestor_paths(rel).into_iter().skip(1);
+            match above.find_map(|dir| Some((prov.stat(&dir).ok()?.real, dir))) {
+                Some((Some(real), dir)) => may(&format!("{real}{}", &rel[dir.len()..])),
+                _ => true,
+            }
+        }
+    };
+    if ok {
+        found
+    } else {
+        Err(Error::forbidden())
+    }
+}
+
 /// Serves a local directory subtree.
 pub struct LocalProvider {
     root: PathBuf,
@@ -122,16 +152,24 @@ impl LocalProvider {
     /// at a time. Each name must be spelled exactly as the folder lists it (see
     /// [`entry_named`]), and a symlink must lead to a place inside the root.
     pub fn resolve(&self, rel: &str) -> Result<PathBuf> {
+        Ok(self.locate(rel)?.0)
+    }
+
+    /// [`resolve`](Self::resolve), and the item's real path (in the form of
+    /// [`clean_rel`]) if a symlink is on the way.
+    fn locate(&self, rel: &str) -> Result<(PathBuf, Option<String>)> {
         let clean = clean_rel(rel)?;
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
         let mut abs = self.root.clone();
         let mut real = self.real_root.clone();
+        let mut linked = false;
         for name in clean.split('/').filter(|s| !s.is_empty()) {
             let entry = entry_named(&abs, name)?;
             abs.push(&entry);
             if std::fs::symlink_metadata(&abs)?.file_type().is_symlink() {
+                linked = true;
                 real = std::fs::canonicalize(&abs)?;
                 if !real.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
@@ -143,7 +181,22 @@ impl LocalProvider {
                 return Err(Error::NotFound);
             }
         }
-        Ok(abs)
+        let real = linked.then(|| self.real_rel(&real)).transpose()?;
+        Ok((abs, real))
+    }
+
+    /// The canonical path `real` relative to the root. A link may spell the
+    /// names differently, too, so they must be the listed ones here as well.
+    fn real_rel(&self, real: &Path) -> Result<String> {
+        let inside = real.strip_prefix(&self.real_root);
+        let mut at = self.real_root.clone();
+        let mut names = Vec::new();
+        for c in inside.map_err(|_| Error::PathEscape)?.components() {
+            let name = c.as_os_str().to_string_lossy().into_owned();
+            at.push(entry_named(&at, &name)?);
+            names.push(name);
+        }
+        Ok(names.join("/"))
     }
 }
 
@@ -325,15 +378,19 @@ fn lexical_clean(p: &Path) -> PathBuf {
     out
 }
 
-/// `rel` in the form of [`clean_rel`].
-fn to_info(rel: &str, meta: &std::fs::Metadata) -> FileInfo {
+/// `rel` and `real` in the form of [`clean_rel`].
+fn to_info(rel: &str, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
     let is_dir = meta.is_dir();
-    FileInfo {
-        path: if is_dir {
-            normalize_dir(rel)
+    let shown = |p: &str| {
+        if is_dir {
+            normalize_dir(p)
         } else {
-            rel.to_string()
-        },
+            p.to_string()
+        }
+    };
+    FileInfo {
+        path: shown(rel),
+        real: real.as_deref().map(shown),
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
         modified: meta
@@ -355,7 +412,7 @@ impl Provider for LocalProvider {
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
-        let abs = self.resolve(rel)?;
+        let (abs, real) = self.locate(rel)?;
         let rd = std::fs::read_dir(&abs)?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
@@ -368,23 +425,23 @@ impl Provider for LocalProvider {
             }
             // Follow symlinks for the type, but skip ones escaping the root.
             let name = entry.file_name().to_string_lossy().into_owned();
-            let child_rel = if base.is_empty() {
-                name
-            } else {
-                format!("{base}/{name}")
+            let below = |dir: &str| {
+                if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                }
             };
-            let meta = if meta.file_type().is_symlink() {
-                match self
-                    .resolve(&child_rel)
-                    .and_then(|p| Ok(std::fs::metadata(p)?))
-                {
-                    Ok(m) => m,
+            let child_rel = below(base);
+            let info = if meta.file_type().is_symlink() {
+                match self.stat(&child_rel) {
+                    Ok(info) => info,
                     Err(_) => continue,
                 }
             } else {
-                meta
+                to_info(&child_rel, real.as_deref().map(below), &meta)
             };
-            out.push(to_info(&child_rel, &meta));
+            out.push(info);
         }
         out.sort_by(|a, b| {
             b.is_dir
@@ -397,13 +454,13 @@ impl Provider for LocalProvider {
     }
 
     fn stat(&self, rel: &str) -> Result<FileInfo> {
-        let abs = self.resolve(rel)?;
+        let (abs, real) = self.locate(rel)?;
         let meta = std::fs::metadata(abs)?;
-        Ok(to_info(&clean_rel(rel)?, &meta))
+        Ok(to_info(&clean_rel(rel)?, real, &meta))
     }
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
-        let abs = self.resolve(rel)?;
+        let (abs, real) = self.locate(rel)?;
         // Check first: Windows refuses to open() a directory ("access
         // denied"), which would otherwise surface as a 500, and opening a
         // named pipe would block until somebody writes to it.
@@ -420,7 +477,7 @@ impl Provider for LocalProvider {
         if meta.is_dir() {
             return Err(Error::IsDir);
         }
-        Ok((f, to_info(&clean_rel(rel)?, &meta)))
+        Ok((f, to_info(&clean_rel(rel)?, real, &meta)))
     }
 
     fn link(&self, rel: &str) -> Result<Option<String>> {
@@ -536,6 +593,30 @@ mod tests {
             .map(|f| f.path)
             .collect();
         assert!(!names.iter().any(|n| n.starts_with("link")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_tell_where_they_lead() {
+        use std::os::unix::fs::symlink;
+        let (_d, p) = tree();
+        let link = |to: &str, name: &str| symlink(to, p.root().join(name)).unwrap();
+        link("a", "folder");
+        link("folder/b/f.txt", "file"); // a link by way of another
+        link(".", "loop");
+        let real = |rel: &str| p.stat(rel).unwrap().real;
+        assert_eq!(real("a/b/f.txt"), None);
+        assert_eq!(real("folder").as_deref(), Some("a/"));
+        assert_eq!(real("folder/b").as_deref(), Some("a/b/"));
+        assert_eq!(real("file").as_deref(), Some("a/b/f.txt"));
+        assert_eq!(real("loop").as_deref(), Some(""));
+        assert_eq!(real("loop/loop/top.txt").as_deref(), Some("top.txt"));
+        assert_eq!(p.open("file").unwrap().1.real, real("file"));
+        for dir in ["", "a", "folder", "folder/b", "loop"] {
+            for f in p.list_dir(dir).unwrap() {
+                assert_eq!(p.stat(&f.path).unwrap(), f);
+            }
+        }
     }
 
     #[test]
