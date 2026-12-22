@@ -11,15 +11,16 @@ use crate::config::{Config, Transcode, SECRETS};
 use crate::error::{Error, Result};
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 /// Plain containers only: nothing that refers to other files.
@@ -211,6 +212,8 @@ pub struct Transcoder {
     /// Can this ffmpeg turn HDR colours into ordinary ones?
     tonemap: bool,
     slots: Arc<Semaphore>,
+    /// How to end what is being converted, by user and player.
+    players: Mutex<HashMap<(i64, String), Weak<Notify>>>,
 }
 
 /// The program, without our secrets, and gone when we lose interest.
@@ -267,6 +270,7 @@ impl Transcoder {
                             .iter()
                             .all(|f| filters.contains(f)),
                         slots: Arc::new(Semaphore::new(cfg.transcode_max)),
+                        players: Mutex::default(),
                     });
                 }
                 Ok(Ok(out)) => {
@@ -294,7 +298,39 @@ impl Transcoder {
     /// Starts converting `file` at `start` seconds; may end before the video
     /// does. `path` is for systems where a program cannot be given an opened
     /// file.
-    pub async fn start(&self, mut file: File, path: PathBuf, start: f64) -> Result<Converted> {
+    ///
+    /// `player` (a user and a name, empty for none) jumped to another place if
+    /// it asks again. Its old connection may be closed much later, by some
+    /// browsers and proxies, so that is not waited for.
+    pub async fn start(
+        &self,
+        file: File,
+        path: PathBuf,
+        start: f64,
+        player: (i64, String),
+    ) -> Result<Converted> {
+        let replaced = Arc::new(Notify::new());
+        if !player.1.is_empty() {
+            let mut players = self.players.lock().unwrap_or_else(PoisonError::into_inner);
+            players.retain(|_, p| p.strong_count() > 0);
+            let before = players.insert(player, Arc::downgrade(&replaced));
+            if let Some(before) = before.and_then(|p| p.upgrade()) {
+                before.notify_one();
+            }
+        }
+        tokio::select! {
+            r = self.convert(file, path, start, replaced.clone()) => r,
+            _ = replaced.notified() => Err(Error::conflict("the player asked for something else")),
+        }
+    }
+
+    async fn convert(
+        &self,
+        mut file: File,
+        path: PathBuf,
+        start: f64,
+        replaced: Arc<Notify>,
+    ) -> Result<Converted> {
         let slot = timeout(QUEUE, self.slots.clone().acquire_owned())
             .await
             .map_err(|_| {
@@ -328,7 +364,12 @@ impl Transcoder {
             return Err(cannot());
         }
         let (tx, rx) = mpsc::channel(4);
-        tokio::spawn(pump(child, out, first, tx, slot));
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = pump(child, out, first, tx, slot) => {}
+                _ = replaced.notified() => {}
+            }
+        });
         let body = futures_util::stream::unfold(Some(rx), |rx| async {
             let mut rx = rx?;
             match rx.recv().await {
@@ -383,7 +424,7 @@ impl Transcoder {
         add(&["-ss", &format!("{start:.3}"), "-i", input]);
         if sound == Sound::Silence {
             add(&["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
-            add(&["-t", "20"]);
+            add(&["-t", "20", "-shortest"]);
         }
         add(&["-map", "0:V:0", "-sn", "-dn"]);
         add(&["-map_metadata", "-1", "-map_chapters", "-1"]);

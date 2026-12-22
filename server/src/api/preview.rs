@@ -360,6 +360,9 @@ pub struct VideoQuery {
     /// Seconds into the video.
     #[serde(default)]
     start: f64,
+    /// Tells the caller's players apart: each has one conversion at a time.
+    #[serde(default)]
+    player: String,
 }
 
 /// A video converted by the server's GPU while it is sent, for browsers that
@@ -375,7 +378,10 @@ pub async fn video_by_path(
     if !state.can(&p, sid, &path, Action::Transcode).await {
         return Err(Error::Forbidden("you may not have videos converted".into()).into());
     }
-    if kind_for(&path).kind != "video" || !(q.start.is_finite() && q.start >= 0.0) {
+    if kind_for(&path).kind != "video"
+        || !(q.start.is_finite() && q.start >= 0.0)
+        || q.player.len() > 64
+    {
         return Err(Error::invalid("this video cannot be converted").into());
     }
     let Some(transcoder) = state.transcoder().await else {
@@ -392,7 +398,8 @@ pub async fn video_by_path(
             Ok((file, on_disk))
         })
         .await?;
-    let video = transcoder.start(file, on_disk, q.start).await?;
+    let player = (p.user_id, q.player);
+    let video = transcoder.start(file, on_disk, q.start, player).await?;
     let mut res = Response::builder()
         .header(header::CONTENT_TYPE, video.mime)
         .header(

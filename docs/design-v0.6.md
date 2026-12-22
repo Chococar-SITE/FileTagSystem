@@ -1357,7 +1357,8 @@ GET /api/files/:id/preview
 GET /api/files/:id/raw                        串流原始位元組（支援 Range；本地代理 / 雲端 302）
 GET /api/files/:id/archive                    列出壓縮檔內目錄結構（不解壓）
 GET /api/files/:id/archive/entry?path=...     串流壓縮檔內單一 entry（進階 / 預留）
-GET /api/storages/:id/video?path=&start=      伺服器轉檔後的影片,從第 start 秒開始(§9.9)
+GET /api/storages/:id/video?path=&start=&player=
+                                              伺服器轉檔後的影片,從第 start 秒開始(§9.9)
 ```
 
 > 亦可將 `raw` 與既有下載端點合併;by-path 場景比照 §5.9——先 lazy materialize,或直接以即時 `GetFile()` 取得 metadata 而不落庫。
@@ -1392,7 +1393,7 @@ GET /api/storages/:id/video?path=&start=      伺服器轉檔後的影片,從第
 - **編碼器**(`TRANSCODE`,預設 `auto`):啟動時實際編碼一小段來挑選第一個可用的 NVENC → QSV → VA-API(每個 `/dev/dri/renderD*`)→ AMF → VideoToolbox;光看 ffmpeg 支援清單無法得知硬體與驅動能不能用。全部失敗就是不可用——**不會自動退回 CPU**,那要明確設 `cpu`。
 - **輸出**:H.264 + AAC 的 fragmented MP4,最高 1080p,HDR 轉為 SDR(ffmpeg 需有 `zscale`),最多每秒 60 格,去交錯、依旋轉資訊轉正。邊轉邊送,不落地、不快取。回應帶 `Content-Type`(含 codecs)與 `X-Duration`。
 - **播放**(`web/src/player.rs`):以 Media Source Extensions 餵給 `<video>`,時間軸就是整部影片;跳到還沒載入的位置時,以 `start=` 開新的連線。預先載入 45 秒後停止讀取,靠背壓讓 ffmpeg 停下來等。檔案的聲音比畫面早結束(或中間斷開)時,伺服器在那一段補靜音、每次只送 20 秒,播放器再接著要——瀏覽器只播放聲音與畫面都有的部分,少了一邊就會卡住。
-- **資源**:同時轉檔數以 `TRANSCODE_MAX`(預設 2)為限,滿了等 5 秒後回 409。連線一斷就終止 ffmpeg;60 秒沒有讀取(暫停、失聯)也終止並**中斷連線**(不是正常結束,否則播放器會以為影片播完了),播放器需要時從緩衝的末端接續。反向代理不可緩衝此回應(`X-Accel-Buffering: no`)。
+- **資源**:同時轉檔數以 `TRANSCODE_MAX`(預設 2)為限,滿了等 5 秒後回 409。連線一斷就終止 ffmpeg;同一個播放器(`player`,由前端隨機產生)再次請求時,直接頂替它先前的轉檔——有些瀏覽器與代理要好幾秒才會真的關閉舊連線,等它會讓跳轉撞上名額上限。60 秒沒有讀取(暫停、失聯)也終止並**中斷連線**(不是正常結束,否則播放器會以為影片播完了),播放器需要時從緩衝的末端接續。反向代理不可緩衝此回應(`X-Accel-Buffering: no`)。
 - **安全**:ffmpeg 處理的是不可信的檔案。交給它的是已通過 `verify_opened` 的檔案(Unix 上經由標準輸入)而非路徑;`-protocol_whitelist file` 與 `-format_whitelist`(只含一般容器格式)擋掉 HLS / concat 之類會引用其他檔案或網址的「影片」;子程序的環境變數移除我們的密鑰(`config::SECRETS`)。ffmpeg 以伺服器的身分執行,請保持更新。
 
 ---

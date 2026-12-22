@@ -7,6 +7,7 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::*;
 use filetag_server::config::Transcode;
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -194,6 +195,15 @@ async fn a_place_is_free_again_when_the_viewer_leaves() {
     drop(watching);
     let r = w.admin.open(Method::GET, &url, None, &[]).await;
     assert_eq!(r.status(), StatusCode::OK);
+    drop(r);
+
+    // Someone who jumps ahead does not wait for the old connection to end.
+    let url = format!("{url}&player=a");
+    let before = w.admin.open(Method::GET, &url, None, &[]).await;
+    let r = w.admin.get(&format!("{url}&start=15")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let cut_off = before.into_body().collect().await;
+    assert!(cut_off.is_err(), "not to be taken for the end of the video");
 }
 
 /// To ffmpeg, a playlist is a list of files to open, whatever its name.

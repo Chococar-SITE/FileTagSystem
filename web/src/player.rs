@@ -115,12 +115,19 @@ struct Player {
 }
 
 impl Player {
-    /// What is there around `at`, as (start, end) in seconds.
-    fn range_at(&self, at: f64) -> Option<(f64, f64)> {
+    /// What is there around `at`, as (start, end) in seconds. It may start up
+    /// to `later` seconds after `at`.
+    fn range(&self, at: f64, later: f64) -> Option<(f64, f64)> {
         let ranges = self.buffer.buffered().ok()?;
         (0..ranges.length())
             .filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)))
-            .find(|(start, end)| start - 0.6 <= at && at <= end + 0.1)
+            .find(|(start, end)| start - later <= at && at <= end + 0.1)
+    }
+
+    /// What can be played at `at`. Strict: with a gap just ahead, the browser
+    /// would wait forever.
+    fn range_at(&self, at: f64) -> Option<(f64, f64)> {
+        self.range(at, 0.05)
     }
 
     fn closed(&self) -> bool {
@@ -200,6 +207,7 @@ pub async fn play(
     .await;
     let _ = Url::revoke_object_url(&link);
 
+    let url = format!("{url}&player={}", js_sys::Math::random());
     let (first, mime, duration) = Connection::open(&url, 0.0).await?;
     let mut connection = Some(first);
     if stopped.load(Ordering::Relaxed) {
@@ -251,7 +259,7 @@ pub async fn play(
                 Ok(Some(piece)) => {
                     player.append(&piece, &stopped).await;
                     c.fruitless += piece.length();
-                    if let Some((_, e)) = player.range_at(c.next).filter(|(_, e)| *e > c.next) {
+                    if let Some((_, e)) = player.range(c.next, 0.6).filter(|(_, e)| *e > c.next) {
                         c.next = e;
                         c.fruitless = 0;
                     }
@@ -262,7 +270,7 @@ pub async fn play(
                 }
                 Ok(None) => {
                     end = Some(c.next);
-                    if player.range_at(c.next).is_some() {
+                    if player.range(c.next, 0.6).is_some() {
                         let _ = player.source.end_of_stream();
                     }
                 }
