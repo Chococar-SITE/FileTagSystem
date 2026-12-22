@@ -466,6 +466,7 @@ async fn an_unreadable_cover_is_replaced() {
         assert_eq!(r.status, StatusCode::OK);
         let img = image::load_from_memory(&r.body).unwrap();
         assert_eq!((img.width(), img.height()), want);
+    }
 }
 
 /// Each entry says whether the caller may tag it: the rules on the item
