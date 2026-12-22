@@ -44,6 +44,9 @@ pub struct MeResponse {
     /// (`REQUIRE_ADMIN_2FA`).
     #[serde(default)]
     pub admin_needs_2fa: bool,
+    /// System-level `manage`: may edit the vocabulary and add storages.
+    #[serde(default)]
+    pub can_manage: bool,
     /// Access-token lifetime in seconds, so the UI can renew ahead of expiry.
     #[serde(default)]
     pub access_ttl_secs: u64,
@@ -312,6 +315,9 @@ pub struct FileEntry {
 pub struct FileListing {
     pub path: String,
     pub entries: Vec<FileEntry>,
+    /// What the caller may do in this folder, so the UI can offer just that.
+    #[serde(default)]
+    pub can: perm::PermSet,
 }
 
 /// A remembered `files` row.

@@ -1,7 +1,7 @@
 //! Alist-style live browsing with tags inline (§5.6, §5.9).
 
 use crate::api;
-use crate::app::{notice, vocab};
+use crate::app::{notice, vocab, Session};
 use crate::components::{Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
 use crate::util::{browse_href, group_fields, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
@@ -21,6 +21,7 @@ fn is_image(path: &str) -> bool {
 pub fn BrowserPage() -> impl IntoView {
     let query = use_query_map();
     let navigate = use_navigate();
+    let session = expect_context::<Session>();
     let storage =
         Memo::new(move |_| query.with(|q| q.get("s").and_then(|s| s.parse::<i64>().ok())));
     let path = Memo::new(move |_| query.with(|q| q.get("p").unwrap_or_default()));
@@ -119,13 +120,40 @@ pub fn BrowserPage() -> impl IntoView {
         }
     };
 
+    // What the user may do in this folder; nothing until the listing is in.
+    let can = Memo::new(move |_| {
+        listing
+            .get()
+            .and_then(|r| r.ok())
+            .flatten()
+            .map(|l| l.can)
+            .unwrap_or_default()
+    });
+    // The open panel shows whether the item has a chosen cover; follow a change
+    // of it. (Tags it loads itself — replacing the item for those would reset
+    // the picker between two tags.)
+    Effect::new(move |_| {
+        if let Some(Ok(Some(l))) = listing.get() {
+            let Some(open) = focus.get_untracked() else {
+                return;
+            };
+            let fresh = l.entries.into_iter().find(|e| e.path == open.path);
+            if fresh
+                .as_ref()
+                .is_some_and(|f| f.thumbnail_path != open.thumbnail_path)
+            {
+                focus.set(fresh);
+            }
+        }
+    });
+
     // Missing items of this storage (shown as a warning badge).
     let missing_total = LocalResource::new(move || {
         let s = storage.get();
         version.get();
         async move {
             match s {
-                Some(s) => api::missing(s).await.map(|m| m.total).unwrap_or(0),
+                Some(s) => api::missing_count(s).await.unwrap_or(0),
                 None => 0,
             }
         }
@@ -187,16 +215,19 @@ pub fn BrowserPage() -> impl IntoView {
                             </a>
                         })
                     }}
-                    <ScanControl
-                        sid=Signal::derive(move || storage.get().unwrap_or_default())
-                        path=Signal::derive(move || path.get())
-                        on_done=Callback::new(move |_| version.update(|v| *v += 1))
-                    />
+                    <Show when=move || can.get().manage>
+                        <ScanControl
+                            sid=Signal::derive(move || storage.get().unwrap_or_default())
+                            path=Signal::derive(move || path.get())
+                            on_done=Callback::new(move |_| version.update(|v| *v += 1))
+                        />
+                    </Show>
                 </Show>
             </div>
 
             {move || match storages.get() {
-                Some(Ok(list)) if list.is_empty() => view! { <AddStorage on_added=Callback::new(move |_| version.update(|v| *v += 1))/> }.into_any(),
+                Some(Ok(list)) if list.is_empty() && session.can_manage.get() => view! { <AddStorage on_added=Callback::new(move |_| version.update(|v| *v += 1))/> }.into_any(),
+                Some(Ok(list)) if list.is_empty() => view! { <div class="empty"><p>"目前沒有您可以瀏覽的內容。"</p><p class="hint">"請聯絡管理員授予儲存空間或資料夾的「讀取」權限。"</p></div> }.into_any(),
                 _ => ().into_any(),
             }}
 
@@ -216,7 +247,7 @@ pub fn BrowserPage() -> impl IntoView {
                         move || match listing.get() {
                             None => view! { <p class="hint pad">"載入中…"</p> }.into_any(),
                             Some(Err(e)) => view! { <p class="error pad">{e.to_string()}</p> }.into_any(),
-                            Some(Ok(None)) => view! { <p class="hint pad">"請先選擇儲存空間"</p> }.into_any(),
+                            Some(Ok(None)) => ().into_any(),
                             Some(Ok(Some(l))) if l.entries.is_empty() => view! { <p class="hint pad">"此資料夾是空的"</p> }.into_any(),
                             Some(Ok(Some(_))) => {
                                 let sid = storage.get_untracked().unwrap_or_default();
@@ -245,9 +276,9 @@ pub fn BrowserPage() -> impl IntoView {
                     let sid = storage.get()?;
                     if !selected.get().is_empty() {
                         let entries = listing.get().and_then(|r| r.ok()).flatten().map(|l| l.entries).unwrap_or_default();
-                        Some(view! { <BatchPanel sid=sid entries=entries selected=selected version=version/> }.into_any())
+                        Some(view! { <BatchPanel sid=sid entries=entries selected=selected version=version can_edit=can.get().write_meta/> }.into_any())
                     } else {
-                        focus.get().map(|f| view! { <TagPanel sid=sid entry=f focus=focus version=version/> }.into_any())
+                        focus.get().map(|f| view! { <TagPanel sid=sid entry=f focus=focus version=version can_edit=can.get().write_meta/> }.into_any())
                     }
                 }}
             </div>
@@ -336,6 +367,7 @@ fn TagPanel(
     entry: FileEntry,
     focus: RwSignal<Option<FileEntry>>,
     version: RwSignal<u32>,
+    can_edit: bool,
 ) -> impl IntoView {
     let notice = notice();
     let vocab = vocab();
@@ -403,7 +435,7 @@ fn TagPanel(
                                     {vals.into_iter().map(|v| {
                                         let (ft, vid, inherited) = (v.field_type_id, v.value_id, v.inherited);
                                         let remove = remove.clone();
-                                        let on_remove = (!inherited).then(|| Callback::new(move |_| remove(ft, vid)));
+                                        let on_remove = (can_edit && !inherited).then(|| Callback::new(move |_| remove(ft, vid)));
                                         match on_remove {
                                             Some(cb) => view! { <Chip chip=v.chip() on_remove=cb/> }.into_any(),
                                             None => view! { <Chip chip=v.chip()/> }.into_any(),
@@ -412,18 +444,20 @@ fn TagPanel(
                                 </div>
                                 {src.map(|s| view! {
                                     <p class="hint small">"繼承自 "<a href=browse_href(sid, &parent_dir(&s))>{if s.is_empty() { "/".to_string() } else { s.clone() }}</a>
-                                    "；在這裡套用同欄位的值即可覆蓋。"</p>
+                                    {if can_edit { "；在這裡套用同欄位的值即可覆蓋。" } else { "" }}</p>
                                 })}
                             </div>
                         }
                     }).collect_view().into_any(),
                 }}
             </section>
-            <section>
-                <h4>"新增標籤"</h4>
-                <TagPicker on_pick=add/>
-            </section>
-            <CoverActions sid=sid entry=entry.clone() version=version/>
+            {can_edit.then(|| view! {
+                <section>
+                    <h4>"新增標籤"</h4>
+                    <TagPicker on_pick=add/>
+                </section>
+                <CoverActions sid=sid entry=entry.clone() version=version/>
+            })}
         </aside>
     }
 }
@@ -435,6 +469,7 @@ fn BatchPanel(
     entries: Vec<FileEntry>,
     selected: RwSignal<Vec<String>>,
     version: RwSignal<u32>,
+    can_edit: bool,
 ) -> impl IntoView {
     let notice = notice();
     let sel = selected.get_untracked();
@@ -485,11 +520,12 @@ fn BatchPanel(
                 <h3>{move || format!("已選 {} 項", selected.get().len())}</h3>
                 <button class="btn ghost" on:click=move |_| selected.set(Vec::new())>"取消選取"</button>
             </header>
-            <section>
+            {(!can_edit).then(|| view! { <p class="hint">"您在這個資料夾沒有「編輯標籤」權限。"</p> })}
+            <section hidden=!can_edit>
                 <h4>"批次套用"</h4>
                 <TagPicker on_pick=apply action_label="套用到全部選取項目"/>
             </section>
-            <section>
+            <section hidden=!can_edit>
                 <h4>"批次移除"</h4>
                 {if chips.is_empty() {
                     view! { <p class="hint">"選取的項目沒有直接套用的標籤。"</p> }.into_any()

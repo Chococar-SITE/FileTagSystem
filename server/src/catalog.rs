@@ -241,13 +241,19 @@ pub fn get_file_by_path(c: &Connection, storage_id: i64, path: &str) -> Result<O
     .optional()?)
 }
 
-/// Rows flagged `missing` by a scan/verify (§5.8).
-pub fn list_missing(c: &Connection, storage_id: i64) -> Result<Vec<FileRow>> {
-    let mut st = c.prepare(&format!(
-        "{FILES_SELECT} WHERE storage_id=? AND path_status='missing' ORDER BY path"
-    ))?;
-    let rows = st.query_map([storage_id], file_from_row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+/// The given rows by id, in chunks well below SQLite's parameter limit.
+pub fn files_by_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, FileRow>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let sql = format!("{FILES_SELECT} WHERE id IN ({})", placeholders(chunk.len()));
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(chunk), file_from_row)?;
+        for r in rows {
+            let r = r?;
+            out.insert(r.id, r);
+        }
+    }
+    Ok(out)
 }
 
 pub fn set_thumbnail(c: &Connection, file_id: i64, thumb: &str) -> Result<()> {

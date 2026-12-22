@@ -143,44 +143,56 @@ fn a_panic_does_not_disable_writes() {
     assert_eq!(names, "ok", "the interrupted change was rolled back");
 }
 
-/// A leftover backup from an earlier attempt must not block the next start,
-/// and an older program must not touch a newer database.
+/// The first schema with data in it upgrades to the current one — even when an
+/// earlier attempt left its backup behind — and a database from a newer
+/// program is refused.
 #[test]
 fn upgrades_can_be_retried_and_downgrades_are_refused() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("t.db");
-    drop(Db::open(&path).unwrap());
-    let set_version = |v: i64| {
-        let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch(&format!("PRAGMA user_version={v}"))
-            .unwrap();
-    };
-    // Pretend the last migration is still pending and a first attempt died
-    // right after writing its backup.
-    let c = rusqlite::Connection::open(&path).unwrap();
-    let latest: i64 = c
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
+    let raw = |p: &Path| rusqlite::Connection::open(p).unwrap();
+    raw(&path)
+        .execute_batch(&format!(
+            "{}
+             INSERT INTO users(id,username,email,password_hash) VALUES (1,'ann','a@x','h');
+             INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+             INSERT INTO files(id,storage_id,path,path_status) VALUES (1,1,'a.txt','missing');
+             INSERT INTO field_types(id,name,allow_multi) VALUES (1,'f',0);
+             INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'凱爾希','/1/');
+             INSERT INTO file_fields VALUES (1,1,1);
+             PRAGMA user_version=1;",
+            include_str!("../src/db/migrations/0001_init.sql")
+        ))
         .unwrap();
-    c.execute_batch("DROP TABLE user_sessions").unwrap();
-    drop(c);
-    set_version(latest - 1);
-    std::fs::write(
-        d.path().join(format!("t.db.bak-v{}", latest - 1)),
-        b"partial",
-    )
-    .unwrap();
-    drop(Db::open(&path).expect("a stale backup is replaced"));
-    let bak =
-        rusqlite::Connection::open(d.path().join(format!("t.db.bak-v{}", latest - 1))).unwrap();
-    assert!(bak
-        .query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))
-        .is_ok());
+    let backup = d.path().join("t.db.bak-v1");
+    std::fs::write(&backup, b"partial").unwrap();
 
-    set_version(latest + 1);
-    let err = Db::open(&path)
-        .err()
-        .expect("newer schema refused")
-        .to_string();
+    let db = Db::open(&path).expect("a stale backup is replaced");
+    let (users, tagged, found): (i64, i64, i64) = db
+        .read_sync(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM users WHERE session_epoch=0),
+                        (SELECT count(*) FROM file_fields),
+                        (SELECT count(*) FROM field_value_fts WHERE text MATCH '凱爾希')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((users, tagged, found), (1, 1, 1));
+    drop(db);
+    let version = |p: &Path| -> i64 {
+        raw(p)
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(version(&backup), 1, "the backup is the old database");
+
+    let newer = version(&path) + 1;
+    raw(&path)
+        .execute_batch(&format!("PRAGMA user_version={newer}"))
+        .unwrap();
+    let err = Db::open(&path).err().expect("refused").to_string();
     assert!(err.contains("newer"), "{err}");
 }
 
@@ -302,4 +314,48 @@ async fn names_in_a_denied_folder_cannot_be_probed() {
         .get(&format!("/api/storages/{sid}/preview?path=nothing.txt"))
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "outside, 404 is honest");
+}
+
+/// A value may have more descendants than SQLite allows bound parameters.
+#[test]
+fn large_vocabularies_can_be_searched() {
+    use filetag_server::{search, tags};
+    use filetag_shared::SearchFilter;
+    let d = tempfile::tempdir().unwrap();
+    let db = open(d.path());
+    let n = 33_000i64;
+    db.write_tx_sync(|c| {
+        c.execute_batch(
+            "INSERT INTO field_types(id,name,allow_multi) VALUES (1,'t',1);
+             INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'root','/1/');
+             INSERT INTO files(id,storage_id,path) VALUES (1,1,'a.txt');",
+        )?;
+        let mut v = c.prepare(
+            "INSERT INTO field_values(id,field_type_id,parent_id,value,path) VALUES (?1,1,1,'v'||?1,'/1/'||?1||'/')",
+        )?;
+        let mut a = c.prepare("INSERT INTO file_fields VALUES (1,1,?)")?;
+        for i in 2..n {
+            v.execute([i])?;
+            if i % 2 == 0 {
+                a.execute([i])?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.read_sync(|c| {
+        let f = [SearchFilter {
+            field_type_id: 1,
+            field_value_id: 1,
+            strict: false,
+        }];
+        for inherit in [false, true] {
+            assert_eq!(search::search(c, None, &f, inherit, 50, 0)?.0.len(), 1);
+        }
+        let facets = search::facets(c, None, &[], false, 5, &mut |_, _| true)?;
+        assert_eq!(facets[0].values[0].count, 1);
+        assert_eq!(tags::unused_values(c, 1)?.len() as i64, (n - 2) / 2);
+        Ok(())
+    })
+    .unwrap();
 }

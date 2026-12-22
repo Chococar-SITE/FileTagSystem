@@ -7,7 +7,7 @@
 //! their effective (nearest-wins) tags. Facets count values among the matches
 //! for drill-down.
 
-use crate::db::{escape_like, placeholders};
+use crate::db::escape_like;
 use crate::error::{Error, Result};
 use crate::tags::{breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT};
 use filetag_shared::paths::parse_path_ids;
@@ -59,9 +59,13 @@ pub fn expand(c: &Connection, f: &SearchFilter) -> Result<Vec<i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> String {
-    args.extend(ids.iter().map(|i| Value::Integer(*i)));
-    placeholders(ids.len())
+/// The body of `IN (…)` for a list of any length, passed as ONE parameter: a
+/// value may have tens of thousands of descendants, more than SQLite allows
+/// bound parameters.
+fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> &'static str {
+    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+    args.push(Value::Text(format!("[{}]", list.join(","))));
+    "SELECT value FROM json_each(?)"
 }
 
 /// Searches; returns hits plus the keyset cursor for the next page.

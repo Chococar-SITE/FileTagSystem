@@ -507,3 +507,75 @@ fn leaving_mid_scan_filters_and_selects() {
         "每天",
     );
 }
+
+/// Someone with read access to a single folder finds it, and is offered only
+/// what they may do.
+#[test]
+fn reader_of_one_folder() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let bob = ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "bob", "password": "bob-pass-1"}),
+    );
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "作品"}),
+    );
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    let sign_in = || {
+        ui.go("/browser");
+        ui.fill("input[autocomplete=username]", "bob");
+        ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+        ui.click_text("button", "登入");
+        ui.xpath("//nav//a[contains(., 'bob')]");
+    };
+    // Without any rights: a helpful message, not an "add storage" form.
+    sign_in();
+    ui.see("目前沒有您可以瀏覽的內容");
+    assert_eq!(ui.count("form.setup"), 0);
+    ui.nav("/tags");
+    ui.see("作品");
+    assert_eq!(ui.count(".tags-side button.btn"), 0, "no 新增 button");
+    ui.go(&format!("/tags?ft={}", ft["id"]));
+    ui.see("這個欄位還沒有值");
+    assert_eq!(ui.count(".field-editor"), 0);
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/permissions",
+        serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+            "resource_type": "file", "storage_id": st["id"], "path": "作品A/角色甲",
+            "grant": {"read": true}}),
+    );
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    sign_in();
+    for step in ["作品A", "角色甲"] {
+        ui.wait_count(".row-item", 1);
+        ui.xpath(&format!(
+            "//button[contains(@class,'name') and normalize-space(.)='{step}']"
+        ))
+        .click()
+        .unwrap();
+    }
+    ui.wait_count(".row-item", 2); // 01.png, 02.png
+    ui.click_text("button", "01.png");
+    ui.see("尚無標籤");
+    assert_eq!(ui.count(".picker"), 0, "read-only: no tag picker");
+    assert_eq!(ui.count(".toolbar .btn"), 0, "read-only: no scan button");
+}

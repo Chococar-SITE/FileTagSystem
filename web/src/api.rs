@@ -268,6 +268,17 @@ pub async fn missing(storage: i64) -> ApiResult<MissingList> {
     json(M::Get, &format!("/api/storages/{storage}/missing"), None).await
 }
 
+/// How many items are missing (cheap; for the badge).
+pub async fn missing_count(storage: i64) -> ApiResult<i64> {
+    let l: MissingList = json(
+        M::Get,
+        &format!("/api/storages/{storage}/missing?count=1"),
+        None,
+    )
+    .await?;
+    Ok(l.total)
+}
+
 pub async fn forget(storage: i64, ids: Vec<i64>, all_unused: bool) -> ApiResult<CountResponse> {
     json(
         M::Post,

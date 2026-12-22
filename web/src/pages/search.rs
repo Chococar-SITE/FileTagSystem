@@ -66,18 +66,28 @@ pub fn SearchPage() -> impl IntoView {
     let results = RwSignal::new(Vec::<SearchResult>::new());
     let next = RwSignal::new(None::<i64>);
     let loading = RwSignal::new(false);
+    // Answers may overtake each other when conditions change quickly; only the
+    // one to the latest question counts.
+    let latest = StoredValue::new(0u32);
     let load = move |cursor: Option<i64>| {
+        let turn = latest.get_value() + 1;
+        latest.set_value(turn);
         let mut query = q.get_untracked();
         if query.filters.is_empty() {
             results.set(Vec::new());
             next.set(None);
+            loading.set(false);
             return;
         }
         query.limit = Some(PAGE);
         query.cursor = cursor;
         loading.set(true);
         spawn_local(async move {
-            match api::search(&query).await {
+            let answer = api::search(&query).await;
+            if latest.try_get_value() != Some(turn) {
+                return; // outdated, or the page is gone
+            }
+            match answer {
                 Ok(r) => {
                     if cursor.is_some() {
                         results.update(|v| v.extend(r.results));
@@ -225,7 +235,7 @@ pub fn SearchPage() -> impl IntoView {
                         </div> }.into_any();
                     }
                     let rs = results.get();
-                    if rs.is_empty() {
+                    if rs.is_empty() && next.get().is_none() {
                         return view! { <div class="empty"><p>{if loading.get() { "搜尋中…" } else { "沒有符合的項目" }}</p>
                             {(!q.get().inherit && !loading.get()).then(|| view! { <p class="hint">"資料夾裡的檔案只繼承標籤；可勾選「包含繼承」把它們也列出來。"</p> })}
                         </div> }.into_any();

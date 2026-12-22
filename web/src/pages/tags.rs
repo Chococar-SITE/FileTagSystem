@@ -2,7 +2,7 @@
 //! trees, with usage counts, aliases, move, merge and safe deletes.
 
 use crate::api;
-use crate::app::{notice, vocab};
+use crate::app::{notice, vocab, Session};
 use filetag_shared::{FieldType, FieldTypeInput, TreeNode};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -19,8 +19,15 @@ enum Act {
     Delete,
 }
 
+/// Editing the vocabulary takes system-level `manage`; everyone may look.
+fn can_manage() -> impl Fn() -> bool + Copy + Send + Sync + 'static {
+    let session = expect_context::<Session>();
+    move || session.can_manage.get()
+}
+
 #[component]
 pub fn TagsPage() -> impl IntoView {
+    let can_manage = can_manage();
     let vocab = vocab();
     let query = use_query_map();
     let navigate = use_navigate();
@@ -42,8 +49,12 @@ pub fn TagsPage() -> impl IntoView {
             <section class="tags-main">
                 <Guide/>
                 {move || match current() {
-                    Some(ft) => view! { <FieldEditor ft=ft.clone()/><ValueTree ft=ft/> }.into_any(),
-                    None => view! { <p class="hint pad">"從左側選擇一個欄位，或新增一個。"</p> }.into_any(),
+                    Some(ft) if can_manage() => view! { <FieldEditor ft=ft.clone()/><ValueTree ft=ft/> }.into_any(),
+                    Some(ft) => view! {
+                        <div class="card"><h3>{ft.name.clone()}</h3><p class="hint">{ft.description.clone()}</p></div>
+                        <ValueTree ft=ft/>
+                    }.into_any(),
+                    None => view! { <p class="hint pad">"從左側選擇一個欄位。"</p> }.into_any(),
                 }}
             </section>
         </div>
@@ -70,6 +81,7 @@ fn Guide() -> impl IntoView {
 
 #[component]
 fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl IntoView {
+    let can_manage = can_manage();
     let vocab = vocab();
     let notice = notice();
     let creating = RwSignal::new(false);
@@ -100,7 +112,9 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
     view! {
         <header class="side-head">
             <h3>"欄位"</h3>
-            <button class="btn small" on:click=move |_| creating.update(|c| *c = !*c)>"＋ 新增"</button>
+            <Show when=can_manage>
+                <button class="btn small" on:click=move |_| creating.update(|c| *c = !*c)>"＋ 新增"</button>
+            </Show>
         </header>
         <Show when=move || creating.get()>
             <form class="card stack" on:submit=submit>
@@ -231,6 +245,8 @@ fn matches(n: &TreeNode, q: &str) -> bool {
 #[derive(Clone, Copy)]
 struct TreeCtx {
     ft: i64,
+    /// Offer the editing buttons.
+    editable: Signal<bool>,
     version: RwSignal<u32>,
     collapsed: RwSignal<HashSet<i64>>,
     active: RwSignal<Option<(i64, Act)>>,
@@ -241,8 +257,10 @@ struct TreeCtx {
 #[component]
 fn ValueTree(ft: FieldType) -> impl IntoView {
     let notice = notice();
+    let can_manage = can_manage();
     let ctx = TreeCtx {
         ft: ft.id,
+        editable: Signal::derive(can_manage),
         version: RwSignal::new(0),
         collapsed: RwSignal::new(HashSet::new()),
         active: RwSignal::new(None),
@@ -277,7 +295,7 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
     view! {
         <div class="card">
             <div class="row">
-                <form class="row grow" on:submit=add_root>
+                <form class="row grow" on:submit=add_root hidden=move || !can_manage()>
                     <input placeholder="新增最上層的值…" required prop:value=move || new_root.get() on:input=move |ev| new_root.set(event_target_value(&ev))/>
                     <button class="btn" type="submit">"新增"</button>
                 </form>
@@ -321,7 +339,7 @@ fn render(nodes: Vec<TreeNode>, ctx: TreeCtx) -> AnyView {
                         {alias_note.map(|_| view! { <span class="badge">{format!("別名 {}", n.aliases.len())}</span> })}
                         <span class="count" title="直接 · 含子分類">{format!("{} · {}", n.direct, n.subtree)}</span>
                         <span class="spacer"></span>
-                        <span class="tree-actions">
+                        <span class="tree-actions" hidden=move || !ctx.editable.get()>
                             <button class="icon-btn" title="新增子值" on:click=move |_| act(Act::AddChild)>"＋"</button>
                             <button class="icon-btn" title="重新命名" on:click=move |_| act(Act::Rename)>"✏️"</button>
                             <button class="icon-btn" title="別名" on:click=move |_| act(Act::Aliases)>"≈"</button>

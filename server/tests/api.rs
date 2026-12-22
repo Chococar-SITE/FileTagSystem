@@ -318,6 +318,27 @@ async fn preview_raw_range_text_thumbnail_archive() {
         c.get(&format!("/api/files/{readme}/text")).await.json()["text"],
         "hello world"
     );
+    // several ranges are not supported: the header is ignored
+    let many = c
+        .req(
+            Method::GET,
+            &format!("/api/files/{readme}/raw"),
+            None,
+            &[("range", "bytes=0-1,4-5")],
+        )
+        .await;
+    assert_eq!((many.status, many.body.len()), (StatusCode::OK, 11));
+    // legacy encodings, in files and in archive member names
+    let big5 = |s: &str| encoding_rs::BIG5.encode(s).0.into_owned();
+    let story = "這是一份以舊編碼儲存的說明文件。";
+    std::fs::write(format!("{}/GameA/舊.txt", env.root), big5(story)).unwrap();
+    let r = c
+        .get(&format!(
+            "/api/storages/{sid}/text?path=GameA/%E8%88%8A.txt"
+        ))
+        .await
+        .json();
+    assert_eq!(r["text"], story);
 
     let t = c.get(&format!("/api/files/{pic}/thumbnail")).await;
     assert_eq!(t.status, StatusCode::OK);
@@ -751,19 +772,26 @@ async fn account_and_admin_management() {
     assert_eq!(row["principal_name"], "editors");
     assert_eq!(row["resource_label"], "main:GameA/");
     assert_eq!(row["grant"]["read"], true);
-    // carol (via the group) can now read GameA/ but not the storage root
+    // carol (via the group) can now read GameA/, and find her way there from
+    // the storage root — which shows nothing else
     assert_eq!(
         c.get(&format!("/api/files?storage_id={sid}&path=GameA/"))
             .await
             .status,
         StatusCode::OK
     );
-    assert_eq!(
-        c.get(&format!("/api/files?storage_id={sid}&path="))
-            .await
-            .status,
-        StatusCode::FORBIDDEN
-    );
+    let root = c
+        .get(&format!("/api/files?storage_id={sid}&path="))
+        .await
+        .json();
+    assert_eq!(root["can"]["read"], false);
+    let seen: Vec<&str> = root["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(seen, ["GameA/"]);
     let eff = a
         .get(&format!(
             "/api/permissions/effective?user_id={carol}&resource_type=file&resource_id={}",
