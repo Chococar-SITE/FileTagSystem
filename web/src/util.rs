@@ -233,6 +233,9 @@ pub fn zh_error(msg: &str) -> String {
         "the server has no permission to read this" => {
             "伺服器程式沒有權限讀取這個項目，請檢查檔案系統的權限"
         }
+        "the item is there again, or cannot be checked; scan the storage again" => {
+            "這個項目可能已經回到原位，或目前無法確認；請重新掃描後再處理"
+        }
         "the storage's folder is not available" => {
             "找不到這個儲存空間的根目錄（磁碟沒有掛載，或資料夾已被移走？）"
         }

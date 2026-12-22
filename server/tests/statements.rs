@@ -161,6 +161,23 @@ async fn large_changes_take_few_statements() {
         .await;
     assert_eq!(r.json()["count"], ITEMS * 2);
     few("forgetting");
+    let late = env.db.write_sync(|c| {
+        c.execute_batch(&format!(
+            "INSERT INTO files(storage_id,path,is_dir,path_status)
+               SELECT {sid}, 'Late/' || i, FALSE, 'missing' FROM generate_series(1,{ITEMS}) AS i;
+             INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read)
+               SELECT 'user', {bob_id}, 'file', id, TRUE FROM files WHERE path LIKE 'Late/%';"
+        ))?;
+        Ok(c.insert(
+            "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?,'Late/',TRUE,'missing')",
+            [sid],
+        )?)
+    });
+    n.store(0, Ordering::Relaxed);
+    let body = json!({"ids": [late.unwrap()], "below": true});
+    let r = a.post(&format!("{missing}/forget"), body).await;
+    assert_eq!(r.json()["count"], ITEMS + 1);
+    few("forgetting a folder");
 
     let to = FileInfo {
         path: "GameB/".into(),

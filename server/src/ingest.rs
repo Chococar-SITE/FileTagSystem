@@ -274,6 +274,24 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
     Ok(out)
 }
 
+/// Fails unless none of the remembered `items` (path by id) is there any more,
+/// as far as the disk can tell.
+pub fn confirm_gone(root: &Path, items: HashMap<i64, String>) -> Result<()> {
+    let known = items.into_iter().map(|(id, path)| Known {
+        id,
+        path,
+        missing: false,
+    });
+    let known: Vec<_> = known.collect();
+    let n = known.len();
+    if wrong(root, known, &AtomicBool::new(false))?.len() == n {
+        return Ok(());
+    }
+    Err(Error::conflict(
+        "the item is there again, or cannot be checked; scan the storage again",
+    ))
+}
+
 /// What a completed scan covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scanned {

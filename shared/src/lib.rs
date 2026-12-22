@@ -410,6 +410,13 @@ pub struct ForgetRequest {
     pub ids: Vec<i64>,
     #[serde(default)]
     pub all_unused: bool,
+    /// With each folder of `ids` also what is missing below it, as far as the
+    /// caller may see it and could forget it.
+    #[serde(default)]
+    pub below: bool,
+    /// Only count what would go.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

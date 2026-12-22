@@ -3,7 +3,9 @@ use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
 use crate::catalog;
+use crate::db::Connection;
 use crate::error::Error;
+use crate::ingest;
 use crate::models::{Action, Permission};
 use crate::perm::Resolver;
 use crate::relink;
@@ -332,8 +334,9 @@ pub async fn missing(
     ))
 }
 
-/// Forgets missing rows (selected ids, and/or every one carrying nothing).
-/// Dropping an item's permission rules takes the right to revoke them.
+/// Forgets missing rows (selected ids, also with what is below them, and/or
+/// every one carrying nothing), or just counts them. Dropping an item's
+/// permission rules takes the right to revoke them.
 pub async fn forget_missing(
     State(state): State<AppState>,
     p: Principal,
@@ -344,24 +347,52 @@ pub async fn forget_missing(
     let rules = state.resolver(&p, id).await?;
     let admin = state.admin_2fa_gate(&p).await.is_ok();
     let uid = p.user_id;
-    let count = state
-        .db
-        .write_tx(move |c| {
-            let manage = |path: &str| rules.check(path, Action::Manage);
-            let may = |rule: &Permission, path: &str| admin && rules.may_drop(rule, path);
-            let n = relink::forget(c, id, &req.ids, req.all_unused, &manage, &may)?;
-            audit::log(
-                c,
-                Some(uid),
-                audit::FILE_FORGET,
-                Some("storage"),
-                Some(id),
-                Some(json!({"count": n})),
-            )?;
-            Ok(n)
-        })
-        .await?;
-    Ok(axum::Json(CountResponse { count }))
+    if req.below {
+        // What is below was not looked at one by one, so a folder that came
+        // back since the last scan must not lose all of it.
+        let ids = req.ids.clone();
+        let named = state
+            .db
+            .read(move |c| relink::missing_paths(c, id, &ids))
+            .await?;
+        if !named.values().all(|p| rules.check(p, Action::Manage)) {
+            return Err(Error::forbidden().into());
+        }
+        state
+            .files(id, move |prov| ingest::confirm_gone(prov.root(), named))
+            .await?;
+    }
+    let dry_run = req.dry_run;
+    let targets = move |c: &Connection| {
+        let see = |path: &str| rules.check(path, Action::Read);
+        let manage = |path: &str| rules.check(path, Action::Manage);
+        let may = |rule: &Permission, path: &str| admin && rules.may_drop(rule, path);
+        let below: Option<&dyn Fn(&str) -> bool> = if req.below { Some(&see) } else { None };
+        relink::forgettable(c, id, &req.ids, req.all_unused, below, &manage, &may)
+    };
+    let count = if dry_run {
+        state.db.read(move |c| Ok(targets(c)?.len())).await?
+    } else {
+        state
+            .db
+            .write_tx(move |c| {
+                let gone = targets(c)?;
+                relink::forget(c, &gone)?;
+                audit::log(
+                    c,
+                    Some(uid),
+                    audit::FILE_FORGET,
+                    Some("storage"),
+                    Some(id),
+                    Some(json!({"count": gone.len()})),
+                )?;
+                Ok(gone.len())
+            })
+            .await?
+    };
+    Ok(axum::Json(CountResponse {
+        count: count as i64,
+    }))
 }
 
 /// Relinks a remembered item to its new path; a relinked folder is rescanned.

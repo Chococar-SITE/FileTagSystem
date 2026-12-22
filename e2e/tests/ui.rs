@@ -418,6 +418,21 @@ fn large_folder_pages_and_filter() {
     ui.wait_count(".row-item", 300);
     ui.click_text("button", "顯示更多（還有 400 項）");
     ui.wait_count(".row-item", 600);
+    // Another order, or fewer rows, are seen from the start.
+    let top = "String(document.querySelector('.listing').scrollTop)";
+    let scroll = || {
+        ui.run("document.querySelector('.listing').scrollTop = 6000");
+        ui.wait_text(top, "6000");
+    };
+    scroll();
+    ui.run(
+        "(e => { e.value = e.options[1].value; e.dispatchEvent(new Event('change', { bubbles: true })) })(document.querySelector('.list-head select'))",
+    );
+    ui.wait_count(".row-item", 300);
+    ui.wait_text(top, "0");
+    scroll();
+    ui.fill(".list-filter", "f");
+    ui.wait_text(top, "0");
     ui.fill(".list-filter", "f69");
     ui.wait_count(".row-item", 10); // f690..f699
     ui.fill(".list-filter", "");
@@ -810,6 +825,25 @@ fn keyboard_double_click_and_phone() {
     ui.row_button("readme.txt", "標籤").focus().unwrap();
     ui.tab.press_key("Enter").unwrap();
     ui.wait_text(FOCUS, "項目的標籤");
+    let topic = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "主題", "allow_multi": true}),
+    );
+    let values: Vec<_> = ["戰後臺灣攝影", "街頭與市場", "人物肖像", "黑白底片"]
+        .iter()
+        .map(|v| {
+            let v = serde_json::json!({"field_type_id": topic["id"], "value": v});
+            let v = ui.api("POST", "/api/field-values", v);
+            serde_json::json!({"field_type_id": topic["id"], "field_value_id": v["id"]})
+        })
+        .collect();
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": [{"storage_id": st["id"], "path": "作品A/readme.txt"}],
+            "apply": values}),
+    );
 
     let grant = |action: &str| {
         serde_json::json!({"principal_type": "user", "principal_id": 1,
@@ -879,6 +913,22 @@ fn keyboard_double_click_and_phone() {
         "儲存空間",
     );
     ui.wait_text(in_view, "true");
+    // However many tags a file has, and however long its name is, its buttons
+    // stay beside its name.
+    let long = "作品A/IMG_20240503_123456_original_from_the_camera_0001.jpg";
+    std::fs::write(server.library.join(long), png()).unwrap();
+    ui.go("/browser?s=1&p=%E4%BD%9C%E5%93%81A%2F");
+    ui.wait_count(".row-item .chip", 4);
+    let beside = "(() => {
+        const rows = [...document.querySelectorAll('.row-item')];
+        return String(rows.some(r => r.querySelector('.name').textContent.length > 40) && rows.every(row => {
+            const [name, preview, tags] = ['.name', '.icon-btn', '.tag-btn'].map(
+                css => row.querySelector(css).getBoundingClientRect());
+            return [preview, tags].every(
+                b => b.top < name.bottom && b.bottom > name.top && b.left >= name.right);
+        }));
+    })()";
+    ui.wait_text(beside, "true");
 }
 
 /// Someone with read access to a single folder finds it, and is offered only
@@ -1750,6 +1800,40 @@ fn missing_items_keep_input() {
         ui.text_of("document.querySelector('td input').value"),
         "作品A/new.png"
     );
+
+    // A folder goes with what was in it, once it is said how much that is.
+    let topic = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "主題"}),
+    );
+    let value = ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": topic["id"], "value": "舊"}),
+    );
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({
+            "targets": [{"storage_id": st["id"], "path": "作品A/角色乙/01.png"}],
+            "apply": [{"field_type_id": topic["id"], "field_value_id": value["id"]}],
+        }),
+    );
+    std::fs::remove_dir_all(server.library.join("作品A")).unwrap();
+    scan();
+    ui.go(&format!("/missing?s={}", st["id"]));
+    ui.see("共 7 項");
+    let row = "//tr[contains(., '作品A/') and contains(., '裡面的項目有標籤')][1]";
+    ui.xpath(&format!("{row}//button[normalize-space(.)='清除']"))
+        .click()
+        .unwrap();
+    ui.see("裡面的 5 項紀錄會一起清除");
+    ui.see("共 7 項");
+    ui.click_text("button", "確定清除");
+    ui.see("已清除 6 筆紀錄");
+    ui.see("共 1 項");
+    ui.see("作品B/cover.png");
 }
 
 /// The device list follows a password change, and a tag is not offered for

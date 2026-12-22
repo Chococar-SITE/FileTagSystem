@@ -399,6 +399,36 @@ impl LocalProvider {
         Ok(self.locate(rel)? == *at)
     }
 
+    /// A program may just have saved the file anew: that happens once, not
+    /// time after time.
+    fn retry<T>(find: impl Fn() -> Result<Option<T>>) -> Result<T> {
+        for _ in 0..5 {
+            if let Some(found) = find()? {
+                return Ok(found);
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    /// The folder `rel`, to be read; `None` if the path changed meanwhile.
+    fn try_read_dir(&self, rel: &str) -> Result<Option<(std::fs::ReadDir, Located)>> {
+        let at = self.locate(rel)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let dir = File::open(&at.abs)?;
+            if !self.verify_opened(&dir, rel, &at)? {
+                return Ok(None);
+            }
+            // The one that is open, whatever is at its path by now.
+            if let Ok(rd) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) {
+                return Ok(Some((rd, at)));
+            }
+        }
+        let rd = std::fs::read_dir(&at.abs)?;
+        Ok((self.locate(rel)? == at).then_some((rd, at)))
+    }
+
     /// [`Provider::open`]; `None` if the path changed meanwhile.
     fn try_open(&self, rel: &str) -> Result<Option<(File, FileInfo)>> {
         let at = self.locate(rel)?;
@@ -515,15 +545,18 @@ impl Provider for LocalProvider {
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
-        let Located { abs, real, .. } = self.locate(rel)?;
-        let rd = std::fs::read_dir(&abs)?;
+        let (
+            rd,
+            Located {
+                real, canonical, ..
+            },
+        ) = Self::retry(|| self.try_read_dir(rel))?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
-        let real_dir = std::fs::canonicalize(&abs)?;
         let mut out: Vec<FileInfo> = Vec::new();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            if is_private(&real_dir.join(entry.file_name())) {
+            if is_private(&canonical.join(entry.file_name())) {
                 continue;
             }
             // Follow symlinks for the type, but skip ones escaping the root.
@@ -563,14 +596,7 @@ impl Provider for LocalProvider {
     }
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
-        // A program may just have saved the file anew: that happens once, not
-        // time after time.
-        for _ in 0..5 {
-            if let Some(opened) = self.try_open(rel)? {
-                return Ok(opened);
-            }
-        }
-        Err(Error::NotFound)
+        Self::retry(|| self.try_open(rel))
     }
 
     fn link(&self, rel: &str) -> Result<Option<String>> {

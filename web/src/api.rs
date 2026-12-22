@@ -327,11 +327,11 @@ pub async fn missing_count(storage: i64) -> ApiResult<i64> {
     Ok(l.total)
 }
 
-pub async fn forget(storage: i64, ids: Vec<i64>, all_unused: bool) -> ApiResult<CountResponse> {
+pub async fn forget(storage: i64, what: &ForgetRequest) -> ApiResult<CountResponse> {
     json(
         M::Post,
         &format!("/api/storages/{storage}/missing/forget"),
-        to_value(&ForgetRequest { ids, all_unused }),
+        to_value(what),
     )
     .await
 }

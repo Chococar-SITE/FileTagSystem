@@ -264,8 +264,12 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
     border-left: 0; border-top: 1px solid var(--border); border-radius: 12px 12px 0 0; box-shadow: 0 -4px 24px rgba(0,0,0,.18); }
   .browser-main:has(> .side) .listing { padding-bottom: 60vh; }
   .row-item { flex-wrap: wrap; row-gap: 2px; }
-  .row-item .name { max-width: calc(100% - 90px); }
+  /* All the room there is, but never a line of its own. */
+  .row-item .name { flex: 1 1 0; max-width: none; }
+  .row-item > .spacer { display: none; }
   .row-item > .muted.small { display: none; } /* size: in the preview */
+  /* On lines of their own, or they push the buttons down to the next row. */
+  .row-item > .chips { order: 1; flex-basis: 100%; }
   .list-filter { flex: 1; width: auto; }
   /* No room, and the sheet says the same; there for the keyboard. */
   .list-head .picked:not(:focus) { position: absolute; clip-path: inset(50%); white-space: nowrap; }
@@ -282,6 +286,7 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .table:has(code) { word-break: keep-all; }
   .table td:has(> code) { min-width: 260px; }
   .table td:has(> .chips) { min-width: 140px; }
+  .table td.actions .small:not(.btn) { white-space: normal; text-align: left; }
   .tree { --step: 12px; }
   .tree-row { flex-wrap: wrap; }
   .drawer { width: 100vw; }
