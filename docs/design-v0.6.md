@@ -1353,7 +1353,7 @@ DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permis
 POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
 GET    /api/storages/:id/missing          {total, items:[{file, tags, permissions, only_below, candidate}]},本身或其下帶有標籤、封面、權限者在前
 POST   /api/storages/:id/missing/forget   {ids?, all_unused?, below?, dry_run?}:清除遺失紀錄(標籤一併刪除);`all_unused` 不會刪除底下仍帶有資料的資料夾;`below` 連同 `ids` 中資料夾底下的遺失紀錄;`dry_run` 只回傳會清除幾筆
-POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,之後自動重掃
+POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,回應前先到磁碟確認它們在不在(不等掃描),之後自動重掃
 PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料夾封面
 ```
 

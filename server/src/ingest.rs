@@ -195,16 +195,7 @@ impl<'a> Ingestor<'a> {
         let wrong: HashSet<Known> = wrong(rows)?.into_iter().collect();
         self.db.write_tx_sync(|tx| {
             if !wrong.is_empty() {
-                // Some may have been moved to where they are now since then.
-                let mut rows = unseen(tx)?;
-                rows.retain(|r| wrong.contains(r));
-                for (missing, status) in [(false, "missing"), (true, "ok")] {
-                    let ids = rows.iter().filter(|r| r.missing == missing).map(|r| r.id);
-                    tx.execute(
-                        "UPDATE files SET path_status=? WHERE id IN (SELECT value FROM json_each(?))",
-                        params![status, catalog::id_list(&ids.collect::<Vec<_>>())],
-                    )?;
-                }
+                correct(tx, unseen(tx)?, &wrong)?;
             }
             if prefix.is_empty() {
                 catalog::mark_scanned(tx, sid, &ts())?;
@@ -232,6 +223,43 @@ pub struct Known {
     pub missing: bool,
 }
 
+/// The missing items at and below the folder `dir`.
+pub fn missing_in(c: &Connection, storage_id: i64, dir: &str) -> Result<Vec<Known>> {
+    let mut st = c.prepare(
+        "SELECT id, path FROM files
+         WHERE storage_id=? AND path_status='missing' AND substr(path, 1, length(?)) = ?",
+    )?;
+    let rows = st.query_map(params![storage_id, dir, dir], |r| {
+        Ok(Known {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            missing: true,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Those of the `missing` items that are there after all, in the storage whose
+/// folder is `root`.
+pub fn found(root: &Path, missing: Vec<Known>) -> Result<HashSet<Known>> {
+    let found = wrong(root, missing, &AtomicBool::new(false))?;
+    Ok(found.into_iter().collect())
+}
+
+/// Changes those of `rows` that are `wrong` between `missing` and `ok`. `rows`
+/// are as they are now: some may have been moved since they were looked for.
+pub fn correct(c: &Connection, mut rows: Vec<Known>, wrong: &HashSet<Known>) -> Result<()> {
+    rows.retain(|r| wrong.contains(r));
+    for (missing, status) in [(false, "missing"), (true, "ok")] {
+        let ids = rows.iter().filter(|r| r.missing == missing).map(|r| r.id);
+        c.execute(
+            "UPDATE files SET path_status=? WHERE id IN (SELECT value FROM json_each(?))",
+            params![status, catalog::id_list(&ids.collect::<Vec<_>>())],
+        )?;
+    }
+    Ok(())
+}
+
 /// Which of `rows` are flagged wrongly, in the storage whose folder is `root`:
 /// as missing though they are there, or the reverse. A row whose folder cannot
 /// be read is right for all one can tell.
@@ -243,9 +271,9 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
     let mut gone: HashSet<&str> = HashSet::new();
     for rows in rows.chunk_by(|a, b| parent_dir(&a.path) == parent_dir(&b.path)) {
         let dir = parent_dir(&rows[0].path);
-        let names = match ancestor_paths(&dir).iter().any(|d| gone.contains(&**d)) {
+        let entries = match ancestor_paths(&dir).iter().any(|d| gone.contains(&**d)) {
             true => Err(Error::NotFound),
-            false => prov.names(&dir),
+            false => prov.entries(&dir),
         };
         for row in rows {
             if cancel.load(Ordering::Relaxed) {
@@ -254,14 +282,20 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
             // Asking the disk for each name that is not listed would not do: it
             // may answer to another spelling, and settling that takes reading
             // the whole folder again.
-            let there = match &names {
-                Ok(names) if names.contains(file_name(&row.path)) => match prov.stat(&row.path) {
-                    Ok(fi) => fi.path == row.path, // or a file is now a folder, or the reverse
+            let listed = match &entries {
+                Ok(entries) => entries.get(file_name(&row.path)),
+                Err(Error::NotFound | Error::PathEscape) => None,
+                Err(_) => continue,
+            };
+            // Or a file is now a folder, or the reverse.
+            let there = match listed {
+                None => false,
+                Some(Some(is_dir)) => *is_dir == row.path.ends_with('/'),
+                Some(None) => match prov.stat(&row.path) {
+                    Ok(fi) => fi.path == row.path,
                     Err(Error::NotFound | Error::PathEscape) => false,
                     Err(_) => continue,
                 },
-                Ok(_) | Err(Error::NotFound | Error::PathEscape) => false,
-                Err(_) => continue,
             };
             if !there && row.path.ends_with('/') {
                 gone.insert(&row.path);

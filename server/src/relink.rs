@@ -521,7 +521,7 @@ pub fn relink(
         merge(c, &old.path, &target.path, &merged, &stay)?;
     }
     rename(c, &old.path, &target.path, &renamed)?;
-    // The item itself was just seen there; what is below it, a scan will find.
+    // The item itself was just seen there; what is below it is looked for later.
     c.execute(
         "UPDATE files SET path_status='ok' WHERE storage_id=? AND path=?",
         params![old.storage_id, target.path],

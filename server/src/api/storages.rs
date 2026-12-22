@@ -1,4 +1,4 @@
-use super::error::ApiResult;
+use super::error::{ApiError, ApiResult};
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
@@ -436,6 +436,7 @@ pub async fn relink_file(
     let admin = state.admin_2fa_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
+    let is_dir = target.is_dir;
     let count = state
         .db
         .write_tx(move |c| {
@@ -453,7 +454,13 @@ pub async fn relink_file(
             Ok(n)
         })
         .await?;
-    if to.ends_with('/') && !state.jobs.is_running(sid) {
+    if is_dir {
+        // The scan may take long, or not start.
+        if let Err(ApiError(e)) = find_missing(&state, sid, to.clone()).await {
+            tracing::warn!("checking the relinked folder: {e}");
+        }
+    }
+    if is_dir && !state.jobs.is_running(sid) {
         let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
         let t2 = to.clone();
         if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
@@ -461,6 +468,24 @@ pub async fn relink_file(
         }
     }
     Ok(axum::Json(CountResponse { count }))
+}
+
+/// Looks for the missing items of the folder `dir`; those that are there are no
+/// longer missing.
+async fn find_missing(state: &AppState, sid: i64, dir: String) -> ApiResult<()> {
+    let below = dir.clone();
+    let rows = state
+        .db
+        .read(move |c| ingest::missing_in(c, sid, &below))
+        .await?;
+    let found = state
+        .files(sid, move |prov| ingest::found(prov.root(), rows))
+        .await?;
+    state
+        .db
+        .write_tx(move |c| ingest::correct(c, ingest::missing_in(c, sid, &dir)?, &found))
+        .await?;
+    Ok(())
 }
 
 /// Sets or clears a folder's cover image.

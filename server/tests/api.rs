@@ -1647,3 +1647,49 @@ async fn forgetting_a_folder_with_what_is_below() {
     assert_eq!(r.json()["count"], 1);
     assert_eq!(a.get(&count).await.json()["total"], 3);
 }
+
+/// A folder may have moved to where no scan has been yet. What is in it is
+/// there as soon as it is relinked, whether or not a scan can start.
+#[tokio::test]
+async fn a_relinked_folder_is_there_with_what_is_in_it() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    std::fs::create_dir_all(lib.join("W/Alb/Sub")).unwrap();
+    for f in ["W/Alb/1.txt", "W/Alb/2.txt", "W/Alb/Sub/3.txt"] {
+        std::fs::write(lib.join(f), f).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    std::fs::create_dir(lib.join("V")).unwrap();
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    std::fs::remove_file(lib.join("V/Album/2.txt")).unwrap();
+    a.post(&scan, json!({"path": "W/"})).await;
+    wait_scan(&mut a, sid).await;
+    // Too deep for a scan from now on.
+    let r = a
+        .put(
+            &format!("/api/storages/{sid}"),
+            json!({"scan": {"max_depth": 0}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let missing = format!("/api/storages/{sid}/missing");
+    let list = a.get(&missing).await.json();
+    assert_eq!(list["total"], 5);
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "W/Alb/").unwrap();
+    let r = a
+        .post(
+            &format!("/api/files/{}/relink", folder["file"]["id"]),
+            json!({"path": "V/Album/"}),
+        )
+        .await;
+    assert_eq!(r.json()["count"], 5);
+    let list = a.get(&missing).await.json();
+    let left = list["items"].as_array().unwrap().iter();
+    let left: Vec<_> = left.map(|i| i["file"]["path"].as_str().unwrap()).collect();
+    assert_eq!(left, ["V/Album/2.txt"]);
+}

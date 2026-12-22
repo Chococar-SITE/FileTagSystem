@@ -243,11 +243,21 @@ impl LocalProvider {
         Ok(link)
     }
 
-    /// The names in a folder, as they are shown.
-    pub fn names(&self, rel: &str) -> Result<HashSet<String>> {
-        std::fs::read_dir(self.resolve(rel)?)?
-            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-            .collect()
+    /// The names in a folder, as they are shown, and whether each is a folder;
+    /// `None` if only [`Provider::stat`] can tell, as with symlinks. The rest
+    /// need no look of their own: that adds up for tens of thousands.
+    pub fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>> {
+        let dir = self.locate(rel, &Seen::default())?;
+        let entry = |e: std::io::Result<std::fs::DirEntry>| {
+            let e = e?;
+            let name = e.file_name();
+            let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
+            let plain =
+                |t: &std::fs::FileType| !t.is_symlink() && !is_private(&dir.canonical.join(&name));
+            let is_dir = kind.filter(plain).map(|t| t.is_dir());
+            Ok((name.to_string_lossy().into_owned(), is_dir))
+        };
+        std::fs::read_dir(&dir.abs)?.map(entry).collect()
     }
 
     /// The canonical path `real` relative to the root. A link may spell the
