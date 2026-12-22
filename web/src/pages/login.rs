@@ -26,8 +26,9 @@ pub fn LoginPage() -> impl IntoView {
         ev.prevent_default();
         busy.set(true);
         error.set(None);
+        let second_step = twofa.get_untracked();
         spawn_local(async move {
-            let res = if twofa.get_untracked() {
+            let res = if second_step {
                 api::verify_2fa(code.get_untracked().trim()).await
             } else {
                 api::login(username.get_untracked().trim(), &password.get_untracked()).await
@@ -37,7 +38,7 @@ pub fn LoginPage() -> impl IntoView {
                 Ok(r) if r.twofa_required => twofa.set(true),
                 Ok(r) => session.user.set(r.user),
                 Err(e) if e.status == 401 => error.set(Some(
-                    if twofa.get_untracked() {
+                    if second_step {
                         "驗證碼錯誤"
                     } else {
                         "帳號或密碼錯誤"

@@ -58,7 +58,7 @@ pub fn TagPicker(
     });
 
     let pick = move |h: ValueHit| {
-        on_pick.run(h);
+        on_pick.try_run(h);
         query.set(String::new());
     };
 

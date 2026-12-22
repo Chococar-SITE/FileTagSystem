@@ -111,25 +111,26 @@ impl Auth {
             .load_secret(uid)
             .await?
             .ok_or_else(|| Error::invalid("run 2FA setup first"))?;
-        match self.code_step(&secret, code) {
-            Some(step) if self.accept_step(uid, step).await? => {}
-            _ => return Err(Error::invalid("invalid code")),
-        }
+        self.throttled_2fa(uid, async {
+            Ok(match self.code_step(&secret, code) {
+                Some(step) => self.accept_step(uid, step).await?,
+                None => false,
+            })
+        })
+        .await?;
         let codes: Vec<String> = (0..10).map(|_| random_backup_code()).collect();
         let hashes: Vec<String> = codes.iter().map(|c| hash_token(c)).collect();
         self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                tx.execute("UPDATE user_2fa SET is_enabled=1 WHERE user_id=?", [uid])?;
-                tx.execute("DELETE FROM user_backup_codes WHERE user_id=?", [uid])?;
+            .write_tx(move |c| {
+                c.execute("UPDATE user_2fa SET is_enabled=1 WHERE user_id=?", [uid])?;
+                c.execute("DELETE FROM user_backup_codes WHERE user_id=?", [uid])?;
                 for h in &hashes {
-                    tx.execute(
+                    c.execute(
                         "INSERT INTO user_backup_codes(user_id, code_hash) VALUES (?,?)",
                         params![uid, h],
                     )?;
                 }
-                tx.commit()?;
-                Ok(())
+                audit_change(c, uid, true)
             })
             .await?;
         Ok(codes)
@@ -138,18 +139,36 @@ impl Auth {
     /// Disables 2FA. Requires a current code (or backup code) so a stolen
     /// session alone cannot strip the second factor.
     pub async fn disable_twofa(&self, uid: i64, code: &str) -> Result<()> {
-        if self.twofa_enabled(uid).await? && !self.verify_twofa(uid, code).await? {
-            return Err(Error::invalid("invalid code"));
+        if self.twofa_enabled(uid).await? {
+            self.throttled_2fa(uid, self.verify_twofa(uid, code))
+                .await?;
         }
         self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                tx.execute("DELETE FROM user_2fa WHERE user_id=?", [uid])?;
-                tx.execute("DELETE FROM user_backup_codes WHERE user_id=?", [uid])?;
-                tx.commit()?;
-                Ok(())
+            .write_tx(move |c| {
+                super::users::clear_twofa(c, uid)?;
+                audit_change(c, uid, false)
             })
             .await
+    }
+
+    /// Runs a code check under the same per-user lockout as the login step, so
+    /// a hijacked session cannot guess codes to strip or replace 2FA (§7.4).
+    async fn throttled_2fa(
+        &self,
+        uid: i64,
+        check: impl std::future::Future<Output = Result<bool>>,
+    ) -> Result<()> {
+        let key = format!("2fa:{uid}");
+        if !self.limiter.allowed(&key) {
+            return Err(Error::Locked);
+        }
+        if check.await? {
+            self.limiter.reset(&key);
+            Ok(())
+        } else {
+            self.limiter.fail(&key);
+            Err(Error::invalid("invalid code"))
+        }
     }
 
     /// Accepts a current TOTP code or an unused backup code (consumed).
@@ -174,6 +193,17 @@ impl Auth {
             .await?;
         Ok(n > 0)
     }
+}
+
+fn audit_change(c: &rusqlite::Connection, uid: i64, enabled: bool) -> Result<()> {
+    crate::audit::log(
+        c,
+        Some(uid),
+        crate::audit::TWOFA_CHANGE,
+        Some("user"),
+        Some(uid),
+        Some(serde_json::json!({ "enabled": enabled })),
+    )
 }
 
 fn random_backup_code() -> String {

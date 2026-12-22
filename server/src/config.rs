@@ -40,8 +40,9 @@ pub struct Config {
     pub login_max_fails: u32,
     pub login_lockout: Duration,
     pub text_preview_cap: u64,
-    /// Honour X-Forwarded-For only behind a trusted proxy (§7.4).
-    pub trust_proxy: bool,
+    /// Number of trusted reverse proxies in front (0 = none): how many
+    /// X-Forwarded-For entries, counted from the right, are genuine (§7.4).
+    pub trust_proxy: usize,
     pub api_rate_per_sec: f64,
     pub api_rate_burst: f64,
     /// Built web UI directory (served as an SPA when present).
@@ -62,36 +63,44 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_env() -> Self {
+    /// Reads the environment. A value that does not parse is an error, never a
+    /// silent default: `REQUIRE_ADMIN_2FA=enabled` must not mean "off".
+    pub fn from_env() -> Result<Self, String> {
+        let mut e = Env::default();
         let data_dir = PathBuf::from(env_or("DATA_DIR", "./data"));
         let db_path = std::env::var("DB_PATH")
             .ok()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("filetag.db"));
-        Config {
-            http_addr: env_or("HTTP_ADDR", "0.0.0.0:8080"),
+        let cfg = Config {
+            http_addr: http_addr(),
             db_path,
             data_dir,
             master_key_b64: env("APP_MASTER_KEY"),
             keyfile_path: PathBuf::from(env_or("APP_KEYFILE", "filetag-master.key")),
-            access_ttl: env_dur("ACCESS_TTL", Duration::from_secs(15 * 60)),
-            refresh_ttl: env_dur("REFRESH_TTL", Duration::from_secs(7 * 24 * 3600)),
+            access_ttl: e.dur("ACCESS_TTL", Duration::from_secs(15 * 60)),
+            refresh_ttl: e.dur("REFRESH_TTL", Duration::from_secs(7 * 24 * 3600)),
             github: OAuth::from_env("GITHUB"),
             google: OAuth::from_env("GOOGLE"),
-            login_max_fails: env_parse("LOGIN_MAX_FAILS", 5),
-            login_lockout: env_dur("LOGIN_LOCKOUT", Duration::from_secs(15 * 60)),
-            text_preview_cap: env_parse("TEXT_PREVIEW_CAP", 256 * 1024),
-            trust_proxy: env_bool("TRUST_PROXY", false),
-            api_rate_per_sec: env_parse("API_RATE_PER_SEC", 30.0),
-            api_rate_burst: env_parse("API_RATE_BURST", 150.0),
+            login_max_fails: e.parse("LOGIN_MAX_FAILS", 5),
+            login_lockout: e.dur("LOGIN_LOCKOUT", Duration::from_secs(15 * 60)),
+            text_preview_cap: e.parse("TEXT_PREVIEW_CAP", 256 * 1024),
+            trust_proxy: e.hops("TRUST_PROXY"),
+            api_rate_per_sec: e.parse("API_RATE_PER_SEC", 30.0),
+            api_rate_burst: e.parse("API_RATE_BURST", 150.0),
             web_dist: PathBuf::from(env_or("WEB_DIST", "web/dist")),
-            audit_retention_days: env_parse("AUDIT_RETENTION_DAYS", 365),
-            thumb_cache_mb: env_parse("THUMB_CACHE_MB", 512),
-            cookie_secure: env_bool("COOKIE_SECURE", false),
-            oauth_allow_signup: env_bool("OAUTH_ALLOW_SIGNUP", false),
-            backup_keep: env_parse("BACKUP_KEEP", 7),
-            require_admin_2fa: env_bool("REQUIRE_ADMIN_2FA", false),
+            audit_retention_days: e.parse("AUDIT_RETENTION_DAYS", 365),
+            thumb_cache_mb: e.parse("THUMB_CACHE_MB", 512),
+            cookie_secure: e.bool("COOKIE_SECURE", false),
+            oauth_allow_signup: e.bool("OAUTH_ALLOW_SIGNUP", false),
+            backup_keep: e.parse("BACKUP_KEEP", 7),
+            require_admin_2fa: e.bool("REQUIRE_ADMIN_2FA", false),
+        };
+        if e.errors.is_empty() {
+            Ok(cfg)
+        } else {
+            Err(e.errors.join("; "))
         }
     }
 
@@ -110,7 +119,7 @@ impl Config {
             login_max_fails: 5,
             login_lockout: Duration::from_secs(900),
             text_preview_cap: 256 * 1024,
-            trust_proxy: false,
+            trust_proxy: 0,
             api_rate_per_sec: 1000.0,
             api_rate_burst: 1000.0,
             web_dist: dir.join("no-web"),
@@ -135,31 +144,59 @@ fn env_or(k: &str, def: &str) -> String {
         .unwrap_or_else(|| def.to_string())
 }
 
-fn env_parse<T: std::str::FromStr>(k: &str, def: T) -> T {
-    std::env::var(k)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(def)
+/// The listen address (also what `healthcheck` probes).
+pub fn http_addr() -> String {
+    env_or("HTTP_ADDR", "0.0.0.0:8080")
 }
 
-fn env_bool(k: &str, def: bool) -> bool {
-    match std::env::var(k)
-        .ok()
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("1" | "true" | "t" | "yes") => true,
-        Some("0" | "false" | "f" | "no") => false,
-        _ => def,
+/// Typed lookups that collect every bad value, so one start reports them all.
+#[derive(Default)]
+struct Env {
+    errors: Vec<String>,
+}
+
+impl Env {
+    /// The value of `k` through `f`; unset or empty means `def`.
+    fn get<T>(&mut self, k: &str, def: T, want: &str, f: impl Fn(&str) -> Option<T>) -> T {
+        let v = env(k);
+        let v = v.trim();
+        if v.is_empty() {
+            return def;
+        }
+        f(v).unwrap_or_else(|| {
+            self.errors.push(format!("{k}={v:?} is not {want}"));
+            def
+        })
+    }
+
+    fn parse<T: std::str::FromStr>(&mut self, k: &str, def: T) -> T {
+        self.get(k, def, "a valid number", |v| v.parse().ok())
+    }
+
+    fn bool(&mut self, k: &str, def: bool) -> bool {
+        self.get(k, def, "true or false", parse_bool)
+    }
+
+    fn dur(&mut self, k: &str, def: Duration) -> Duration {
+        self.get(k, def, "a duration like 15m or 1h30m", |v| {
+            parse_duration(v).filter(|d| !d.is_zero())
+        })
+    }
+
+    /// Trusted proxy hops: false = 0, true = 1, or the number of proxies.
+    fn hops(&mut self, k: &str) -> usize {
+        self.get(k, 0, "true, false or a number of proxies", |v| {
+            v.parse().ok().or_else(|| parse_bool(v).map(usize::from))
+        })
     }
 }
 
-fn env_dur(k: &str, def: Duration) -> Duration {
-    std::env::var(k)
-        .ok()
-        .and_then(|v| parse_duration(&v))
-        .unwrap_or(def)
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Parses Go-style durations such as `15m`, `1h30m`, `90s`, `500ms`.
@@ -190,7 +227,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         total += n * mult;
         rest = &rest[unit_end..];
     }
-    Some(Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total).ok()
 }
 
 #[cfg(test)]
@@ -204,5 +241,23 @@ mod tests {
         assert_eq!(parse_duration("500ms"), Some(Duration::from_millis(500)));
         assert_eq!(parse_duration("abc"), None);
         assert_eq!(parse_duration("10"), None);
+        assert_eq!(parse_duration("99999999999999999999h"), None);
+    }
+
+    #[test]
+    fn typed_values_reject_garbage() {
+        assert_eq!(parse_bool("ON"), Some(true));
+        assert_eq!(parse_bool("off"), Some(false));
+        assert_eq!(parse_bool("enabled"), None);
+        // Unique names, so tests running in parallel cannot interfere.
+        std::env::set_var("FT_TEST_BOOL", "enabled");
+        std::env::set_var("FT_TEST_HOPS", "2");
+        std::env::set_var("FT_TEST_NUM", "abc");
+        let mut e = Env::default();
+        assert!(!e.bool("FT_TEST_BOOL", false));
+        assert_eq!(e.hops("FT_TEST_HOPS"), 2);
+        assert_eq!(e.parse("FT_TEST_NUM", 7), 7);
+        assert_eq!(e.parse("FT_TEST_UNSET", 9), 9);
+        assert_eq!(e.errors.len(), 2, "{:?}", e.errors);
     }
 }

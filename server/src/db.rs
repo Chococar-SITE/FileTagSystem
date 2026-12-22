@@ -168,6 +168,30 @@ impl Db {
             .map_err(|e| Error::internal(format!("blocking task: {e}")))?
     }
 
+    /// Runs `f` in ONE write transaction: committed when it returns `Ok`,
+    /// rolled back otherwise. Use it for every multi-step change, with the
+    /// `audit::log` call inside, so an operation and its record are atomic.
+    pub fn write_tx_sync<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.write_sync(|c| {
+            let tx = c.transaction()?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// [`Db::write_tx_sync`] off the async runtime.
+    pub async fn write_tx<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.write_tx_sync(f))
+            .await
+            .map_err(|e| Error::internal(format!("blocking task: {e}")))?
+    }
+
     /// Truncates the WAL (§7.1 maintenance).
     pub fn checkpoint(&self) -> Result<()> {
         self.write_sync(|c| {

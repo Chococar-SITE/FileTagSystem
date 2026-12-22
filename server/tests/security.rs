@@ -1,0 +1,406 @@
+//! Regressions for account, session and permission weaknesses.
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+
+async fn new_user(a: &mut Client, name: &str) -> i64 {
+    let r = a
+        .post(
+            "/api/users",
+            json!({"username": name, "email": format!("{name}@x.io"), "password": "password-1"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    r.json()["id"].as_i64().unwrap()
+}
+
+/// Two tabs (or parallel requests) refresh with the same cookie at once: both
+/// must stay signed in, and get the SAME successor so theft is still detected.
+#[tokio::test]
+async fn concurrent_refresh_keeps_the_session() {
+    let env = setup();
+    let mut tab1 = admin(&env).await;
+    let mut tab2 = Client::new(&env);
+    tab2.cookies = tab1.cookies.clone();
+    let old = tab1.cookies["ft_refresh"].clone();
+    for t in [&mut tab1, &mut tab2] {
+        assert_eq!(
+            t.post("/api/auth/refresh", json!({})).await.status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(t.get("/api/auth/me").await.status, StatusCode::OK);
+    }
+    assert_eq!(tab1.cookies["ft_refresh"], tab2.cookies["ft_refresh"]);
+
+    // Long after the rotation, the old token is a replay: the family dies.
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute(
+                "UPDATE refresh_tokens SET revoked_at=datetime('now','-5 minutes') WHERE revoked_at IS NOT NULL",
+                [],
+            )?)
+        })
+        .unwrap();
+    let mut thief = Client::new(&env);
+    thief.cookies.insert("ft_refresh".into(), old);
+    assert_eq!(
+        thief.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        tab1.get("/api/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// After logout the old token must not be revived by the retry allowance.
+#[tokio::test]
+async fn logout_is_final_even_within_the_retry_window() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let first = c.cookies["ft_refresh"].clone();
+    c.post("/api/auth/refresh", json!({})).await;
+    let second = c.cookies["ft_refresh"].clone();
+    c.post("/api/auth/logout", json!({})).await;
+    for tok in [first, second] {
+        let mut x = Client::new(&env);
+        x.cookies.insert("ft_refresh".into(), tok);
+        assert_eq!(
+            x.post("/api/auth/refresh", json!({})).await.status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+/// SQLite may hand a deleted user's id to the next account; the old owner's
+/// still-unexpired access token must not work as the new user.
+#[tokio::test]
+async fn deleted_users_token_is_not_inherited_by_a_reused_id() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let id = new_user(&mut a, "eve").await;
+    let mut eve = Client::new(&env);
+    eve.login("eve", "password-1").await;
+    assert_eq!(eve.get("/api/auth/me").await.status, StatusCode::OK);
+    a.delete(&format!("/api/users/{id}")).await;
+    assert_eq!(new_user(&mut a, "victim").await, id, "id is reused");
+    assert_eq!(
+        eve.get("/api/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// A hijacked session must not be able to guess its way through 2FA removal.
+#[tokio::test]
+async fn disabling_2fa_is_throttled() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(setup["secret"].as_str().unwrap());
+    assert_eq!(
+        a.post("/api/auth/2fa/enable", json!({ "code": code }))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let mut last = StatusCode::OK;
+    for _ in 0..6 {
+        last = a
+            .post("/api/auth/2fa/disable", json!({"code": "000000"}))
+            .await
+            .status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Several accounts may be created without an e-mail address.
+#[tokio::test]
+async fn email_is_optional() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    for u in ["ann", "ben"] {
+        let r = a
+            .post(
+                "/api/users",
+                json!({"username": u, "email": "", "password": "password-1"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{u}");
+    }
+}
+
+/// The system must never end up with nobody able to administer it.
+#[tokio::test]
+async fn the_last_admin_cannot_be_removed() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let me = a.get("/api/auth/me").await.json()["user"]["id"]
+        .as_i64()
+        .unwrap();
+    let perms = a.get("/api/permissions").await.json();
+    let own = perms[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        a.delete(&format!("/api/permissions/{own}")).await.status,
+        StatusCode::CONFLICT
+    );
+    let deny = json!({"principal_type": "user", "principal_id": me,
+        "resource_type": "system", "grant": {"admin": true}, "is_deny": true});
+    assert_eq!(
+        a.post("/api/permissions", deny).await.status,
+        StatusCode::CONFLICT
+    );
+    // admin through a group: neither leaving nor deleting the group may
+    // strand the system once the direct grant is gone
+    let gid = a.post("/api/groups", json!({"name": "ops"})).await.json()["id"]
+        .as_i64()
+        .unwrap();
+    a.post(
+        &format!("/api/groups/{gid}/members"),
+        json!({ "user_id": me }),
+    )
+    .await;
+    let all = json!({"read": true, "write_meta": true, "write_file": true, "manage": true, "admin": true});
+    a.post(
+        "/api/permissions",
+        json!({"principal_type": "group", "principal_id": gid, "resource_type": "system", "grant": all}),
+    )
+    .await;
+    assert_eq!(
+        a.delete(&format!("/api/permissions/{own}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        a.delete(&format!("/api/groups/{gid}/members/{me}"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        a.delete(&format!("/api/groups/{gid}")).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
+}
+
+/// Managing one storage must not let someone point it at the whole server,
+/// lift a restriction placed on them, or learn server paths as a reader.
+#[tokio::test]
+async fn storage_rights_stay_inside_the_storage() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let grant = |set: serde_json::Value, deny: bool| {
+        json!({"principal_type": "user", "principal_id": bob_id, "resource_type": "storage",
+               "resource_id": sid, "grant": set, "is_deny": deny})
+    };
+    a.post("/api/permissions", grant(json!({"read": true}), false))
+        .await;
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let seen = bob.get("/api/storages").await.json();
+    assert_eq!(seen[0]["root_path"], "", "readers do not see server paths");
+
+    a.post("/api/permissions", grant(json!({"admin": true}), false))
+        .await;
+    let deny = a
+        .post("/api/permissions", grant(json!({"write_file": true}), true))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let elsewhere = std::env::temp_dir();
+    let elsewhere = elsewhere.to_str().unwrap();
+    for r in [
+        bob.put(
+            &format!("/api/storages/{sid}"),
+            json!({"root_path": elsewhere}),
+        )
+        .await,
+        bob.put(
+            &format!("/api/storages/{sid}/root"),
+            json!({"root_path": elsewhere}),
+        )
+        .await,
+    ] {
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    // renaming is within a storage manager's remit
+    assert_eq!(
+        bob.put(&format!("/api/storages/{sid}"), json!({"name": "lib2"}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.delete(&format!("/api/permissions/{deny}")).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        a.delete(&format!("/api/permissions/{deny}")).await.status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Behind a proxy only the address the proxy itself appended counts.
+#[tokio::test]
+async fn forwarded_headers_cannot_be_forged() {
+    let env = setup_with(|c| {
+        c.trust_proxy = 1;
+        c.login_max_fails = 3;
+    });
+    let mut c = Client::new(&env);
+    let mut last = StatusCode::OK;
+    for i in 0..4 {
+        last = c
+            .req(
+                Method::POST,
+                "/api/auth/login",
+                Some(json!({"username": "admin", "password": "wrong"})),
+                // the client forges a new first hop each time
+                &[(
+                    "x-forwarded-for",
+                    format!("9.9.9.{i}, 203.0.113.7").as_str(),
+                )],
+            )
+            .await
+            .status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    // A proxy that rewrites Host passes the original as X-Forwarded-Host.
+    let r = c
+        .req(
+            Method::POST,
+            "/api/auth/login",
+            Some(json!({"username": "admin", "password": ADMIN_PASS})),
+            &[
+                ("x-forwarded-for", "198.51.100.1"),
+                ("host", "filetag:8080"),
+                ("x-forwarded-host", "files.example"),
+                ("origin", "https://files.example"),
+            ],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// An admin can help a user who lost their phone and backup codes.
+#[tokio::test]
+async fn admin_can_reset_a_lost_second_factor() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let id = new_user(&mut a, "kim").await;
+    let mut kim = Client::new(&env);
+    kim.login("kim", "password-1").await;
+    let s = kim.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(s["secret"].as_str().unwrap());
+    kim.post("/api/auth/2fa/enable", json!({ "code": code }))
+        .await;
+    let r = Client::new(&env).login("kim", "password-1").await.json();
+    assert_eq!(r["twofa_required"], true);
+
+    assert_eq!(
+        a.put(&format!("/api/users/{id}"), json!({"reset_2fa": true}))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        kim.get("/api/auth/me").await.status,
+        StatusCode::UNAUTHORIZED,
+        "existing sessions end"
+    );
+    let r = Client::new(&env).login("kim", "password-1").await.json();
+    assert_eq!(r["twofa_required"], false);
+}
+
+/// `recover-admin`: password, 2FA, deactivation and lost rights all at once.
+#[tokio::test]
+async fn operator_can_recover_a_locked_out_admin() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    new_user(&mut a, "spare").await;
+    env.db
+        .write_tx_sync(|c| {
+            c.execute_batch(
+                "UPDATE users SET is_active=0 WHERE username='admin';
+                 INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (1,'x',1);
+                 DELETE FROM permissions;
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,can_admin,is_deny)
+                   VALUES ('user',1,'system',1,1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
+    env.db
+        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
+        .unwrap();
+    let mut a = Client::new(&env);
+    assert_eq!(
+        a.login("admin", "brand-new-pass").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
+    assert!(env
+        .db
+        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "nobody", &hash))
+        .is_err());
+}
+
+/// An operation whose audit record cannot be written must not happen (§7.5).
+#[tokio::test]
+async fn changes_and_their_audit_record_are_atomic() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let ft = a
+        .post("/api/field-types", json!({"name": "f"}))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let mut vals = Vec::new();
+    for v in ["a", "b"] {
+        let r = a
+            .post(
+                "/api/field-values",
+                json!({"field_type_id": ft, "value": v}),
+            )
+            .await;
+        vals.push(r.json()["id"].as_i64().unwrap());
+    }
+    env.db
+        .write_sync(|c| Ok(c.execute_batch("ALTER TABLE audit_log RENAME TO audit_gone")?))
+        .unwrap();
+    let batch = json!({"targets": [{"storage_id": sid, "path": "GameA/"}],
+        "apply": [{"field_type_id": ft, "field_value_id": vals[0]}]});
+    let failed = [
+        a.post("/api/tags/batch", batch).await.status,
+        a.post(
+            &format!("/api/field-values/{}/merge", vals[0]),
+            json!({"target_id": vals[1]}),
+        )
+        .await
+        .status,
+        a.delete(&format!("/api/storages/{sid}")).await.status,
+    ];
+    assert!(failed
+        .iter()
+        .all(|s| *s == StatusCode::INTERNAL_SERVER_ERROR));
+    let (tags, values, storages): (i64, i64, i64) = env
+        .db
+        .read_sync(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM file_fields), (SELECT count(*) FROM field_values),
+                        (SELECT count(*) FROM storage_providers)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((tags, values, storages), (0, 2, 1));
+}

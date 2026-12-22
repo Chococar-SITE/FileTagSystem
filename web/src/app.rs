@@ -1,10 +1,11 @@
 //! App shell: session, shared vocabulary, notifications, routing.
 
 use crate::api;
+use crate::pages::sleep;
 use crate::pages::{
     AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, TagsPage,
 };
-use filetag_shared::{FieldType, User};
+use filetag_shared::{FieldType, MeResponse, User};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
@@ -19,6 +20,8 @@ pub struct Session {
     pub twofa: RwSignal<bool>,
     /// Admin rights locked until 2FA is enabled (server policy).
     pub admin_needs_2fa: RwSignal<bool>,
+    /// Access-token lifetime in seconds.
+    pub access_ttl: RwSignal<u64>,
 }
 
 impl Session {
@@ -27,9 +30,37 @@ impl Session {
         let s = *self;
         spawn_local(async move {
             if let Ok(m) = api::me().await {
-                s.is_admin.set(m.is_admin);
-                s.twofa.set(m.twofa_enabled);
-                s.admin_needs_2fa.set(m.admin_needs_2fa);
+                s.set_flags(&m);
+            }
+        });
+    }
+
+    fn set_flags(&self, m: &MeResponse) {
+        self.is_admin.set(m.is_admin);
+        self.twofa.set(m.twofa_enabled);
+        self.admin_needs_2fa.set(m.admin_needs_2fa);
+        self.access_ttl.set(m.access_ttl_secs);
+    }
+
+    /// Renews the access token at two thirds of its life while signed in.
+    /// API calls also renew on demand, but `<img>` / `<video>` requests cannot,
+    /// so thumbnails would break once an idle page's token ran out.
+    fn keep_alive(self) {
+        spawn_local(async move {
+            let mut renewed = js_sys::Date::now();
+            loop {
+                sleep(5_000).await;
+                let ttl_ms = self.access_ttl.get_untracked() as f64 * 1000.0;
+                let signed_in = self.user.with_untracked(Option::is_some);
+                if !signed_in {
+                    renewed = js_sys::Date::now();
+                } else if ttl_ms > 0.0 && js_sys::Date::now() - renewed >= ttl_ms * 2.0 / 3.0 {
+                    match api::renew().await {
+                        Ok(true) => renewed = js_sys::Date::now(),
+                        Ok(false) => self.user.set(None),
+                        Err(_) => {} // offline or busy: try again next round
+                    }
+                }
             }
         });
     }
@@ -108,6 +139,7 @@ pub fn App() -> impl IntoView {
         is_admin: RwSignal::new(false),
         twofa: RwSignal::new(false),
         admin_needs_2fa: RwSignal::new(false),
+        access_ttl: RwSignal::new(0),
     };
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
@@ -123,13 +155,12 @@ pub fn App() -> impl IntoView {
     api::set_on_unauthorized(move || user.set(None));
     spawn_local(async move {
         if let Ok(m) = api::me().await {
-            session.is_admin.set(m.is_admin);
-            session.twofa.set(m.twofa_enabled);
-            session.admin_needs_2fa.set(m.admin_needs_2fa);
+            session.set_flags(&m);
             user.set(Some(m.user));
         }
         checked.set(true);
     });
+    session.keep_alive();
     // On login (user None → Some): load the vocabulary and the account flags.
     Effect::new(move |prev: Option<bool>| {
         let logged_in = user.with(Option::is_some);

@@ -121,6 +121,96 @@ pub fn union_chips<'a>(lists: impl IntoIterator<Item = &'a Vec<TagChip>>) -> Vec
     out
 }
 
+/// The server's (English, stable) error messages in the UI's language.
+/// Unknown messages are shown as they are.
+pub fn zh_error(msg: &str) -> String {
+    let known = match msg {
+        "2FA is already enabled; disable it first" => "兩步驟驗證已經啟用，請先停用",
+        "a field type with this name already exists" => "已經有同名的欄位",
+        "a group this user belongs to is denied admin; pick another account" => {
+            "此使用者所屬的群組被拒絕管理員權限，請改用其他帳號"
+        }
+        "a scan is already running" => "已有掃描在進行中",
+        "a scan is running; cancel it first" => "掃描進行中，請先取消掃描",
+        "a value with this name already exists at the destination" => "目的地已經有同名的值",
+        "a value with this name already exists here" => "這一層已經有同名的值",
+        "alias already exists" => "這個別名已經存在",
+        "alias equals the value itself" => "別名不能和標籤本身相同",
+        "archive listing supports zip only" => "只支援列出 zip 的內容",
+        "archive too large to list" => "壓縮檔太大，無法列出內容",
+        "at least one active system administrator must remain" => {
+            "至少要保留一位啟用中的系統管理員"
+        }
+        "at least one filter is required" => "請至少選一個條件",
+        "at most 200 excluded names" => "略過的名稱最多 200 個",
+        "cannot deactivate yourself" => "不能停用自己的帳號",
+        "cannot delete yourself" => "不能刪除自己的帳號",
+        "cannot grant permissions beyond your own" => "不能授予超過自己擁有的權限",
+        "cannot lift a restriction beyond your own permissions" => {
+            "不能解除限制自己的拒絕規則，請聯絡系統管理員"
+        }
+        "cannot merge a value into itself" => "不能和自己合併",
+        "cannot merge a value that has children; move or merge its children first" => {
+            "這個值底下還有子分類，請先移動或合併它們"
+        }
+        "cannot move a folder into itself" => "不能把資料夾對應到它自己裡面",
+        "cannot move a value into its own subtree" => "不能移到自己的子分類底下",
+        "covers are set on folders" => "只有資料夾能設定封面",
+        "current password is incorrect" => "目前的密碼不正確",
+        "enable two-step verification before using admin rights" => {
+            "請先啟用兩步驟驗證，才能使用管理權限"
+        }
+        "excluded entries are names, not paths" => "略過清單請填名稱，不要填路徑",
+        "folder is deeper than the storage's max depth" => "這個資料夾超過設定的最大深度",
+        "grant at least one action" => "請至少勾選一個動作",
+        "group already exists" => "已經有同名的群組",
+        "invalid code" => "驗證碼不正確",
+        "invalid path" => "路徑無效",
+        "invalid resource" => "找不到這個範圍",
+        "invalid zip" => "這個 zip 檔已損壞或格式不正確",
+        "is a directory" => "這是資料夾",
+        "max depth too large" => "最大深度過大",
+        "name is required" | "name required" => "請輸入名稱",
+        "name too long" | "value too long" | "alias too long" => "名稱太長（最多 200 字）",
+        "no scan running" => "目前沒有掃描在進行",
+        "only folders can be scanned" => "只能掃描資料夾",
+        "parent is in a different field type" => "上層分類屬於別的欄位",
+        "password must be at least 8 characters" => "密碼至少要 8 個字元",
+        "password must be at most 72 bytes" => "密碼太長（最多 72 位元組，約 24 個中文字）",
+        "path not found" => "找不到該路徑",
+        "rescan interval must be 1–720 hours" => "自動掃描間隔須為 1–720 小時",
+        "root_path is not an existing folder on the server" => "伺服器上找不到這個資料夾",
+        "root_path is required" => "請輸入根目錄路徑",
+        "root_path must be an absolute path" => "根目錄必須是絕對路徑",
+        "run 2FA setup first" => "請先開始設定兩步驟驗證",
+        "the cover must be an image file" | "thumbnail must be a file" => "封面必須是圖片檔",
+        "the new path must be the same kind (file or folder)" => {
+            "新位置必須是同一種項目（檔案對檔案、資料夾對資料夾）"
+        }
+        "too many attempts, try again later" => "嘗試次數過多，請稍後再試",
+        "unknown field type" | "unknown field value" | "unknown parent value" => {
+            "這個標籤已不存在，請重新整理"
+        }
+        "unknown user or group" => "找不到這個使用者或群組",
+        "username contains control characters" => "帳號含有不允許的字元",
+        "username or email already exists" => "帳號或 Email 已經有人使用",
+        "username required" => "請輸入帳號",
+        "username too long" => "帳號太長（最多 64 字）",
+        "value required" | "alias required" => "請輸入名稱",
+        "values are in different field types" => "兩個值屬於不同欄位，不能合併",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_string();
+    }
+    if let Some(n) =
+        msg.strip_suffix(" item(s) still have several values for this field; remove extras first")
+    {
+        return format!("還有 {n} 個項目在這個欄位有多個值，請先移除多餘的");
+    }
+    msg.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +256,15 @@ mod tests {
         let g = group_fields(&[f(1, 1), f(2, 2), f(1, 3)]);
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].2.len(), 2);
+    }
+
+    #[test]
+    fn server_messages_are_translated() {
+        assert_eq!(zh_error("invalid code"), "驗證碼不正確");
+        assert_eq!(
+            zh_error("3 item(s) still have several values for this field; remove extras first"),
+            "還有 3 個項目在這個欄位有多個值，請先移除多餘的"
+        );
+        assert_eq!(zh_error("something new"), "something new");
     }
 }

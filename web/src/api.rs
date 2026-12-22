@@ -23,7 +23,8 @@ impl std::fmt::Display for ApiError {
             (404, "not found") => "找不到項目".to_string(),
             (429, _) => "請求太頻繁，請稍後再試".to_string(),
             (0, m) => format!("網路錯誤：{m}"),
-            (_, m) => m.to_string(),
+            (s, _) if s >= 500 => "伺服器發生錯誤，請稍後再試".to_string(),
+            (_, m) => crate::util::zh_error(m),
         };
         f.write_str(&friendly)
     }
@@ -73,11 +74,32 @@ async fn send_once(m: M, url: &str, body: Option<&Value>) -> ApiResult<Response>
     req.send().await.map_err(net)
 }
 
+/// Requests whose own 401 is the answer rather than an expired access token.
+fn is_sign_in(url: &str) -> bool {
+    [
+        "/api/auth/login",
+        "/api/auth/2fa/verify",
+        "/api/auth/refresh",
+        "/api/auth/logout",
+    ]
+    .contains(&url)
+}
+
+/// Renews the access token from the refresh cookie. `Ok(false)`: the session
+/// is over. Any other failure (rate limit, network) is an error and must not
+/// be mistaken for one. Safe to call in parallel, also from other tabs.
+pub async fn renew() -> ApiResult<bool> {
+    let r = send_once(M::Post, "/api/auth/refresh", None).await?;
+    if r.status() == 401 {
+        return Ok(false);
+    }
+    check(r).await.map(|_| true)
+}
+
 async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<Response> {
     let res = send_once(m, url, body.as_ref()).await?;
-    if res.status() == 401 && !url.starts_with("/api/auth/") {
-        let r = send_once(M::Post, "/api/auth/refresh", None).await?;
-        if r.ok() {
+    if res.status() == 401 && !is_sign_in(url) {
+        if renew().await? {
             return check(send_once(m, url, body.as_ref()).await?).await;
         }
         ON_UNAUTHORIZED.with(|c| {

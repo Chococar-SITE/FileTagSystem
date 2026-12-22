@@ -17,10 +17,18 @@ pub fn ScanControl(
 ) -> impl IntoView {
     let notice = notice();
     let status = RwSignal::new(None::<ScanStatus>);
+    // A scan outlives this button: after every await the page may be gone, or
+    // show another storage. Then stop quietly instead of touching disposed
+    // state (which would panic) or reporting the wrong storage's progress.
+    let still_here = move |s: i64| sid.try_get_untracked() == Some(s);
     let follow = move |s: i64| {
         spawn_local(async move {
             loop {
-                match api::scan_status(s).await {
+                let st = api::scan_status(s).await;
+                if !still_here(s) {
+                    break;
+                }
+                match st {
                     Ok(st) if st.state == "scanning" => {
                         status.set(Some(st));
                         sleep(700).await;
@@ -29,7 +37,7 @@ pub fn ScanControl(
                         match st.state.as_str() {
                             "done" => {
                                 notice.ok(format!("掃描完成：{} 個項目", st.processed));
-                                on_done.run(());
+                                on_done.try_run(());
                             }
                             "cancelled" => notice.ok("已取消掃描（已掃到的部分會保留）"),
                             _ => notice.err(format!(
@@ -52,9 +60,13 @@ pub fn ScanControl(
     // Pick up a scan that is already running (e.g. scheduled).
     Effect::new(move |_| {
         let s = sid.get();
+        status.set(None);
         spawn_local(async move {
             if let Ok(st) = api::scan_status(s).await {
-                if st.state == "scanning" && status.get_untracked().is_none() {
+                if st.state == "scanning"
+                    && still_here(s)
+                    && status.try_with_untracked(Option::is_none) == Some(true)
+                {
                     status.set(Some(st));
                     follow(s);
                 }
@@ -65,6 +77,7 @@ pub fn ScanControl(
         let (s, p) = (sid.get_untracked(), path.get_untracked());
         spawn_local(async move {
             match api::scan(s, (!p.is_empty()).then_some(p.as_str())).await {
+                Ok(_) if !still_here(s) => {}
                 Ok(st) => {
                     status.set(Some(st));
                     follow(s);

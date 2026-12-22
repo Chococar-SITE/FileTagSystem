@@ -57,6 +57,8 @@ pub struct Auth {
     db: Db,
     keys: KeyRing,
     jwt: Jwt,
+    /// Derives refresh-token successors (see `tokens`).
+    refresh_key: [u8; 32],
     refresh_ttl: Duration,
     /// Per user+IP pair (and 2FA / password-change attempts): the normal
     /// threshold. Keyed by pair, so a stranger cannot lock the real user out.
@@ -86,6 +88,7 @@ impl Auth {
             db,
             keys,
             jwt: Jwt::new(jwt_key, access_ttl)?,
+            refresh_key: tokens::derive_refresh_key(jwt_key),
             refresh_ttl,
             limiter: Lockout::new(max_fails, lockout),
             ip_limiter: Lockout::new(max_fails.saturating_mul(4), lockout),
@@ -108,6 +111,11 @@ impl Auth {
     /// Password login with per-account and per-IP throttling (§7.4). Failures
     /// are generic. bcrypt runs off the write lock.
     pub async fn login(&self, username: &str, password: &str, ip: &str) -> Result<LoginOutcome> {
+        // No account has such a name; refuse before it becomes a map key.
+        if username.chars().count() > MAX_USERNAME {
+            return Err(Error::InvalidCredentials);
+        }
+        let ip = &crate::ratelimit::limit_key(ip);
         let pair = format!("{username}\u{0}{ip}");
         if !self.limiter.allowed(&pair)
             || !self.ip_limiter.allowed(ip)
@@ -227,20 +235,17 @@ impl Auth {
         self.limiter.reset(&key);
         let new_hash = new_hash?;
         self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                set_password_hash(&tx, uid, &new_hash)?;
-                revoke_sessions(&tx, uid)?;
+            .write_tx(move |c| {
+                set_password_hash(c, uid, &new_hash)?;
+                revoke_sessions(c, uid)?;
                 crate::audit::log(
-                    &tx,
+                    c,
                     Some(uid),
                     crate::audit::PASSWORD_CHANGE,
                     Some("user"),
                     Some(uid),
                     None,
-                )?;
-                tx.commit()?;
-                Ok(())
+                )
             })
             .await?;
         self.issue_tokens(uid).await

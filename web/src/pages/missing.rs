@@ -88,7 +88,7 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
             match api::relink(id, t.trim()).await {
                 Ok(r) => {
                     notice.ok(format!("已對應到 {}（{} 筆紀錄）", t.trim(), r.count));
-                    on_change.run(());
+                    on_change.try_run(());
                 }
                 Err(e) if e.status == 404 => notice.err("找不到新位置，請確認路徑"),
                 Err(e) => notice.err(e),
@@ -98,7 +98,9 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
     let forget = move |_| {
         spawn_local(async move {
             match api::forget(sid, vec![id], false).await {
-                Ok(_) => on_change.run(()),
+                Ok(_) => {
+                    on_change.try_run(());
+                }
                 Err(e) => notice.err(e),
             }
         })

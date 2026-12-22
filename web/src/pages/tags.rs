@@ -91,7 +91,7 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
                     multi.set(false);
                     creating.set(false);
                     vocab.reload();
-                    on_select.run(ft.id);
+                    on_select.try_run(ft.id);
                 }
                 Err(e) => notice.err(e),
             }
@@ -295,7 +295,8 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
 }
 
 fn render(nodes: Vec<TreeNode>, ctx: TreeCtx) -> AnyView {
-    let q = ctx.filter.get_untracked().to_lowercase();
+    // Tracked: typing in the filter re-renders every level.
+    let q = ctx.filter.get().to_lowercase();
     nodes
         .into_iter()
         .filter(|n| matches(n, q.trim()))

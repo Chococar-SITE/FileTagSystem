@@ -26,6 +26,9 @@ pub const FILE_FORGET: &str = "file.forget";
 pub const FILE_RELINK: &str = "file.relink";
 pub const COVER_SET: &str = "cover.set";
 pub const SESSION_REVOKE: &str = "session.revoke";
+pub const USER_RECOVER: &str = "user.recover";
+pub const STORAGE_CREATE: &str = "storage.create";
+pub const STORAGE_UPDATE: &str = "storage.update";
 
 pub fn log(
     c: &Connection,

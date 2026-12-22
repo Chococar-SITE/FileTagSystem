@@ -82,13 +82,12 @@ pub fn get_field_type(c: &Connection, id: i64) -> Result<FieldType> {
 
 /// Partial update. Turning `allow_multi` off is refused while any item still
 /// carries several values of the field (§4.1).
-pub fn update_field_type(c: &mut Connection, id: i64, input: &FieldTypeInput) -> Result<FieldType> {
-    let tx = c.transaction()?;
-    let cur = get_field_type(&tx, id)?;
+pub fn update_field_type(c: &Connection, id: i64, input: &FieldTypeInput) -> Result<FieldType> {
+    let cur = get_field_type(c, id)?;
     let name = match &input.name {
         Some(n) => {
             let n = clean_label(n, "name")?;
-            if ft_name_taken(&tx, &n, Some(id))? {
+            if ft_name_taken(c, &n, Some(id))? {
                 return Err(Error::conflict(
                     "a field type with this name already exists",
                 ));
@@ -99,7 +98,7 @@ pub fn update_field_type(c: &mut Connection, id: i64, input: &FieldTypeInput) ->
     };
     let allow_multi = input.allow_multi.unwrap_or(cur.allow_multi);
     if !allow_multi && cur.allow_multi {
-        let dupes: i64 = tx.query_row(
+        let dupes: i64 = c.query_row(
             "SELECT count(*) FROM (SELECT file_id FROM file_fields WHERE field_type_id=? GROUP BY file_id HAVING count(*) > 1)",
             [id],
             |r| r.get(0),
@@ -116,12 +115,11 @@ pub fn update_field_type(c: &mut Connection, id: i64, input: &FieldTypeInput) ->
         .map(str::trim)
         .map(str::to_string)
         .unwrap_or(cur.description);
-    tx.execute(
+    c.execute(
         "UPDATE field_types SET name=?, allow_multi=?, description=? WHERE id=?",
         params![name, allow_multi, desc, id],
     )?;
-    let out = get_field_type(&tx, id)?;
-    tx.commit()?;
+    let out = get_field_type(c, id)?;
     Ok(out)
 }
 
@@ -214,21 +212,20 @@ fn sibling_taken(
 /// Inserts a value under `parent` (None = root); path = parent path + id + `/`.
 /// Sibling names are unique (case-insensitive) so the tree stays unambiguous.
 pub fn create_value(
-    c: &mut Connection,
+    c: &Connection,
     ft: i64,
     parent: Option<i64>,
     value: &str,
 ) -> Result<FieldValue> {
     let value = clean_label(value, "value")?;
-    let tx = c.transaction()?;
-    get_field_type(&tx, ft).map_err(|e| match e {
+    get_field_type(c, ft).map_err(|e| match e {
         Error::NotFound => Error::invalid("unknown field type"),
         e => e,
     })?;
     let parent_path = match parent {
         None => "/".to_string(),
         Some(pid) => {
-            let p = get_value(&tx, pid).map_err(|e| match e {
+            let p = get_value(c, pid).map_err(|e| match e {
                 Error::NotFound => Error::invalid("unknown parent value"),
                 e => e,
             })?;
@@ -238,22 +235,21 @@ pub fn create_value(
             p.path
         }
     };
-    if sibling_taken(&tx, ft, parent, &value, None)? {
+    if sibling_taken(c, ft, parent, &value, None)? {
         return Err(Error::conflict(
             "a value with this name already exists here",
         ));
     }
-    tx.execute(
+    c.execute(
         "INSERT INTO field_values(field_type_id, parent_id, value, path) VALUES (?,?,?,'')",
         params![ft, parent, value],
     )?;
-    let id = tx.last_insert_rowid();
+    let id = c.last_insert_rowid();
     let path = format!("{parent_path}{id}/");
-    tx.execute(
+    c.execute(
         "UPDATE field_values SET path=? WHERE id=?",
         params![path, id],
     )?;
-    tx.commit()?;
     Ok(FieldValue {
         id,
         field_type_id: ft,
@@ -280,13 +276,12 @@ pub fn rename_value(c: &Connection, id: i64, value: &str) -> Result<()> {
 
 /// Reparents a value, rewriting its whole subtree's paths in one UPDATE (§5.4)
 /// after the cycle check.
-pub fn move_value(c: &mut Connection, id: i64, new_parent: Option<i64>) -> Result<()> {
-    let tx = c.transaction()?;
-    let cur = get_value(&tx, id)?;
+pub fn move_value(c: &Connection, id: i64, new_parent: Option<i64>) -> Result<()> {
+    let cur = get_value(c, id)?;
     let new_parent_path = match new_parent {
         None => "/".to_string(),
         Some(pid) => {
-            let p = get_value(&tx, pid)?;
+            let p = get_value(c, pid)?;
             if p.field_type_id != cur.field_type_id {
                 return Err(Error::invalid("parent is in a different field type"));
             }
@@ -301,21 +296,20 @@ pub fn move_value(c: &mut Connection, id: i64, new_parent: Option<i64>) -> Resul
     if new_parent_path.starts_with(&cur.path) {
         return Err(Error::invalid("cannot move a value into its own subtree"));
     }
-    if sibling_taken(&tx, cur.field_type_id, new_parent, &cur.value, Some(id))? {
+    if sibling_taken(c, cur.field_type_id, new_parent, &cur.value, Some(id))? {
         return Err(Error::conflict(
             "a value with this name already exists at the destination",
         ));
     }
     // Paths contain only digits and slashes, so LIKE has no stray wildcards.
-    tx.execute(
+    c.execute(
         "UPDATE field_values SET path = ? || substr(path, ?) WHERE path LIKE ? || '%'",
         params![new_path, cur.path.len() as i64 + 1, cur.path],
     )?;
-    tx.execute(
+    c.execute(
         "UPDATE field_values SET parent_id=? WHERE id=?",
         params![new_parent, id],
     )?;
-    tx.commit()?;
     Ok(())
 }
 

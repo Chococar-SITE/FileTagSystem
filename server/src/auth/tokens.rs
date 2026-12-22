@@ -1,5 +1,9 @@
-//! Refresh tokens: random, stored hashed, rotated on every use; reuse of a
-//! revoked token revokes its whole family (theft detection, §6.4). Each
+//! Refresh tokens: stored hashed, rotated on every use; reuse of a rotated
+//! token revokes its whole family (theft detection, §6.4) — except right after
+//! the rotation, when parallel requests, a second tab or a lost response
+//! legitimately repeat it. Such a repeat gets the SAME successor (derived from
+//! the token with a server key), so no second chain appears and a thief is
+//! still caught on the next rotation. Each
 //! family is one signed-in device (`user_sessions`), which its owner can list
 //! and sign out individually.
 
@@ -10,10 +14,21 @@ use filetag_shared::SessionInfo;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+/// How long a just-rotated token may be repeated (SQLite datetime modifier).
+const RETRY_WINDOW: &str = "-20 seconds";
+
 pub(crate) fn random_token() -> String {
     let mut b = [0u8; 32];
     crate::crypto::fill_random(&mut b);
     hex::encode(b)
+}
+
+/// A key for `successor`, separated from the JWT signing key it comes from.
+pub(crate) fn derive_refresh_key(jwt_key: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"filetag refresh-token successor v1\0");
+    h.update(jwt_key);
+    h.finalize().into()
 }
 
 fn session_epoch(c: &Connection, uid: i64) -> Result<i64> {
@@ -114,15 +129,35 @@ pub(crate) fn hash_token(t: &str) -> String {
 }
 
 impl Auth {
-    fn insert_refresh(&self, c: &Connection, uid: i64, family: &str) -> Result<String> {
-        let tok = random_token();
+    fn insert_refresh(&self, c: &Connection, uid: i64, family: &str, tok: &str) -> Result<()> {
         let exp =
             clock::now() + clock::Duration::try_from(self.refresh_ttl).map_err(Error::internal)?;
         c.execute(
             "INSERT INTO refresh_tokens(user_id, token_hash, family_id, expires_at) VALUES (?,?,?,?)",
-            params![uid, hash_token(&tok), family, clock::rfc3339(exp)],
+            params![uid, hash_token(tok), family, clock::rfc3339(exp)],
         )?;
-        Ok(tok)
+        Ok(())
+    }
+
+    /// The token that replaces `tok` when it is rotated: unguessable without
+    /// the server key, but the same every time.
+    fn successor(&self, tok: &str) -> String {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.refresh_key).expect("any key length");
+        mac.update(tok.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Was `tok` rotated moments ago, with its successor still unused? (False
+    /// after a logout, which revokes the successor too.)
+    fn just_rotated(c: &Connection, id: i64, family: &str, successor: &str) -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM refresh_tokens t JOIN refresh_tokens s
+                            ON s.token_hash=?3 AND s.family_id=?2 AND s.revoked_at IS NULL
+                            WHERE t.id=?1 AND t.revoked_at >= datetime('now', ?4))",
+            params![id, family, hash_token(successor), RETRY_WINDOW],
+            |r| r.get(0),
+        )?)
     }
 
     /// A fresh access + refresh pair in a new family.
@@ -136,7 +171,7 @@ impl Auth {
         let jwt = self.jwt.clone();
         let access = self
             .db
-            .write(move |c| {
+            .write_tx(move |c| {
                 c.execute(
                     "INSERT INTO user_sessions(id, user_id) VALUES (?,?)",
                     params![family, uid],
@@ -168,7 +203,9 @@ impl Auth {
         let Some((id, uid, family, revoked, expires)) = row else {
             return Err(Error::Unauthorized);
         };
-        if revoked.is_some() {
+        let new_refresh = self.successor(refresh);
+        let retry = revoked.is_some() && Self::just_rotated(&tx, id, &family, &new_refresh)?;
+        if revoked.is_some() && !retry {
             // Replay of a rotated token: assume theft, kill the family.
             revoke_family(&tx, &family)?;
             tx.commit()?;
@@ -186,11 +223,13 @@ impl Auth {
         if !active {
             return Err(Error::Unauthorized);
         }
-        tx.execute(
-            "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE id=?",
-            [id],
-        )?;
-        let new_refresh = self.insert_refresh(&tx, uid, &family)?;
+        if !retry {
+            tx.execute(
+                "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE id=?",
+                [id],
+            )?;
+            self.insert_refresh(&tx, uid, &family, &new_refresh)?;
+        }
         // Families from before sessions were tracked get their row here.
         tx.execute(
             "INSERT INTO user_sessions(id, user_id) VALUES (?,?)

@@ -94,12 +94,10 @@ pub async fn apply(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            tags::apply(&tx, f.id, Some(req.field_type_id), req.field_value_id)?;
-            audit::log(&tx, Some(uid), audit::TAG_APPLY, Some("file"), Some(f.id),
+        .write_tx(move |c| {
+            tags::apply(c, f.id, Some(req.field_type_id), req.field_value_id)?;
+            audit::log(c, Some(uid), audit::TAG_APPLY, Some("file"), Some(f.id),
                 Some(json!({"field_type_id": req.field_type_id, "field_value_id": req.field_value_id})))?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -122,21 +120,19 @@ pub async fn remove(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
+        .write_tx(move |c| {
             match q.value_id {
-                Some(v) => tags::remove_value(&tx, f.id, ftid, v)?,
-                None => tags::remove_field(&tx, f.id, ftid)?,
+                Some(v) => tags::remove_value(c, f.id, ftid, v)?,
+                None => tags::remove_field(c, f.id, ftid)?,
             };
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::TAG_REMOVE,
                 Some("file"),
                 Some(f.id),
                 Some(json!({"field_type_id": ftid, "value_id": q.value_id})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -189,12 +185,10 @@ pub async fn tag_by_path(
     let uid = p.user_id;
     let file_id = state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let id = tags::apply_by_path(&tx, sid, &fi, Some(req.field_type_id), req.field_value_id)?;
-            audit::log(&tx, Some(uid), audit::TAG_APPLY, Some("file"), Some(id),
+        .write_tx(move |c| {
+            let id = tags::apply_by_path(c, sid, &fi, Some(req.field_type_id), req.field_value_id)?;
+            audit::log(c, Some(uid), audit::TAG_APPLY, Some("file"), Some(id),
                 Some(json!({"path": fi.path, "field_type_id": req.field_type_id, "field_value_id": req.field_value_id})))?;
-            tx.commit()?;
             Ok(id)
         })
         .await?;
@@ -244,7 +238,7 @@ pub async fn batch(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             let tx_detail = json!({"targets": infos.len(), "apply": req.apply.len(),
                 "remove": req.remove.len(), "remove_values": req.remove_values.len()});
             let ids = tags::batch(c, &infos, &req.apply, &req.remove, &req.remove_values)?;
@@ -287,11 +281,9 @@ pub async fn set_thumbnail(
     p.require(&state, sid, &fi.path, Action::Read).await?;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let thumb_id = catalog::materialize(&tx, sid, &fi)?;
-            catalog::set_thumbnail(&tx, f.id, &format!("file:{thumb_id}"))?;
-            tx.commit()?;
+        .write_tx(move |c| {
+            let thumb_id = catalog::materialize(c, sid, &fi)?;
+            catalog::set_thumbnail(c, f.id, &format!("file:{thumb_id}"))?;
             Ok(())
         })
         .await?;

@@ -44,6 +44,9 @@ pub struct MeResponse {
     /// (`REQUIRE_ADMIN_2FA`).
     #[serde(default)]
     pub admin_needs_2fa: bool,
+    /// Access-token lifetime in seconds, so the UI can renew ahead of expiry.
+    #[serde(default)]
+    pub access_ttl_secs: u64,
 }
 
 /// One signed-in device of the current user.
@@ -97,6 +100,9 @@ pub struct UpdateUserRequest {
     pub is_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Remove the user's second factor (lost phone and backup codes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset_2fa: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

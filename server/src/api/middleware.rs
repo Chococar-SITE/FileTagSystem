@@ -4,12 +4,13 @@
 
 use super::error::error_response;
 use super::AppState;
+use crate::ratelimit::limit_key;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::compression::CompressionLayer;
@@ -43,23 +44,49 @@ pub fn global(app: Router<AppState>, state: AppState) -> Router<AppState> {
         }))
 }
 
-/// The caller's IP. X-Forwarded-For is honoured only with TRUST_PROXY, so
-/// clients cannot spoof their address to dodge limits or forge audit entries.
+/// The caller's IP. X-Forwarded-For is honoured only with TRUST_PROXY, and
+/// then only the entry our own proxy appended: proxies add to the RIGHT, so
+/// everything further left is whatever the client chose to send. Trusting the
+/// leftmost entry would let anyone dodge limits and forge audit entries.
 pub fn client_ip(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    if state.cfg.trust_proxy {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff
-                .split(',')
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return first.to_string();
-            }
-        }
+    let hops = state.cfg.trust_proxy;
+    let forwarded = (hops > 0)
+        .then(|| forwarded_ip(headers, hops))
+        .flatten()
+        .or_else(|| peer.map(|p| p.ip()));
+    match forwarded {
+        Some(ip) => ip.to_canonical().to_string(),
+        None => "unknown".into(),
     }
-    peer.map(|p| p.ip().to_string())
-        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The `hops`-th X-Forwarded-For address from the right (or the leftmost one,
+/// when the chain is shorter than expected).
+fn forwarded_ip(headers: &HeaderMap, hops: usize) -> Option<IpAddr> {
+    let list: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let s = list.get(list.len().saturating_sub(hops))?;
+    s.parse::<IpAddr>()
+        .ok()
+        .or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// The public host this request was addressed to, as seen by the browser.
+fn public_hosts<'a>(state: &AppState, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> {
+    // Many proxies rewrite Host and pass the original along.
+    let forwarded = (state.cfg.trust_proxy > 0)
+        .then(|| headers.get("x-forwarded-host"))
+        .flatten()
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.rsplit(',').next().unwrap_or(v).trim());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    host.into_iter().chain(forwarded)
 }
 
 pub fn peer(req: &Request) -> Option<SocketAddr> {
@@ -70,7 +97,7 @@ pub fn peer(req: &Request) -> Option<SocketAddr> {
 
 async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if req.uri().path() != "/api/health" && req.uri().path().starts_with("/api/") {
-        let ip = client_ip(&state, req.headers(), peer(&req));
+        let ip = limit_key(&client_ip(&state, req.headers(), peer(&req)));
         let path = req.uri().path();
         let media = *req.method() == axum::http::Method::GET
             && (path.ends_with("/thumbnail") || path.ends_with("/raw"));
@@ -89,7 +116,7 @@ async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> 
     next.run(req).await
 }
 
-async fn origin_check(State(_state): State<AppState>, req: Request, next: Next) -> Response {
+async fn origin_check(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe {
         if let Some(origin) = req
@@ -97,13 +124,10 @@ async fn origin_check(State(_state): State<AppState>, req: Request, next: Next) 
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         {
-            let host = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
             let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
-            if origin_host.is_empty() || origin_host != host {
+            if origin_host.is_empty()
+                || !public_hosts(&state, req.headers()).any(|h| h.eq_ignore_ascii_case(origin_host))
+            {
                 return error_response(StatusCode::FORBIDDEN, "cross-origin request refused");
             }
         }
@@ -145,4 +169,46 @@ async fn security_headers(State(state): State<AppState>, req: Request, next: Nex
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xff(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append("x-forwarded-for", HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn only_the_proxys_own_entry_counts() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        // the client sent "1.1.1.1"; the proxy appended the real address
+        assert_eq!(
+            forwarded_ip(&xff(&["1.1.1.1, 203.0.113.7"]), 1),
+            ip("203.0.113.7")
+        );
+        assert_eq!(
+            forwarded_ip(&xff(&["1.1.1.1", "203.0.113.7"]), 1),
+            ip("203.0.113.7")
+        );
+        // two proxies: the inner one saw the outer one's address last
+        assert_eq!(
+            forwarded_ip(&xff(&["1.1.1.1, 203.0.113.7, 10.0.0.2"]), 2),
+            ip("203.0.113.7")
+        );
+        assert_eq!(
+            forwarded_ip(&xff(&["203.0.113.7:4711"]), 1),
+            ip("203.0.113.7")
+        );
+        assert_eq!(
+            forwarded_ip(&xff(&["[2001:db8::1]:4711"]), 1),
+            ip("2001:db8::1")
+        );
+        assert_eq!(forwarded_ip(&xff(&["not-an-ip"]), 1), None);
+        assert_eq!(forwarded_ip(&xff(&[]), 1), None);
+    }
 }

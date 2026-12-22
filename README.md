@@ -100,6 +100,7 @@ cargo run --release -p filetag-server                          # 監聽 0.0.0.0:
 首次啟動會建立 `admin` 帳號(密碼取自 `ADMIN_PASSWORD`,未設則隨機產生並只印在終端機)——**請立即更改**。
 登入後在「瀏覽」頁新增儲存空間(伺服器上的資料夾)並掃描,再到「分類管理」建立欄位;頁面上有分類設計建議。
 設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。資料庫每天自動備份到 `<DATA_DIR>/backups`(保留 `BACKUP_KEEP` 份,預設 7);若要強制管理員使用兩步驟驗證,設 `REQUIRE_ADMIN_2FA=true`。
+忘記管理員密碼、遺失兩步驟驗證或失去管理權限時,在伺服器上執行 `filetag-server recover-admin <帳號>`(Docker:`docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`)會重設密碼並恢復權限;一般使用者遺失兩步驟驗證則由管理員在「管理 → 使用者」重設。
 獨立掃描器 CLI:`cargo run --release -p filetag-scanner -- scan --root <資料夾>` 會輸出 NDJSON。
 
 ### 用 Docker 部署
@@ -111,6 +112,22 @@ docker compose up -d            # http://localhost:8080
 ```
 
 登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 16 MB、壓縮後約 7.5 MB)、非 root 執行、不含 shell 與 libc;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
+
+### 放在反向代理後面
+
+設 `TRUST_PROXY=true` 與 `COOKIE_SECURE=true`,並讓代理附加用戶端 IP 與原始主機名稱。nginx 範例:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;            # 影片串流
+}
+```
+
+Caddy(`reverse_proxy 127.0.0.1:8080`)與 Traefik 的預設值即可使用。前面串了多層代理時,把 `TRUST_PROXY` 改成層數。
 
 ### 安全
 
@@ -207,7 +224,7 @@ cargo run --release -p filetag-server                          # listens on 0.0.
 # Dev: in another terminal run `cd web && trunk serve` (:5173, proxies /api → :8080)
 ```
 
-First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random and printed to the terminal only) — **change it immediately**. After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification. Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
+First run creates an `admin` user (password from `ADMIN_PASSWORD`, or random and printed to the terminal only) — **change it immediately**. After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification. Locked out (forgotten admin password, lost second factor, admin rights gone)? Run `filetag-server recover-admin <user>` on the server (Docker: `docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`); admins can reset another user's lost second factor under 管理 → 使用者 (Admin → Users). Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
 
 ### Deploy with Docker
 
@@ -218,6 +235,10 @@ docker compose up -d            # http://localhost:8080
 ```
 
 After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~16 MB, ~7.5 MB compressed), runs as non-root and has no shell or libc; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
+
+### Behind a reverse proxy
+
+Set `TRUST_PROXY=true` and `COOKIE_SECURE=true`, and have the proxy append the client address and pass the original host (see the nginx example above; the defaults of Caddy and Traefik work as they are). With several proxies in a row, set `TRUST_PROXY` to their number.
 
 ### Security
 

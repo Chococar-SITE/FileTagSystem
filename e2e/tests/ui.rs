@@ -82,6 +82,10 @@ impl Drop for Server {
 }
 
 fn start_server() -> Option<Server> {
+    start_server_with(&[])
+}
+
+fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
     let bin = std::env::var("E2E_SERVER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"));
@@ -126,6 +130,7 @@ fn start_server() -> Option<Server> {
         .env("ADMIN_PASSWORD", ADMIN_PASS)
         .env("WEB_DIST", &web)
         .env("RUST_LOG", "warn")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .spawn()
         .expect("start server");
@@ -372,4 +377,133 @@ fn large_folder_pages_and_filter() {
     ui.wait_count(".row-item", 10); // f690..f699
     ui.fill(".list-filter", "");
     ui.wait_count(".row-item", 300); // a new filter starts from the first page
+}
+
+impl Ui {
+    fn text_of(&self, js: &str) -> String {
+        self.tab
+            .evaluate(js, false)
+            .unwrap()
+            .value
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    fn wait_text(&self, js: &str, want: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = self.text_of(js);
+            if got == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {want:?}, got {got:?}: {js}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Follows an in-app link, without reloading the page.
+    fn nav(&self, href: &str) {
+        self.xpath(&format!("//nav//a[@href='{href}']"))
+            .click()
+            .unwrap();
+    }
+}
+
+/// An expired access token is renewed behind the scenes: reloading the page
+/// must not land on the login form while the refresh token is still valid.
+#[test]
+fn expired_access_token_does_not_sign_out() {
+    let Some(server) = start_server_with(&[("ACCESS_TTL", "2s")]) else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    for _ in 0..2 {
+        // the access cookie expires with its token
+        std::thread::sleep(Duration::from_secs(3));
+        ui.go("/search"); // fires several requests at once
+        ui.xpath("//nav//a[contains(., 'admin')]");
+        ui.see("依分類瀏覽");
+    }
+    assert_eq!(ui.count("input[autocomplete=current-password]"), 0);
+}
+
+/// Pages keep working when left mid-scan, and controls show the real state.
+#[test]
+fn leaving_mid_scan_filters_and_selects() {
+    let Some(server) = start_server() else { return };
+    for i in 0..2000 {
+        let d = server.library.join(format!("Many/d{}", i % 50));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("{i}.txt")), b"x").unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let mut ids = Vec::new();
+    for (name, dir) in [("first", "作品B"), ("second", "")] {
+        let st = ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": server.library.join(dir),
+                "scan": {"rescan_hours": 24, "exclude": [], "skip_hidden": false}}),
+        );
+        ids.push(st["id"].as_i64().expect("storage"));
+    }
+
+    // The storage picker shows the storage being browsed, not the first one.
+    ui.go(&format!("/browser?s={}", ids[1]));
+    ui.wait_text(
+        "document.querySelector('.toolbar select').selectedOptions[0]?.textContent ?? ''",
+        "second",
+    );
+
+    // Leave while the scan is still being followed: nothing may panic.
+    ui.tab
+        .evaluate(
+            "window.__errors = []; addEventListener('error', e => __errors.push(e.message)); 0",
+            false,
+        )
+        .unwrap();
+    ui.click_text("button", "⟳ 掃描");
+    ui.nav("/tags");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(ui.text_of("window.__errors.join('; ')"), "");
+
+    // The tag filter narrows the top level of the tree as you type.
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    let ft = ft["id"].as_i64().expect("field type");
+    for v in ["凱爾希", "阿米婭", "陳"] {
+        ui.api(
+            "POST",
+            "/api/field-values",
+            serde_json::json!({"field_type_id": ft, "value": v}),
+        );
+    }
+    ui.go(&format!("/tags?ft={ft}"));
+    ui.wait_count(".tree-row", 3);
+    ui.fill("input[placeholder^='篩選']", "凱");
+    ui.wait_count(".tree-row", 1);
+
+    // The settings form shows the configured rescan interval.
+    ui.go("/admin?tab=storages");
+    ui.click_text("button", "設定");
+    ui.wait_text(
+        "document.querySelector('form select')?.selectedOptions[0]?.textContent ?? ''",
+        "每天",
+    );
 }
