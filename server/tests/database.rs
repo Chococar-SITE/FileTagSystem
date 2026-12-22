@@ -317,7 +317,8 @@ async fn a_site_can_move_there_and_back() {
         .await;
     assert!(r.status.is_success(), "{}", text(&r));
     let look = async |c: &mut Client| {
-        let q = format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
+        let q =
+            format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
         let found = c.get(&q).await;
         assert_eq!(found.status, StatusCode::OK, "{}", text(&found));
         let users = c.get("/api/users").await.json();
@@ -452,7 +453,12 @@ fn lost_connections_are_made_again() {
         .unwrap();
         std::thread::sleep(Duration::from_millis(200));
     };
-    db.write_sync(|c| Ok(cut(c))).unwrap(); // the readers'
+    // The readers'.
+    db.write_sync(|c| {
+        cut(c);
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(count().unwrap(), 1);
     // The writer's, in the middle of a change: that is undone as a whole.
     let r = db.write_tx_sync(|c| {

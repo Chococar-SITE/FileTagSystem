@@ -12,6 +12,8 @@ use rusqlite::ErrorCode;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+// There is only ever one or two of them.
+#[allow(clippy::large_enum_variant)]
 pub enum Place {
     File(PathBuf),
     Postgres(Target),
