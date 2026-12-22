@@ -14,7 +14,7 @@ use crate::tags::{
     breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT, MAX_NAME,
 };
 use filetag_shared::paths::parse_path_ids;
-use filetag_shared::{Facet, FacetValue, SearchFilter, ValueHit};
+use filetag_shared::{EffectiveField, Facet, FacetValue, SearchFilter, ValueHit};
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -215,28 +215,32 @@ fn matches(
     Ok(hits)
 }
 
+/// The effective tags of each of `hits`.
+fn effective_tags(c: &Connection, hits: &[Hit]) -> Result<Vec<Vec<EffectiveField>>> {
+    let mut by_storage: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (i, h) in hits.iter().enumerate() {
+        by_storage.entry(h.storage_id).or_default().push(i);
+    }
+    let mut out = vec![Vec::new(); hits.len()];
+    for (sid, at) in by_storage {
+        let paths: Vec<&str> = at.iter().map(|&i| hits[i].path.as_str()).collect();
+        for (i, fields) in at.iter().zip(effective_fields_batch(c, sid, &paths)?) {
+            out[*i] = fields;
+        }
+    }
+    Ok(out)
+}
+
 /// Inherit mode: keep a candidate only if its *effective* tags (nearest tagged
 /// level wins per field) still satisfy every filter, so a subfolder that
 /// overrides a single-value field no longer matches the parent's value.
 fn apply_overrides(c: &Connection, hits: Vec<Hit>, sets: &[Vec<i64>]) -> Result<Vec<Hit>> {
-    let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for h in &hits {
-        by_storage
-            .entry(h.storage_id)
-            .or_default()
-            .push(h.path.clone());
-    }
-    let mut eff = HashMap::new();
-    for (sid, paths) in by_storage {
-        for (p, fields) in effective_fields_batch(c, sid, &paths)? {
-            eff.insert((sid, p), fields);
-        }
-    }
+    let effective = effective_tags(c, &hits)?;
     let sets: Vec<HashSet<i64>> = sets.iter().map(|s| s.iter().copied().collect()).collect();
     Ok(hits
         .into_iter()
-        .filter_map(|mut h| {
-            let fields = eff.get(&(h.storage_id, h.path.clone()))?;
+        .zip(effective)
+        .filter_map(|(mut h, fields)| {
             let mut via: Option<&str> = None;
             for set in &sets {
                 let m = fields.iter().find(|f| set.contains(&f.value_id))?;
@@ -340,23 +344,12 @@ fn facets_inherited(
             break;
         }
     }
-    let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for h in &hits {
-        by_storage
-            .entry(h.storage_id)
-            .or_default()
-            .push(h.path.clone());
-    }
     let mut ft_names: BTreeMap<i64, String> = BTreeMap::new();
-    let mut applied: Vec<(i64, i64, i64)> = Vec::new(); // (item key, field, value)
-    let mut key = 0i64;
-    for (sid, paths) in by_storage {
-        for (_, fields) in effective_fields_batch(c, sid, &paths)? {
-            key += 1;
-            for f in fields {
-                ft_names.insert(f.field_type_id, f.field_type_name.clone());
-                applied.push((key, f.field_type_id, f.value_id));
-            }
+    let mut applied: Vec<(i64, i64, i64)> = Vec::new(); // (item, field, value)
+    for (h, fields) in hits.iter().zip(effective_tags(c, &hits)?) {
+        for f in fields {
+            applied.push((h.id, f.field_type_id, f.value_id));
+            ft_names.insert(f.field_type_id, f.field_type_name);
         }
     }
     let ids: Vec<i64> = applied

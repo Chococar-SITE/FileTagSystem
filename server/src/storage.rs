@@ -458,7 +458,7 @@ impl LocalProvider {
         if meta.is_dir() {
             return Err(Error::IsDir);
         }
-        Ok(Some((f, to_info(&clean_rel(rel)?, at.real, &meta))))
+        Ok(Some((f, to_info(clean_rel(rel)?, at.real, &meta))))
     }
 }
 
@@ -520,18 +520,18 @@ fn lexical_clean(p: &Path) -> PathBuf {
 }
 
 /// `rel` and `real` in the form of [`clean_rel`].
-fn to_info(rel: &str, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
+fn to_info(rel: String, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
     let is_dir = meta.is_dir();
-    let shown = |p: &str| {
+    let shown = |p: String| {
         if is_dir {
-            normalize_dir(p)
+            normalize_dir(&p)
         } else {
-            p.to_string()
+            p
         }
     };
     FileInfo {
         path: shown(rel),
-        real: real.as_deref().map(shown),
+        real: real.map(shown),
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
         modified: meta
@@ -557,19 +557,21 @@ impl Provider for LocalProvider {
         let base = clean_rel(rel)?;
         let base = base.as_str();
         let mut out: Vec<FileInfo> = Vec::new();
+        let mut full = at.canonical;
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            if is_private(&at.canonical.join(entry.file_name())) {
+            let name = entry.file_name();
+            full.push(&name);
+            let private = is_private(&full);
+            full.pop();
+            if private {
                 continue;
             }
             // Follow symlinks for the type, but skip ones escaping the root.
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = name.to_string_lossy();
             let below = |dir: &str| {
-                if dir.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{dir}/{name}")
-                }
+                let slash = if dir.is_empty() { "" } else { "/" };
+                [dir, slash, &name].concat()
             };
             let child_rel = below(base);
             let info = if meta.file_type().is_symlink() {
@@ -578,7 +580,7 @@ impl Provider for LocalProvider {
                     Err(_) => continue,
                 }
             } else {
-                to_info(&child_rel, at.real.as_deref().map(below), &meta)
+                to_info(child_rel, at.real.as_deref().map(below), &meta)
             };
             out.push(info);
         }
@@ -595,7 +597,7 @@ impl Provider for LocalProvider {
     fn stat(&self, rel: &str) -> Result<FileInfo> {
         let Located { abs, real, .. } = self.locate(rel)?;
         let meta = std::fs::metadata(abs)?;
-        Ok(to_info(&clean_rel(rel)?, real, &meta))
+        Ok(to_info(clean_rel(rel)?, real, &meta))
     }
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {

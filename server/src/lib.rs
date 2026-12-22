@@ -28,3 +28,8 @@ pub mod text;
 pub mod thumbnail;
 pub mod tls;
 pub mod transcode;
+
+/// Why: see `Cargo.toml`.
+#[cfg(all(target_env = "musl", target_arch = "x86_64"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

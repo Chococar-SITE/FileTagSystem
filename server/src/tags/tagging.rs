@@ -3,13 +3,12 @@
 use super::vocab::{breadcrumbs, get_value};
 use crate::catalog::{id_list, materialize, materialize_all};
 use crate::db::placeholders;
-use crate::db::{params, params_from_iter, Connection};
+use crate::db::{params, params_from_iter, Connection, Param};
 use crate::error::{Error, Result};
 use crate::storage::FileInfo;
 use filetag_shared::paths::ancestor_paths;
 use filetag_shared::{EffectiveField, FieldRef, TagChip};
-use rusqlite::types::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// Applies a value to a materialized item. The field type is taken from the
 /// value itself; a caller-supplied `ft` that disagrees is rejected, so a value
@@ -132,7 +131,7 @@ struct AppliedRow {
 }
 
 /// All applications on any of `paths` in one storage (one query, chunked).
-fn applied_on(c: &Connection, storage_id: i64, paths: &[String]) -> Result<Vec<AppliedRow>> {
+fn applied_on(c: &Connection, storage_id: i64, paths: &[&str]) -> Result<Vec<AppliedRow>> {
     let mut out = Vec::new();
     for chunk in paths.chunks(500) {
         if chunk.is_empty() {
@@ -147,10 +146,9 @@ fn applied_on(c: &Connection, storage_id: i64, paths: &[String]) -> Result<Vec<A
              WHERE f.storage_id=? AND f.path IN ({})",
             placeholders(chunk.len())
         );
-        let args = std::iter::once(Value::Integer(storage_id))
-            .chain(chunk.iter().map(|p| Value::Text(p.clone())));
+        let args = std::iter::once(storage_id.value()).chain(chunk.iter().map(Param::value));
         let mut st = c.prepare(&sql)?;
-        let mut rows = st.query(params_from_iter(args))?;
+        let mut rows = st.query(args.collect::<Vec<_>>())?;
         while let Some(r) = rows.next()? {
             out.push(AppliedRow {
                 ft: r.get(0)?,
@@ -165,28 +163,24 @@ fn applied_on(c: &Connection, storage_id: i64, paths: &[String]) -> Result<Vec<A
     Ok(out)
 }
 
-/// Resolves `path`'s tags from `rows` (applications on its ancestors-or-self):
-/// for each field the nearest tagged level wins and stops the walk (§4.2);
-/// every value at that level is returned, so multi-value fields stay whole.
-fn resolve_for(
+/// Resolves `path`'s tags from `rows`, the applications on it and on its
+/// ancestors, nearest first: for each field the nearest tagged level wins and
+/// stops the walk (§4.2); every value at that level is returned, so multi-value
+/// fields stay whole.
+fn resolve_for<'r>(
     path: &str,
-    rows: &[&AppliedRow],
+    rows: impl Iterator<Item = &'r AppliedRow>,
     crumbs: &HashMap<String, Vec<String>>,
 ) -> Vec<EffectiveField> {
-    let mut nearest: HashMap<i64, usize> = HashMap::new();
+    let mut nearest: Vec<(i64, &str)> = Vec::new();
+    let mut out = Vec::new();
     for r in rows {
-        let len = r.src_path.len();
-        nearest
-            .entry(r.ft)
-            .and_modify(|l| *l = (*l).max(len))
-            .or_insert(len);
-    }
-    let mut seen = HashSet::new();
-    let mut out: Vec<EffectiveField> = rows
-        .iter()
-        .filter(|r| nearest.get(&r.ft) == Some(&r.src_path.len()))
-        .filter(|r| seen.insert((r.ft, r.value_id)))
-        .map(|r| EffectiveField {
+        match nearest.iter().find(|(ft, _)| *ft == r.ft) {
+            Some((_, level)) if *level != r.src_path => continue,
+            Some(_) => {}
+            None => nearest.push((r.ft, &r.src_path)),
+        }
+        out.push(EffectiveField {
             field_type_id: r.ft,
             field_type_name: r.ft_name.clone(),
             value_id: r.value_id,
@@ -194,8 +188,8 @@ fn resolve_for(
             source_path: r.src_path.clone(),
             inherited: r.src_path != path,
             breadcrumb: crumbs.get(&r.value_path).cloned().unwrap_or_default(),
-        })
-        .collect();
+        });
+    }
     out.sort_by(|a, b| {
         a.field_type_id
             .cmp(&b.field_type_id)
@@ -211,23 +205,20 @@ pub fn effective_fields(
     storage_id: i64,
     path: &str,
 ) -> Result<Vec<EffectiveField>> {
-    let ancestors = ancestor_paths(path);
-    let rows = applied_on(c, storage_id, &ancestors)?;
-    let crumbs = breadcrumbs(c, rows.iter().map(|r| r.value_path.as_str()))?;
-    let refs: Vec<&AppliedRow> = rows.iter().collect();
-    Ok(resolve_for(path, &refs, &crumbs))
+    let mut of = effective_fields_batch(c, storage_id, &[path])?;
+    Ok(of.pop().unwrap_or_default())
 }
 
 /// Effective tags for many items of one storage — e.g. a directory listing —
-/// using the union of their ancestor paths in a single batch, so the cost does
-/// not grow with N queries per item (§5.6).
+/// in the order of `paths`, using the union of their ancestor paths in a single
+/// batch, so the cost does not grow with N queries per item (§5.6).
 pub fn effective_fields_batch(
     c: &Connection,
     storage_id: i64,
-    paths: &[String],
-) -> Result<HashMap<String, Vec<EffectiveField>>> {
-    let mut union: Vec<String> = paths.iter().flat_map(|p| ancestor_paths(p)).collect();
-    union.sort();
+    paths: &[&str],
+) -> Result<Vec<Vec<EffectiveField>>> {
+    let mut union: Vec<&str> = paths.iter().flat_map(|p| ancestor_paths(p)).collect();
+    union.sort_unstable();
     union.dedup();
     let rows = applied_on(c, storage_id, &union)?;
     let crumbs = breadcrumbs(c, rows.iter().map(|r| r.value_path.as_str()))?;
@@ -235,29 +226,22 @@ pub fn effective_fields_batch(
     for r in &rows {
         by_src.entry(r.src_path.as_str()).or_default().push(r);
     }
-    let mut out = HashMap::new();
-    for p in paths {
-        let relevant: Vec<&AppliedRow> = ancestor_paths(p)
-            .iter()
-            .filter_map(|a| by_src.get(a.as_str()))
-            .flatten()
-            .copied()
-            .collect();
-        out.insert(p.clone(), resolve_for(p, &relevant, &crumbs));
-    }
-    Ok(out)
+    let of = |p: &&str| {
+        let levels = ancestor_paths(p).filter_map(|a| by_src.get(a));
+        resolve_for(p, levels.flatten().copied(), &crumbs)
+    };
+    Ok(paths.iter().map(of).collect())
 }
 
 /// [`effective_fields_batch`] as compact chips.
 pub fn effective_chips_batch(
     c: &Connection,
     storage_id: i64,
-    paths: &[String],
-) -> Result<HashMap<String, Vec<TagChip>>> {
-    Ok(effective_fields_batch(c, storage_id, paths)?
-        .into_iter()
-        .map(|(p, fs)| (p, fs.iter().map(EffectiveField::chip).collect()))
-        .collect())
+    paths: &[&str],
+) -> Result<Vec<Vec<TagChip>>> {
+    let all = effective_fields_batch(c, storage_id, paths)?;
+    let chips = |fields: Vec<_>| fields.into_iter().map(TagChip::from).collect();
+    Ok(all.into_iter().map(chips).collect())
 }
 
 /// Tags applied directly to each file id (search result cards, §5.7).

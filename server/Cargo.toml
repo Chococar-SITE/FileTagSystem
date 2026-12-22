@@ -48,6 +48,13 @@ tokio-postgres = { version = "0.7.19", default-features = false, features = ["ru
 tokio-postgres-rustls = { version = "0.14.0", default-features = false }
 postgres-protocol = "0.6.13"
 
+# What we release for Linux is linked with musl, whose memory allocator has one
+# lock for all threads: more cores do not answer more requests. jemalloc scales
+# like glibc's and, unlike that one, gives memory back after busy times.
+# Not on ARM: there it only runs with the memory page size it was built for.
+[target.'cfg(all(target_env = "musl", target_arch = "x86_64"))'.dependencies]
+tikv-jemallocator = "0.7"
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"

@@ -332,13 +332,13 @@ fn inheritance_nearest_wins_and_batch_listing() {
         assert_eq!(own[0].breadcrumb, vec!["手機遊戲", "明日方舟"]);
         assert!(!own[0].inherited);
 
-        let batch =
-            effective_chips_batch(c, sid, &["P/a.txt".into(), "P/sub/".into(), "Q/".into()])?;
-        assert_eq!(batch["P/a.txt"][0].value, "明日方舟");
-        assert!(batch["P/a.txt"][0].inherited);
-        assert_eq!(batch["P/sub/"][0].value, "其他");
-        assert!(!batch["P/sub/"][0].inherited);
-        assert!(batch["Q/"].is_empty());
+        let batch = effective_chips_batch(c, sid, &["P/a.txt", "P/sub/", "Q/"])?;
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0][0].value, "明日方舟");
+        assert!(batch[0][0].inherited);
+        assert_eq!(batch[1][0].value, "其他");
+        assert!(!batch[1][0].inherited);
+        assert!(batch[2].is_empty());
         Ok(())
     })
     .unwrap();

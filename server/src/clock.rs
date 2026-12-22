@@ -11,9 +11,15 @@ pub fn now() -> OffsetDateTime {
 
 /// RFC 3339 in UTC (`…Z`), sub-seconds only when non-zero.
 pub fn rfc3339(t: OffsetDateTime) -> String {
-    t.to_offset(time::UtcOffset::UTC)
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    // A listing has one for each file; this way it asks for memory only once.
+    let mut out = Vec::with_capacity("2026-01-02T03:04:05.000000006Z".len());
+    match t
+        .to_offset(time::UtcOffset::UTC)
+        .format_into(&mut out, &Rfc3339)
+    {
+        Ok(_) => String::from_utf8(out).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Fixed-width RFC 3339 with microseconds (`2026-01-02T03:04:05.000006Z`), so

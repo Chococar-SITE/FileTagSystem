@@ -22,7 +22,7 @@ pub fn decode(bytes: &[u8], cut: bool) -> String {
 
 /// Decodes many short strings of one origin; the ones that are not UTF-8 are
 /// judged together, since a single name is too short to tell encodings apart.
-pub fn decode_names(names: &[Vec<u8>]) -> Vec<String> {
+pub fn decode_names(names: Vec<Vec<u8>>) -> Vec<String> {
     let odd: Vec<&[u8]> = names
         .iter()
         .map(Vec::as_slice)
@@ -30,10 +30,10 @@ pub fn decode_names(names: &[Vec<u8>]) -> Vec<String> {
         .collect();
     let enc = guess(&odd.join(&b'\n'), true);
     names
-        .iter()
-        .map(|n| match std::str::from_utf8(n) {
-            Ok(s) => s.to_string(),
-            Err(_) => decode_as(enc, n, false),
+        .into_iter()
+        .map(|n| match String::from_utf8(n) {
+            Ok(s) => s,
+            Err(e) => decode_as(enc, e.as_bytes(), false),
         })
         .collect()
 }
@@ -160,6 +160,6 @@ mod tests {
             .iter()
             .map(|n| encoding_rs::BIG5.encode(n).0.into_owned())
             .collect();
-        assert_eq!(decode_names(&raw), names);
+        assert_eq!(decode_names(raw), names);
     }
 }

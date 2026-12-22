@@ -240,7 +240,7 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
     let mut gone: HashSet<&str> = HashSet::new();
     for rows in rows.chunk_by(|a, b| parent_dir(&a.path) == parent_dir(&b.path)) {
         let dir = parent_dir(&rows[0].path);
-        let names = match ancestor_paths(&dir).iter().any(|d| gone.contains(&**d)) {
+        let names = match ancestor_paths(&dir).any(|d| gone.contains(d)) {
             true => Err(Error::NotFound),
             false => prov.names(&dir),
         };

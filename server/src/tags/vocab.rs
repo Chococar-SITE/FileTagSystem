@@ -409,7 +409,8 @@ pub fn breadcrumbs<'a>(
     c: &Connection,
     paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<HashMap<String, Vec<String>>> {
-    let paths: Vec<&str> = paths.into_iter().collect();
+    // Many items may carry the same value.
+    let paths: HashSet<&str> = paths.into_iter().collect();
     let mut ids: Vec<i64> = paths.iter().flat_map(|p| parse_path_ids(p)).collect();
     ids.sort_unstable();
     ids.dedup();
