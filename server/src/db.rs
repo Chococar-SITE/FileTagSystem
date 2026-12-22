@@ -152,8 +152,10 @@ impl ReadPool {
 /// Handle to the database: cheap to clone.
 #[derive(Clone)]
 pub struct Db {
-    write: Arc<Mutex<Connection>>,
+    // In this order, which is also that of closing them: only a connection that
+    // can write puts SQLite's log (`-wal`) back into the file as the last one.
     read: Arc<ReadPool>,
+    write: Arc<Mutex<Connection>>,
     /// Everything is being moved to another database, or has been: what was
     /// written here now would be lost.
     closed: Arc<AtomicBool>,
@@ -209,11 +211,11 @@ impl Db {
     fn new(writer: Connection, readers: Vec<Connection>) -> Db {
         let postgres = writer.is_postgres();
         Db {
-            write: Arc::new(Mutex::new(writer)),
             read: Arc::new(ReadPool {
                 conns: Mutex::new(readers),
                 available: Condvar::new(),
             }),
+            write: Arc::new(Mutex::new(writer)),
             closed: Arc::default(),
             postgres,
         }
@@ -319,9 +321,20 @@ impl Db {
             // PostgreSQL does this by itself.
             if let Backend::Lite(c) = &c.0 {
                 c.execute_batch("PRAGMA optimize;")?;
-                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             }
             Ok(())
+        })?;
+        self.checkpoint().map(drop)
+    }
+
+    /// Puts SQLite's log (`-wal`) back into the file, which is then complete by
+    /// itself. False if something is still being read that is in the way.
+    pub fn checkpoint(&self) -> Result<bool> {
+        self.write_sync(|c| match &c.0 {
+            Backend::Lite(c) => Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok(!r.get::<_, bool>(0)?)
+            })?),
+            Backend::Pg(_) => Ok(true),
         })
     }
 }
@@ -343,21 +356,26 @@ fn latest_version() -> i64 {
     MIGRATIONS.last().map_or(0, |(v, _, _)| *v)
 }
 
-/// Applies pending migrations in order, tracked by a version number (§4.4). A
-/// database written by a newer version is refused: running on a schema this
+/// A database written by a newer version is refused: running on a schema this
 /// program does not know could silently lose data.
+pub fn must_be_known(version: i64) -> Result<()> {
+    let latest = latest_version();
+    if version > latest {
+        return Err(Error::conflict(format!(
+            "the database (schema v{version}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies pending migrations in order, tracked by a version number (§4.4).
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     if conn.is_postgres() {
         check_postgres(conn)?;
     }
     let current = schema_version(conn)?;
-    let latest = latest_version();
-    if current > latest {
-        return Err(Error::internal(format!(
-            "the database (schema v{current}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup"
-        )));
-    }
-    if current == latest {
+    must_be_known(current)?;
+    if current == latest_version() {
         return Ok(());
     }
     match conn.0 {
@@ -371,7 +389,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 fn migrate_sqlite(conn: &mut Connection, current: i64) -> Result<()> {
     if let (1.., Backend::Lite(c)) = (current, &conn.0) {
         if let Some(path) = c.path().map(PathBuf::from).filter(|p| p.exists()) {
-            let bak = path.with_extension(format!("db.bak-v{current}"));
+            let bak = beside(&path, &format!(".bak-v{current}"));
             snapshot(conn, &bak)?;
         }
     }
@@ -462,28 +480,44 @@ pub fn snapshot(conn: &Connection, target: &Path) -> Result<()> {
 /// readable by its owner only, replacing an earlier file there (say, from an
 /// interrupted attempt) just when the new copy is complete.
 pub fn export(conn: &Connection, target: &Path, step: impl Fn(transfer::Progress)) -> Result<()> {
-    let mut tmp = target.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    if tmp.exists() {
-        std::fs::remove_file(&tmp)?; // VACUUM INTO refuses an existing file
-    }
-    match &conn.0 {
-        Backend::Lite(c) => {
-            c.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
-            owner_only(&tmp)?;
+    let tmp = beside(target, ".tmp");
+    let remove = || {
+        for end in ["", "-journal", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(beside(&tmp, end));
         }
-        Backend::Pg(_) => {
-            let mut copy = open_file(&tmp)?;
-            transfer::copy(conn, &mut copy, step)?;
-            // One file, without a log beside it.
-            if let Backend::Lite(c) = &copy.0 {
-                c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+    };
+    let write = || {
+        // Before there is anything in it. SQLite gives those beside it the
+        // same mode, and `VACUUM INTO` accepts a file that is empty.
+        std::fs::File::create_new(&tmp).map_err(Error::Io)?;
+        owner_only(&tmp)?;
+        match &conn.0 {
+            Backend::Lite(c) => {
+                c.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
+            }
+            Backend::Pg(_) => {
+                let mut copy = open_file(&tmp)?;
+                transfer::copy(conn, &mut copy, step)?;
+                // One file, without a log beside it.
+                if let Backend::Lite(c) = &copy.0 {
+                    c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+                }
             }
         }
-    }
-    std::fs::rename(&tmp, target)?;
-    Ok(())
+        std::fs::rename(&tmp, target)?;
+        Ok(())
+    };
+    remove();
+    // Half a copy is no use, and may fill the disk.
+    write().inspect_err(|_| remove())
+}
+
+/// The path with something added to the file's whole name: what belongs to a
+/// database is recognised by that (`storage::PrivatePaths`).
+pub fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(end);
+    p.into()
 }
 
 /// Password hashes and (encrypted) secrets are nobody else's business.
@@ -718,5 +752,46 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Copying `t.db` must be enough once nobody uses it any more.
+    #[test]
+    fn a_closed_database_is_one_file() {
+        let (d, db) = file_db();
+        db.write_sync(|c| crate::auth::create_group(c, "g"))
+            .unwrap();
+        assert!(d.path().join("t.db-wal").exists());
+        drop(db);
+        assert!(!d.path().join("t.db-wal").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, db) = file_db();
+        db.write_sync(|c| {
+            Ok(c.execute_batch("CREATE TABLE big AS SELECT zeroblob(50000000) AS x")?)
+        })
+        .unwrap();
+        let target = d.path().join("copy.db");
+        let done = AtomicBool::new(false);
+        let modes = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                let mut modes = std::collections::BTreeSet::new();
+                while !done.load(Ordering::Relaxed) {
+                    for end in ["", ".tmp", ".tmp-journal"] {
+                        let file = d.path().join(format!("copy.db{end}"));
+                        modes.extend(file.metadata().map(|m| m.permissions().mode() & 0o777));
+                    }
+                }
+                modes
+            });
+            let copied = db.read_sync(|c| snapshot(c, &target));
+            done.store(true, Ordering::Relaxed);
+            copied.unwrap();
+            watch.join().unwrap()
+        });
+        assert!(modes.iter().all(|m| *m == 0o600), "{modes:?}");
     }
 }

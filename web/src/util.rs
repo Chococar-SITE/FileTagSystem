@@ -275,6 +275,9 @@ pub fn zh_error(msg: &str) -> String {
     if let Some(name) = between("the database's encoding is ", ", but must be UTF8") {
         return format!("這個資料庫的編碼是 {name}，必須是 UTF8");
     }
+    if msg.starts_with("the database (schema v") {
+        return "這個資料庫是較新版本的 FileTag 寫入的，請先更新這台伺服器的程式".into();
+    }
     if let Some((old, needed)) =
         between("PostgreSQL ", " or later is needed").and_then(|m| m.split_once(" is too old: "))
     {
@@ -415,6 +418,8 @@ mod tests {
             zh_error("PostgreSQL 12 is too old: 14 or later is needed"),
             "PostgreSQL 12 太舊，需要 14 以上的版本"
         );
+        let newer = "the database (schema v10) was written by a newer version; this program supports up to v9. Update it, or restore a backup";
+        assert!(zh_error(newer).contains("較新版本"));
         let table = "the database is not empty: it has a table \"users\"";
         assert!(zh_error(table).contains("（資料表 users）"));
     }

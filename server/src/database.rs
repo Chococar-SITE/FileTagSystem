@@ -208,7 +208,9 @@ pub fn check(choice: &DatabaseChoice) -> Result<DatabaseCheck> {
         None => {
             let c = db::connection(target(&server)?);
             let version = version(&c)?;
-            let users = match db::schema_version(&c)? {
+            let schema = db::schema_version(&c)?;
+            db::must_be_known(schema)?;
+            let users = match schema {
                 0 => {
                     db::must_be_unused(&c)?;
                     let sql = "SELECT has_schema_privilege('public', 'CREATE')";
@@ -315,7 +317,7 @@ impl Prepared {
             }
             (Place::File(path), None) => Db::open(path),
             (Place::File(path), Some(from)) => {
-                let new = path.with_extension("db.new");
+                let new = db::beside(path, ".new");
                 db::export(from, &new, step)?;
                 set_aside(path)?;
                 std::fs::rename(&new, path)?;
@@ -360,12 +362,8 @@ impl Prepared {
 fn set_aside(path: &Path) -> Result<()> {
     let stamp = crate::clock::file_stamp(crate::clock::now());
     for end in ["", "-wal", "-shm"] {
-        let name = |s: &str| {
-            let mut p = path.as_os_str().to_owned();
-            p.push(s);
-            PathBuf::from(p)
-        };
-        match std::fs::rename(name(end), name(&format!(".old-{stamp}{end}"))) {
+        let old = db::beside(path, &format!(".old-{stamp}{end}"));
+        match std::fs::rename(db::beside(path, end), old) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
             _ => {}
         }

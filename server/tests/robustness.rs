@@ -145,7 +145,9 @@ fn a_panic_does_not_disable_writes() {
 #[test]
 fn upgrades_can_be_retried_and_downgrades_are_refused() {
     let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("t.db");
+    // The backup's name begins with the whole name of the database: that is
+    // how it is known to be private (`PrivatePaths`).
+    let path = d.path().join("site.sqlite");
     let raw = |p: &Path| rusqlite::Connection::open(p).unwrap();
     raw(&path)
         .execute_batch(&format!(
@@ -160,7 +162,7 @@ fn upgrades_can_be_retried_and_downgrades_are_refused() {
             include_str!("../src/db/migrations/0001_init.sql")
         ))
         .unwrap();
-    let backup = d.path().join("t.db.bak-v1");
+    let backup = d.path().join("site.sqlite.bak-v1");
     std::fs::write(&backup, b"partial").unwrap();
 
     let db = Db::open(&path).expect("a stale backup is replaced");
