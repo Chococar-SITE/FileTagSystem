@@ -6,7 +6,7 @@ use crate::latest::latest;
 use crate::player;
 use filetag_shared::paths::{file_name, format_size};
 use filetag_shared::Transcode;
-use leptos::ev::MouseEvent;
+use leptos::ev::{self, MouseEvent};
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -14,8 +14,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use web_sys::HtmlVideoElement;
 
+/// What the current entry of the browser's history shows in the preview. Each
+/// preview has an entry of its own: "back" closes it, and only it.
+fn recorded() -> Option<(i64, String)> {
+    let state = window().history().ok()?.state().ok()?;
+    serde_json::from_str(&state.as_string()?).ok()
+}
+
+fn record(shown: &(i64, String)) {
+    let (Ok(history), Ok(state)) = (window().history(), serde_json::to_string(shown)) else {
+        return;
+    };
+    let _ = match recorded() {
+        Some(before) if before == *shown => Ok(()),
+        // Going on to the next file is not another step.
+        Some(_) => history.replace_state(&state.into(), ""),
+        None => history.push_state(&state.into(), ""),
+    };
+}
+
 #[component]
 pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
+    let dialog = NodeRef::<html::Dialog>::new();
+    // The page was reloaded, or returned to.
+    target.set(recorded());
+    Effect::new(move |_| target.with(|t| t.as_ref().map(record)));
+    let popstate = window_event_listener(ev::popstate, move |_| {
+        match (recorded(), dialog.get_untracked()) {
+            (None, Some(d)) => d.close(),
+            (shown, _) => target.set(shown),
+        }
+    });
+    on_cleanup(move || popstate.remove());
     let info = latest(
         move || target.get(),
         RwSignal::new(0),
@@ -70,7 +100,7 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
     };
     view! {
         <Show when=move || target.get().is_some()>
-            <Drawer target=target>{body}</Drawer>
+            <Drawer target=target dialog=dialog>{body}</Drawer>
         </Show>
     }
 }
@@ -78,8 +108,11 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
 /// Being a modal `<dialog>`, it keeps the keyboard's focus inside, closes with
 /// Escape and gives the focus back to the button that opened it.
 #[component]
-fn Drawer(target: RwSignal<Option<(i64, String)>>, children: Children) -> impl IntoView {
-    let dialog = NodeRef::<html::Dialog>::new();
+fn Drawer(
+    target: RwSignal<Option<(i64, String)>>,
+    dialog: NodeRef<html::Dialog>,
+    children: Children,
+) -> impl IntoView {
     dialog.on_load(|d| {
         let _ = d.show_modal();
     });
@@ -89,6 +122,14 @@ fn Drawer(target: RwSignal<Option<(i64, String)>>, children: Children) -> impl I
             d.close();
         }
     };
+    let closed = move |_| {
+        // Not by "back": then its entry in the history is still to be left.
+        if recorded().is_some() {
+            let _ = window().history().and_then(|h| h.back());
+        }
+        // The page may be gone as well.
+        let _ = target.try_set(None);
+    };
     // The dialog's parts cover all of it: a click on itself was one beside it.
     let beside = move |ev: MouseEvent| {
         if ev.target() == ev.current_target() {
@@ -97,7 +138,7 @@ fn Drawer(target: RwSignal<Option<(i64, String)>>, children: Children) -> impl I
     };
     view! {
         <dialog class="drawer" aria-label="預覽" node_ref=dialog
-            on:click=beside on:close=move |_| target.set(None)>
+            on:click=beside on:close=closed>
             <header class="drawer-head">
                 <h3>{move || target.get().map(|(_, p)| file_name(&p).to_string()).unwrap_or_default()}</h3>
                 <button class="btn ghost" on:click=move |_| close() aria-label="關閉">"×"</button>
@@ -157,6 +198,8 @@ fn VideoPreview(sid: i64, path: String, convert: Transcode) -> impl IntoView {
 #[component]
 fn Converted(url: String) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
+    // Where to go on after an error.
+    let position = StoredValue::new(0.0);
     let video = move || {
         if let Some(e) = error.get() {
             return view! {
@@ -171,9 +214,12 @@ fn Converted(url: String) -> impl IntoView {
         on_cleanup(move || stop.store(true, Ordering::Relaxed));
         let url = url.clone();
         node.on_load(move |video| {
+            let start = position.get_value();
             spawn_local(async move {
-                if let Err(e) = player::play(video, url, stopped.clone()).await {
+                let played = player::play(video.clone(), url, start, stopped.clone());
+                if let Err(e) = played.await {
                     if !stopped.load(Ordering::Relaxed) {
+                        position.set_value(video.current_time());
                         error.set(Some(e));
                     }
                 }
@@ -211,20 +257,24 @@ fn ArchivePreview(sid: i64, path: String) -> impl IntoView {
         let p = path.clone();
         async move { api::preview_archive(sid, &p).await }
     });
-    move || {
-        match list.get() {
+    move || match list.get() {
         None => view! { <p class="hint">"載入中…"</p> }.into_any(),
         Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-        Some(Ok(l)) => view! {
-            <ul class="pv-archive">
-                {l.entries.into_iter().map(|e| view! {
-                    <li>{if e.is_dir { "📁 " } else { "📄 " }}{e.name}
-                        {(!e.is_dir).then(|| view! { <span class="muted small">" "{format_size(e.size as i64)}</span> })}
-                    </li>
-                }).collect_view()}
-            </ul>
+        Some(Ok(l)) => {
+            let shown = l.entries.len();
+            let more =
+                (l.total > shown).then(|| format!("（共 {} 項，僅顯示前 {shown} 項）", l.total));
+            view! {
+                <ul class="pv-archive">
+                    {l.entries.into_iter().map(|e| view! {
+                        <li>{if e.is_dir { "📁 " } else { "📄 " }}{e.name}
+                            {(!e.is_dir).then(|| view! { <span class="muted small">" "{format_size(e.size as i64)}</span> })}
+                        </li>
+                    }).collect_view()}
+                </ul>
+                {more.map(|m| view! { <p class="hint">{m}</p> })}
+            }
+            .into_any()
         }
-        .into_any(),
-    }
     }
 }

@@ -563,9 +563,36 @@ fn video_converted_by_the_server() {
         ui.wait_text(&js, "true");
     };
     playing(0.5, 30.0);
-    let jump = "document.querySelector('.drawer video').currentTime = 80";
-    ui.tab.evaluate(jump, false).unwrap();
+    let jump = |to: u32| {
+        ui.run(&format!(
+            "document.querySelector('.drawer video').currentTime = {to}"
+        ));
+    };
+    let ended = || {
+        let js = "String(document.querySelector('.drawer video').ended)";
+        ui.wait_text(js, "true");
+    };
+    // The server is gone for good, or so it seems: trying again goes on there.
+    ui.run(
+        "window.answer = fetch;
+         window.gone = r => /video/.test(r.url) ? Promise.reject(new TypeError()) : answer(r);
+         window.fetch = gone",
+    );
+    jump(80);
+    ui.see("連不上伺服器");
+    ui.run("window.fetch = answer");
+    ui.click_text("button", "重試");
     playing(80.5, 90.1);
+    ended();
+    // Gone for a moment: nobody notices. And what was fetched before joins what
+    // comes now, up to the end.
+    ui.run("window.fetch = gone");
+    jump(60);
+    std::thread::sleep(Duration::from_millis(700));
+    ui.run("window.fetch = answer");
+    ui.run("const v = document.querySelector('.drawer video'); v.playbackRate = 4; v.play()");
+    playing(60.5, 89.0);
+    ended();
     ui.api("POST", "/api/auth/logout", serde_json::json!({}));
 
     ui.go("/browser");
@@ -1012,4 +1039,87 @@ fn first_start_and_database() {
         "String([...document.querySelectorAll('td')].filter(e => e.textContent === '搬移資料庫').length)",
         "2",
     );
+}
+
+/// An open preview is a step of its own in the browser's history: "back" closes
+/// it and stays in the folder, and however it is closed, "back" leads on.
+#[test]
+fn back_closes_the_preview() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let shown = |name: &str| {
+        let title = "document.querySelector('.drawer[open] h3')?.textContent ?? ''";
+        ui.wait_text(title, name);
+    };
+    let in_folder = |rows: usize| {
+        shown("");
+        ui.wait_count(".row-item", rows);
+    };
+    ui.go("/browser");
+    ui.open("作品A");
+    ui.open("角色甲");
+    for close in [
+        "history.back()",
+        "document.querySelector('.drawer-head button').click()",
+        "document.querySelector('.drawer').click()",
+    ] {
+        ui.row_button("01.png", "預覽").click().unwrap();
+        shown("01.png");
+        // Another one in its place is not another step.
+        ui.run("document.querySelectorAll('.row-item button[title=預覽]')[1].click()");
+        shown("02.png");
+        ui.run(close);
+        in_folder(2);
+        ui.wait_text("history.state ?? ''", "");
+    }
+    ui.wait_text(FOCUS, "預覽");
+    ui.run("history.forward()");
+    shown("02.png");
+    ui.run("location.reload()");
+    std::thread::sleep(Duration::from_millis(500));
+    shown("02.png");
+    ui.run("history.back()");
+    in_folder(2);
+    ui.run("history.back()");
+    ui.xpath("//button[normalize-space(.)='readme.txt']");
+
+    let ft = ui.api("POST", "/api/field-types", serde_json::json!({"name": "k"}));
+    let v = ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": ft["id"], "value": "v"}),
+    );
+    ui.api(
+        "POST",
+        &format!("/api/storages/{}/tags", st["id"]),
+        serde_json::json!({"path": "作品B/cover.png", "field_type_id": ft["id"],
+            "field_value_id": v["id"]}),
+    );
+    ui.nav("/search");
+    ui.xpath("//button[contains(@class,'facet-item')]")
+        .click()
+        .unwrap();
+    for close in [
+        "history.back()",
+        "document.querySelector('.drawer-head button').click()",
+    ] {
+        ui.click_text("button", "預覽");
+        shown("cover.png");
+        ui.run(close);
+        shown("");
+        ui.wait_text("history.state ?? ''", "");
+        ui.wait_count(".result", 1);
+    }
+    ui.run("history.back()");
+    ui.see("選擇一個或多個標籤來搜尋");
 }
