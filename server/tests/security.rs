@@ -320,6 +320,21 @@ async fn the_last_admin_cannot_be_removed() {
         a.delete(&format!("/api/groups/{gid}")).await.status,
         StatusCode::CONFLICT
     );
+    // nor may joining a group that is denied the right
+    let gid = a.post("/api/groups", json!({"name": "blocked"})).await;
+    let gid = gid.json()["id"].as_i64().unwrap();
+    let deny = json!({"principal_type": "group", "principal_id": gid,
+        "resource_type": "system", "grant": {"admin": true}, "is_deny": true});
+    assert_eq!(
+        a.post("/api/permissions", deny).await.status,
+        StatusCode::CREATED
+    );
+    let members = format!("/api/groups/{gid}/members");
+    assert_eq!(
+        a.post(&members, json!({ "user_id": me })).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(a.get(&members).await.json(), json!([]));
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
 }
 
@@ -558,16 +573,20 @@ async fn operator_can_recover_a_locked_out_admin() {
                 "UPDATE users SET is_active=FALSE WHERE username='admin';
                  INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (1,'x',TRUE);
                  DELETE FROM permissions;
+                 INSERT INTO groups(id,name) VALUES (1,'blocked'),(2,'staff');
+                 INSERT INTO user_groups(user_id,group_id) VALUES (1,1),(1,2);
                  INSERT INTO permissions(principal_type,principal_id,resource_type,can_admin,is_deny)
-                   VALUES ('user',1,'system',TRUE,TRUE);",
+                   VALUES ('user',1,'system',TRUE,TRUE),('group',1,'system',TRUE,TRUE);",
             )?;
             Ok(())
         })
         .unwrap();
     let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
-    env.db
+    let (_, left) = env
+        .db
         .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
         .unwrap();
+    assert_eq!(left, ["blocked"], "and stays in the others");
     let mut a = Client::new(&env);
     assert_eq!(
         a.login("admin", "brand-new-pass").await.status,

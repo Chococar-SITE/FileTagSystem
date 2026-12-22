@@ -141,8 +141,9 @@ pub fn clear_twofa(c: &Connection, id: i64) -> Result<()> {
 
 /// Gets an operator back in (`filetag-server recover-admin`): sets the
 /// password, removes 2FA, reactivates the account, ends its sessions, and makes
-/// sure it has system admin rights again.
-pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> {
+/// sure it has system admin rights again. Returns its id and the groups it had
+/// to leave for that.
+pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<(i64, Vec<String>)> {
     let id: i64 = c.query_row("SELECT id FROM users WHERE username=?", [username], |r| {
         r.get(0)
     })?;
@@ -150,15 +151,35 @@ pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> 
     clear_twofa(c, id)?;
     set_active(c, id, true)?;
     revoke_sessions(c, id)?;
-    let groups = user_group_ids(c, id)?;
     use crate::models::{Action, PermSet, Permission, ResourceType};
-    if !crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)? {
-        // A deny would outrank the new grant, so clear this user's own ones.
+    let is_admin = || {
+        let groups = user_group_ids(c, id)?;
+        crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)
+    };
+    let mut left = Vec::new();
+    if !is_admin()? {
+        // A deny outranks any grant, so clear this user's own ones, and take
+        // them out of groups that have one.
         c.execute(
             "DELETE FROM permissions WHERE principal_type='user' AND principal_id=?
                AND resource_type='system' AND is_deny AND can_admin",
             [id],
         )?;
+        const DENIED: &str = "IN (SELECT principal_id FROM permissions WHERE principal_type='group'
+               AND resource_type='system' AND is_deny AND can_admin)";
+        left = c
+            .prepare(&format!(
+                "SELECT g.name FROM groups g JOIN user_groups ug ON ug.group_id=g.id
+                 WHERE ug.user_id=? AND g.id {DENIED} ORDER BY g.name"
+            ))?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        c.execute(
+            &format!("DELETE FROM user_groups WHERE user_id=? AND group_id {DENIED}"),
+            [id],
+        )?;
+    }
+    if !is_admin()? {
         crate::perm::grant_raw(
             c,
             &Permission {
@@ -174,13 +195,8 @@ pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> 
                 is_deny: false,
             },
         )?;
-        if !crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)? {
-            return Err(Error::conflict(
-                "a group this user belongs to is denied admin; pick another account",
-            ));
-        }
     }
-    Ok(id)
+    Ok((id, left))
 }
 
 pub fn count_users(c: &Connection) -> Result<i64> {
@@ -252,7 +268,7 @@ pub fn add_member(c: &Connection, group: i64, user: i64) -> Result<()> {
         "INSERT INTO user_groups(user_id, group_id) VALUES (?,?) ON CONFLICT DO NOTHING",
         params![user, group],
     )?;
-    Ok(())
+    crate::perm::ensure_admin_remains(c) // the group may be denied it
 }
 
 pub fn remove_member(c: &Connection, group: i64, user: i64) -> Result<()> {
