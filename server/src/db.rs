@@ -489,8 +489,11 @@ pub fn export(conn: &Connection, target: &Path, step: impl Fn(transfer::Progress
     let write = || {
         // Before there is anything in it. SQLite gives those beside it the
         // same mode, and `VACUUM INTO` accepts a file that is empty.
-        std::fs::File::create_new(&tmp).map_err(Error::Io)?;
-        owner_only(&tmp)?;
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+        new.open(&tmp)?;
         match &conn.0 {
             Backend::Lite(c) => {
                 c.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
