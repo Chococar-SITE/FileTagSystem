@@ -368,7 +368,6 @@ pub async fn search(
         return Err(Error::invalid("at least one filter is required").into());
     }
     search_scope(&state, &p, &q).await?;
-    let (uid, groups) = (p.user_id, p.groups.clone());
     let resp = state
         .db
         .read(move |c| {
@@ -392,7 +391,7 @@ pub async fn search(
                     let r = match resolvers.entry(h.storage_id) {
                         std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                         std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?)
+                            v.insert(p.rules(c, h.storage_id)?)
                         }
                     };
                     if !r.check(&h.path, Action::Read) {
@@ -438,7 +437,6 @@ pub async fn facets(
     let q = parse_search(&pairs);
     search_scope(&state, &p, &q).await?;
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;
-    let (uid, groups) = (p.user_id, p.groups.clone());
     let facets = state
         .db
         .read(move |c| {
@@ -453,7 +451,7 @@ pub async fn facets(
             };
             let mut resolvers = HashMap::new();
             for sid in storages {
-                resolvers.insert(sid, crate::perm::Resolver::load(c, uid, &groups, sid)?);
+                resolvers.insert(sid, p.rules(c, sid)?);
             }
             let mut visible = |sid: i64, path: &str| -> bool {
                 resolvers

@@ -1258,6 +1258,66 @@ async fn admin_rights_need_2fa_when_required() {
         StatusCode::FORBIDDEN
     );
 
+    // nor may they do any of what `admin` stands for
+    assert_eq!(me["can_manage"], false);
+    let new = json!({"name": "s", "type": "local", "root_path": env.root});
+    assert_eq!(
+        a.post("/api/storages", new).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let (sid, ft, v) = env
+        .db
+        .write_sync({
+            let root = env.root.clone();
+            move |c| {
+                let sid = c.insert(
+                    "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local',?)",
+                    [&root],
+                )?;
+                let file = c.insert(
+                    "INSERT INTO files(storage_id,path,is_dir) VALUES (?,'GameA/',TRUE)",
+                    [sid],
+                )?;
+                let ft = c.insert("INSERT INTO field_types(name) VALUES ('f')", [])?;
+                let sql = "INSERT INTO field_values(field_type_id,value,path) VALUES (?,'v','/1/')";
+                let v = c.insert(sql, [ft])?;
+                c.execute(
+                    "INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (?,?,?)",
+                    [file, ft, v],
+                )?;
+                Ok((sid, ft, v))
+            }
+        })
+        .unwrap();
+    let reads = [
+        format!("/api/files?storage_id={sid}"),
+        format!("/api/storages/{sid}/raw?path=GameA/readme.txt"),
+        format!("/api/search/facets?storage_id={sid}"),
+    ];
+    for url in &reads {
+        assert_eq!(a.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    assert_eq!(a.get("/api/storages").await.json(), json!([]));
+    assert_eq!(a.get("/api/search/facets").await.json(), json!([]));
+    let search =
+        format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
+    assert_eq!(a.get(&search).await.json()["results"], json!([]));
+    // while rights given one by one do count
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute(
+                "INSERT INTO permissions(principal_type,principal_id,resource_type,can_read)
+                 VALUES ('user',1,'system',TRUE)",
+                [],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(a.get(&reads[0]).await.status, StatusCode::OK);
+    let found = a.get(&search).await.json();
+    assert_eq!(found["results"][0]["path"], "GameA/");
+    let field = format!("/api/field-types/{ft}");
+    assert_eq!(a.delete(&field).await.status, StatusCode::FORBIDDEN);
+
     // enabling 2FA (still allowed without admin) unlocks the rights
     let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
     let secret = setup["secret"].as_str().unwrap();
@@ -1279,5 +1339,7 @@ async fn admin_rights_need_2fa_when_required() {
     let me = a.get("/api/auth/me").await.json();
     assert_eq!(me["is_admin"], true);
     assert_eq!(me["admin_needs_2fa"], false);
+    assert_eq!(me["can_manage"], true);
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
+    assert_eq!(a.delete(&field).await.status, StatusCode::NO_CONTENT);
 }

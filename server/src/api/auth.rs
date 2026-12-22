@@ -280,7 +280,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
     let can_manage = state.can_system(&p, crate::models::Action::Manage).await;
-    let admin_needs_2fa = state.cfg.require_admin_2fa && !twofa_enabled && {
+    let admin_needs_2fa = p.needs_2fa && {
         let groups = p.groups.clone();
         state
             .db

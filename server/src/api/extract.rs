@@ -1,7 +1,9 @@
 use super::error::{ApiError, ApiResult};
 use super::AppState;
+use crate::db::Connection;
 use crate::error::Error;
 use crate::models::Action;
+use crate::perm::Resolver;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -18,6 +20,8 @@ pub const COOKIE_PENDING: &str = "ft_pending";
 pub struct Principal {
     pub user_id: i64,
     pub groups: Vec<i64>,
+    /// `REQUIRE_ADMIN_2FA` is on and the account has no 2FA.
+    pub needs_2fa: bool,
 }
 
 impl FromRequestParts<AppState> for Principal {
@@ -36,7 +40,8 @@ impl FromRequestParts<AppState> for Principal {
         let claims = state.auth.jwt().verify(&token)?;
         let uid = claims.uid;
         let sid = claims.sid.clone();
-        let (active, epoch, signed_in, groups) = state
+        let require_2fa = state.cfg.require_admin_2fa;
+        let (active, epoch, signed_in, principal) = state
             .db
             .read(move |c| {
                 // The session must belong to this very account: SQLite may
@@ -54,7 +59,7 @@ impl FromRequestParts<AppState> for Principal {
                     active,
                     epoch,
                     signed_in,
-                    crate::auth::user_group_ids(c, uid)?,
+                    Principal::load(c, uid, require_2fa)?,
                 ))
             })
             .await
@@ -69,14 +74,30 @@ impl FromRequestParts<AppState> for Principal {
         if !active || claims.sep != epoch || !signed_in {
             return Err(Error::Unauthorized.into());
         }
-        Ok(Principal {
-            user_id: uid,
-            groups,
-        })
+        Ok(principal)
     }
 }
 
 impl Principal {
+    pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> crate::error::Result<Self> {
+        Ok(Principal {
+            user_id,
+            groups: crate::auth::user_group_ids(c, user_id)?,
+            needs_2fa: require_2fa && !crate::auth::Auth::has_2fa(c, user_id)?,
+        })
+    }
+
+    /// The rules that count for them on one storage. All checks go through
+    /// here, or an admin without the 2FA they need would keep some rights.
+    pub fn rules(&self, c: &Connection, storage: i64) -> crate::error::Result<Resolver> {
+        let rules = Resolver::load(c, self.user_id, &self.groups, storage)?;
+        Ok(if self.needs_2fa {
+            rules.without_admin()
+        } else {
+            rules
+        })
+    }
+
     pub async fn require(
         &self,
         state: &AppState,

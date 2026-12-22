@@ -433,6 +433,7 @@ pub async fn effective(
         }
         _ => None,
     };
+    let require_2fa = state.cfg.require_admin_2fa;
     let set: PermSet = state
         .db
         .read(move |c| {
@@ -450,8 +451,8 @@ pub async fn effective(
                 }
                 None => return Err(Error::invalid("bad resource_type")),
             };
-            let groups = auth::user_group_ids(c, q.user_id)?;
-            perm::resolve_effective(c, q.user_id, &groups, sid, &path)
+            let who = Principal::load(c, q.user_id, require_2fa)?;
+            Ok(who.rules(c, sid)?.effective(&path))
         })
         .await?;
     Ok(axum::Json(json!({"effective": set})))
