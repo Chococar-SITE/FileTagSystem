@@ -30,6 +30,8 @@ pub const SECRETS: &[&str] = &[
     "APP_JWT_KEY",
     "ADMIN_PASSWORD",
     "DATABASE_URL",
+    // Not ours, but in the same `.env` (docker-compose.yml).
+    "POSTGRES_PASSWORD",
     "GITHUB_OAUTH_CLIENT_SECRET",
     "GOOGLE_OAUTH_CLIENT_SECRET",
 ];
