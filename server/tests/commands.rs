@@ -1,0 +1,225 @@
+//! The program itself: its commands, and how it stops. With
+//! `TEST_DATABASE_URL` the commands are tried with PostgreSQL.
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const PASSWORD: &str = "admin-pass-123";
+
+/// The program in `dir`, with nothing set but where to listen.
+fn program(dir: &Path, addr: &str) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_filetag-server"));
+    for k in [
+        "ADMIN_PASSWORD",
+        "ADMIN_USERNAME",
+        "APP_JWT_KEY",
+        "APP_KEYFILE",
+        "APP_MASTER_KEY",
+        "DATABASE_URL",
+        "DATA_DIR",
+        "DB_PATH",
+    ] {
+        c.env_remove(k);
+    }
+    c.current_dir(dir)
+        .env("HTTP_ADDR", addr)
+        .env("TRANSCODE", "off")
+        .stdin(Stdio::null());
+    c
+}
+
+struct Server {
+    child: Child,
+    addr: String,
+    url: String,
+    dir: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `url`: a PostgreSQL database, or nothing for SQLite.
+fn start(url: String) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap().to_string();
+    drop(free);
+    let child = program(dir.path(), &addr)
+        .env("ADMIN_PASSWORD", PASSWORD)
+        .env("DATABASE_URL", &url)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let server = Server {
+        child,
+        addr,
+        url,
+        dir,
+    };
+    let start = Instant::now();
+    while TcpStream::connect(&server.addr).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(30), "does not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    server
+}
+
+impl Server {
+    fn run(&self, args: &[&str]) -> Output {
+        program(self.dir.path(), &self.addr)
+            .env("DATABASE_URL", &self.url)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// The status, and the cookies that were set.
+    fn post(&self, path: &str, cookies: &str, body: Value) -> (u16, String) {
+        let body = body.to_string();
+        let mut s = TcpStream::connect(&self.addr).unwrap();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookies}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+        let set = answer.lines().filter_map(|l| {
+            let (name, value) = l.split_once(": ")?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next())?
+        });
+        (status, set.collect::<Vec<_>>().join("; "))
+    }
+
+    fn sign_in(&self, password: &str) -> (u16, String) {
+        let body = json!({"username": "admin", "password": password});
+        self.post("/api/auth/login", "", body)
+    }
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().expect("ended by itself")
+}
+
+#[test]
+fn commands_work_beside_a_running_server() {
+    let url = std::env::var("TEST_DATABASE_URL").map(|url| {
+        let name = format!("ft_test_{}", filetag_server::crypto::random_hex(8));
+        filetag_server::db::connection(filetag_server::db::Target::parse(&url).unwrap())
+            .execute_batch(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+            .unwrap();
+        format!("{}/{name}", url.rsplit_once('/').unwrap().0)
+    });
+    let mut server = start(url.unwrap_or_default());
+    assert_eq!(code(&server.run(&["healthcheck"])), 0);
+
+    // A whole database, which is not replaced by the next one.
+    let out = server.run(&["export-database", "copy.db"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let copy = server.dir.path().join("copy.db");
+    let name: String = rusqlite::Connection::open(&copy)
+        .unwrap()
+        .query_row("SELECT username FROM users", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "admin");
+    let before = std::fs::read(&copy).unwrap();
+    let out = server.run(&["export-database", "copy.db"]);
+    assert_eq!(code(&out), 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exists already"));
+    assert_eq!(std::fs::read(&copy).unwrap(), before);
+    assert_eq!(code(&server.run(&["export-database"])), 1);
+
+    let out = server.run(&["recover-admin", "nobody"]);
+    assert_eq!(code(&out), 1, "{out:?}");
+    assert_eq!(server.sign_in(PASSWORD).0, 200);
+    let out = server.run(&["recover-admin", "admin"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let new = said
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .find(|w| w.len() >= 16)
+        .expect("a password");
+    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    assert_eq!(server.sign_in(new).0, 200);
+
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    assert_eq!(code(&server.run(&["healthcheck"])), 1);
+}
+
+/// A command must find the database there is, not make one, nor a key.
+#[test]
+fn commands_make_nothing_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    // No server can listen there: one started by mistake ends at once.
+    let run = |args: &[&str]| program(dir.path(), "nowhere").args(args).output().unwrap();
+    for args in [&["recover-admin", "admin"][..], &["export-database", "x"]] {
+        assert_eq!(code(&run(args)), 1, "{args:?}");
+    }
+    // Mistyped, or only a question: no second server.
+    let out = run(&["recover_admin", "admin"]);
+    assert_eq!(code(&out), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("recover-admin"));
+    let out = run(&["--help"]);
+    assert_eq!(code(&out), 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("export-database"));
+    let out = run(&["--version"]);
+    assert_eq!(code(&out), 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
+/// `filetag.db` can be copied by itself.
+#[cfg(unix)]
+#[test]
+fn stopping_is_quick_and_leaves_one_complete_file() {
+    let mut server = start(String::new());
+    let (status, cookies) = server.sign_in(PASSWORD);
+    assert_eq!(status, 200);
+    for i in 0..5 {
+        let body = json!({"name": format!("g{i}")});
+        assert_eq!(server.post("/api/groups", &cookies, body).0, 201);
+    }
+    // Moving to a server that never says anything.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let body = json!({"password": PASSWORD, "database": {"kind": "postgres",
+        "host": "127.0.0.1", "port": silent.local_addr().unwrap().port(),
+        "tls": "off", "database": "x", "user": "x", "password": "x"}});
+    assert_eq!(server.post("/api/database/move", &cookies, body).0, 202);
+    let _waiting = silent.accept().unwrap();
+
+    let stop = Command::new("kill")
+        .arg(server.child.id().to_string())
+        .status();
+    assert!(stop.unwrap().success());
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "does not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+
+    let copy = server.dir.path().join("copy.db");
+    std::fs::copy(server.dir.path().join("data/filetag.db"), &copy).unwrap();
+    let groups: i64 = rusqlite::Connection::open(&copy)
+        .unwrap()
+        .query_row("SELECT count(*) FROM groups", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(groups, 5);
+}

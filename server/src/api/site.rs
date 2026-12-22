@@ -12,6 +12,7 @@ use crate::database::{self, Place};
 use crate::db::transfer::Progress;
 use crate::db::Db;
 use crate::error::{Error, Result};
+use crate::ingest::Jobs;
 use crate::{audit, auth};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -25,6 +26,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
 use sha2::Sha256;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 use tokio::task::{spawn_blocking, JoinHandle};
 use tower::ServiceExt;
 
@@ -39,8 +41,10 @@ pub struct Site {
 /// What is in charge.
 struct Now {
     app: Router,
-    /// `None` until the server has been set up.
+    /// `None` until the server has been set up, like the rest.
     place: Option<Place>,
+    db: Option<Db>,
+    jobs: Option<Jobs>,
     upkeep: Option<JoinHandle<()>>,
 }
 
@@ -53,6 +57,8 @@ impl Site {
             now: RwLock::new(Now {
                 app: Router::new(),
                 place: None,
+                db: None,
+                jobs: None,
                 upkeep: None,
             }),
             moving: Mutex::new(None),
@@ -87,6 +93,8 @@ impl Site {
         let warm = state.clone();
         tokio::spawn(async move { warm.transcoder().await.is_some() });
         let next = Now {
+            db: Some(state.db.clone()),
+            jobs: Some(state.jobs.clone()),
             app: router(state),
             place: Some(place),
             upkeep: Some(upkeep),
@@ -94,6 +102,32 @@ impl Site {
         let mut now = self.now.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = std::mem::replace(&mut *now, next).upkeep {
             old.abort();
+        }
+    }
+
+    /// The server is about to end: has what runs in the background give up.
+    pub fn wind_down(&self) {
+        let now = self.now();
+        if let Some(upkeep) = &now.upkeep {
+            upkeep.abort();
+        }
+        if let Some(jobs) = &now.jobs {
+            jobs.cancel_all();
+        }
+    }
+
+    /// The last thing before the end: leaves an SQLite database as one file
+    /// that can be copied by itself.
+    pub async fn close(&self) {
+        let Some(db) = self.now().db.clone() else {
+            return;
+        };
+        let work = spawn_blocking(move || db.checkpoint());
+        match tokio::time::timeout(Duration::from_secs(2), work).await {
+            Ok(Ok(Ok(true))) => {}
+            _ => tracing::warn!(
+                "the database is still busy: its latest changes are in the -wal file beside it"
+            ),
         }
     }
 

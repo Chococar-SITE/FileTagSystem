@@ -105,20 +105,22 @@ pub fn backup(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    let files = || -> std::io::Result<Vec<_>> {
+        let entries = std::fs::read_dir(dir)?.flatten();
+        Ok(entries.map(|e| e.path()).collect())
+    };
+    // Left behind if the server was killed while writing one. First: the space
+    // may be needed.
+    let parts = [".db.tmp", ".db.tmp-journal", ".db.tmp-wal", ".db.tmp-shm"];
+    for tmp in files()? {
+        if parts.iter().any(|end| is_snapshot(&tmp, end)) {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
     let path = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
     db.read_sync(|c| crate::db::snapshot(c, &path))?;
-    let (mut snaps, rest): (Vec<_>, Vec<_>) = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .partition(|p| is_snapshot(p, ".db"));
-    // Left behind if the server was killed while writing one.
-    let parts = [".db.tmp", ".db.tmp-wal", ".db.tmp-shm"];
-    for tmp in rest
-        .iter()
-        .filter(|p| parts.iter().any(|end| is_snapshot(p, end)))
-    {
-        let _ = std::fs::remove_file(tmp);
-    }
+    let mut snaps = files()?;
+    snaps.retain(|p| is_snapshot(p, ".db"));
     snaps.sort(); // stamps sort chronologically
     let excess = snaps.len().saturating_sub(keep);
     for old in &snaps[..excess] {
@@ -306,6 +308,26 @@ mod tests {
         }
         assert!(backup_due(&dir));
         assert!(backup_due(&d.path().join("none-yet")));
+    }
+
+    /// A full disk, say. What is left of the attempt would keep it full.
+    #[test]
+    fn a_failed_backup_leaves_nothing_behind() {
+        let (d, db) = test_db();
+        let dir = d.path().join("backups");
+        let now = clock::now();
+        // Not to be replaced by a file.
+        let taken = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
+        std::fs::create_dir_all(taken.join("x")).unwrap();
+        for end in [".tmp", ".tmp-journal", ".tmp-wal", ".tmp-shm"] {
+            std::fs::write(dir.join(format!("filetag-killed.db{end}")), b"x").unwrap();
+        }
+        assert!(backup(&db, &dir, 2, now).is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, [taken]);
     }
 
     #[test]

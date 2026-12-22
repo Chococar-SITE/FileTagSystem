@@ -50,7 +50,7 @@ jobs:
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
-          if printf '%s\n' "$changed" | grep -qE '^(Dockerfile|\.dockerignore)$'; then
+          if printf '%s\n' "$changed" | grep -qE '^(Dockerfile|\.dockerignore|\.github/image-test\.sh)$'; then
             echo "dockerfile=true" >> "$GITHUB_OUTPUT"
           else
             echo "dockerfile=false" >> "$GITHUB_OUTPUT"
@@ -218,6 +218,8 @@ jobs:
         with:
           context: .
           push: false
+          # The whole image is started below.
+          load: ${{ needs.changes.outputs.dockerfile == 'true' }}
           tags: filetag:ci
           # main (and releases) build exactly what ships: every stage, fat LTO.
           # A PR only has to prove the musl server builds, so it skips LTO and
@@ -231,6 +233,9 @@ jobs:
           cache-from: type=gha
           # Only main writes the layer cache, so PRs can't evict it.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+      - name: Start the image
+        if: needs.changes.outputs.dockerfile == 'true'
+        run: bash .github/image-test.sh filetag:ci
       # The other base image. There is no GPU here, but it must know them.
       - name: ffmpeg base image
         if: needs.changes.outputs.dockerfile == 'true'

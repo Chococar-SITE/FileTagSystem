@@ -447,6 +447,12 @@ impl Jobs {
             _ => false,
         }
     }
+
+    pub fn cancel_all(&self) {
+        for j in self.jobs().values() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]
