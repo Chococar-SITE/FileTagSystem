@@ -55,7 +55,7 @@ pub async fn create_type(
     vocab_admin(&state, &p).await?;
     let ft = state
         .db
-        .write(move |c| tags::create_field_type(c, &req))
+        .write_tx(move |c| tags::create_field_type(c, &req))
         .await?;
     Ok((StatusCode::CREATED, axum::Json(ft)))
 }
@@ -70,7 +70,7 @@ pub async fn update_type(
     Ok(axum::Json(
         state
             .db
-            .write(move |c| tags::update_field_type(c, id, &req))
+            .write_tx(move |c| tags::update_field_type(c, id, &req))
             .await?,
     ))
 }
@@ -93,19 +93,17 @@ pub async fn delete_type(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let ft = tags::get_field_type(&tx, id)?;
-            tags::delete_field_type(&tx, id)?;
+        .write_tx(move |c| {
+            let ft = tags::get_field_type(c, id)?;
+            tags::delete_field_type(c, id)?;
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::FIELD_TYPE_DELETE,
                 Some("field_type"),
                 Some(id),
                 Some(json!({"name": ft.name})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -183,7 +181,7 @@ pub async fn create_value(
     vocab_admin(&state, &p).await?;
     let v = state
         .db
-        .write(move |c| tags::create_value(c, req.field_type_id, req.parent_id, &req.value))
+        .write_tx(move |c| tags::create_value(c, req.field_type_id, req.parent_id, &req.value))
         .await?;
     Ok((StatusCode::CREATED, axum::Json(v)))
 }
@@ -197,7 +195,7 @@ pub async fn update_value(
     vocab_admin(&state, &p).await?;
     let v = state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             if let Some(v) = &req.value {
                 tags::rename_value(c, id, v)?;
             }
@@ -224,20 +222,18 @@ pub async fn delete_value(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let v = tags::get_value(&tx, id)?;
-            let d = tags::value_influence(&tx, id)?;
-            tags::delete_value(&tx, id)?;
+        .write_tx(move |c| {
+            let v = tags::get_value(c, id)?;
+            let d = tags::value_influence(c, id)?;
+            tags::delete_value(c, id)?;
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::VALUE_DELETE,
                 Some("field_value"),
                 Some(id),
                 Some(json!({"value": v.value, "values": d.values, "files": d.files})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -286,7 +282,7 @@ pub async fn add_alias(
     vocab_admin(&state, &p).await?;
     let a = state
         .db
-        .write(move |c| tags::add_alias(c, id, &req.alias))
+        .write_tx(move |c| tags::add_alias(c, id, &req.alias))
         .await?;
     Ok((StatusCode::CREATED, axum::Json(a)))
 }
@@ -299,7 +295,7 @@ pub async fn delete_alias(
     vocab_admin(&state, &p).await?;
     state
         .db
-        .write(move |c| tags::delete_alias(c, id, aid))
+        .write_tx(move |c| tags::delete_alias(c, id, aid))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -314,7 +310,7 @@ pub async fn merge(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             tags::merge_value(c, id, req.target_id)?;
             audit::log(
                 c,

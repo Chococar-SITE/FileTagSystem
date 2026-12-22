@@ -154,15 +154,13 @@ impl AppState {
 
     /// Seeds a system admin when the install has no users.
     pub fn bootstrap(&self, username: &str, password: &str) -> Result<bool> {
-        self.db.write_sync(|c| {
+        self.db.write_tx_sync(|c| {
             if crate::auth::count_users(c)? > 0 {
                 return Ok(false);
             }
-            let tx = c.transaction()?;
-            let id =
-                crate::auth::create_user(&tx, username, &format!("{username}@local"), password)?;
+            let id = crate::auth::create_user(c, username, &format!("{username}@local"), password)?;
             crate::perm::grant_raw(
-                &tx,
+                c,
                 &Permission {
                     id: 0,
                     principal_type: PrincipalType::User,
@@ -176,7 +174,6 @@ impl AppState {
                     is_deny: false,
                 },
             )?;
-            tx.commit()?;
             Ok(true)
         })
     }

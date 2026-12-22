@@ -24,7 +24,7 @@ const COOKIE_OAUTH_VERIFIER: &str = "ft_oauth_verifier";
 
 fn secure(state: &AppState, headers: &HeaderMap) -> bool {
     state.cfg.cookie_secure
-        || (state.cfg.trust_proxy
+        || (state.cfg.trust_proxy > 0
             && headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
@@ -255,7 +255,12 @@ pub async fn refresh(
             )
                 .into_response())
         }
-        Err(_) => Ok((clear_all(jar), super::error::ApiError(Error::Unauthorized)).into_response()),
+        // Only a refused token ends the session; a transient failure (busy
+        // database, …) must not sign anyone out.
+        Err(Error::Unauthorized) => {
+            Ok((clear_all(jar), super::error::ApiError(Error::Unauthorized)).into_response())
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -282,6 +287,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         twofa_enabled,
         is_admin,
         admin_needs_2fa,
+        access_ttl_secs: state.cfg.access_ttl.as_secs(),
     }))
 }
 
@@ -330,20 +336,6 @@ pub async fn twofa_enable(
     Json(req): Json<CodeRequest>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     let codes = state.auth.enable_twofa(p.user_id, &req.code).await?;
-    let uid = p.user_id;
-    state
-        .db
-        .write(move |c| {
-            audit::log(
-                c,
-                Some(uid),
-                audit::TWOFA_CHANGE,
-                None,
-                None,
-                Some(json!({"enabled": true})),
-            )
-        })
-        .await?;
     Ok(axum::Json(json!({"backup_codes": codes})))
 }
 
@@ -353,20 +345,6 @@ pub async fn twofa_disable(
     Json(req): Json<CodeRequest>,
 ) -> ApiResult<StatusCode> {
     state.auth.disable_twofa(p.user_id, &req.code).await?;
-    let uid = p.user_id;
-    state
-        .db
-        .write(move |c| {
-            audit::log(
-                c,
-                Some(uid),
-                audit::TWOFA_CHANGE,
-                None,
-                None,
-                Some(json!({"enabled": false})),
-            )
-        })
-        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -504,18 +482,16 @@ pub async fn revoke_session(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            crate::auth::revoke_session(&tx, uid, &sid)?;
+        .write_tx(move |c| {
+            crate::auth::revoke_session(c, uid, &sid)?;
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::SESSION_REVOKE,
                 Some("user"),
                 Some(uid),
                 Some(json!({"count": 1})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -532,28 +508,26 @@ pub async fn revoke_other_sessions(
     let current = jar.get(COOKIE_REFRESH).map(|c| c.value().to_string());
     let n = state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
+        .write_tx(move |c| {
             let keep = match current.as_deref() {
-                Some(r) => crate::auth::session_of_refresh(&tx, r)?,
+                Some(r) => crate::auth::session_of_refresh(c, r)?,
                 None => None,
             };
             let mut n: i64 = 0;
-            for s in crate::auth::list_sessions(&tx, uid, None)? {
+            for s in crate::auth::list_sessions(c, uid, None)? {
                 if Some(&s.id) != keep.as_ref() {
-                    crate::auth::revoke_session(&tx, uid, &s.id)?;
+                    crate::auth::revoke_session(c, uid, &s.id)?;
                     n += 1;
                 }
             }
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::SESSION_REVOKE,
                 Some("user"),
                 Some(uid),
                 Some(json!({"count": n, "others": true})),
             )?;
-            tx.commit()?;
             Ok(n)
         })
         .await?;

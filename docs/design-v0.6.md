@@ -951,8 +951,11 @@ Server 端把結果按**具體度**排序(file 列依 `path` 長度 desc > stora
 - **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
 - **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,授予 / 撤銷權限也會被拒;啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。
-- **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。
-- **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授。
+- **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
+- **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
+- **管理權不會歸零**:撤銷權限、拒絕 `admin`、移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`。
+- **id 重用**:SQLite 會重用已刪除使用者的 id,因此 access token 必須對應到**該使用者**仍有效的 `user_sessions` 列才算數。
+- **代理標頭**:`TRUST_PROXY` 只採信代理自己附加的那一筆 `X-Forwarded-For`(由右往左數;多層代理填層數),最左邊的值由用戶端任意填寫;IPv6 以 /64 為單位限流。
 
 ---
 
@@ -1213,7 +1216,7 @@ GET    /api/storages/:id/tags?path=       依路徑取有效標籤
 GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
                                           依路徑預覽(不需 files 列;資料夾縮圖取封面或第一張圖)
 GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON)
-PUT    /api/users/:id                     啟用 / 停用、管理員重設密碼(兩者都會撤銷該使用者所有 refresh token)
+PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
 GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)

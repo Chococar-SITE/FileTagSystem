@@ -169,6 +169,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
     let notice = notice();
     let resetting = RwSignal::new(false);
     let confirm_delete = RwSignal::new(false);
+    let confirm_2fa = RwSignal::new(false);
     let pw = RwSignal::new(String::new());
     let id = u.id;
     let active = u.is_active;
@@ -178,7 +179,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                 id,
                 &UpdateUserRequest {
                     is_active: Some(!active),
-                    password: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -195,8 +196,8 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             match api::update_user(
                 id,
                 &UpdateUserRequest {
-                    is_active: None,
                     password: Some(p),
+                    ..Default::default()
                 },
             )
             .await
@@ -205,6 +206,21 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                     notice.ok("已重設密碼，該使用者的登入已全部登出");
                     resetting.set(false);
                     pw.set(String::new());
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let reset_2fa = move |_| {
+        spawn_local(async move {
+            let req = UpdateUserRequest {
+                reset_2fa: true,
+                ..Default::default()
+            };
+            match api::update_user(id, &req).await {
+                Ok(()) => {
+                    notice.ok("已移除該使用者的兩步驟驗證，並登出所有裝置");
+                    confirm_2fa.set(false);
                 }
                 Err(e) => notice.err(e),
             }
@@ -233,6 +249,12 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                             <button class="btn small ghost" type="button" on:click=move |_| resetting.set(false)>"取消"</button>
                         </form>
                     }.into_any()
+                } else if confirm_2fa.get() {
+                    view! {
+                        <span class="row">"用於對方遺失手機與備用碼時；之後只需密碼即可登入。"
+                            <button class="btn small danger" on:click=reset_2fa>"確定移除"</button>
+                            <button class="btn small ghost" on:click=move |_| confirm_2fa.set(false)>"取消"</button></span>
+                    }.into_any()
                 } else if confirm_delete.get() {
                     view! {
                         <span class="row">"刪除後無法復原，其權限也一併移除。"
@@ -242,6 +264,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                 } else {
                     view! {
                         <button class="btn small" on:click=move |_| resetting.set(true)>"重設密碼"</button>
+                        <button class="btn small" disabled=is_me on:click=move |_| confirm_2fa.set(true)>"重設兩步驟驗證"</button>
                         <button class="btn small" disabled=is_me on:click=toggle>{if active { "停用" } else { "啟用" }}</button>
                         <button class="btn small danger" disabled=is_me on:click=move |_| confirm_delete.set(true)>"刪除"</button>
                     }.into_any()
@@ -332,7 +355,7 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
             match api::delete_group(gid).await {
                 Ok(()) => {
                     ctx.bump();
-                    on_deleted.run(());
+                    on_deleted.try_run(());
                 }
                 Err(e) => notice.err(e),
             }
@@ -644,7 +667,14 @@ fn action_label(a: &str) -> &str {
         "user.delete" => "刪除使用者",
         "user.password" => "變更密碼",
         "group.change" => "群組異動",
+        "user.recover" => "救援管理員帳號",
+        "session.revoke" => "登出裝置",
+        "storage.create" => "新增儲存空間",
+        "storage.update" => "修改儲存空間",
         "storage.delete" => "刪除儲存空間",
+        "file.forget" => "清除遺失紀錄",
+        "file.relink" => "重新對應路徑",
+        "cover.set" => "設定封面",
         "2fa.change" => "兩步驟驗證異動",
         other => other,
     }
@@ -733,6 +763,23 @@ impl StorageForm {
     }
 }
 
+/// Presets, plus the current interval when it was set to something else.
+fn rescan_choices(current: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = [
+        ("", "不自動"),
+        ("1", "每小時"),
+        ("6", "每 6 小時"),
+        ("24", "每天"),
+        ("168", "每週"),
+    ]
+    .map(|(v, l)| (v.to_string(), l.to_string()))
+    .into();
+    if !out.iter().any(|(v, _)| v == current) {
+        out.push((current.to_string(), format!("每 {current} 小時")));
+    }
+    out
+}
+
 #[component]
 fn StorageFields(f: StorageForm) -> impl IntoView {
     view! {
@@ -748,12 +795,11 @@ fn StorageFields(f: StorageForm) -> impl IntoView {
                 <label class="check"><input type="checkbox" prop:checked=move || f.skip_hidden.get() on:change=move |_| f.skip_hidden.update(|v| *v = !*v)/>"略過以 . 開頭的隱藏項目"</label>
                 <label>"最大深度（空白＝不限）"<input type="number" min="0" prop:value=move || f.max_depth.get() on:input=move |ev| f.max_depth.set(event_target_value(&ev))/></label>
                 <label>"自動重新掃描"
-                    <select on:change=move |ev| f.rescan.set(event_target_value(&ev)) prop:value=move || f.rescan.get()>
-                        <option value="">"不自動"</option>
-                        <option value="1">"每小時"</option>
-                        <option value="6">"每 6 小時"</option>
-                        <option value="24">"每天"</option>
-                        <option value="168">"每週"</option>
+                    <select on:change=move |ev| f.rescan.set(event_target_value(&ev))>
+                        {rescan_choices(&f.rescan.get_untracked()).into_iter().map(|(v, label)| {
+                            let this = v.clone();
+                            view! { <option value=v prop:selected=move || f.rescan.get() == this>{label}</option> }
+                        }).collect_view()}
                     </select>
                 </label>
             </div>
@@ -833,7 +879,7 @@ fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
                     } else {
                         notice.ok("已儲存");
                     }
-                    on_change.run(());
+                    on_change.try_run(());
                 }
                 Err(e) => notice.err(e),
             }
@@ -852,7 +898,7 @@ fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
             match api::delete_storage(id).await {
                 Ok(()) => {
                     notice.ok("已刪除儲存空間");
-                    on_change.run(());
+                    on_change.try_run(());
                 }
                 Err(e) => notice.err(e),
             }

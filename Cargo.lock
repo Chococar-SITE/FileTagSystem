@@ -1208,6 +1208,7 @@ dependencies = [
  "filetag-scanner",
  "filetag-shared",
  "hex",
+ "hmac",
  "http-body-util",
  "image",
  "jsonwebtoken",

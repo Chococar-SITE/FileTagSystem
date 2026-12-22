@@ -5,6 +5,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Who a rate limit applies to: an IPv4 address, or an IPv6 /64 — one
+/// subscriber usually holds a whole /64 and could otherwise hop addresses.
+pub fn limit_key(ip: &str) -> String {
+    match ip.parse::<std::net::Ipv6Addr>() {
+        Ok(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Err(_) => ip.to_string(),
+    }
+}
+
 struct Bucket {
     tokens: f64,
     last: Instant,
@@ -118,6 +130,16 @@ impl Lockout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_is_limited_per_subnet() {
+        assert_eq!(
+            limit_key("2001:db8:1:2::1"),
+            limit_key("2001:db8:1:2:ffff::9")
+        );
+        assert_ne!(limit_key("2001:db8:1:2::1"), limit_key("2001:db8:1:3::1"));
+        assert_eq!(limit_key("10.0.0.1"), "10.0.0.1");
+    }
 
     #[test]
     fn bucket_refills() {

@@ -115,12 +115,12 @@ pub fn missing_items(c: &Connection, storage_id: i64) -> Result<MissingList> {
 }
 
 /// Deletes missing rows (their tags cascade; permission rows are removed in
-/// the same transaction). Only rows that are actually missing are touched.
-pub fn forget(c: &mut Connection, storage_id: i64, ids: &[i64], all_unused: bool) -> Result<i64> {
-    let tx = c.transaction()?;
+/// same step). Only rows that are actually missing are touched. Run inside a
+/// transaction.
+pub fn forget(c: &Connection, storage_id: i64, ids: &[i64], all_unused: bool) -> Result<i64> {
     let mut targets: Vec<i64> = Vec::new();
     for id in ids {
-        let ok: Option<i64> = tx
+        let ok: Option<i64> = c
             .query_row(
                 "SELECT id FROM files WHERE id=? AND storage_id=? AND path_status='missing'",
                 params![id, storage_id],
@@ -130,7 +130,7 @@ pub fn forget(c: &mut Connection, storage_id: i64, ids: &[i64], all_unused: bool
         targets.extend(ok);
     }
     if all_unused {
-        let mut st = tx.prepare(
+        let mut st = c.prepare(
             "SELECT f.id FROM files f WHERE f.storage_id=? AND f.path_status='missing' AND f.thumbnail_path IS NULL
                AND NOT EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id)
                AND NOT EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id)",
@@ -144,14 +144,13 @@ pub fn forget(c: &mut Connection, storage_id: i64, ids: &[i64], all_unused: bool
     targets.dedup();
     for id in &targets {
         // parent_id cascades on delete; never let that take other rows along.
-        tx.execute("UPDATE files SET parent_id=NULL WHERE parent_id=?", [id])?;
-        tx.execute(
+        c.execute("UPDATE files SET parent_id=NULL WHERE parent_id=?", [id])?;
+        c.execute(
             "DELETE FROM permissions WHERE resource_type='file' AND resource_id=?",
             [id],
         )?;
-        tx.execute("DELETE FROM files WHERE id=?", [id])?;
+        c.execute("DELETE FROM files WHERE id=?", [id])?;
     }
-    tx.commit()?;
     Ok(targets.len() as i64)
 }
 
@@ -159,10 +158,9 @@ pub fn forget(c: &mut Connection, storage_id: i64, ids: &[i64], all_unused: bool
 /// remembered below it) to `target`, an existing path of the same kind. Where
 /// the new path already has a row, tags are merged without overriding the
 /// row's own single-value fields, and permissions and covers are repointed.
-/// Returns the number of rows moved or merged.
-pub fn relink(c: &mut Connection, file_id: i64, target: &FileInfo) -> Result<usize> {
-    let tx = c.transaction()?;
-    let old = get_file(&tx, file_id)?;
+/// Returns the number of rows moved or merged. Run inside a transaction.
+pub fn relink(c: &Connection, file_id: i64, target: &FileInfo) -> Result<usize> {
+    let old = get_file(c, file_id)?;
     if old.is_dir != target.is_dir {
         return Err(Error::invalid(
             "the new path must be the same kind (file or folder)",
@@ -175,7 +173,7 @@ pub fn relink(c: &mut Connection, file_id: i64, target: &FileInfo) -> Result<usi
         return Err(Error::invalid("cannot move a folder into itself"));
     }
     let rows: Vec<(i64, String)> = if old.is_dir {
-        let mut st = tx.prepare(
+        let mut st = c.prepare(
             "SELECT id, path FROM files WHERE storage_id=? AND substr(path, 1, length(?2))=?2 ORDER BY length(path)",
         )?;
         let r = st.query_map(params![old.storage_id, old.path], |r| {
@@ -188,7 +186,7 @@ pub fn relink(c: &mut Connection, file_id: i64, target: &FileInfo) -> Result<usi
     let mut n = 0;
     for (id, path) in rows {
         let new_path = format!("{}{}", target.path, &path[old.path.len()..]);
-        let existing: Option<i64> = tx
+        let existing: Option<i64> = c
             .query_row(
                 "SELECT id FROM files WHERE storage_id=? AND path=?",
                 params![old.storage_id, new_path],
@@ -198,14 +196,14 @@ pub fn relink(c: &mut Connection, file_id: i64, target: &FileInfo) -> Result<usi
         match existing {
             None => {
                 let status = if id == old.id { "ok" } else { "missing" };
-                tx.execute(
+                c.execute(
                     "UPDATE files SET path=?, path_status=? WHERE id=?",
                     params![new_path, status, id],
                 )?;
             }
             Some(tid) => {
                 // Multi-value fields: add; single-value: keep the target's own value.
-                tx.execute(
+                c.execute(
                     "INSERT OR IGNORE INTO file_fields(file_id, field_type_id, field_value_id)
                      SELECT ?1, ff.field_type_id, ff.field_value_id FROM file_fields ff
                      JOIN field_types ft ON ft.id = ff.field_type_id
@@ -214,53 +212,50 @@ pub fn relink(c: &mut Connection, file_id: i64, target: &FileInfo) -> Result<usi
                             (SELECT 1 FROM file_fields t WHERE t.file_id=?1 AND t.field_type_id=ff.field_type_id))",
                     params![tid, id],
                 )?;
-                tx.execute(
+                c.execute(
                     "UPDATE permissions SET resource_id=? WHERE resource_type='file' AND resource_id=?",
                     params![tid, id],
                 )?;
-                tx.execute(
+                c.execute(
                     "UPDATE files SET thumbnail_path=COALESCE(thumbnail_path, (SELECT thumbnail_path FROM files WHERE id=?2)),
                                       path_status='ok'
                      WHERE id=?1",
                     params![tid, id],
                 )?;
-                tx.execute(
+                c.execute(
                     "UPDATE files SET thumbnail_path=? WHERE thumbnail_path=?",
                     params![format!("file:{tid}"), format!("file:{id}")],
                 )?;
-                tx.execute("UPDATE files SET parent_id=NULL WHERE parent_id=?", [id])?;
-                tx.execute("DELETE FROM files WHERE id=?", [id])?;
+                c.execute("UPDATE files SET parent_id=NULL WHERE parent_id=?", [id])?;
+                c.execute("DELETE FROM files WHERE id=?", [id])?;
             }
         }
         n += 1;
     }
-    tx.commit()?;
     Ok(n)
 }
 
 /// Sets or clears a folder's cover (`thumbnail_path = "file:<id>"`), lazily
-/// materializing both rows (§5.9).
+/// materializing both rows (§5.9). Run inside a transaction.
 pub fn set_cover(
-    c: &mut Connection,
+    c: &Connection,
     storage_id: i64,
     folder: &FileInfo,
     image: Option<&FileInfo>,
 ) -> Result<()> {
-    let tx = c.transaction()?;
     match image {
         Some(img) => {
-            let fid = crate::catalog::materialize(&tx, storage_id, folder)?;
-            let iid = crate::catalog::materialize(&tx, storage_id, img)?;
-            crate::catalog::set_thumbnail(&tx, fid, &format!("file:{iid}"))?;
+            let fid = crate::catalog::materialize(c, storage_id, folder)?;
+            let iid = crate::catalog::materialize(c, storage_id, img)?;
+            crate::catalog::set_thumbnail(c, fid, &format!("file:{iid}"))?;
         }
         None => {
-            tx.execute(
+            c.execute(
                 "UPDATE files SET thumbnail_path=NULL WHERE storage_id=? AND path=?",
                 params![storage_id, folder.path],
             )?;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 

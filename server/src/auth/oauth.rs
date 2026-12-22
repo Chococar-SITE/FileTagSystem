@@ -212,11 +212,16 @@ impl Auth {
                 if !ou.email_verified || ou.email.is_empty() {
                     return Err(Error::Forbidden("email_unverified".into()));
                 }
-                let existing: Option<i64> = tx
-                    .query_row("SELECT id FROM users WHERE email=?", [&ou.email], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
+                // Addresses differ in case between providers and what an admin
+                // typed; two accounts differing only in case are ambiguous.
+                let same: Vec<i64> = tx
+                    .prepare("SELECT id FROM users WHERE lower(email)=lower(?) LIMIT 2")?
+                    .query_map([&ou.email], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                if same.len() > 1 {
+                    return Err(Error::Forbidden("signup_disabled".into()));
+                }
+                let existing = same.first().copied();
                 let uid = match existing {
                     Some(id) => id,
                     // Closed by default: a public server must not hand an

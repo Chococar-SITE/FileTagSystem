@@ -272,7 +272,11 @@ pub fn grant(c: &Connection, granter: i64, granter_groups: &[i64], p: &Permissio
             "cannot grant permissions beyond your own".into(),
         ));
     }
-    insert(c, p)
+    let id = insert(c, p)?;
+    if p.is_deny && p.grant.admin && p.resource_type == ResourceType::System {
+        ensure_admin_remains(c)?;
+    }
+    Ok(id)
 }
 
 /// Looks up the resource a permission row targets, for authorizing revocation.
@@ -287,14 +291,49 @@ pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
 }
 
 /// Revokes a permission. The revoker needs `admin` on the row's resource.
+/// Lifting a deny hands the denied actions back, so it is limited like a grant
+/// (§6.3.1): nobody but a system admin may lift one that restricts themselves.
 pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<Permission> {
     let p = permission_target(c, id)?;
     let (sid, path) = resource_context(c, &p).unwrap_or((0, String::new()));
-    if !resolve_effective(c, revoker, groups, sid, &path)?.admin {
+    let mine = resolve_effective(c, revoker, groups, sid, &path)?;
+    if !mine.admin {
         return Err(Error::forbidden());
     }
+    if p.is_deny && !mine.covers(&p.grant) && !resolve(c, revoker, groups, 0, "", Action::Admin)? {
+        return Err(Error::Forbidden(
+            "cannot lift a restriction beyond your own permissions".into(),
+        ));
+    }
     c.execute("DELETE FROM permissions WHERE id=?", [id])?;
+    ensure_admin_remains(c)?;
     Ok(p)
+}
+
+/// Fails (so the caller's transaction rolls back) when no active account
+/// would be left with system `admin`: nobody could undo that from the UI.
+/// Call it after every change that can take the right away.
+pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
+    let users: Vec<i64> = {
+        let mut st = c.prepare(
+            "SELECT u.id FROM users u WHERE u.is_active AND EXISTS (
+               SELECT 1 FROM permissions p WHERE p.resource_type='system' AND p.can_admin AND NOT p.is_deny
+                 AND ((p.principal_type='user' AND p.principal_id=u.id)
+                   OR (p.principal_type='group' AND p.principal_id IN
+                        (SELECT group_id FROM user_groups WHERE user_id=u.id))))",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for u in users {
+        let groups = crate::auth::user_group_ids(c, u)?;
+        if resolve(c, u, &groups, 0, "", Action::Admin)? {
+            return Ok(());
+        }
+    }
+    Err(Error::conflict(
+        "at least one active system administrator must remain",
+    ))
 }
 
 fn perm_from_row(r: &rusqlite::Row) -> rusqlite::Result<Permission> {

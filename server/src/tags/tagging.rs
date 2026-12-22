@@ -76,30 +76,28 @@ pub struct BatchOp {
     pub fi: FileInfo,
 }
 
-/// Applies/removes across many targets in ONE transaction (§5.11).
+/// Applies/removes across many targets (§5.11). Run inside a transaction.
 pub fn batch(
-    c: &mut Connection,
+    c: &Connection,
     ops: &[BatchOp],
     apply_refs: &[FieldRef],
     remove_fields: &[i64],
     remove_values: &[FieldRef],
 ) -> Result<Vec<i64>> {
-    let tx = c.transaction()?;
     let mut ids = Vec::with_capacity(ops.len());
     for op in ops {
-        let fid = materialize(&tx, op.storage_id, &op.fi)?;
+        let fid = materialize(c, op.storage_id, &op.fi)?;
         for ft in remove_fields {
-            remove_field(&tx, fid, *ft)?;
+            remove_field(c, fid, *ft)?;
         }
         for r in remove_values {
-            remove_value(&tx, fid, r.field_type_id, r.field_value_id)?;
+            remove_value(c, fid, r.field_type_id, r.field_value_id)?;
         }
         for r in apply_refs {
-            apply(&tx, fid, Some(r.field_type_id), r.field_value_id)?;
+            apply(c, fid, Some(r.field_type_id), r.field_value_id)?;
         }
         ids.push(fid);
     }
-    tx.commit()?;
     Ok(ids)
 }
 

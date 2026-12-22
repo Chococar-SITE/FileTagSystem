@@ -23,8 +23,12 @@ pub async fn list(
 ) -> ApiResult<axum::Json<Vec<Storage>>> {
     let all = state.db.read(catalog::list_storages).await?;
     let mut visible = Vec::with_capacity(all.len());
-    for st in all {
+    for mut st in all {
         if state.can(&p, st.id, "", Action::Read).await {
+            // Where it lives on the server concerns only those who manage it.
+            if !state.can(&p, st.id, "", Action::Manage).await {
+                st.root_path.clear();
+            }
             visible.push(st);
         }
     }
@@ -72,18 +76,35 @@ pub async fn create(
         .to_string();
     let root = check_root(req.root_path.as_deref().unwrap_or(""))?;
     let scan = catalog::validate_scan_settings(&req.scan.clone().unwrap_or_default())?;
+    let uid = p.user_id;
     let st = state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let id = catalog::create_storage(&tx, &name, &kind, &root)?;
-            catalog::set_scan_settings(&tx, id, &scan)?;
-            let st = catalog::get_storage(&tx, id)?;
-            tx.commit()?;
-            Ok(st)
+        .write_tx(move |c| {
+            let id = catalog::create_storage(c, &name, &kind, &root)?;
+            catalog::set_scan_settings(c, id, &scan)?;
+            audit::log(
+                c,
+                Some(uid),
+                audit::STORAGE_CREATE,
+                Some("storage"),
+                Some(id),
+                Some(json!({"name": name, "root": root})),
+            )?;
+            catalog::get_storage(c, id)
         })
         .await?;
     Ok((StatusCode::CREATED, axum::Json(st)))
+}
+
+/// Gate for moving a storage's root. The root decides which part of the
+/// SERVER's disk is exposed, so — like creating a storage — it takes system
+/// `manage`; rights on one storage must not reach beyond it.
+async fn require_root_change(state: &AppState, p: &Principal, id: i64) -> ApiResult<()> {
+    p.require_system(state, Action::Manage).await?;
+    if state.jobs.is_running(id) {
+        return Err(Error::conflict("a scan is running; cancel it first").into());
+    }
+    Ok(())
 }
 
 /// Partial update (name, root, scan settings). Moving the root keeps every
@@ -99,23 +120,37 @@ pub async fn update(
         Some("") => return Err(Error::invalid("name is required").into()),
         n => n.map(str::to_string),
     };
-    let root = req.root_path.as_deref().map(check_root).transpose()?;
+    let current = state.db.read(move |c| catalog::get_storage(c, id)).await?;
+    // The settings form sends the root along unchanged; only a move is gated.
+    let root = match req.root_path.as_deref().map(str::trim) {
+        Some(r) if r != current.root_path => {
+            require_root_change(&state, &p, id).await?;
+            Some(check_root(r)?)
+        }
+        _ => None,
+    };
     let scan = req
         .scan
         .as_ref()
         .map(catalog::validate_scan_settings)
         .transpose()?;
+    let uid = p.user_id;
     let st = state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            catalog::update_storage(&tx, id, name.as_deref(), root.as_deref())?;
+        .write_tx(move |c| {
+            catalog::update_storage(c, id, name.as_deref(), root.as_deref())?;
             if let Some(s) = &scan {
-                catalog::set_scan_settings(&tx, id, s)?;
+                catalog::set_scan_settings(c, id, s)?;
             }
-            let st = catalog::get_storage(&tx, id)?;
-            tx.commit()?;
-            Ok(st)
+            audit::log(
+                c,
+                Some(uid),
+                audit::STORAGE_UPDATE,
+                Some("storage"),
+                Some(id),
+                Some(json!({"name": name, "root": root, "scan": scan.is_some()})),
+            )?;
+            catalog::get_storage(c, id)
         })
         .await?;
     Ok(axum::Json(st))
@@ -133,11 +168,22 @@ pub async fn set_root(
     Path(id): Path<i64>,
     Json(req): Json<RootReq>,
 ) -> ApiResult<StatusCode> {
-    p.require(&state, id, "", Action::Manage).await?;
+    require_root_change(&state, &p, id).await?;
     let root = check_root(&req.root_path)?;
+    let uid = p.user_id;
     state
         .db
-        .write(move |c| catalog::update_storage(c, id, None, Some(&root)))
+        .write_tx(move |c| {
+            catalog::update_storage(c, id, None, Some(&root))?;
+            audit::log(
+                c,
+                Some(uid),
+                audit::STORAGE_UPDATE,
+                Some("storage"),
+                Some(id),
+                Some(json!({ "root": root })),
+            )
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -169,7 +215,7 @@ pub async fn remove(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             let st = catalog::get_storage(c, id)?;
             catalog::delete_storage(c, id)?;
             audit::log(
@@ -264,7 +310,7 @@ pub async fn forget_missing(
     let uid = p.user_id;
     let count = state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             let n = relink::forget(c, id, &req.ids, req.all_unused)?;
             audit::log(
                 c,
@@ -299,7 +345,7 @@ pub async fn relink_file(
     let (to, from) = (target.path.clone(), f.path.clone());
     let count = state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             let n = relink::relink(c, fid, &target)? as i64;
             audit::log(
                 c,
@@ -357,7 +403,7 @@ pub async fn set_cover(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             relink::set_cover(c, sid, &folder, image.as_ref())?;
             audit::log(
                 c,

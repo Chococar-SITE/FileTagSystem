@@ -13,16 +13,41 @@ fn user_from_row(r: &Row) -> rusqlite::Result<User> {
     })
 }
 
-pub fn create_user(c: &Connection, username: &str, email: &str, password: &str) -> Result<i64> {
-    let username = username.trim();
-    if username.is_empty() || password.is_empty() {
-        return Err(Error::invalid("username and password required"));
+/// Longest accepted user name; also bounds what a login attempt may send.
+pub const MAX_USERNAME: usize = 64;
+
+pub fn validate_username(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::invalid("username required"));
     }
+    if name.chars().count() > MAX_USERNAME {
+        return Err(Error::invalid("username too long"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(Error::invalid("username contains control characters"));
+    }
+    Ok(name)
+}
+
+/// Validates, hashes (slow by design — see [`insert_user`]) and inserts.
+pub fn create_user(c: &Connection, username: &str, email: &str, password: &str) -> Result<i64> {
     validate_password(password)?;
-    let hash = hash_password(password)?;
+    insert_user(c, username, email, &hash_password(password)?)
+}
+
+/// Inserts an account with an already hashed password, so callers can keep
+/// bcrypt out of the write lock. E-mail is optional but unique, so a blank one
+/// becomes `<username>@local`, an address no OAuth provider can verify.
+pub fn insert_user(c: &Connection, username: &str, email: &str, hash: &str) -> Result<i64> {
+    let username = validate_username(username)?;
+    let email = match email.trim() {
+        "" => format!("{username}@local"),
+        e => e.to_string(),
+    };
     c.execute(
         "INSERT INTO users(username, email, password_hash) VALUES (?,?,?)",
-        params![username, email.trim(), hash],
+        params![username, email, hash],
     )
     .map_err(|e| match e {
         rusqlite::Error::SqliteFailure(f, _)
@@ -100,7 +125,62 @@ pub fn set_active(c: &Connection, id: i64, active: bool) -> Result<()> {
     {
         return Err(Error::NotFound);
     }
+    if active {
+        Ok(())
+    } else {
+        crate::perm::ensure_admin_remains(c)
+    }
+}
+
+/// Removes a user's second factor (lost phone and backup codes).
+pub fn clear_twofa(c: &Connection, id: i64) -> Result<()> {
+    c.execute("DELETE FROM user_2fa WHERE user_id=?", [id])?;
+    c.execute("DELETE FROM user_backup_codes WHERE user_id=?", [id])?;
     Ok(())
+}
+
+/// Gets an operator back in (`filetag-server recover-admin`): sets the
+/// password, removes 2FA, reactivates the account, ends its sessions, and makes
+/// sure it has system admin rights again.
+pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> {
+    let id: i64 = c.query_row("SELECT id FROM users WHERE username=?", [username], |r| {
+        r.get(0)
+    })?;
+    set_password_hash(c, id, hash)?;
+    clear_twofa(c, id)?;
+    set_active(c, id, true)?;
+    revoke_sessions(c, id)?;
+    let groups = user_group_ids(c, id)?;
+    use crate::models::{Action, PermSet, Permission, ResourceType};
+    if !crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)? {
+        // A deny would outrank the new grant, so clear this user's own ones.
+        c.execute(
+            "DELETE FROM permissions WHERE principal_type='user' AND principal_id=?
+               AND resource_type='system' AND is_deny AND can_admin",
+            [id],
+        )?;
+        crate::perm::grant_raw(
+            c,
+            &Permission {
+                id: 0,
+                principal_type: PrincipalType::User,
+                principal_id: id,
+                resource_type: ResourceType::System,
+                resource_id: None,
+                grant: PermSet {
+                    admin: true,
+                    ..Default::default()
+                },
+                is_deny: false,
+            },
+        )?;
+        if !crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)? {
+            return Err(Error::conflict(
+                "a group this user belongs to is denied admin; pick another account",
+            ));
+        }
+    }
+    Ok(id)
 }
 
 pub fn count_users(c: &Connection) -> Result<i64> {
@@ -117,21 +197,20 @@ pub(crate) fn credentials(c: &Connection, username: &str) -> Result<Option<(i64,
     .optional()?)
 }
 
-/// Deletes a principal and its polymorphic permission rows in one tx (§4.3).
-fn delete_principal(c: &mut Connection, pt: PrincipalType, id: i64, table: &str) -> Result<()> {
-    let tx = c.transaction()?;
-    tx.execute(
+/// Deletes a principal and its polymorphic permission rows (§4.3), unless that
+/// would leave the system without an administrator. Run inside a transaction.
+fn delete_principal(c: &Connection, pt: PrincipalType, id: i64, table: &str) -> Result<()> {
+    c.execute(
         "DELETE FROM permissions WHERE principal_type=? AND principal_id=?",
         params![pt.as_str(), id],
     )?;
-    if tx.execute(&format!("DELETE FROM {table} WHERE id=?"), [id])? == 0 {
+    if c.execute(&format!("DELETE FROM {table} WHERE id=?"), [id])? == 0 {
         return Err(Error::NotFound);
     }
-    tx.commit()?;
-    Ok(())
+    crate::perm::ensure_admin_remains(c)
 }
 
-pub fn delete_user(c: &mut Connection, id: i64) -> Result<()> {
+pub fn delete_user(c: &Connection, id: i64) -> Result<()> {
     delete_principal(c, PrincipalType::User, id, "users")
 }
 
@@ -163,7 +242,7 @@ pub fn list_groups(c: &Connection) -> Result<Vec<Group>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn delete_group(c: &mut Connection, id: i64) -> Result<()> {
+pub fn delete_group(c: &Connection, id: i64) -> Result<()> {
     delete_principal(c, PrincipalType::Group, id, "groups")
 }
 
@@ -182,7 +261,7 @@ pub fn remove_member(c: &Connection, group: i64, user: i64) -> Result<()> {
         "DELETE FROM user_groups WHERE user_id=? AND group_id=?",
         params![user, group],
     )?;
-    Ok(())
+    crate::perm::ensure_admin_remains(c)
 }
 
 pub fn group_members(c: &Connection, group: i64) -> Result<Vec<User>> {

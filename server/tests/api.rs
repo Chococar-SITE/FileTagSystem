@@ -1,186 +1,10 @@
 //! End-to-end API tests through the real router (no network).
 
-use axum::body::Body;
-use axum::extract::connect_info::MockConnectInfo;
-use axum::http::{header, Method, Request, StatusCode};
-use axum::Router;
-use filetag_server::api::{router, AppState};
-use filetag_server::config::Config;
-use filetag_server::crypto::{generate_key, KeyRing};
-use filetag_server::db::Db;
-use http_body_util::BodyExt;
+mod common;
+
+use axum::http::{header, Method, StatusCode};
+use common::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::io::Write;
-use std::net::SocketAddr;
-use tower::ServiceExt;
-
-const ADMIN_PASS: &str = "admin-pass-123";
-
-struct Env {
-    _dir: tempfile::TempDir,
-    app: Router,
-    root: String,
-}
-
-fn png(w: u32, h: u32) -> Vec<u8> {
-    let img = image::RgbImage::from_pixel(w, h, image::Rgb([1, 2, 3]));
-    let mut out = Vec::new();
-    image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
-}
-
-fn setup_with(f: impl FnOnce(&mut Config)) -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("library");
-    std::fs::create_dir_all(root.join("GameA/art")).unwrap();
-    std::fs::create_dir_all(root.join("GameB")).unwrap();
-    std::fs::write(root.join("GameA/readme.txt"), b"hello world").unwrap();
-    std::fs::write(root.join("GameA/art/pic.png"), png(600, 300)).unwrap();
-    let zf = std::fs::File::create(root.join("GameA/bundle.zip")).unwrap();
-    let mut zw = zip::ZipWriter::new(zf);
-    zw.start_file("inside/hello.txt", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    zw.write_all(b"hi from zip").unwrap();
-    zw.start_file("../evil.txt", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    zw.finish().unwrap();
-
-    let mut cfg = Config::for_tests(dir.path());
-    f(&mut cfg);
-    let db = Db::open(&cfg.db_path).unwrap();
-    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
-    let state = AppState::new(cfg, db, keys, b"0123456789abcdef0123456789abcdef").unwrap();
-    state.bootstrap("admin", ADMIN_PASS).unwrap();
-    let app = router(state).layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 5555))));
-    Env {
-        root: root.to_string_lossy().into_owned(),
-        app,
-        _dir: dir,
-    }
-}
-
-fn setup() -> Env {
-    setup_with(|_| {})
-}
-
-struct Client {
-    app: Router,
-    cookies: HashMap<String, String>,
-}
-
-struct Resp {
-    status: StatusCode,
-    headers: axum::http::HeaderMap,
-    body: Vec<u8>,
-}
-
-impl Resp {
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
-    }
-}
-
-impl Client {
-    fn new(env: &Env) -> Self {
-        Client {
-            app: env.app.clone(),
-            cookies: HashMap::new(),
-        }
-    }
-
-    async fn req(
-        &mut self,
-        method: Method,
-        uri: &str,
-        body: Option<Value>,
-        extra: &[(&str, &str)],
-    ) -> Resp {
-        let mut b = Request::builder().method(method).uri(uri);
-        if !self.cookies.is_empty() {
-            let c = self
-                .cookies
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            b = b.header(header::COOKIE, c);
-        }
-        for (k, v) in extra {
-            b = b.header(*k, *v);
-        }
-        let req = match body {
-            Some(v) => b
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => b.body(Body::empty()).unwrap(),
-        };
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        for sc in res.headers().get_all(header::SET_COOKIE) {
-            let s = sc.to_str().unwrap();
-            let (nv, attrs) = s.split_once(';').unwrap_or((s, ""));
-            let (n, v) = nv.split_once('=').unwrap();
-            if attrs.contains("Max-Age=0") || v.is_empty() {
-                self.cookies.remove(n);
-            } else {
-                self.cookies.insert(n.to_string(), v.to_string());
-            }
-        }
-        let status = res.status();
-        let headers = res.headers().clone();
-        let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
-        Resp {
-            status,
-            headers,
-            body,
-        }
-    }
-
-    async fn get(&mut self, uri: &str) -> Resp {
-        self.req(Method::GET, uri, None, &[]).await
-    }
-    async fn post(&mut self, uri: &str, v: Value) -> Resp {
-        self.req(Method::POST, uri, Some(v), &[]).await
-    }
-    async fn put(&mut self, uri: &str, v: Value) -> Resp {
-        self.req(Method::PUT, uri, Some(v), &[]).await
-    }
-    async fn delete(&mut self, uri: &str) -> Resp {
-        self.req(Method::DELETE, uri, None, &[]).await
-    }
-    async fn login(&mut self, user: &str, pass: &str) -> Resp {
-        self.post(
-            "/api/auth/login",
-            json!({"username": user, "password": pass}),
-        )
-        .await
-    }
-}
-
-async fn admin(env: &Env) -> Client {
-    let mut c = Client::new(env);
-    assert_eq!(c.login("admin", ADMIN_PASS).await.status, StatusCode::OK);
-    c
-}
-
-async fn storage(c: &mut Client, root: &str) -> i64 {
-    let r = c
-        .post(
-            "/api/storages",
-            json!({"name": "main", "type": "local", "root_path": root}),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::CREATED,
-        "{}",
-        String::from_utf8_lossy(&r.body)
-    );
-    r.json()["id"].as_i64().unwrap()
-}
 
 #[tokio::test]
 async fn end_to_end_tagging_flow() {
@@ -736,7 +560,16 @@ async fn refresh_rotation_and_replay() {
     );
     let new = c.cookies["ft_refresh"].clone();
     assert_ne!(old, new);
-    // replaying the old token kills the family, including the new one
+    // replaying the old token (later than the retry window that tolerates
+    // parallel refreshes) kills the family, including the new one
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute(
+                "UPDATE refresh_tokens SET revoked_at=datetime('now','-1 minute') WHERE revoked_at IS NOT NULL",
+                [],
+            )?)
+        })
+        .unwrap();
     let mut thief = Client::new(&env);
     thief.cookies.insert("ft_refresh".into(), old);
     assert_eq!(

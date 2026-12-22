@@ -7,18 +7,18 @@ use rusqlite::{params, Connection};
 
 /// Folds value `id` into `target`: applications are repointed (deduped, and
 /// single-value fields keep one value), `id`'s aliases plus its own label
-/// become aliases of `target`, then `id` is removed. `id` must be a leaf.
-pub fn merge_value(c: &mut Connection, id: i64, target: i64) -> Result<()> {
+/// become aliases of `target`, then `id` is removed. `id` must be a leaf. Run
+/// inside a transaction.
+pub fn merge_value(c: &Connection, id: i64, target: i64) -> Result<()> {
     if id == target {
         return Err(Error::invalid("cannot merge a value into itself"));
     }
-    let tx = c.transaction()?;
-    let src = get_value(&tx, id)?;
-    let dst = get_value(&tx, target)?;
+    let src = get_value(c, id)?;
+    let dst = get_value(c, target)?;
     if src.field_type_id != dst.field_type_id {
         return Err(Error::invalid("values are in different field types"));
     }
-    let kids: i64 = tx.query_row(
+    let kids: i64 = c.query_row(
         "SELECT count(*) FROM field_values WHERE parent_id=?",
         [id],
         |r| r.get(0),
@@ -28,30 +28,29 @@ pub fn merge_value(c: &mut Connection, id: i64, target: i64) -> Result<()> {
             "cannot merge a value that has children; move or merge its children first",
         ));
     }
-    tx.execute(
+    c.execute(
         "UPDATE OR IGNORE file_fields SET field_value_id=? WHERE field_value_id=?",
         params![target, id],
     )?;
-    tx.execute("DELETE FROM file_fields WHERE field_value_id=?", [id])?;
-    tx.execute(
+    c.execute("DELETE FROM file_fields WHERE field_value_id=?", [id])?;
+    c.execute(
         "UPDATE field_value_aliases SET field_value_id=? WHERE field_value_id=?
            AND lower(alias) NOT IN (SELECT lower(alias) FROM field_value_aliases WHERE field_value_id=?)
            AND lower(alias) <> lower(?)",
         params![target, id, target, dst.value],
     )?;
-    let has_label: bool = tx.query_row(
+    let has_label: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM field_value_aliases WHERE field_value_id=? AND lower(alias)=lower(?))",
         params![target, src.value],
         |r| r.get(0),
     )?;
     if !has_label && !src.value.eq_ignore_ascii_case(&dst.value) {
-        tx.execute(
+        c.execute(
             "INSERT INTO field_value_aliases(field_value_id, alias) VALUES (?,?)",
             params![target, src.value],
         )?;
     }
-    tx.execute("DELETE FROM field_values WHERE id=?", [id])?;
-    tx.commit()?;
+    c.execute("DELETE FROM field_values WHERE id=?", [id])?;
     Ok(())
 }
 

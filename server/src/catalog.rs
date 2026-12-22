@@ -166,22 +166,20 @@ pub fn update_storage(
     Ok(())
 }
 
-/// Deletes a source. Files cascade via FK, but permission rows (polymorphic,
-/// no FK) are cleaned in the same transaction (§4.3).
-pub fn delete_storage(c: &mut Connection, id: i64) -> Result<()> {
-    let tx = c.transaction()?;
-    tx.execute(
+/// Deletes a source. Files cascade via FK; permission rows (polymorphic, no
+/// FK) are cleaned here (§4.3). Run inside a transaction.
+pub fn delete_storage(c: &Connection, id: i64) -> Result<()> {
+    c.execute(
         "DELETE FROM permissions WHERE resource_type='file' AND resource_id IN (SELECT id FROM files WHERE storage_id=?)",
         [id],
     )?;
-    tx.execute(
+    c.execute(
         "DELETE FROM permissions WHERE resource_type='storage' AND resource_id=?",
         [id],
     )?;
-    if tx.execute("DELETE FROM storage_providers WHERE id=?", [id])? == 0 {
+    if c.execute("DELETE FROM storage_providers WHERE id=?", [id])? == 0 {
         return Err(Error::NotFound);
     }
-    tx.commit()?;
     Ok(())
 }
 

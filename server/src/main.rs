@@ -11,9 +11,57 @@ fn main() {
     // `filetag-server healthcheck`: the container HEALTHCHECK (the image has
     // no shell or curl), so it must not start the server or touch the DB.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        std::process::exit(healthcheck(&Config::from_env().http_addr));
+        std::process::exit(healthcheck(&filetag_server::config::http_addr()));
+    }
+    if std::env::args().nth(1).as_deref() == Some("recover-admin") {
+        std::process::exit(recover_admin(std::env::args().nth(2)));
     }
     serve();
+}
+
+/// `filetag-server recover-admin [username]`: for an operator who is locked
+/// out (forgotten password, lost second factor, admin rights gone). Needs
+/// access to the data directory, so it grants nothing a shell would not.
+fn recover_admin(username: Option<String>) -> i32 {
+    let username = username
+        .or_else(|| std::env::var("ADMIN_USERNAME").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "admin".into());
+    let run = || -> Result<String, String> {
+        let cfg = Config::from_env()?;
+        if !cfg.db_path.exists() {
+            return Err(format!("no database at {}", cfg.db_path.display()));
+        }
+        let password = crypto::random_hex(16);
+        let hash = filetag_server::auth::hash_password(&password).map_err(|e| e.to_string())?;
+        let db = Db::open(&cfg.db_path).map_err(|e| e.to_string())?;
+        db.write_tx_sync(|c| {
+            let id = filetag_server::auth::recover_admin(c, &username, &hash)?;
+            filetag_server::audit::log(
+                c,
+                None,
+                filetag_server::audit::USER_RECOVER,
+                Some("user"),
+                Some(id),
+                None,
+            )
+        })
+        .map_err(|e| match e {
+            filetag_server::error::Error::NotFound => format!("no user named {username:?}"),
+            e => e.to_string(),
+        })?;
+        Ok(password)
+    };
+    match run() {
+        Ok(password) => {
+            println!("user {username:?}: new password {password:?}; two-step verification removed, system admin rights restored. Change the password after signing in.");
+            0
+        }
+        Err(e) => {
+            eprintln!("recover-admin: {e}");
+            1
+        }
+    }
 }
 
 /// GET /api/health on the configured address (a wildcard bind is probed on
@@ -69,7 +117,8 @@ async fn serve() {
 }
 
 async fn run() -> filetag_server::error::Result<()> {
-    let cfg = Config::from_env();
+    let cfg = Config::from_env()
+        .map_err(|e| filetag_server::error::Error::internal(format!("configuration: {e}")))?;
     std::fs::create_dir_all(&cfg.data_dir)?;
 
     // Master key: env or an out-of-tree keyfile (§7.2).

@@ -173,7 +173,7 @@ pub fn SearchPage() -> impl IntoView {
                         <select on:change={ let set_q = set_q.clone(); move |ev| { let mut nq = q.get_untracked(); nq.storage_id = event_target_value(&ev).parse().ok(); set_q(nq); } }
                             prop:value=move || q.get().storage_id.map(|s| s.to_string()).unwrap_or_default()>
                             <option value="">"全部"</option>
-                            {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
+                            {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string() prop:selected=move || q.get().storage_id == Some(s.id)>{s.name}</option> }).collect_view()}
                         </select>
                     </label>
                 </section>

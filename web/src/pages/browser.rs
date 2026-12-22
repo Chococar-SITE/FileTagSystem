@@ -161,7 +161,9 @@ pub fn BrowserPage() -> impl IntoView {
                     prop:value=move || storage.get().map(|s| s.to_string()).unwrap_or_default()
                 >
                     {move || storages.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|s| view! {
-                        <option value=s.id.to_string()>{s.name}</option>
+                        // `selected`, not the select's value: the options arrive
+                        // after it, and the first one would be shown instead.
+                        <option value=s.id.to_string() prop:selected=move || storage.get() == Some(s.id)>{s.name}</option>
                     }).collect_view()}
                 </select>
                 <nav class="crumbs" aria-label="路徑">
@@ -530,7 +532,7 @@ fn AddStorage(on_added: Callback<()>) -> impl IntoView {
                 Ok(s) => {
                     notice.ok(format!("已新增「{}」，開始掃描", s.name));
                     let _ = api::scan(s.id, None).await;
-                    on_added.run(());
+                    on_added.try_run(());
                 }
                 Err(e) => notice.err(e),
             }

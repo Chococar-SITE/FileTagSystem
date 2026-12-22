@@ -35,33 +35,40 @@ pub async fn create_user(
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
+    auth::validate_username(&req.username)?;
+    let hash = hash_new_password(req.password.clone()).await?;
     let uid = p.user_id;
-    let id = tokio::task::spawn_blocking({
-        let db = state.db.clone();
-        move || {
-            db.write_sync(|c| {
-                let tx = c.transaction()?;
-                let id = auth::create_user(&tx, &req.username, &req.email, &req.password)?;
-                audit::log(
-                    &tx,
-                    Some(uid),
-                    audit::USER_CREATE,
-                    Some("user"),
-                    Some(id),
-                    None,
-                )?;
-                tx.commit()?;
-                Ok(id)
-            })
-        }
-    })
-    .await
-    .map_err(Error::internal)??;
+    let id = state
+        .db
+        .write_tx(move |c| {
+            let id = auth::insert_user(c, &req.username, &req.email, &hash)?;
+            audit::log(
+                c,
+                Some(uid),
+                audit::USER_CREATE,
+                Some("user"),
+                Some(id),
+                Some(json!({"username": req.username.trim()})),
+            )?;
+            Ok(id)
+        })
+        .await?;
     Ok((StatusCode::CREATED, axum::Json(IdResponse { id })))
 }
 
-/// Activate/deactivate and/or reset a password. Either one ends the user's
-/// existing sessions (refresh tokens revoked).
+/// Validates and hashes off the async runtime — and off the write lock, which
+/// bcrypt would otherwise hold for a noticeable moment.
+async fn hash_new_password(pw: String) -> ApiResult<String> {
+    auth::validate_password(&pw)?;
+    Ok(
+        tokio::task::spawn_blocking(move || auth::hash_password(&pw))
+            .await
+            .map_err(Error::internal)??,
+    )
+}
+
+/// Activate/deactivate, reset a password, and/or remove a lost second factor.
+/// Each of these (except activating) ends the user's existing sessions.
 pub async fn update_user(
     State(state): State<AppState>,
     p: Principal,
@@ -73,41 +80,37 @@ pub async fn update_user(
         return Err(Error::invalid("cannot deactivate yourself").into());
     }
     let hash = match &req.password {
-        Some(pw) => {
-            auth::validate_password(pw)?;
-            let pw = pw.clone();
-            Some(
-                tokio::task::spawn_blocking(move || auth::hash_password(&pw))
-                    .await
-                    .map_err(Error::internal)??,
-            )
-        }
+        Some(pw) => Some(hash_new_password(pw.clone()).await?),
         None => None,
     };
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            auth::get_user(&tx, id)?;
+        .write_tx(move |c| {
+            auth::get_user(c, id)?;
             if let Some(active) = req.is_active {
-                auth::set_active(&tx, id, active)?;
+                auth::set_active(c, id, active)?;
             }
             if let Some(h) = &hash {
-                auth::set_password_hash(&tx, id, h)?;
+                auth::set_password_hash(c, id, h)?;
             }
-            if hash.is_some() || req.is_active == Some(false) {
-                auth::revoke_sessions(&tx, id)?;
+            if req.reset_2fa {
+                auth::clear_twofa(c, id)?;
+            }
+            if hash.is_some() || req.reset_2fa || req.is_active == Some(false) {
+                auth::revoke_sessions(c, id)?;
             }
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::USER_UPDATE,
                 Some("user"),
                 Some(id),
-                Some(json!({"is_active": req.is_active, "password_reset": hash.is_some()})),
+                Some(
+                    json!({"is_active": req.is_active, "password_reset": hash.is_some(),
+                    "2fa_reset": req.reset_2fa}),
+                ),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -126,7 +129,7 @@ pub async fn delete_user(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             auth::delete_user(c, id)?;
             audit::log(
                 c,
@@ -160,9 +163,21 @@ pub async fn create_group(
     Json(req): Json<NameReq>,
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
+    let me = p.user_id;
     let id = state
         .db
-        .write(move |c| auth::create_group(c, &req.name))
+        .write_tx(move |c| {
+            let id = auth::create_group(c, &req.name)?;
+            audit::log(
+                c,
+                Some(me),
+                audit::GROUP_CHANGE,
+                Some("group"),
+                Some(id),
+                Some(json!({"created": req.name.trim()})),
+            )?;
+            Ok(id)
+        })
         .await?;
     Ok((StatusCode::CREATED, axum::Json(IdResponse { id })))
 }
@@ -176,7 +191,7 @@ pub async fn delete_group(
     let me = p.user_id;
     state
         .db
-        .write(move |c| {
+        .write_tx(move |c| {
             auth::delete_group(c, id)?;
             audit::log(
                 c,
@@ -206,18 +221,16 @@ pub async fn add_member(
     let uid = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            auth::add_member(&tx, gid, req.user_id)?;
+        .write_tx(move |c| {
+            auth::add_member(c, gid, req.user_id)?;
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(gid),
                 Some(json!({"add_user": req.user_id})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -233,18 +246,16 @@ pub async fn remove_member(
     let me = p.user_id;
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            auth::remove_member(&tx, gid, uid)?;
+        .write_tx(move |c| {
+            auth::remove_member(c, gid, uid)?;
             audit::log(
-                &tx,
+                c,
                 Some(me),
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(gid),
                 Some(json!({"remove_user": uid})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -276,11 +287,10 @@ pub async fn grant(
     let (uid, groups) = (p.user_id, p.groups.clone());
     let id = state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
+        .write_tx(move |c| {
             let exists = match req.principal_type {
-                PrincipalType::User => auth::get_user(&tx, req.principal_id).is_ok(),
-                PrincipalType::Group => tx
+                PrincipalType::User => auth::get_user(c, req.principal_id).is_ok(),
+                PrincipalType::Group => c
                     .query_row(
                         "SELECT 1 FROM groups WHERE id=?",
                         [req.principal_id],
@@ -294,7 +304,7 @@ pub async fn grant(
             // Assigning a permission materializes the row (§5.9); a refused
             // grant rolls the materialization back with the transaction.
             let resource_id = match &target {
-                Some((sid, fi)) => Some(catalog::materialize(&tx, *sid, fi)?),
+                Some((sid, fi)) => Some(catalog::materialize(c, *sid, fi)?),
                 None => req.resource_id,
             };
             let req = Permission {
@@ -306,9 +316,9 @@ pub async fn grant(
                 grant: req.grant,
                 is_deny: req.is_deny,
             };
-            let id = perm::grant(&tx, uid, &groups, &req)?;
+            let id = perm::grant(c, uid, &groups, &req)?;
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::PERM_GRANT,
                 Some(req.resource_type.as_str()),
@@ -318,7 +328,6 @@ pub async fn grant(
                             "grant": req.grant, "is_deny": req.is_deny}),
                 ),
             )?;
-            tx.commit()?;
             Ok(id)
         })
         .await?;
@@ -335,18 +344,16 @@ pub async fn revoke(
     let (uid, groups) = (p.user_id, p.groups.clone());
     state
         .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let removed = perm::revoke(&tx, uid, &groups, id)?;
+        .write_tx(move |c| {
+            let removed = perm::revoke(c, uid, &groups, id)?;
             audit::log(
-                &tx,
+                c,
                 Some(uid),
                 audit::PERM_REVOKE,
                 Some(removed.resource_type.as_str()),
                 removed.resource_id,
                 Some(json!({"permission_id": id})),
             )?;
-            tx.commit()?;
             Ok(())
         })
         .await?;
