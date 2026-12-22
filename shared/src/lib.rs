@@ -756,6 +756,9 @@ pub struct ArchiveEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchiveListing {
     pub entries: Vec<ArchiveEntry>,
+    /// How many there are in the archive; the list may end before that.
+    #[serde(default)]
+    pub total: usize,
 }
 
 // ── database ─────────────────────────────────────────────────────────────────

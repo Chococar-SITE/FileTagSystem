@@ -446,3 +446,26 @@ async fn a_value_is_renamed_for_its_new_place() {
     assert_eq!(put(None, "new").await.0, StatusCode::CONFLICT);
     assert_eq!(put(None, "d").await.1["value"], "d");
 }
+}
+
+/// Nor does a chosen cover the caller may not see leave the folder without one.
+#[tokio::test]
+async fn an_unreadable_cover_is_replaced() {
+    let mut w = world().await;
+    let dir = std::path::Path::new(&w.env.root);
+    std::fs::write(dir.join("GameA/art/secret.png"), png(300, 300)).unwrap();
+    std::fs::write(dir.join("GameB/z.png"), png(20, 10)).unwrap();
+    w.rule(None, false).await;
+    w.rule(Some("GameA/"), true).await;
+    let cover = format!("/api/storages/{}/cover", w.sid);
+    let chosen = json!({"folder": "GameB", "image": "GameA/art/secret.png"});
+    let r = w.admin.put(&cover, chosen).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let url = format!("/api/storages/{}/thumbnail?path=GameB/", w.sid);
+    for (c, want) in [(&mut w.admin, (256, 256)), (&mut w.bob, (20, 10))] {
+        let r = c.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let img = image::load_from_memory(&r.body).unwrap();
+        assert_eq!((img.width(), img.height()), want);
+    }
+}

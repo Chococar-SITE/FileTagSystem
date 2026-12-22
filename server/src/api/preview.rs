@@ -11,13 +11,14 @@ use crate::models::Action;
 use crate::storage::FileInfo;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use filetag_shared::paths::file_name;
 use filetag_shared::{ArchiveEntry, ArchiveListing, PreviewInfo, Transcode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 use tokio_util::io::ReaderStream;
@@ -145,6 +146,34 @@ pub fn kind_for(path: &str) -> Kind {
     }
 }
 
+/// [`kind_for`], with a look at the content of a `.ts`: that is TypeScript, or a
+/// recorded video (MPEG-TS), whose packets of 188 bytes all begin with a `G`.
+fn kind_in(path: &str, file: &mut File) -> Kind {
+    let mut head = Vec::new();
+    if is_ts(path) && file.take(377).read_to_end(&mut head).is_ok() {
+        let packet_at = |i: usize| head.get(i) == Some(&b'G');
+        if packet_at(0) && packet_at(188) && packet_at(376) {
+            return kind_for("a.m2ts");
+        }
+    }
+    kind_for(path)
+}
+
+fn is_ts(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".ts")
+}
+
+/// Does the caller already have the version `etag`?
+fn is_known(headers: &HeaderMap, etag: &str) -> bool {
+    let known = headers.get(header::IF_NONE_MATCH);
+    known.and_then(|v| v.to_str().ok()).is_some_and(|known| {
+        known
+            .split(',')
+            .map(|t| t.trim().trim_start_matches("W/"))
+            .any(|t| t == etag || t == "*")
+    })
+}
+
 /// `inline` with the name to save under. The plain form is for old clients:
 /// headers are ASCII, so everything else is replaced there — as is whatever
 /// could end the quoted text. The other form carries the real name.
@@ -187,10 +216,16 @@ async fn info_at(
     (sid, path): (i64, String),
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let p2 = path.clone();
-    let size = state
-        .files(sid, move |prov| Ok(prov.stat(&p2)?.size))
+    let (size, k) = state
+        .files(sid, move |prov| {
+            let size = prov.stat(&p2)?.size;
+            Ok(if is_ts(&p2) {
+                (size, kind_in(&p2, &mut prov.open(&p2)?.0))
+            } else {
+                (size, kind_for(&p2))
+            })
+        })
         .await?;
-    let k = kind_for(&path);
     let transcode = if k.kind != "video" || state.transcoder().await.is_none() {
         Transcode::Unavailable
     } else if state
@@ -295,17 +330,57 @@ async fn raw_at(
         .files(sid, move |prov| {
             Ok(match prov.link(&path)? {
                 Some(url) => (Some(url), None),
-                None => (None, Some(prov.open(&path)?)),
+                None => {
+                    let (mut file, fi) = prov.open(&path)?;
+                    let kind = kind_in(&path, &mut file);
+                    (None, Some((file, fi, kind)))
+                }
             })
         })
         .await?;
     if let Some(url) = link {
         return Ok(axum::response::Redirect::to(&url).into_response());
     }
-    let (mut file, fi) = opened.ok_or_else(|| Error::internal("no file"))?;
+    let (mut file, fi, k) = opened.ok_or_else(|| Error::internal("no file"))?;
     let len = fi.size.max(0) as u64;
-    let k = kind_for(&fpath);
+    let etag = fi
+        .modified
+        .map(|m| format!("\"{:x}-{:x}\"", fi.size, m.unix_timestamp_nanos()));
+
+    let mut res = Response::builder()
+        .header(header::CONTENT_TYPE, k.mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(
+            header::CONTENT_DISPOSITION,
+            content_disposition(file_name(&fpath)),
+        )
+        .header(header::CACHE_CONTROL, "private, max-age=300")
+        // Frameable only by our own UI (preview drawer); PDFs need the browser
+        // viewer, so the sandbox applies to everything else.
+        .header("x-frame-options", "SAMEORIGIN")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            if k.kind == "pdf" {
+                "default-src 'none'; frame-ancestors 'self'"
+            } else {
+                "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'"
+            },
+        );
+    if let Some(etag) = &etag {
+        res = res.header(header::ETAG, etag);
+        if is_known(headers, etag) {
+            // With the headers above: they replace those the browser has kept.
+            let res = res.status(StatusCode::NOT_MODIFIED).body(Body::empty());
+            return Ok(res.map_err(Error::internal)?);
+        }
+    }
+
+    // The rest of another version would not fit what the caller has.
+    let same = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| etag.is_some_and(|e| v.as_bytes() == e.as_bytes()));
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let range = range.filter(|_| same);
     let (status, start, end) = match range.map_or(Range::Whole, |r| parse_range(r, len)) {
         Range::Whole => (StatusCode::OK, 0, len.saturating_sub(1)),
         Range::Part(s, e) => (StatusCode::PARTIAL_CONTENT, s, e),
@@ -324,27 +399,9 @@ async fn raw_at(
         tokio::fs::File::from_std(file).take_async(count),
     ));
 
-    let mut res = Response::builder()
+    let mut res = res
         .status(status)
-        .header(header::CONTENT_TYPE, k.mime)
         .header(header::CONTENT_LENGTH, count)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(
-            header::CONTENT_DISPOSITION,
-            content_disposition(file_name(&fpath)),
-        )
-        .header(header::CACHE_CONTROL, "private, max-age=300")
-        // Frameable only by our own UI (preview drawer); PDFs need the browser
-        // viewer, so the sandbox applies to everything else.
-        .header("x-frame-options", "SAMEORIGIN")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            if k.kind == "pdf" {
-                "default-src 'none'; frame-ancestors 'self'"
-            } else {
-                "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'"
-            },
-        )
         .body(body)
         .map_err(Error::internal)?;
     if status == StatusCode::PARTIAL_CONTENT {
@@ -383,18 +440,19 @@ pub async fn video_by_path(
     if may.is_err() {
         return Err(Error::Forbidden("you may not have videos converted".into()).into());
     }
-    if kind_for(&path).kind != "video"
-        || !(q.start.is_finite() && q.start >= 0.0)
-        || q.player.len() > 64
-    {
-        return Err(Error::invalid("this video cannot be converted").into());
+    let cannot = || Error::invalid("this video cannot be converted");
+    if !(q.start.is_finite() && q.start >= 0.0) || q.player.len() > 64 {
+        return Err(cannot().into());
     }
     let Some(transcoder) = state.transcoder().await else {
         return Err(Error::conflict("this server cannot convert videos").into());
     };
     let (file, on_disk) = state
         .files(sid, move |prov| {
-            let (file, _) = prov.open(&path)?;
+            let (mut file, _) = prov.open(&path)?;
+            if kind_in(&path, &mut file).kind != "video" {
+                return Err(cannot());
+            }
             let on_disk = if cfg!(unix) {
                 Default::default() // the opened file is enough
             } else {
@@ -497,7 +555,7 @@ async fn archive_at(
     if !path.to_ascii_lowercase().ends_with(".zip") {
         return Err(Error::invalid("archive listing supports zip only").into());
     }
-    let entries = state
+    let (entries, total) = state
         .files(sid, move |prov| {
             let (file, _) = prov.open(&path)?;
             let left = Rc::new(Cell::new(ARCHIVE_INDEX_LIMIT));
@@ -505,17 +563,18 @@ async fn archive_at(
                 inner: file,
                 left: left.clone(),
             });
-            let mut zip = zip::ZipArchive::new(reader).map_err(|_| {
+            let zip = zip::ZipArchive::new(reader).map_err(|_| {
                 Error::invalid(if left.get() == 0 {
                     "archive too large to list"
                 } else {
                     "invalid zip"
                 })
             })?;
-            left.set(u64::MAX); // the index is in; what follows is bounded
             let (mut out, mut names) = (Vec::new(), Vec::new());
             for i in 0..zip.len().min(ARCHIVE_MAX_ENTRIES) {
-                let Ok(e) = zip.by_index_raw(i) else { continue };
+                let Ok(e) = zip.by_index_data(i) else {
+                    continue;
+                };
                 names.push(e.name_raw().to_vec());
                 out.push(ArchiveEntry {
                     name: String::new(),
@@ -532,10 +591,10 @@ async fn archive_at(
                     .collect::<Vec<_>>()
                     .join("/");
             }
-            Ok(out)
+            Ok((out, zip.len()))
         })
         .await?;
-    Ok(axum::Json(ArchiveListing { entries }))
+    Ok(axum::Json(ArchiveListing { entries, total }))
 }
 
 // ── thumbnails (§9.8) ────────────────────────────────────────────────────────
@@ -544,9 +603,10 @@ pub async fn thumbnail(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let f = file_for(&state, &p, id, Action::Read).await?;
-    thumb_for(&state, &p, f.storage_id, &f.path).await
+    thumb_for(&state, &p, f.storage_id, &f.path, &headers).await
 }
 
 /// Thumbnail for any path (indexed or not). Folders use their chosen cover,
@@ -556,8 +616,9 @@ pub async fn thumbnail_by_path(
     p: Principal,
     Path(sid): Path<i64>,
     Query(q): Query<PathQuery>,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
-    thumb_for(&state, &p, sid, &q.path).await
+    thumb_for(&state, &p, sid, &q.path, &headers).await
 }
 
 async fn thumb_for(
@@ -565,11 +626,13 @@ async fn thumb_for(
     p: &Principal,
     sid: i64,
     raw_path: &str,
+    headers: &HeaderMap,
 ) -> ApiResult<Response> {
     let fi = state.stat_for(p, sid, raw_path, Action::Read).await?;
     let source: FileInfo = if fi.is_dir {
         let dir = fi.path.clone();
-        // The chosen cover, else the first image in the folder.
+        // The chosen cover, else the first image in the folder that the
+        // caller may see.
         let d2 = dir.clone();
         let chosen: Option<String> = state
             .db
@@ -586,7 +649,10 @@ async fn thumb_for(
         let rules = state.resolver(p, sid).await?;
         let cover = state
             .files(sid, move |prov| {
-                if let Some(fi) = chosen.and_then(|p| prov.stat(&p).ok()) {
+                if let Some(fi) = chosen
+                    .filter(|p| rules.check(p, Action::Read))
+                    .and_then(|p| prov.stat(&p).ok())
+                {
                     return Ok(Some(fi));
                 }
                 Ok(prov.list_dir(&dir)?.into_iter().find(|e| {
@@ -608,6 +674,11 @@ async fn thumb_for(
         "2\0{sid}\0{}\0{:?}\0{}",
         source.path, source.modified, source.size
     )));
+    // Also what the browser asks with whether its copy is still good.
+    let etag = format!("\"{key}\"");
+    if is_known(headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, thumb_headers(etag)).into_response());
+    }
     let cache = state
         .cfg
         .data_dir
@@ -622,7 +693,7 @@ async fn thumb_for(
                 let _ = f.set_modified(std::time::SystemTime::now());
             }
         });
-        return Ok(thumb_response(data));
+        return Ok(thumb_response(etag, data));
     }
     let slot = state.thumb_slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
@@ -643,7 +714,7 @@ async fn thumb_for(
             Ok(thumb)
         })
         .await?;
-    Ok(thumb_response(thumb))
+    Ok(thumb_response(etag, thumb))
 }
 
 /// Puts a thumbnail in the cache, all of it at once: another request may be
@@ -666,15 +737,17 @@ fn has_thumbnail(path: &str) -> bool {
     k.kind == "image" && k.mime != "image/avif"
 }
 
-fn thumb_response(data: Vec<u8>) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, crate::thumbnail::mime(&data)),
-            (header::CACHE_CONTROL, "private, max-age=86400"),
-        ],
-        data,
-    )
-        .into_response()
+fn thumb_response(etag: String, data: Vec<u8>) -> Response {
+    let mime = [(header::CONTENT_TYPE, crate::thumbnail::mime(&data))];
+    (thumb_headers(etag), mime, data).into_response()
+}
+
+/// Kept by the browser, but not shown again without asking.
+fn thumb_headers(etag: String) -> [(HeaderName, String); 2] {
+    [
+        (header::ETAG, etag),
+        (header::CACHE_CONTROL, "private, no-cache".into()),
+    ]
 }
 
 #[cfg(test)]

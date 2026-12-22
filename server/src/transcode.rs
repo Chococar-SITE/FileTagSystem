@@ -398,7 +398,9 @@ impl Transcoder {
                 "format=duration:stream=index,codec_type,width,height,color_transfer\
                  :stream_disposition=attached_pic:packet=stream_index,pts_time,dts_time",
             )
-            .args(["-read_intervals", &format!("{start:.3}%+{AHEAD}")])
+            // With a `+`, from the file's own beginning, as `-ss` counts:
+            // the clock of a recording may start anywhere.
+            .args(["-read_intervals", &format!("+{start:.3}%+{AHEAD}")])
             .args(["-i", &input(path)])
             .stdin(stdin_of(file)?);
         let out = timeout(PATIENCE, c.output())
@@ -424,7 +426,8 @@ impl Transcoder {
         add(&["-ss", &format!("{start:.3}"), "-i", input]);
         if sound == Sound::Silence {
             add(&["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
-            add(&["-t", "20", "-shortest"]);
+            // No further than we looked.
+            add(&["-t", &AHEAD.to_string(), "-shortest"]);
         }
         add(&["-map", "0:V:0", "-sn", "-dn"]);
         add(&["-map_metadata", "-1", "-map_chapters", "-1"]);

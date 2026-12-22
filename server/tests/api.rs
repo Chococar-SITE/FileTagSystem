@@ -625,6 +625,12 @@ async fn only_real_assets_are_cached() {
         assert_eq!(r.status, StatusCode::OK, "{path}");
         let cache = r.headers[header::CACHE_CONTROL].to_str().unwrap();
         assert_eq!(cache.contains("immutable"), lasting, "{path}: {cache}");
+        // Asked whether the copy is still good, neither: a 304 does not tell.
+        let since = r.headers[header::LAST_MODIFIED].to_str().unwrap();
+        let since = [("if-modified-since", since)];
+        let r = c.req(Method::GET, path, None, &since).await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-cache", "{path}");
     }
 }
 
@@ -1342,4 +1348,121 @@ async fn admin_rights_need_2fa_when_required() {
     assert_eq!(me["can_manage"], true);
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
     assert_eq!(a.delete(&field).await.status, StatusCode::NO_CONTENT);
+}
+
+/// Browsers keep copies and continue downloads that broke off, but never show
+/// or put together what belongs to another version of the file.
+#[tokio::test]
+async fn copies_are_checked_against_the_version_on_disk() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let raw = format!("/api/storages/{sid}/raw?path=GameA/readme.txt");
+    let whole = c.get(&raw).await;
+    let etag = whole.headers[header::ETAG].to_str().unwrap().to_string();
+
+    let known = format!("\"other\", W/{etag}");
+    let known = [("if-none-match", known.as_str())];
+    let r = c.req(Method::GET, &raw, None, &known).await;
+    assert_eq!(
+        (r.status, r.body.len()),
+        (StatusCode::NOT_MODIFIED, 0),
+        "the copy is good"
+    );
+    // What a 304 says replaces what the browser remembers.
+    for h in [
+        header::ETAG,
+        header::CACHE_CONTROL,
+        header::CONTENT_TYPE,
+        header::CONTENT_SECURITY_POLICY,
+        header::X_FRAME_OPTIONS,
+    ] {
+        assert_eq!(r.headers[&h], whole.headers[&h], "{h}");
+    }
+
+    let rest = |version: &str| {
+        [
+            ("range", "bytes=6-".to_string()),
+            ("if-range", version.into()),
+        ]
+    };
+    let mut ask = async |headers: [(&str, String); 2]| {
+        let headers = headers.each_ref().map(|(k, v)| (*k, v.as_str()));
+        let r = c.req(Method::GET, &raw, None, &headers).await;
+        (r.status.as_u16(), String::from_utf8(r.body).unwrap())
+    };
+    assert_eq!(ask(rest(&etag)).await, (206, "world".into()));
+    for other in ["\"abc\"", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+        assert_eq!(ask(rest(other)).await, (200, "hello world".into()));
+    }
+    std::fs::write(format!("{}/GameA/readme.txt", env.root), "HELLO WORLD").unwrap();
+    assert_eq!(ask(rest(&etag)).await, (200, "HELLO WORLD".into()));
+
+    // Thumbnails, of a folder too: asked for each time, sent when changed.
+    for path in ["GameA/art/pic.png", "GameA/art/"] {
+        let url = format!("/api/storages/{sid}/thumbnail?path={path}");
+        std::fs::write(format!("{}/GameA/art/pic.png", env.root), png(40, 30)).unwrap();
+        let r = c.get(&url).await;
+        assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-cache");
+        let etag = r.headers[header::ETAG].to_str().unwrap().to_string();
+        let known = [("if-none-match", etag.as_str())];
+        let r = c.req(Method::GET, &url, None, &known).await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-cache");
+        std::fs::write(format!("{}/GameA/art/pic.png", env.root), png(30, 40)).unwrap();
+        let r = c.req(Method::GET, &url, None, &known).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert_eq!(image::load_from_memory(&r.body).unwrap().height(), 40);
+    }
+}
+
+/// The list comes from the archive's index alone, and says if it is cut short.
+#[tokio::test]
+async fn long_and_damaged_archives_are_listed() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..10_500 {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(format!("{i}.txt"), options).unwrap();
+    }
+    let mut bytes = zip.finish().unwrap().into_inner();
+    bytes[..4].fill(0); // of the first file's own header
+    std::fs::write(format!("{}/many.zip", env.root), bytes).unwrap();
+    for (path, listed, total) in [("many.zip", 10_000, 10_500), ("GameA/bundle.zip", 2, 2)] {
+        let url = format!("/api/storages/{sid}/archive?path={path}");
+        let list = c.get(&url).await.json();
+        assert_eq!(list["entries"].as_array().unwrap().len(), listed);
+        assert_eq!(list["total"], total);
+    }
+}
+
+/// `.ts` is TypeScript, or what a TV recorder writes.
+#[tokio::test]
+async fn recordings_are_told_from_typescript() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let recording: Vec<u8> = (0..188 * 4)
+        .map(|i| if i % 188 == 0 { b'G' } else { 7 })
+        .collect();
+    for (name, content, kind) in [
+        ("a.TS", &recording[..], "video"),
+        ("b.ts", b"Good: string = 'G'", "text"),
+        ("c.ts", b"", "text"),
+        ("d.txt", &recording[..], "text"),
+    ] {
+        std::fs::write(format!("{}/{name}", env.root), content).unwrap();
+        let info = c
+            .get(&format!("/api/storages/{sid}/preview?path={name}"))
+            .await;
+        assert_eq!(info.json()["kind"], kind, "{name}");
+        let raw = c.get(&format!("/api/storages/{sid}/raw?path={name}")).await;
+        assert_eq!(raw.body, content, "{name}");
+        assert_eq!(
+            raw.headers[header::CONTENT_TYPE].to_str().unwrap(),
+            info.json()["mime"]
+        );
+    }
 }
