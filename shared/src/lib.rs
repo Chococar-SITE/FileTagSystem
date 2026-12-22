@@ -499,10 +499,13 @@ pub struct TreeNode {
     pub parent_id: Option<i64>,
     pub value: String,
     pub aliases: Vec<String>,
-    /// Items tagged with exactly this value.
-    pub direct: i64,
+    /// Items tagged with exactly this value. Like `subtree` it counts items
+    /// the caller may not read, so only system `manage` gets the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<i64>,
     /// Items tagged with this value or any descendant.
-    pub subtree: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtree: Option<i64>,
     pub children: Vec<TreeNode>,
 }
 
@@ -604,6 +607,9 @@ pub struct SearchResult {
     /// Set in "include inherited" mode: the tagged ancestor this hit came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The last scan did not find it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -627,6 +633,9 @@ pub struct Facet {
     pub field_type_id: i64,
     pub field_type_name: String,
     pub values: Vec<FacetValue>,
+    /// How many further values were left out.
+    #[serde(default)]
+    pub more: usize,
 }
 
 /// Parameters shared by `/api/search` and `/api/search/facets`.

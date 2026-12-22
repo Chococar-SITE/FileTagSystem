@@ -2,7 +2,7 @@
 //! (chips elsewhere link here). Facets drive drill-down.
 
 use crate::api;
-use crate::app::{notice, vocab};
+use crate::app::{notice, vocab, Session};
 use crate::components::{ChipList, PreviewDrawer};
 use crate::latest::latest;
 use crate::util::{browse_href, build_qs, crumb_label, search_query_from};
@@ -71,10 +71,10 @@ pub fn SearchPage() -> impl IntoView {
     let failed = RwSignal::new(None::<String>);
     // Answers may overtake each other when conditions change quickly; only the
     // one to the latest question counts.
-    let latest = StoredValue::new(0u32);
+    let newest = StoredValue::new(0u32);
     let load = move |cursor: Option<i64>| {
-        let turn = latest.get_value() + 1;
-        latest.set_value(turn);
+        let turn = newest.get_value() + 1;
+        newest.set_value(turn);
         let mut query = q.get_untracked();
         failed.set(None);
         if query.filters.is_empty() {
@@ -88,7 +88,7 @@ pub fn SearchPage() -> impl IntoView {
         loading.set(true);
         spawn_local(async move {
             let answer = api::search(&query).await;
-            if latest.try_get_value() != Some(turn) {
+            if newest.try_get_value() != Some(turn) {
                 return; // outdated, or the page is gone
             }
             match answer {
@@ -118,17 +118,34 @@ pub fn SearchPage() -> impl IntoView {
 
     // Keyword → value hits across all fields.
     let keyword = RwSignal::new(String::new());
-    let hits = LocalResource::new(move || {
-        let k = keyword.get();
-        async move {
-            if k.trim().is_empty() {
+    let hits = latest(
+        move || keyword.with(|k| k.trim().to_string()),
+        RwSignal::new(0),
+        |k| async move {
+            if k.is_empty() {
                 Ok(Vec::<ValueHit>::new())
             } else {
-                api::search_values(k.trim(), None).await
+                api::search_values(&k, None).await
+            }
+        },
+    );
+    let preview = RwSignal::new(None::<(i64, String)>);
+
+    // On a phone the results come below the facets: with a condition chosen
+    // those are folded up, for the results to be seen.
+    let narrow = || {
+        let width = window().inner_width().ok().and_then(|w| w.as_f64());
+        width.is_some_and(|w| w <= 760.)
+    };
+    let facet_box = NodeRef::<leptos::html::Details>::new();
+    Effect::new(move |_| {
+        let browsing = q.with(|q| q.filters.is_empty());
+        if let Some(d) = facet_box.get() {
+            if narrow() {
+                d.set_open(browsing);
             }
         }
     });
-    let preview = RwSignal::new(None::<(i64, String)>);
 
     view! {
         <div class="search">
@@ -140,16 +157,22 @@ pub fn SearchPage() -> impl IntoView {
                     <ul class="pick-list">
                         {
                             let add_filter = add_filter.clone();
-                            move || hits.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|h| {
-                                let (ft, vid) = (h.value.field_type_id, h.value.id);
-                                let add_filter = add_filter.clone();
-                                view! {
-                                    <li><button class="pick-item" on:click=move |_| { add_filter(ft, vid); keyword.set(String::new()); }>
-                                        <span class="chip-field">{h.field_type_name.clone()}</span>
-                                        {crumb_label(&h.breadcrumb, &h.value.value)}
-                                    </button></li>
-                                }
-                            }).collect_view()
+                            move || match hits.get() {
+                                _ if keyword.with(|k| k.trim().is_empty()) => ().into_any(),
+                                None => view! { <li class="hint">"搜尋中…"</li> }.into_any(),
+                                Some(Err(e)) => view! { <li class="error">{e.to_string()}</li> }.into_any(),
+                                Some(Ok(hits)) if hits.is_empty() => view! { <li class="hint">"沒有符合的標籤"</li> }.into_any(),
+                                Some(Ok(hits)) => hits.into_iter().map(|h| {
+                                    let (ft, vid) = (h.value.field_type_id, h.value.id);
+                                    let add_filter = add_filter.clone();
+                                    view! {
+                                        <li><button class="pick-item" on:click=move |_| { add_filter(ft, vid); keyword.set(String::new()); }>
+                                            <span class="chip-field">{h.field_type_name.clone()}</span>
+                                            {crumb_label(&h.breadcrumb, &h.value.value)}
+                                        </button></li>
+                                    }
+                                }).collect_view().into_any(),
+                            }
                         }
                     </ul>
                 </section>
@@ -198,8 +221,8 @@ pub fn SearchPage() -> impl IntoView {
                         </select>
                     </label>
                 </section>
-                <section>
-                    <h4>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h4>
+                <details class="facets" node_ref=facet_box open>
+                    <summary><h4>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h4></summary>
                     {
                         let add_filter = add_filter.clone();
                         move || match facets.get() {
@@ -229,13 +252,14 @@ pub fn SearchPage() -> impl IntoView {
                                                     }
                                                 }).collect_view()}
                                             </ul>
+                                            {(f.more > 0).then(|| view! { <p class="hint small">{format!("還有 {} 個，可用上方的「找標籤」搜尋", f.more)}</p> })}
                                         </details>
                                     }
                                 }).collect_view().into_any()
                             }
                         }
                     }
-                </section>
+                </details>
             </aside>
             <section class="results">
                 <p class="muted small" role="status">
@@ -283,7 +307,8 @@ pub fn SearchPage() -> impl IntoView {
 fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoView {
     let failed = RwSignal::new(false);
     let thumb = api::thumb_url(r.storage_id, &r.path, r.thumbnail_path.as_deref());
-    let open_href = if r.is_dir {
+    let can_manage = expect_context::<Session>().can_manage;
+    let open_href = if r.is_dir && !r.missing {
         browse_href(r.storage_id, &r.path)
     } else {
         browse_href(r.storage_id, &parent_dir(&r.path))
@@ -302,9 +327,14 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
             <div class="card-body">
                 <a class="card-name" href=open_href title=r.path.clone()>{file_name(&r.path).to_string()}</a>
                 <p class="muted small ellipsis" title=r.path.clone()>{r.path.clone()}</p>
+                {move || r.missing.then(|| if can_manage.get() {
+                    view! { <p><a class="badge warn" href=format!("/missing?s={sid}") title="上次掃描找不到這個項目；它的標籤還在，可以重新對應或清除">"⚠ 遺失"</a></p> }.into_any()
+                } else {
+                    view! { <p><span class="badge warn" title="上次掃描找不到這個項目">"⚠ 遺失"</span></p> }.into_any()
+                })}
                 {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{if v.is_empty() { "/".into() } else { v }}</p> })}
                 <ChipList chips=r.tags.clone() compact=true/>
-                {(!is_dir).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
+                {(!is_dir && !r.missing).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
             </div>
         </div>
     }

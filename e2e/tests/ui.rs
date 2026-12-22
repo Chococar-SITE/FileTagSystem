@@ -850,6 +850,16 @@ fn reader_of_one_folder() {
         "/api/field-types",
         serde_json::json!({"name": "作品"}),
     );
+    let used = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "狀態"}),
+    );
+    ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": used["id"], "value": "完成"}),
+    );
     ui.api("POST", "/api/auth/logout", serde_json::json!({}));
 
     let sign_in = || {
@@ -869,6 +879,10 @@ fn reader_of_one_folder() {
     ui.go(&format!("/tags?ft={}", ft["id"]));
     ui.see("這個欄位還沒有值");
     assert_eq!(ui.count(".field-editor"), 0);
+    // Nor how much a value is used, or that nothing does.
+    ui.go(&format!("/tags?ft={}", used["id"]));
+    ui.wait_count(".tree-row", 1);
+    assert_eq!(ui.count(".tree-row .count, .tree-row.unused"), 0);
     ui.api("POST", "/api/auth/logout", serde_json::json!({}));
 
     ui.login();
@@ -1012,4 +1026,178 @@ fn first_start_and_database() {
         "String([...document.querySelectorAll('td')].filter(e => e.textContent === '搬移資料庫').length)",
         "2",
     );
+}
+
+/// The forms of the classification page can be worked with from the keyboard:
+/// each opens with the focus in it, and where it was opened gets it back.
+#[test]
+fn classification_forms_keep_the_focus() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    for v in ["b", "c", "d"] {
+        ui.api(
+            "POST",
+            "/api/field-values",
+            serde_json::json!({"field_type_id": ft["id"], "value": v}),
+        );
+    }
+    ui.go(&format!("/tags?ft={}", ft["id"]));
+    ui.wait_count(".tree-row", 3);
+    let press = |line: &str, what: &str| {
+        ui.xpath(&format!("//button[@aria-label='{what}：{line}']"))
+            .focus()
+            .unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    let enter = |text: &str| {
+        ui.tab.type_str(text).unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    let field = "document.activeElement.placeholder + '=' + document.activeElement.value";
+
+    // Several children in a row.
+    press("b", "新增子值");
+    for (i, child) in ["b1", "b2"].into_iter().enumerate() {
+        ui.wait_text(field, "子值名稱=");
+        enter(child);
+        ui.wait_count(".tree-row", 4 + i);
+        ui.wait_text(field, "子值名稱=");
+    }
+    ui.click_text("button", "關閉");
+    ui.wait_text(FOCUS, "新增子值");
+
+    // Several aliases.
+    press("b", "別名");
+    for n in 1..=2 {
+        ui.wait_text(field, "新增別名（同義詞、外文名…）=");
+        enter(&format!("alias{n}"));
+        ui.see(&format!("別名 {n}"));
+        ui.wait_text(field, "新增別名（同義詞、外文名…）=");
+    }
+    ui.click_text("button", "取消");
+    ui.wait_text(FOCUS, "別名");
+
+    // A new name moves the line, here past the others.
+    press("b", "重新命名");
+    ui.wait_text(field, "新名稱=b");
+    enter("x");
+    ui.see("bx");
+    let first = "document.querySelector('.tree-label').textContent";
+    press("bx", "重新命名");
+    ui.wait_text(field, "新名稱=bx");
+    ui.fill(".node-action input", "z");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(first, "c");
+    let focus = "document.activeElement.ariaLabel";
+    std::thread::sleep(Duration::from_millis(300));
+    ui.wait_text(focus, "重新命名：z");
+
+    press("d", "移動到…");
+    ui.wait_text("document.activeElement.ariaLabel", "目標");
+    ui.click_text("button", "取消");
+    ui.wait_text(focus, "移動到…：d");
+
+    // What is gone cannot have the focus.
+    press("d", "刪除");
+    ui.click_text("button", "確定刪除");
+    ui.wait_count(".tree-row", 4);
+    ui.wait_text("document.activeElement.className", "tree");
+}
+
+/// On a phone a search shows its results at once, with a hint at what is gone
+/// from the disk; lists that end early and words that lead nowhere say so.
+#[test]
+fn search_on_a_phone() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    let mut value = 0;
+    for i in 0..33 {
+        let v = ui.api(
+            "POST",
+            "/api/field-values",
+            serde_json::json!({"field_type_id": ft["id"], "value": format!("v{i}")}),
+        );
+        value = v["id"].as_i64().expect("value");
+        let tags = format!("/api/storages/{}/tags", st["id"]);
+        for path in ["作品A/", "作品B/"] {
+            ui.api(
+                "POST",
+                &tags,
+                serde_json::json!({"path": path, "field_type_id": ft["id"], "field_value_id": value}),
+            );
+        }
+    }
+    let scan = || {
+        let scanned = || ui.api("GET", "/api/storages", Value::Null)[0]["last_scan_at"].clone();
+        let before = scanned();
+        let url = format!("/api/storages/{}/scan", st["id"]);
+        ui.api("POST", &url, serde_json::json!({}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while scanned() == before {
+            assert!(Instant::now() < deadline, "the scan does not end");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    scan();
+    std::fs::rename(server.library.join("作品B"), server.library.join("作品C")).unwrap();
+    scan();
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 390, "height": 844, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/search");
+    ui.wait_count(".facet-item", 30);
+    ui.see("還有 3 個");
+    ui.fill(".search-side input[type=search]", "nowhere");
+    ui.see("沒有符合的標籤");
+
+    // Choosing one folds the facets, also when they were opened by hand.
+    let open = "String(document.querySelector('.facets').open)";
+    ui.wait_text(open, "true");
+    ui.run("document.querySelector('.facet-item').click()");
+    ui.wait_count(".result", 2);
+    ui.wait_text(open, "false");
+    ui.run("document.querySelector('.facets > summary').click()");
+    ui.wait_text(open, "true");
+    ui.run("document.querySelector('.facet-item').click()");
+    ui.wait_text(open, "false");
+
+    ui.go(&format!(
+        "/search?filters[0][field_type_id]={}&filters[0][field_value_id]={value}",
+        ft["id"]
+    ));
+    ui.wait_count(".result", 2);
+    let name = "document.querySelector('.result .card-name').getBoundingClientRect()";
+    ui.wait_text(&format!("String({name}.bottom < innerHeight)"), "true");
+    ui.wait_count(".result .badge.warn", 1);
+    ui.click_text("a", "⚠ 遺失");
+    ui.see("遺失的項目");
+    ui.see("作品B/");
 }

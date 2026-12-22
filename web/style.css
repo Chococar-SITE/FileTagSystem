@@ -276,3 +276,7 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation-duration: 4s; }
 }
+
+/* ── search: folded facets ──────────────────────────────────────────────── */
+.facets > summary { cursor: pointer; }
+.facets > summary h4 { display: inline-block; }

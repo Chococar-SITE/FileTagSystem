@@ -6,8 +6,10 @@ use crate::app::{notice, vocab, Session};
 use filetag_shared::{FieldType, FieldTypeInput, TreeNode};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use leptos::wasm_bindgen::JsCast;
 use leptos_router::hooks::{use_navigate, use_query_map};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use web_sys::HtmlElement;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Act {
@@ -23,6 +25,20 @@ enum Act {
 fn can_manage() -> impl Fn() -> bool + Copy + Send + Sync + 'static {
     let session = expect_context::<Session>();
     move || session.can_manage.get()
+}
+
+/// Puts the keyboard into the first field of a form that has just opened.
+fn focus_first(form: &web_sys::HtmlFormElement) {
+    if let Ok(Some(el)) = form.query_selector("input, select") {
+        let _ = el.unchecked_into::<HtmlElement>().focus();
+    }
+}
+
+/// The button that opened a form gets the focus back when the form is gone.
+fn focus_button(b: NodeRef<leptos::html::Button>) {
+    if let Some(b) = b.try_get_untracked().flatten() {
+        let _ = b.focus();
+    }
 }
 
 #[component]
@@ -88,6 +104,13 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
     let name = RwSignal::new(String::new());
     let multi = RwSignal::new(false);
     let desc = RwSignal::new(String::new());
+    let form = NodeRef::<leptos::html::Form>::new();
+    form.on_load(|f| focus_first(&f));
+    let opener = NodeRef::<leptos::html::Button>::new();
+    let close = move || {
+        creating.set(false);
+        focus_button(opener);
+    };
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         let input = FieldTypeInput {
@@ -101,7 +124,7 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
                     name.set(String::new());
                     desc.set(String::new());
                     multi.set(false);
-                    creating.set(false);
+                    close();
                     vocab.reload();
                     on_select.try_run(ft.id);
                 }
@@ -113,16 +136,16 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
         <header class="side-head">
             <h3>"欄位"</h3>
             <Show when=can_manage>
-                <button class="btn small" on:click=move |_| creating.update(|c| *c = !*c)>"＋ 新增"</button>
+                <button class="btn small" node_ref=opener on:click=move |_| creating.update(|c| *c = !*c)>"＋ 新增"</button>
             </Show>
         </header>
         <Show when=move || creating.get()>
-            <form class="card stack" on:submit=submit>
+            <form class="card stack" node_ref=form on:submit=submit>
                 <input placeholder="欄位名稱（如：角色）" required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
                 <input placeholder="說明（放什麼？可留空）" prop:value=move || desc.get() on:input=move |ev| desc.set(event_target_value(&ev))/>
                 <label class="check"><input type="checkbox" prop:checked=move || multi.get() on:change=move |_| multi.update(|m| *m = !*m)/>"可多選（一個項目可有多個值）"</label>
                 <div class="row"><button class="btn primary" type="submit">"建立"</button>
-                    <button class="btn ghost" type="button" on:click=move |_| creating.set(false)>"取消"</button></div>
+                    <button class="btn ghost" type="button" on:click=move |_| close()>"取消"</button></div>
             </form>
         </Show>
         <ul class="field-list">
@@ -150,6 +173,11 @@ fn FieldEditor(ft: FieldType) -> impl IntoView {
     let desc = RwSignal::new(ft.description.clone());
     let multi = RwSignal::new(ft.allow_multi);
     let confirm = RwSignal::new(None::<filetag_shared::DryRun>);
+    let opener = NodeRef::<leptos::html::Button>::new();
+    let close = move || {
+        confirm.set(None);
+        focus_button(opener);
+    };
     let id = ft.id;
     let save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -202,7 +230,7 @@ fn FieldEditor(ft: FieldType) -> impl IntoView {
                 <input class="title-input" aria-label="欄位名稱" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
                 <label class="check"><input type="checkbox" prop:checked=move || multi.get() on:change=move |_| multi.update(|m| *m = !*m)/>"多選"</label>
                 <button class="btn primary" type="submit">"儲存"</button>
-                <button class="btn danger" type="button" on:click=ask_delete>"刪除欄位"</button>
+                <button class="btn danger" type="button" node_ref=opener on:click=ask_delete>"刪除欄位"</button>
             </div>
             <input aria-label="欄位說明" placeholder="說明：這個欄位放什麼？（會顯示在貼標籤時）"
                 prop:value=move || desc.get() on:input=move |ev| desc.set(event_target_value(&ev))/>
@@ -212,7 +240,7 @@ fn FieldEditor(ft: FieldType) -> impl IntoView {
                     <div class="confirm">
                         <p>{format!("將刪除 {} 個標籤值，並從 {} 個項目移除此欄位。無法復原。", d.values, d.files)}</p>
                         <button class="btn danger" type="button" on:click=do_delete>"確定刪除"</button>
-                        <button class="btn ghost" type="button" on:click=move |_| confirm.set(None)>"取消"</button>
+                        <button class="btn ghost" type="button" on:click=move |_| close()>"取消"</button>
                     </div>
                 }
             })}
@@ -237,16 +265,15 @@ fn flatten(
     }
 }
 
-/// One line of the tree; everything it shows, so that a line whose content
-/// did not change is left alone.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// One line of the tree; everything it shows.
+#[derive(Clone, PartialEq)]
 struct Line {
     depth: usize,
     id: i64,
     value: String,
     aliases: Vec<String>,
-    direct: i64,
-    subtree: i64,
+    /// Items with this value, and with it or one below; for managers only.
+    used: Option<(i64, i64)>,
     has_kids: bool,
 }
 
@@ -268,8 +295,7 @@ fn lines(
             id: n.id,
             value: n.value.clone(),
             aliases: n.aliases.clone(),
-            direct: n.direct,
-            subtree: n.subtree,
+            used: n.direct.zip(n.subtree),
             has_kids: !n.children.is_empty(),
         });
         let below = (!q.is_empty() || !collapsed.contains(&n.id))
@@ -293,8 +319,36 @@ struct TreeCtx {
     version: RwSignal<u32>,
     collapsed: RwSignal<HashSet<i64>>,
     active: RwSignal<Option<(i64, Act)>>,
+    /// The button that opened the form, for the focus to go back to.
+    opener: StoredValue<Option<HtmlElement>, LocalStorage>,
     filter: RwSignal<String>,
     all: RwSignal<Vec<(i64, String, Vec<i64>)>>,
+}
+
+impl TreeCtx {
+    /// Closes the form of a line.
+    fn close(self) {
+        self.active.set(None);
+        if let Some(Some(b)) = self.opener.try_get_value() {
+            let _ = b.focus();
+        }
+    }
+}
+
+/// A reload that moves or removes the line with the focus drops it at the top
+/// of the page: back to the line, or else to the tree.
+fn keep_focus(opener: HtmlElement) {
+    let lost = document()
+        .active_element()
+        .is_none_or(|e| e.tag_name() == "BODY");
+    if !lost {
+        return;
+    }
+    if opener.is_connected() {
+        let _ = opener.focus();
+    } else if let Ok(Some(tree)) = document().query_selector(".tree") {
+        let _ = tree.unchecked_into::<HtmlElement>().focus();
+    }
 }
 
 #[component]
@@ -307,6 +361,7 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
         version: RwSignal::new(0),
         collapsed: RwSignal::new(HashSet::new()),
         active: RwSignal::new(None),
+        opener: StoredValue::new_local(None),
         filter: RwSignal::new(String::new()),
         all: RwSignal::new(Vec::new()),
     };
@@ -327,6 +382,11 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
             }
             ctx.all.set(out);
             nodes.set(Some(new));
+            if ctx.active.with_untracked(Option::is_none) {
+                if let Some(b) = ctx.opener.try_update_value(Option::take).flatten() {
+                    request_animation_frame(move || keep_focus(b));
+                }
+            }
         }
     });
     let limit = RwSignal::new(PAGE);
@@ -339,6 +399,13 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
             }
         });
         out
+    });
+    let by_id = Memo::new(move |_| {
+        shown.with(|v| {
+            v.iter()
+                .map(|l| (l.id, l.clone()))
+                .collect::<HashMap<_, _>>()
+        })
     });
     let state = Memo::new(
         move |_| match (tree.get(), nodes.with(|n| n.as_ref().map(Vec::len))) {
@@ -371,15 +438,18 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
                 </form>
                 <input type="search" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| { ctx.filter.set(event_target_value(&ev)); limit.set(PAGE); }/>
             </div>
-            <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
+            {move || can_manage().then(|| view! {
+                <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
+            })}
             {move || match state.get() {
                 Loaded::No => view! { <p class="hint">"載入中…"</p> }.into_any(),
                 Loaded::Failed(e) => view! { <p class="error">{e}</p> }.into_any(),
                 Loaded::Empty => view! { <p class="hint">"這個欄位還沒有值。"</p> }.into_any(),
                 Loaded::Yes => view! {
-                    <ul class="tree">
-                        <For each=move || shown.with(|v| v.iter().take(limit.get()).cloned().collect::<Vec<_>>()) key=Line::clone let(l)>
-                            <TreeLine l=l ctx=ctx/>
+                    <ul class="tree" tabindex="-1">
+                        // By id: a line that changes keeps its open form.
+                        <For each=move || shown.with(|v| v.iter().take(limit.get()).cloned().collect::<Vec<_>>()) key=|l| l.id let(l)>
+                            <TreeLine l=Memo::new(move |_| by_id.with(|m| m.get(&l.id).cloned()).unwrap_or_else(|| l.clone())) ctx=ctx/>
                         </For>
                     </ul>
                     {move || {
@@ -407,12 +477,14 @@ enum Loaded {
 }
 
 #[component]
-fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
-    let (id, has_kids, depth) = (l.id, l.has_kids, l.depth);
+fn TreeLine(l: Memo<Line>, ctx: TreeCtx) -> impl IntoView {
+    let id = l.with_untracked(|l| l.id);
+    let has_kids = move || l.with(|l| l.has_kids);
     let open = move || {
         !ctx.collapsed.with(|c| c.contains(&id)) || ctx.filter.with(|f| !f.trim().is_empty())
     };
-    let act = move |a: Act| {
+    let act = move |a: Act, ev: leptos::ev::MouseEvent| {
+        ctx.opener.set_value(Some(event_target(&ev)));
         ctx.active.update(|cur| {
             *cur = if *cur == Some((id, a)) {
                 None
@@ -421,25 +493,26 @@ fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
             }
         });
     };
-    let button = {
-        let value = l.value.clone();
-        move |a: Act, what: &'static str, icon: &'static str| {
-            view! { <button class="icon-btn" title=what aria-label=format!("{what}：{value}") on:click=move |_| act(a)>{icon}</button> }
+    let button = move |a: Act, what: &'static str, icon: &'static str| {
+        view! {
+            <button class="icon-btn" title=what aria-label=move || l.with(|l| format!("{what}：{}", l.value))
+                on:click=move |ev| act(a, ev)>{icon}</button>
         }
     };
-    let alias_note = (!l.aliases.is_empty()).then(|| format!("別名：{}", l.aliases.join("、")));
-    let value = l.value.clone();
+    let alias_note = move || {
+        l.with(|l| (!l.aliases.is_empty()).then(|| format!("別名：{}", l.aliases.join("、"))))
+    };
     view! {
-        <li style:--depth=depth.to_string()>
-            <div class="tree-row" class:unused=l.subtree == 0>
-                <button class="twisty" disabled=!has_kids
+        <li style:--depth=move || l.with(|l| l.depth.to_string())>
+            <div class="tree-row" class:unused=move || l.with(|l| l.used.is_some_and(|(_, below)| below == 0))>
+                <button class="twisty" disabled=move || !has_kids()
                     aria-label=move || if open() { "收合" } else { "展開" }
                     on:click=move |_| ctx.collapsed.update(|c| if !c.remove(&id) { c.insert(id); })>
-                    {move || if !has_kids { "·" } else if open() { "▾" } else { "▸" }}
+                    {move || if !has_kids() { "·" } else if open() { "▾" } else { "▸" }}
                 </button>
-                <span class="tree-label" title=alias_note.clone().unwrap_or_default()>{l.value.clone()}</span>
-                {alias_note.map(|_| view! { <span class="badge">{format!("別名 {}", l.aliases.len())}</span> })}
-                <span class="count" title="直接 · 含子分類">{format!("{} · {}", l.direct, l.subtree)}</span>
+                <span class="tree-label" title=move || alias_note().unwrap_or_default()>{move || l.with(|l| l.value.clone())}</span>
+                {move || l.with(|l| (!l.aliases.is_empty()).then(|| view! { <span class="badge">{format!("別名 {}", l.aliases.len())}</span> }))}
+                {move || l.with(|l| l.used).map(|(direct, below)| view! { <span class="count" title="直接 · 含子分類">{format!("{direct} · {below}")}</span> })}
                 <span class="spacer"></span>
                 <span class="tree-actions" hidden=move || !ctx.editable.get()>
                     {button(Act::AddChild, "新增子值", "＋")}
@@ -450,7 +523,7 @@ fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
                     {button(Act::Delete, "刪除", "🗑")}
                 </span>
             </div>
-            {move || ctx.active.get().filter(|(a, _)| *a == id).map(|(_, a)| view! { <NodeAction id=id value=value.clone() act=a ctx=ctx/> })}
+            {move || ctx.active.get().filter(|(a, _)| *a == id).map(|(_, a)| view! { <NodeAction id=id value=l.with_untracked(|l| l.value.clone()) act=a ctx=ctx/> })}
         </li>
     }
 }
@@ -464,9 +537,21 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
         String::new()
     });
     let target = RwSignal::new(String::new());
+    let form = NodeRef::<leptos::html::Form>::new();
+    form.on_load(|f| focus_first(&f));
+    let refocus = move || {
+        if let Some(f) = form.try_get_untracked().flatten() {
+            focus_first(&f);
+        }
+    };
     let done = move |msg: &'static str| {
         notice.ok(msg);
-        ctx.active.set(None);
+        if act == Act::AddChild {
+            text.set(String::new());
+            refocus();
+        } else {
+            ctx.close();
+        }
         ctx.version.update(|v| *v += 1);
     };
     // Targets exclude the node itself and its descendants.
@@ -517,6 +602,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
                 Act::Aliases => match api::add_alias(id, &t).await {
                     Ok(_) => {
                         text.set(String::new());
+                        refocus();
                         aliases.refetch();
                         ctx.version.update(|v| *v += 1);
                         return;
@@ -557,7 +643,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
                     view! { <span class="chip"><span class="chip-value">{a.alias}</span>
                         <button class="chip-x" type="button" title="移除別名" aria-label=label on:click=move |_| spawn_local(async move {
                             match api::delete_alias(id, aid).await {
-                                Ok(()) => { aliases.refetch(); ctx.version.update(|v| *v += 1); }
+                                Ok(()) => { refocus(); aliases.refetch(); ctx.version.update(|v| *v += 1); }
                                 Err(e) => notice.err(e),
                             }
                         })>"×"</button></span> }
@@ -576,9 +662,9 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
         .into_any(),
     };
     view! {
-        <form class="node-action" on:submit=submit>
+        <form class="node-action" node_ref=form on:submit=submit>
             {body}
-            <button class="btn ghost" type="button" on:click=move |_| ctx.active.set(None)>"取消"</button>
+            <button class="btn ghost" type="button" on:click=move |_| ctx.close()>{if act == Act::AddChild { "關閉" } else { "取消" }}</button>
         </form>
     }
 }

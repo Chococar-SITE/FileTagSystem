@@ -343,3 +343,106 @@ async fn scans_are_shown_and_stopped_by_who_may_see_and_manage_the_folder() {
     finished().await;
     assert_eq!(w.bob.get(&status).await.json()["state"], "cancelled");
 }
+
+/// How often a value is used says something about items the caller may not
+/// read, so only who manages the classification is told.
+#[tokio::test]
+async fn usage_counts_are_for_managers() {
+    let mut w = world().await;
+    let (ft, v) = w.tag("GameA/").await;
+    let tree = format!("/api/field-types/{ft}/tree");
+    let cleanup = [
+        format!("/api/field-values/{v}/usage"),
+        format!("/api/field-types/{ft}/unused"),
+    ];
+    for url in &cleanup {
+        assert_eq!(w.bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+        assert_eq!(w.admin.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    let node = w.bob.get(&tree).await.json()[0].clone();
+    assert_eq!(node["value"], "vGameA_");
+    assert_eq!((node.get("direct"), node.get("subtree")), (None, None));
+    let node = w.admin.get(&tree).await.json()[0].clone();
+    assert_eq!((&node["direct"], &node["subtree"]), (&json!(1), &json!(1)));
+
+    let r = json!({"principal_type": "user", "principal_id": w.bob_id,
+        "resource_type": "system", "grant": {"manage": true}});
+    let r = w.admin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(w.bob.get(&cleanup[0]).await.json()["subtree"], 1);
+    assert_eq!(w.bob.get(&tree).await.json()[0]["subtree"], 1);
+}
+
+/// A search still finds what the last scan did not, and says so.
+#[tokio::test]
+async fn searches_tell_missing_items_apart() {
+    let mut w = world().await;
+    let (ft, v) = w.tag("GameA/").await;
+    let r = w
+        .admin
+        .post(
+            &format!("/api/storages/{}/tags", w.sid),
+            json!({"path": "GameB/", "field_type_id": ft, "field_value_id": v}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    w.env
+        .db
+        .write_sync(|c| {
+            c.execute(
+                "UPDATE files SET path_status='missing' WHERE path='GameA/'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for inherit in ["", "&inherit=1"] {
+        let url = format!("/api/search?{}{inherit}", filter(ft, v));
+        let r = w.admin.get(&url).await.json();
+        let found: Vec<_> = r["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["path"].as_str().unwrap(), r.get("missing")))
+            .collect();
+        assert_eq!(found, [("GameA/", Some(&json!(true))), ("GameB/", None)]);
+    }
+}
+
+/// A value that moves and gets a new name at once has to fit in where it goes,
+/// not where it was.
+#[tokio::test]
+async fn a_value_is_renamed_for_its_new_place() {
+    let mut w = world().await;
+    let (ft, old) = w.tag("GameA/").await;
+    let mut ids = Vec::new();
+    for (parent, value) in [
+        (None, "new"),
+        (Some(old), "a"),
+        (Some(old), "b"),
+        (None, "a"),
+    ] {
+        let r = json!({"field_type_id": ft, "parent_id": parent, "value": value});
+        let r = w.admin.post("/api/field-values", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        ids.push(r.json()["id"].as_i64().unwrap());
+    }
+    let (new, a) = (ids[0], ids[1]);
+    let url = format!("/api/field-values/{a}");
+    let mut put = async |parent: Option<i64>, value: &str| {
+        let r = json!({"value": value, "reparent": true, "parent_id": parent});
+        let r = w.admin.put(&url, r).await;
+        (r.status, r.json())
+    };
+    // "b" is taken where it was, "a" where it goes.
+    assert_eq!(put(None, "A").await.0, StatusCode::CONFLICT);
+    assert_eq!(put(Some(new), " ").await.0, StatusCode::BAD_REQUEST);
+    let (status, v) = put(Some(new), "b").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!((&v["value"], &v["parent_id"]), (&json!("b"), &json!(new)));
+    let (status, v) = put(None, "c").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // Staying where it is, it still gets its name.
+    assert_eq!(put(None, "new").await.0, StatusCode::CONFLICT);
+    assert_eq!(put(None, "d").await.1["value"], "d");
+}
