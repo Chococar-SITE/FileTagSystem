@@ -43,7 +43,10 @@ fn values_are_listed_in_natural_order() {
         for v in ["第10話", "第2話", "b", "A", "第1話"] {
             create_value(c, t, None, v)?;
         }
-        let names: Vec<_> = value_tree(c, t)?.into_iter().map(|n| n.value).collect();
+        let names: Vec<_> = value_tree(c, t, true)?
+            .into_iter()
+            .map(|n| n.value)
+            .collect();
         assert_eq!(names, ["A", "b", "第1話", "第2話", "第10話"]);
         Ok(())
     })
@@ -387,9 +390,9 @@ fn governance_merge_usage_unused_tree() {
         );
         let un = unused_values(c, chara)?;
         assert_eq!(un.iter().map(|v| v.id).collect::<Vec<_>>(), vec![unused.id]);
-        let tree = value_tree(c, chara)?;
+        let tree = value_tree(c, chara, true)?;
         let nb = tree.iter().find(|n| n.id == b.id).unwrap();
-        assert_eq!((nb.direct, nb.subtree), (2, 2));
+        assert_eq!((nb.direct, nb.subtree), (Some(2), Some(2)));
         // merged label is searchable as an alias
         let hits = search::search_values(c, "Kal", None, 10)?;
         assert_eq!(hits[0].value.id, b.id);
@@ -651,6 +654,62 @@ fn inherit_search_scales_with_matches_not_library_size() {
             .query_map([], |r| r.get::<_, String>(3))?
             .collect::<rusqlite::Result<_>>()?;
         assert!(plan.iter().any(|p| p.contains("INDEX") && p.contains("path>")), "plan: {plan:?}");
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Among more partial matches than fit, the value called just that, by its
+/// name or an alias, is the first.
+#[test]
+fn exact_aliases_come_before_partial_matches() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "作品", false);
+        let genshin = create_value(c, t, None, "Genshin Impact (原神)")?;
+        add_alias(c, genshin.id, "GI")?;
+        add_alias(c, genshin.id, "原神GI")?;
+        for i in 0..12 {
+            create_value(c, t, None, &format!("gi{i}"))?;
+            create_value(c, t, None, &format!("原神gi{i}"))?;
+        }
+        // Two characters are looked for without the index, three with it.
+        for word in ["gi", "原神gi"] {
+            let hits = search::search_values(c, word, None, 10)?;
+            assert_eq!(hits.len(), 10);
+            assert_eq!(hits[0].value.id, genshin.id, "{word}");
+        }
+        let named = create_value(c, t, None, "Gi")?;
+        let hits = search::search_values(c, "gi", None, 10)?;
+        assert_eq!(hits[0].value.id, named.id, "the name before the alias");
+        assert_eq!(hits[1].value.id, genshin.id);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn facets_say_how_many_values_they_leave_out() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "角色", true);
+        let all = create_value(c, t, None, "全部")?;
+        for i in 0..5 {
+            let v = create_value(c, t, Some(all.id), &format!("v{i}"))?;
+            apply_by_path(c, sid, &dir(&format!("{i}/")), None, v.id)?;
+        }
+        let f = [SearchFilter {
+            field_type_id: t,
+            field_value_id: all.id,
+            strict: false,
+        }];
+        for (filters, inherit) in [(&f[..0], false), (&f, false), (&f, true)] {
+            for (most, want) in [(4, (4, 2)), (6, (6, 0))] {
+                let fs = search::facets(c, None, filters, inherit, most, &mut |_, _| true)?;
+                assert_eq!((fs[0].values.len(), fs[0].more), want);
+            }
+        }
         Ok(())
     })
     .unwrap();

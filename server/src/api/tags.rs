@@ -1,6 +1,6 @@
 //! Vocabulary (field types / values / aliases) and search endpoints.
-//! Reading the vocabulary needs only a login; changing it needs system
-//! `manage` (§5.11).
+//! Reading the vocabulary needs only a login; changing it, and seeing how much
+//! each value is used, needs system `manage` (§5.11).
 
 use super::error::ApiResult;
 use super::extract::{Json, Principal};
@@ -125,19 +125,24 @@ pub async fn root_values(
 
 pub async fn tree(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<TreeNode>>> {
+    let counts = state.can_system(&p, Action::Manage).await;
     Ok(axum::Json(
-        state.db.read(move |c| tags::value_tree(c, id)).await?,
+        state
+            .db
+            .read(move |c| tags::value_tree(c, id, counts))
+            .await?,
     ))
 }
 
 pub async fn unused(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<FieldValue>>> {
+    vocab_admin(&state, &p).await?;
     Ok(axum::Json(
         state.db.read(move |c| tags::unused_values(c, id)).await?,
     ))
@@ -196,11 +201,10 @@ pub async fn update_value(
     let v = state
         .db
         .write_tx(move |c| {
-            if let Some(v) = &req.value {
-                tags::rename_value(c, id, v)?;
-            }
-            if req.reparent {
-                tags::move_value(c, id, req.parent_id)?;
+            match &req.value {
+                v if req.reparent => tags::move_value_as(c, id, req.parent_id, v.as_deref())?,
+                Some(v) => tags::rename_value(c, id, v)?,
+                None => {}
             }
             tags::get_value(c, id)
         })
@@ -327,9 +331,10 @@ pub async fn merge(
 
 pub async fn usage(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Usage>> {
+    vocab_admin(&state, &p).await?;
     Ok(axum::Json(
         state.db.read(move |c| tags::value_usage(c, id)).await?,
     ))
@@ -417,6 +422,7 @@ pub async fn search(
                     is_dir: h.is_dir,
                     thumbnail_path: h.thumbnail_path,
                     via: h.via,
+                    missing: h.missing,
                 })
                 .collect();
             Ok(SearchResponse {

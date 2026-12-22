@@ -26,6 +26,7 @@ pub struct Hit {
     pub thumbnail_path: Option<String>,
     /// Inherit mode: the ancestor whose tag made this item match.
     pub via: Option<String>,
+    pub missing: bool,
 }
 
 /// Expands one filter to the value ids it matches.
@@ -131,7 +132,7 @@ fn matches(
         .map(|ids| format!("{having} ({})", in_clause(ids, &mut args)))
         .collect();
     let mut sql = format!(
-        "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path FROM files f
+        "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path, f.path_status FROM files f
          WHERE f.id IN ({})",
         subs.join(" INTERSECT ")
     );
@@ -152,6 +153,7 @@ fn matches(
             is_dir: r.get::<_, Option<bool>>(3)?.unwrap_or(false),
             thumbnail_path: r.get(4)?,
             via: None,
+            missing: r.get::<_, Option<String>>(5)?.as_deref() == Some("missing"),
         })
     })?;
     let mut hits: Vec<Hit> = rows.collect::<rusqlite::Result<_>>()?;
@@ -379,11 +381,13 @@ fn build_facets(
                     .cmp(&a.count)
                     .then_with(|| a.breadcrumb.cmp(&b.breadcrumb))
             });
+            let more = vals.len().saturating_sub(per_field);
             vals.truncate(per_field);
             Facet {
                 field_type_id: ft,
                 field_type_name: name,
                 values: vals,
+                more,
             }
         })
         .collect();
@@ -432,8 +436,13 @@ pub fn search_values(
         sql.push_str(" AND fv.field_type_id = ?");
         args.push(Value::Integer(ft));
     }
-    // Exact label matches first, then shorter labels, then alphabetical.
-    sql.push_str(" ORDER BY (lower(fv.value) = lower(?)) DESC, length(fv.value), fv.value LIMIT ?");
+    // Exact labels first, then exact aliases, shorter labels, alphabetical.
+    sql.push_str(
+        " ORDER BY (lower(fv.value) = lower(?)) DESC, EXISTS (
+            SELECT 1 FROM field_value_aliases x WHERE x.field_value_id = fv.id AND lower(x.alias) = lower(?)) DESC,
+          length(fv.value), fv.value LIMIT ?",
+    );
+    args.push(Value::Text(keyword.to_string()));
     args.push(Value::Text(keyword.to_string()));
     args.push(Value::Integer(limit));
     let values = query_values(c, &sql, params_from_iter(args))?;

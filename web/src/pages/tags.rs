@@ -245,8 +245,8 @@ struct Line {
     id: i64,
     value: String,
     aliases: Vec<String>,
-    direct: i64,
-    subtree: i64,
+    /// Items with this value, and with it or one below; for managers only.
+    used: Option<(i64, i64)>,
     has_kids: bool,
 }
 
@@ -268,8 +268,7 @@ fn lines(
             id: n.id,
             value: n.value.clone(),
             aliases: n.aliases.clone(),
-            direct: n.direct,
-            subtree: n.subtree,
+            used: n.direct.zip(n.subtree),
             has_kids: !n.children.is_empty(),
         });
         let below = (!q.is_empty() || !collapsed.contains(&n.id))
@@ -371,7 +370,9 @@ fn ValueTree(ft: FieldType) -> impl IntoView {
                 </form>
                 <input type="search" placeholder="篩選（含別名）" prop:value=move || ctx.filter.get() on:input=move |ev| { ctx.filter.set(event_target_value(&ev)); limit.set(PAGE); }/>
             </div>
-            <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
+            {move || can_manage().then(|| view! {
+                <p class="hint small">"數字：直接套用的項目數 · 含子分類的項目數。灰色＝沒有任何項目使用，可以考慮清理。"</p>
+            })}
             {move || match state.get() {
                 Loaded::No => view! { <p class="hint">"載入中…"</p> }.into_any(),
                 Loaded::Failed(e) => view! { <p class="error">{e}</p> }.into_any(),
@@ -431,7 +432,7 @@ fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
     let value = l.value.clone();
     view! {
         <li style:--depth=depth.to_string()>
-            <div class="tree-row" class:unused=l.subtree == 0>
+            <div class="tree-row" class:unused=l.used.is_some_and(|(_, below)| below == 0)>
                 <button class="twisty" disabled=!has_kids
                     aria-label=move || if open() { "收合" } else { "展開" }
                     on:click=move |_| ctx.collapsed.update(|c| if !c.remove(&id) { c.insert(id); })>
@@ -439,7 +440,7 @@ fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
                 </button>
                 <span class="tree-label" title=alias_note.clone().unwrap_or_default()>{l.value.clone()}</span>
                 {alias_note.map(|_| view! { <span class="badge">{format!("別名 {}", l.aliases.len())}</span> })}
-                <span class="count" title="直接 · 含子分類">{format!("{} · {}", l.direct, l.subtree)}</span>
+                {l.used.map(|(direct, below)| view! { <span class="count" title="直接 · 含子分類">{format!("{direct} · {below}")}</span> })}
                 <span class="spacer"></span>
                 <span class="tree-actions" hidden=move || !ctx.editable.get()>
                     {button(Act::AddChild, "新增子值", "＋")}

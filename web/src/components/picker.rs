@@ -181,13 +181,14 @@ pub fn TagPicker(
     }
 }
 
-/// Values in tree order, each with its level and how many items carry it.
+/// Values in tree order, each with its level and, if known, how many items
+/// carry it.
 fn flatten(
     nodes: &[TreeNode],
     ft: i64,
     ft_name: &str,
     crumb: &[String],
-    out: &mut Vec<(usize, i64, ValueHit)>,
+    out: &mut Vec<(usize, Option<i64>, ValueHit)>,
 ) {
     for n in nodes {
         let hit = hit_from_node(n, ft, ft_name, crumb);
@@ -221,7 +222,7 @@ fn PickTree(
                     view! {
                         <li style:--depth=depth.to_string()>
                             <button class="pick-item" title=action.clone() on:click=move |_| pick.run(hit.clone())>
-                                {label}<span class="muted small">{format!(" {items}")}</span>
+                                {label}{items.map(|n| view! { <span class="muted small">{format!(" {n}")}</span> })}
                             </button>
                         </li>
                     }
