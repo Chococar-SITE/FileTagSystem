@@ -3,7 +3,8 @@
 //! remembered about them (tags, cover, permissions) to their new path.
 
 use crate::catalog::{files_by_ids, get_file, id_list};
-use crate::db::{params, Connection};
+use crate::clock::{self, Duration, OffsetDateTime};
+use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::models::Permission;
 use crate::perm::list_files;
@@ -29,6 +30,29 @@ struct Match {
     id: i64,
     path: String,
     count: usize,
+    created: Option<OffsetDateTime>,
+    /// `created` is the start of the scan that found it. In rows of versions
+    /// before that it is when the row was written, in whole seconds.
+    exact: bool,
+}
+
+/// Whether something was there already when the missing item was last seen, and
+/// so is more likely a copy than the item itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Known {
+    Before,
+    Perhaps,
+    Since,
+}
+
+impl Match {
+    fn known(&self, seen: Option<OffsetDateTime>) -> Known {
+        match (self.created, seen) {
+            (Some(at), Some(seen)) if self.exact && at > seen => Known::Since,
+            (Some(at), Some(seen)) if self.exact || at + Duration::SECOND <= seen => Known::Before,
+            _ => Known::Perhaps,
+        }
+    }
 }
 
 /// The endings of `path`, shortest first.
@@ -55,44 +79,79 @@ fn present_by_ending(
         return Ok(present);
     }
     let mut st = c.prepare(
-        "SELECT id, path, is_dir, size_bytes FROM files WHERE storage_id=? AND path_status='ok'
+        "SELECT id, path, is_dir, size_bytes, created_at FROM files WHERE storage_id=? AND path_status='ok'
            AND (is_dir OR size_bytes IS NULL OR size_bytes IN (SELECT value FROM json_each(?)))",
     )?;
     let mut rows = st.query(params![storage_id, id_list(sizes)])?;
     while let Some(r) = rows.next()? {
         let (id, path) = (r.get(0)?, r.text(1)?);
         let is_dir = r.get::<_, Option<bool>>(2)?.unwrap_or(false);
+        let mut known = None;
         for ending in endings(path, is_dir, r.get(3)?) {
             let Some(m) = present.get_mut(&ending) else {
                 break; // nor will a longer one be wanted
             };
+            let (created, exact) = match known {
+                Some(at) => at,
+                None => {
+                    let at = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+                    *known.insert((clock::parse(&at), at.contains('.')))
+                }
+            };
             m.count += 1;
-            if id > m.id {
+            if (created, id) > (m.created, m.id) {
                 (m.id, m.path) = (id, path.to_string());
+                (m.created, m.exact) = (created, exact);
             }
         }
     }
     Ok(present)
 }
 
-/// The present file with the name and size of the missing one at `path`; of
-/// several, the one whose path has most in common with it.
-fn twin<'a>(present: &'a Present, path: &str, size: Option<i64>) -> Option<&'a String> {
-    let found = endings(path, false, size)
+/// A missing file.
+struct Gone {
+    path: String,
+    size: Option<i64>,
+    /// When it was last known to be there.
+    seen: Option<OffsetDateTime>,
+}
+
+/// The present file with the name and size of a missing one; of several, one
+/// that was not there before, and then the one whose path has most in common.
+fn twin<'a>(present: &'a Present, gone: &Gone) -> Option<(&'a String, Known)> {
+    endings(&gone.path, false, gone.size)
         .map_while(|e| present.get(&e).filter(|m| m.count > 0))
-        .last();
-    found.map(|m| &m.path)
+        .map(|m| (&m.path, m.known(gone.seen)))
+        .max_by_key(|(_, known)| *known) // the last one of equals
 }
 
 /// The present folder with the name of the missing one, if there is only one
 /// and it was not known before that.
-fn same_name(present: &Present, dir: &FileRow) -> Option<String> {
+fn same_name(present: &Present, dir: &FileRow, seen: Option<OffsetDateTime>) -> Option<String> {
     let found = present.get(&endings(&dir.path, true, None).next()?)?;
-    (found.count == 1 && found.id > dir.id).then(|| found.path.clone())
+    let new = found.id > dir.id && found.known(seen) != Known::Before;
+    (found.count == 1 && new).then(|| found.path.clone())
 }
 
-/// Path and size of missing files, by the missing folder above them.
-type Below = HashMap<String, Vec<(String, Option<i64>)>>;
+/// When each of the items `ids` was last known to be there.
+fn last_seen(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Option<OffsetDateTime>>> {
+    let mut st = c.prepare(&format!(
+        "SELECT id, {SEEN} FROM files WHERE id IN (SELECT value FROM json_each(?))"
+    ))?;
+    let rows = st.query_map([id_list(ids)], |r| Ok((r.get(0)?, seen_at(r, 1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Rows made for a tag were never scanned.
+const SEEN: &str = "COALESCE(last_scanned, created_at)";
+
+fn seen_at(r: &Row, column: usize) -> rusqlite::Result<Option<OffsetDateTime>> {
+    let at: Option<String> = r.get(column)?;
+    Ok(at.and_then(|at| clock::parse(&at)))
+}
+
+/// Missing files, by the missing folder above them.
+type Below = HashMap<String, Vec<Gone>>;
 
 /// For each of the missing folders `dirs`, the first 20 missing files below it.
 /// Reads all missing files: how databases go about joining the two is not
@@ -102,16 +161,20 @@ fn missing_below(c: &Connection, storage_id: i64, dirs: Vec<String>) -> Result<B
     if out.is_empty() {
         return Ok(out);
     }
-    let mut st = c.prepare(
-        "SELECT path, size_bytes FROM files
-         WHERE storage_id=? AND path_status='missing' AND NOT is_dir ORDER BY path",
-    )?;
+    let mut st = c.prepare(&format!(
+        "SELECT path, size_bytes, {SEEN} FROM files
+         WHERE storage_id=? AND path_status='missing' AND NOT is_dir ORDER BY path"
+    ))?;
     let mut rows = st.query([storage_id])?;
     while let Some(r) = rows.next()? {
         let path = r.text(0)?;
         for (i, _) in path.match_indices('/') {
             if let Some(files) = out.get_mut(&path[..=i]).filter(|f| f.len() < 20) {
-                files.push((path.to_string(), r.get(1)?));
+                files.push(Gone {
+                    path: path.to_string(),
+                    size: r.get(1)?,
+                    seen: seen_at(&r, 2)?,
+                });
             }
         }
     }
@@ -121,18 +184,19 @@ fn missing_below(c: &Connection, storage_id: i64, dirs: Vec<String>) -> Result<B
 /// Where a folder went, going by its contents: each missing file below it that
 /// reappears elsewhere (same name and size) implies a place; the most common
 /// answer wins. The folder's own name says less: many have a `Disc 1`.
-fn folder_by_contents(
-    present: &Present,
-    dir: &str,
-    below: &[(String, Option<i64>)],
-) -> Option<String> {
-    let mut votes: HashMap<&str, usize> = HashMap::new();
-    for (path, size) in below {
-        let base = twin(present, path, *size)
-            .and_then(|found| found.strip_suffix(&path[dir.len()..]))
+fn folder_by_contents(present: &Present, dir: &str, below: &[Gone]) -> Option<String> {
+    let mut votes: HashMap<&str, (usize, Known)> = HashMap::new();
+    for gone in below {
+        let Some((found, known)) = twin(present, gone) else {
+            continue;
+        };
+        let base = found
+            .strip_suffix(&gone.path[dir.len()..])
             .filter(|b| b.ends_with('/') && *b != dir);
         if let Some(base) = base {
-            *votes.entry(base).or_default() += 1;
+            let (count, newest) = votes.entry(base).or_insert((0, known));
+            *count += 1;
+            *newest = known.max(*newest);
         }
     }
     votes
@@ -228,6 +292,7 @@ pub fn missing_items(
     let mut files = files_by_ids(c, &ids)?;
     let mut chips = direct_chips(c, &ids)?;
     let mut rules = rule_counts(c, &ids)?;
+    let mut seen = last_seen(c, &ids)?;
 
     let dirs = files.values().filter(|f| f.is_dir);
     let below = missing_below(c, storage_id, dirs.map(|f| f.path.clone()).collect())?;
@@ -235,11 +300,11 @@ pub fn missing_items(
     let wanted = files
         .values()
         .flat_map(|f| endings(&f.path, f.is_dir, f.size_bytes))
-        .chain(below_files().flat_map(|(path, size)| endings(path, false, *size)));
+        .chain(below_files().flat_map(|g| endings(&g.path, false, g.size)));
     let sizes: Vec<i64> = files
         .values()
         .map(|f| f.size_bytes)
-        .chain(below_files().map(|(_, size)| *size))
+        .chain(below_files().map(|g| g.size))
         .flatten()
         .collect();
     let present = present_by_ending(c, storage_id, wanted, &sizes)?;
@@ -249,10 +314,18 @@ pub fn missing_items(
         let Some(file) = files.remove(&id) else {
             continue;
         };
+        let seen = seen.remove(&id).flatten();
         let candidate = match below.get(&file.path) {
             Some(files) => folder_by_contents(&present, &file.path, files)
-                .or_else(|| same_name(&present, &file)),
-            None => twin(&present, &file.path, file.size_bytes).cloned(),
+                .or_else(|| same_name(&present, &file, seen)),
+            None => {
+                let gone = Gone {
+                    path: file.path.clone(),
+                    size: file.size_bytes,
+                    seen,
+                };
+                twin(&present, &gone).map(|(path, _)| path.clone())
+            }
         };
         let tags = chips.remove(&id).unwrap_or_default();
         let permissions = rules.remove(&id).unwrap_or(0);

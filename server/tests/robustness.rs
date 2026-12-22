@@ -721,3 +721,66 @@ async fn overlong_paths_and_circular_links_are_not_found() {
         }
     }
 }
+
+/// Where a missing item went, among present ones of the same name and size: not
+/// to a copy that had been there all along, unless there is nothing else.
+#[test]
+fn a_moved_item_is_told_from_an_older_copy() {
+    let written_by = [
+        "UPDATE files SET path_status='ok'",
+        // earlier versions: whole seconds, when the row was written
+        "UPDATE files SET created_at=replace(substr(created_at, 1, 19), 'T', ' ')",
+        "UPDATE files SET created_at=NULL",
+        "UPDATE files SET created_at='?', last_scanned='2026-01-02 03:04'",
+        "UPDATE files SET last_scanned=NULL",
+    ];
+    for old_rows in written_by {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let new = |dir: &str, files: &[&str]| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for f in files {
+                std::fs::write(root.join(dir).join(f), f).unwrap();
+            }
+        };
+        for dir in ["show/spring", "backup/spring"] {
+            new(dir, &["a", "bb", "ccc"]);
+        }
+        for dir in ["one/pics", "backup/one/pics", "was/here"] {
+            new(dir, &["pic.png"]);
+        }
+        new("two", &[]);
+        let db = open(d.path());
+        scan(&db, &root).unwrap();
+        let candidate = |path: &str| {
+            let list =
+                db.read_sync(|c| filetag_server::relink::missing_items(c, 1, &|_| true, false));
+            let items = list.unwrap().items;
+            let item = items.into_iter().find(|i| i.file.path == path);
+            item.expect(path).candidate
+        };
+        // The copy was scanned while the original was still there.
+        new("now", &["here.txt"]);
+        new("was", &["here.txt"]);
+        scan(&db, &root).unwrap();
+        std::fs::remove_file(root.join("was/here.txt")).unwrap();
+
+        db.write_sync(|c| Ok(c.execute(old_rows, [])?)).unwrap();
+        let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+        mv("show/spring", "show/spring special");
+        mv("one/pics/pic.png", "two/pic.png");
+        scan(&db, &root).unwrap();
+        for _ in 0..2 {
+            for (path, now) in [
+                ("show/spring/", "show/spring special/"),
+                ("show/spring/a", "show/spring special/a"),
+                ("one/pics/pic.png", "two/pic.png"),
+                ("was/here.txt", "now/here.txt"),
+            ] {
+                let found = candidate(path).expect(path);
+                assert!(found == now || old_rows.contains('?'), "{path}: {old_rows}");
+            }
+            scan(&db, &root).unwrap(); // tells nothing new
+        }
+    }
+}
