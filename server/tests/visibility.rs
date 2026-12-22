@@ -446,7 +446,6 @@ async fn a_value_is_renamed_for_its_new_place() {
     assert_eq!(put(None, "new").await.0, StatusCode::CONFLICT);
     assert_eq!(put(None, "d").await.1["value"], "d");
 }
-}
 
 /// Nor does a chosen cover the caller may not see leave the folder without one.
 #[tokio::test]
