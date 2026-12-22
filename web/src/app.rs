@@ -3,7 +3,8 @@
 use crate::api;
 use crate::pages::sleep;
 use crate::pages::{
-    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, SetupPage, TagsPage,
+    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, Places, SearchPage, SetupPage,
+    TagsPage,
 };
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
@@ -173,6 +174,8 @@ pub fn App() -> impl IntoView {
     provide_context(session);
     provide_context(vocab);
     provide_context(notice);
+    // Before the router, which opens a page on the same event.
+    provide_context(Places::new());
 
     api::set_on_unauthorized(move || user.set(None));
     spawn_local(async move {
@@ -266,14 +269,14 @@ fn ToBrowser() -> impl IntoView {
     view! { <Redirect path="/browser" options/> }
 }
 
-/// A double click counts as one. After the first the list may have moved up,
-/// and the second would revoke the next rule as well; or it would send a form
-/// again that stays filled in.
+/// A double click counts as one. After the first the list may have changed,
+/// and the second would revoke the next rule, or apply another tag, as well;
+/// or it would send a form again that stays filled in.
 fn one_click(ev: MouseEvent) {
     let target: web_sys::Element = event_target(&ev);
     if ev.detail() > 1
         && matches!(
-            target.closest(".actions button, [type=submit]"),
+            target.closest(".actions button, [type=submit], .pick-item, .facet-item, .chip-x"),
             Ok(Some(_))
         )
     {

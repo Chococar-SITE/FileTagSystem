@@ -816,6 +816,9 @@ fn keyboard_double_click_and_phone() {
     })()";
     ui.go("/admin?tab=audit");
     ui.wait_text(in_view, "true");
+    // So does the log, whose details would be a few characters wide.
+    let details = "document.querySelector('td > code')?.parentElement.offsetWidth";
+    ui.wait_text(&format!("String({details} >= 260)"), "true");
     ui.run("document.querySelector('.tabs a').click()");
     ui.wait_text(
         "document.querySelector('.tabs .active').textContent",
@@ -1012,4 +1015,230 @@ fn first_start_and_database() {
         "String([...document.querySelectorAll('td')].filter(e => e.textContent === '搬移資料庫').length)",
         "2",
     );
+}
+
+impl Ui {
+    /// Clicks what is in the middle of this element twice, like a double
+    /// click: the second one hits whatever is there by then.
+    fn double_click(&self, css: &str) {
+        let js = format!(
+            "(async () => {{
+                const r = document.querySelector({}).getBoundingClientRect();
+                for (const detail of [1, 2]) {{
+                    const click = new MouseEvent('click', {{ detail, bubbles: true, cancelable: true }});
+                    document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2).dispatchEvent(click);
+                    await new Promise(done => setTimeout(done, 300));
+                }}
+            }})()",
+            serde_json::to_string(css).unwrap()
+        );
+        self.tab.evaluate(&js, true).unwrap();
+    }
+
+    /// A field with these values; returns its id.
+    fn field(&self, name: &str, values: &[&str]) -> i64 {
+        let body = serde_json::json!({"name": name, "allow_multi": true});
+        let ft = self.api("POST", "/api/field-types", body);
+        let ft = ft["id"].as_i64().expect("field type");
+        for v in values {
+            let body = serde_json::json!({"field_type_id": ft, "value": v});
+            self.api("POST", "/api/field-values", body);
+        }
+        ft
+    }
+
+    fn select(&self, css: &str, value: i64) {
+        self.run(&format!(
+            "(e => {{ e.value = '{value}'; e.dispatchEvent(new Event('change', {{ bubbles: true }})); }})(document.querySelector('{css}'))"
+        ));
+    }
+
+    fn tick(&self, name: &str) {
+        self.xpath(&format!("//input[@aria-label='選取 {name}']"))
+            .click()
+            .unwrap();
+    }
+}
+
+/// Tagging one thing after the other: the pickers stay as they are, a double
+/// click tags once, and the keyboard reaches the panel for what is selected.
+#[test]
+fn tagging_many() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let values: Vec<String> = (0..250).map(|i| format!("t{i:03}")).collect();
+    let ft = ui.field(
+        "角色",
+        &values.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    ui.go("/browser");
+
+    // One item: a double click on a hit, and picking far down in the tree.
+    ui.row_button("作品B", "標籤").click().unwrap();
+    ui.select(".side select", ft);
+    ui.wait_count(".pick-tree .pick-item", 201);
+    ui.fill(".side input[type=search]", "t249");
+    ui.wait_count(".pick-list .pick-item", 1);
+    ui.double_click(".pick-list .pick-item");
+    let tags = "[...document.querySelectorAll('.side .chip-value')].map(e => e.textContent).join()";
+    ui.wait_text(tags, "t249");
+    ui.click_text("button", "顯示更多（還有 50 個");
+    ui.wait_count(".pick-tree .pick-item", 250);
+    let far =
+        "//ul[@class='pick-tree']//button[starts-with(@title, '套用')][starts-with(., 't240')]";
+    ui.xpath(far).focus().unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(tags, "t240,t249");
+    ui.wait_count(".pick-tree .pick-item", 250);
+    ui.wait_text("document.activeElement.textContent.split(' ')[0]", "t240");
+    ui.double_click(".side .chip-x");
+    ui.wait_text(tags, "t249");
+
+    // Several: field and text survive another tick and a tag.
+    ui.tick("作品A");
+    ui.see("已選 1 項");
+    ui.select(".side select", ft);
+    ui.wait_count(".pick-tree .pick-item", 201);
+    ui.fill(".side input[type=search]", "t00");
+    ui.tick("作品B");
+    ui.see("已選 2 項");
+    ui.wait_count(".pick-list .pick-item", 11); // t000..t009, and to add t00
+    ui.xpath("//ul[@class='pick-list']//button[contains(., 't007')]")
+        .click()
+        .unwrap();
+    ui.xpath(
+        "//section[contains(., '批次移除')]//span[contains(@class, 'chip')][contains(., 't007')]",
+    );
+    ui.wait_count(".pick-tree .pick-item", 201);
+    ui.xpath("//button[normalize-space(.)='批次標籤']")
+        .focus()
+        .unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(FOCUS, "已選項目的標籤");
+
+    // The next value moves up to where the first one was.
+    ui.go("/search");
+    ui.wait_count(".facet-item", 2);
+    ui.double_click(".facet-item");
+    ui.wait_count(".filter", 1);
+    ui.wait_count(".facet-item", 1);
+}
+
+/// "Back" leads to the place in the list one came from; a click starts at the
+/// top.
+#[test]
+fn back_to_the_same_place() {
+    let Some(server) = start_server() else { return };
+    for i in 0..400 {
+        std::fs::create_dir_all(server.library.join(format!("Many/d{i:03}"))).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.go("/browser");
+    ui.open("Many");
+    ui.click_text("button", "顯示更多（還有 100 項）");
+    ui.wait_count(".row-item", 400);
+    let top = "String(document.querySelector('.listing').scrollTop)";
+    ui.run("document.querySelector('.listing').scrollTop = 14000");
+    ui.wait_text(top, "14000");
+    ui.open("d360");
+    ui.see("此資料夾是空的");
+    ui.wait_text(top, "0");
+    ui.run("history.back()");
+    ui.wait_count(".row-item", 400);
+    ui.wait_text(top, "14000");
+
+    // Also from another page, and with the list narrowed.
+    ui.fill(".list-filter", "d3");
+    ui.wait_count(".row-item", 100);
+    ui.run("document.querySelector('.listing').scrollTop = 900");
+    ui.wait_text(top, "900");
+    ui.nav("/tags");
+    ui.see("分類管理");
+    ui.run("history.back()");
+    ui.wait_count(".row-item", 100);
+    ui.wait_text(top, "900");
+    ui.wait_text("document.querySelector('.list-filter').value", "d3");
+
+    ui.click_text("button", "根目錄");
+    ui.wait_count(".row-item", 3);
+    ui.wait_text("document.querySelector('.list-filter').value", "");
+    ui.open("Many");
+    ui.wait_count(".row-item", 300);
+    ui.wait_text(top, "0");
+}
+
+/// The right to tag is that on the item, not that on the folder it is in.
+#[test]
+fn tagging_one_delegated_folder() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let bob = ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "bob", "password": "bob-pass-1"}),
+    );
+    ui.field("作品", &["測試作品"]);
+    for (path, grant) in [
+        ("", serde_json::json!({"read": true})),
+        ("作品A", serde_json::json!({"write_meta": true})),
+    ] {
+        ui.api(
+            "POST",
+            "/api/permissions",
+            serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+                "resource_type": "file", "storage_id": st["id"], "path": path, "grant": grant}),
+        );
+    }
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+
+    ui.row_button("作品B", "標籤").click().unwrap();
+    ui.see("尚無標籤");
+    assert_eq!(ui.count(".picker"), 0);
+    ui.row_button("作品A", "標籤").click().unwrap();
+    ui.fill(".side input[type=search]", "測試作");
+    ui.xpath("//button[contains(@class,'pick-item')][contains(., '測試作品')]")
+        .click()
+        .unwrap();
+    ui.see("已套用");
+
+    ui.tick("作品A");
+    ui.see("批次套用");
+    ui.wait_count(".side section:not([hidden])", 2);
+    ui.tick("作品B");
+    ui.see("您沒有「編輯標籤」權限：作品B");
+    ui.wait_count(".side section:not([hidden])", 0);
 }

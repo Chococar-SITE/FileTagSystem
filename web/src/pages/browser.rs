@@ -6,13 +6,14 @@ use crate::components::{Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
 use crate::latest::latest;
 use crate::util::{browse_href, group_fields, query_param, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
-use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, TagChip, ValueHit};
-use leptos::ev::MouseEvent;
+use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, FileListing, ValueHit};
+use leptos::ev::{popstate, MouseEvent};
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_url};
 use leptos_router::NavigateOptions;
+use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,54 @@ fn is_image(path: &str) -> bool {
     [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"]
         .iter()
         .any(|e| l.ends_with(e))
+}
+
+/// Storage and path.
+type Folder = (Option<i64>, String);
+
+/// The folder in the query string of an address.
+fn folder_in(query: &str) -> Folder {
+    let storage = query_param(query, "s").and_then(|s| s.parse().ok());
+    (storage, query_param(query, "p").unwrap_or_default())
+}
+
+/// How the list of a folder was left.
+struct Place {
+    top: i32,
+    shown: usize,
+    filter: String,
+    sort: Sort,
+}
+
+/// The way back into the folders that were left.
+#[derive(Clone, Copy)]
+pub struct Places {
+    left: StoredValue<HashMap<Folder, Place>>,
+    /// Where the browser's "back" or "forward" has just led.
+    back_to: StoredValue<Option<Folder>>,
+}
+
+impl Places {
+    pub fn new() -> Self {
+        let back_to = StoredValue::new(None);
+        window_event_listener(popstate, move |_| {
+            let at = window().location();
+            let browser = at.pathname().is_ok_and(|p| p == "/browser");
+            back_to.set_value(browser.then(|| folder_in(&at.search().unwrap_or_default())));
+        });
+        Places {
+            left: StoredValue::new(HashMap::new()),
+            back_to,
+        }
+    }
+
+    /// How `folder` was left, if "back" led there.
+    fn on_return(&self, folder: &Folder) -> Option<Place> {
+        let back_to = self.back_to.try_update_value(Option::take)??;
+        (back_to == *folder)
+            .then(|| self.left.try_update_value(|l| l.remove(folder)))
+            .flatten()?
+    }
 }
 
 #[component]
@@ -134,6 +183,9 @@ pub fn BrowserPage() -> impl IntoView {
             })
             .unwrap_or_default()
     });
+    // Which panel to show. Were it asked of `selected` itself, each tick would
+    // draw the panel, with the field chosen in it, anew.
+    let batch = Memo::new(move |_| selected.with(|s| !s.is_empty()));
     let visible_paths = move || {
         filtered.with(|f| {
             f.iter()
@@ -160,22 +212,64 @@ pub fn BrowserPage() -> impl IntoView {
             });
         }
     };
-    // Leaving a directory clears selection, focus and the filter, and starts
-    // at the top of the next one.
     let list = NodeRef::<html::Div>::new();
+    let top = StoredValue::new(0);
+    // Where to scroll once the rows are there.
+    let return_to = StoredValue::new(None::<i32>);
+    let places = expect_context::<Places>();
+    let here = StoredValue::new(None::<Folder>);
+    let leave = move || {
+        let Some(folder) = here.get_value() else {
+            return;
+        };
+        let place = Place {
+            top: return_to.get_value().unwrap_or(top.get_value()),
+            shown: shown.get_untracked(),
+            filter: name_filter.get_untracked(),
+            sort: sort.get_untracked(),
+        };
+        places.left.update_value(|l| {
+            l.insert(folder, place);
+        });
+    };
+    on_cleanup(move || {
+        leave();
+        places.back_to.set_value(None);
+    });
+    // Leaving a directory clears selection, focus and the filter, and starts
+    // at the top of the next one, unless "back" leads to where one was.
     Effect::new(move |left: Option<()>| {
-        path.track();
-        storage.track();
+        let folder = (storage.get(), path.get());
+        leave();
+        let place = places.on_return(&folder);
+        here.set_value(Some(folder));
         selected.set(Vec::new());
         focus.set(None);
-        name_filter.set(String::new());
-        shown.set(PAGE);
+        top.set_value(0);
+        return_to.set_value(place.as_ref().map(|p| p.top));
+        shown.set(place.as_ref().map_or(PAGE, |p| p.shown));
+        if let Some(p) = &place {
+            sort.set(p.sort);
+        }
+        name_filter.set(place.map(|p| p.filter).unwrap_or_default());
         if let Some(list) = list.get_untracked() {
             list.set_scroll_top(0);
             // The rows are about to go, and with them the place of someone
             // using the keyboard.
             if left.is_some() && list.contains(document().active_element().as_deref()) {
                 let _ = list.focus();
+            }
+        }
+    });
+
+    Effect::new(move |_| {
+        if listing.with(|l| matches!(l, Some(Ok(Some(_))))) {
+            if let Some(y) = return_to.try_update_value(Option::take).flatten() {
+                request_animation_frame(move || {
+                    if let Some(list) = list.get_untracked() {
+                        list.set_scroll_top(y);
+                    }
+                });
             }
         }
     });
@@ -312,7 +406,8 @@ pub fn BrowserPage() -> impl IntoView {
             }}
 
             <div class="browser-main">
-                <div class="listing" node_ref=list tabindex="-1">
+                <div class="listing" node_ref=list tabindex="-1"
+                    on:scroll=move |_| if let Some(l) = list.get_untracked() { top.set_value(l.scroll_top()) }>
                     <Show when=move || storage.get().is_some() && listing.with(|l| !matches!(l, Some(Err(_))))>
                         <div class="list-head">
                             <input type="checkbox" title="全選目前顯示的項目" aria-label="全選" prop:checked=all_selected on:change=toggle_all/>
@@ -330,7 +425,12 @@ pub fn BrowserPage() -> impl IntoView {
                             </select>
                             <span class="muted small" role="status">
                                 {move || listing.with(Option::is_some).then(|| format!("{} 項", filtered.with(Vec::len)))}
+                                {move || batch.get().then(|| view! { <span class="picked">{format!("，已選 {} 項", selected.with(Vec::len))}</span> })}
                             </span>
+                            // The panel comes after all rows: too far to tab to.
+                            <Show when=move || batch.get()>
+                                <button class="btn small picked" on:click=|_| focus_on(".side")>"批次標籤"</button>
+                            </Show>
                         </div>
                     </Show>
                     {
@@ -365,11 +465,14 @@ pub fn BrowserPage() -> impl IntoView {
                 </div>
                 {move || {
                     let sid = storage.get()?;
-                    if !selected.get().is_empty() {
-                        let entries = listing.get().and_then(|r| r.ok()).flatten().map(|l| l.entries).unwrap_or_default();
-                        Some(view! { <BatchPanel sid=sid entries=entries selected=selected version=version can_edit=can.get().write_meta/> }.into_any())
+                    if batch.get() {
+                        Some(view! { <BatchPanel sid=sid listing=listing selected=selected version=version/> }.into_any())
                     } else {
-                        focus.get().map(|f| view! { <TagPanel sid=sid entry=f focus=focus version=version can_edit=can.get().write_meta/> }.into_any())
+                        focus.get().map(|f| {
+                            // Setting a cover is a right on the folder that gets it.
+                            let can_cover = if f.is_dir { f.can_tag } else { can.get().write_meta };
+                            view! { <TagPanel sid=sid entry=f focus=focus version=version can_cover=can_cover/> }.into_any()
+                        })
                     }
                 }}
             </div>
@@ -478,8 +581,9 @@ fn TagPanel(
     entry: FileEntry,
     focus: RwSignal<Option<FileEntry>>,
     version: RwSignal<u32>,
-    can_edit: bool,
+    can_cover: bool,
 ) -> impl IntoView {
+    let can_edit = entry.can_tag;
     let notice = notice();
     let vocab = vocab();
     let path = entry.path.clone();
@@ -573,8 +677,8 @@ fn TagPanel(
                     <h4>"新增標籤"</h4>
                     <TagPicker on_pick=add/>
                 </section>
-                <CoverActions sid=sid entry=entry.clone() version=version/>
             })}
+            {can_cover.then(|| view! { <CoverActions sid=sid entry=entry.clone() version=version/> })}
         </aside>
     }
 }
@@ -583,19 +687,37 @@ fn TagPanel(
 #[component]
 fn BatchPanel(
     sid: i64,
-    entries: Vec<FileEntry>,
+    listing: RwSignal<Option<Result<Option<FileListing>, api::ApiError>>>,
     selected: RwSignal<Vec<String>>,
     version: RwSignal<u32>,
-    can_edit: bool,
 ) -> impl IntoView {
     let notice = notice();
-    let sel = selected.get_untracked();
-    let chips: Vec<TagChip> = union_chips(
-        entries
-            .iter()
-            .filter(|e| sel.contains(&e.path))
-            .map(|e| &e.tags),
-    );
+    let items = Memo::new(move |_| {
+        let sel = selected.get();
+        listing.with(|l| match l {
+            Some(Ok(Some(l))) => (l.entries.iter())
+                .filter(|e| sel.contains(&e.path))
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+    });
+    let refused = move || {
+        items.with(|all| {
+            let mut names = all.iter().filter(|e| !e.can_tag);
+            let first: Vec<_> = names.by_ref().take(3).map(|e| file_name(&e.path)).collect();
+            let more = names.count();
+            (!first.is_empty()).then(|| {
+                let first = first.join("、");
+                let more = (more > 0).then(|| format!(" 等 {} 項", more + 3));
+                format!(
+                    "您沒有「編輯標籤」權限：{first}{}",
+                    more.unwrap_or_default()
+                )
+            })
+        })
+    };
+    let can_edit = Memo::new(move |_| items.with(|all| all.iter().all(|e| e.can_tag)));
     let targets = move || {
         selected
             .get_untracked()
@@ -631,22 +753,30 @@ fn BatchPanel(
             format!("已為 {n} 個項目套用「{}」", h.value.value),
         );
     });
+    let clear = move |ev: MouseEvent| {
+        if ev.detail() == 0 {
+            focus_on(".listing");
+        }
+        selected.set(Vec::new());
+    };
     view! {
-        <aside class="side">
+        <aside class="side" tabindex="-1" aria-label="已選項目的標籤">
             <header class="side-head">
-                <h3>{move || format!("已選 {} 項", selected.get().len())}</h3>
-                <button class="btn ghost" on:click=move |_| selected.set(Vec::new())>"取消選取"</button>
+                <h3>{move || format!("已選 {} 項", selected.with(Vec::len))}</h3>
+                <button class="btn ghost" on:click=clear>"取消選取"</button>
             </header>
-            {(!can_edit).then(|| view! { <p class="hint">"您在這個資料夾沒有「編輯標籤」權限。"</p> })}
-            <section hidden=!can_edit>
+            {move || refused().map(|why| view! { <p class="hint">{why}</p> })}
+            <section hidden=move || !can_edit.get()>
                 <h4>"批次套用"</h4>
                 <TagPicker on_pick=apply action_label="套用到全部選取項目"/>
             </section>
-            <section hidden=!can_edit>
+            <section hidden=move || !can_edit.get()>
                 <h4>"批次移除"</h4>
-                {if chips.is_empty() {
-                    view! { <p class="hint">"選取的項目沒有直接套用的標籤。"</p> }.into_any()
-                } else {
+                {move || {
+                    let chips = items.with(|all| union_chips(all.iter().map(|e| &e.tags)));
+                    if chips.is_empty() {
+                        return view! { <p class="hint">"選取的項目沒有直接套用的標籤。"</p> }.into_any();
+                    }
                     view! {
                         <div class="chips">
                             {chips.into_iter().map(|c| {
