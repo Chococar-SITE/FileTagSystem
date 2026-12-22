@@ -5,6 +5,7 @@ use crate::audit;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
+use crate::perm;
 use crate::storage::clean_rel;
 use crate::tags;
 use axum::extract::{Path, Query, State};
@@ -51,7 +52,9 @@ pub async fn list(
             // Folders merely on the way to something readable show their name only.
             let mut paths = Vec::new();
             for e in &mut entries {
-                if rules.check(&e.path, Action::Read) {
+                let rules = rules.rows_for(&e.path);
+                e.can_tag = perm::check(&rules, Action::WriteMeta);
+                if perm::check(&rules, Action::Read) {
                     paths.push(e.path.clone());
                 } else {
                     (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
