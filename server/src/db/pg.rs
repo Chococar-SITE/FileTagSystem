@@ -525,7 +525,7 @@ pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
 pub fn translate(sql: &str) -> String {
     // Many ids as one parameter. As an array, PostgreSQL knows how many they are
     // and how common, without which it would often choose a bad plan.
-    let ids = "(CAST(translate(?, '[]', '{}') AS BIGINT[]))";
+    let ids = "(id_list(?))";
     let sql = sql
         .replace(
             "NOT IN (SELECT value FROM json_each(?))",

@@ -572,6 +572,25 @@ mod tests {
         assert_eq!(lite, pg);
     }
 
+    /// With PostgreSQL this took minutes when the list was read for every row.
+    #[test]
+    fn a_long_list_can_be_a_filter() {
+        let (_d, db) = test_db();
+        let sql = "WITH RECURSIVE n(i) AS
+                       (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+                   SELECT count(*) FROM n WHERE i IN (SELECT value FROM json_each(?))";
+        let list = serde_json::json!((0..5000).map(|i| i * 50).collect::<Vec<i64>>());
+        let start = std::time::Instant::now();
+        let run = |c: &Connection| Ok(c.query_row(sql, [list.to_string()], |r| r.get(0))?);
+        let found: i64 = db.read_sync(run).unwrap();
+        assert_eq!(found, 4000);
+        // Those that write keep their plans.
+        for _ in 0..8 {
+            assert_eq!(db.write_sync(|c| run(c)).unwrap(), found);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     #[test]
     fn a_long_answer_can_be_interrupted_by_other_questions() {
         let (_d, db) = test_db();
