@@ -829,3 +829,50 @@ async fn the_audit_log_says_what_was_removed() {
     assert_eq!(log[2], ("group.change".into(), json!({"deleted": "team"})));
     assert_eq!(log[3], ("user.delete".into(), json!({"username": "bob"})));
 }
+
+/// Over HTTPS every cookie that gets somebody in is `Secure`.
+#[tokio::test]
+async fn cookies_are_secure_over_https() {
+    let google = |c: &mut filetag_server::config::Config| {
+        c.google.client_id = "id".into();
+        c.google.client_secret = "secret".into();
+    };
+    /// Each cookie set by signing in (either way) and refreshing, and whether
+    /// it is `Secure`; and the last response.
+    async fn cookies(env: &Env, headers: &[(&str, &str)]) -> (Vec<bool>, Resp) {
+        let mut c = Client::new(env);
+        let body = json!({"username": "admin", "password": ADMIN_PASS});
+        let mut all = Vec::new();
+        let mut last = None;
+        for (method, url, body) in [
+            (Method::POST, "/api/auth/login", Some(body)),
+            (Method::POST, "/api/auth/refresh", None),
+            (Method::GET, "/api/auth/oauth/google", None),
+        ] {
+            let r = c.req(method, url, body, headers).await;
+            all.extend(r.headers.get_all("set-cookie").iter().cloned());
+            last = Some(r);
+        }
+        let secure = |c: &axum::http::HeaderValue| c.to_str().unwrap().contains("; Secure");
+        (all.iter().map(secure).collect(), last.unwrap())
+    }
+    let https = [("x-forwarded-proto", "https")];
+
+    let env = setup_with(|c| {
+        google(c);
+        c.cookie_secure = true;
+    });
+    let (secure, r) = cookies(&env, &[]).await;
+    assert_eq!(secure, [true; 6]);
+    assert!(r.headers.contains_key("strict-transport-security"));
+
+    let env = setup_with(|c| {
+        google(c);
+        c.trust_proxy = 1;
+    });
+    assert_eq!(cookies(&env, &https).await.0, [true; 6]);
+    assert_eq!(cookies(&env, &[]).await.0, [false; 6]);
+    // Anybody can send the header when there is no proxy.
+    let env = setup_with(google);
+    assert_eq!(cookies(&env, &https).await.0, [false; 6]);
+}
