@@ -333,7 +333,7 @@ pub async fn missing(
 }
 
 /// Forgets missing rows (selected ids, and/or every one carrying nothing).
-/// Dropping an item's permission rules takes `admin` on it.
+/// Dropping an item's permission rules takes the right to revoke them.
 pub async fn forget_missing(
     State(state): State<AppState>,
     p: Principal,
@@ -347,8 +347,9 @@ pub async fn forget_missing(
     let count = state
         .db
         .write_tx(move |c| {
-            let may = |path: &str, a: Action| (a != Action::Admin || admin) && rules.check(path, a);
-            let n = relink::forget(c, id, &req.ids, req.all_unused, &may)?;
+            let manage = |path: &str| rules.check(path, Action::Manage);
+            let may = |rule: &Permission, path: &str| admin && rules.may_drop(rule, path);
+            let n = relink::forget(c, id, &req.ids, req.all_unused, &manage, &may)?;
             audit::log(
                 c,
                 Some(uid),

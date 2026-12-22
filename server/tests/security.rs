@@ -1064,3 +1064,203 @@ async fn links_do_not_lead_around_a_deny() {
     let url = format!("/api/files/{}", ids[0]);
     assert_eq!(bob.get(&url).await.status, StatusCode::OK);
 }
+
+/// Links that collect a selection for somebody open what they lead to, though
+/// no rule there mentions them; a refusal there still counts, whether of the
+/// action itself or of the `admin` it would follow from.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_selection_is_shared_through_links() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Library/Album/Private")).unwrap();
+    std::fs::create_dir_all(root.join("ForBob")).unwrap();
+    std::fs::write(root.join("Library/Album/c.png"), png(9, 9)).unwrap();
+    std::fs::write(root.join("Library/Album/Private/d.png"), png(9, 9)).unwrap();
+    std::os::unix::fs::symlink("../Library/Album", root.join("ForBob/Album")).unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |path: &str, set: &str, deny: bool| {
+        json!({"principal_type": "user", "principal_id": bob_id, "grant": {set: true},
+            "is_deny": deny, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    let granted = a
+        .post("/api/permissions", rule("ForBob/", "read", false))
+        .await;
+    assert_eq!(granted.status, StatusCode::CREATED);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let list = |path: &str| format!("/api/files?storage_id={sid}&path={path}");
+    let raw = |path: &str| format!("/api/storages/{sid}/raw?path={path}");
+    let effective = format!(
+        "/api/permissions/effective?user_id={bob_id}&resource_type=file&storage_id={sid}&path=ForBob/Album/"
+    );
+    let found = bob.get(&list("ForBob/")).await.json();
+    assert_eq!(found["entries"][0]["path"], "ForBob/Album/");
+    for url in [
+        list("ForBob/Album/"),
+        list("ForBob/Album/Private/"),
+        raw("ForBob/Album/c.png"),
+    ] {
+        assert_eq!(bob.get(&url).await.status, StatusCode::OK, "{url}");
+    }
+    let r = bob.get(&raw("ForBob/Album/nothing")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let set = a.get(&effective).await.json();
+    assert_eq!(set["effective"]["read"], true);
+    assert_eq!(set["effective"]["write_meta"], false);
+    // Only what the link shows, not the place itself.
+    for url in [list("Library/"), raw("Library/Album/c.png")] {
+        assert_eq!(bob.get(&url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+
+    let r = a
+        .post(
+            "/api/permissions",
+            rule("Library/Album/Private/", "read", true),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let found = bob.get(&list("ForBob/Album/")).await.json();
+    assert_eq!(found["entries"].as_array().unwrap().len(), 1, "{found}");
+    let private = raw("ForBob/Album/Private/d.png");
+    assert_eq!(bob.get(&private).await.status, StatusCode::FORBIDDEN);
+
+    // What `admin` gives on the way ends where `admin` is refused.
+    let id = granted.json()["id"].clone();
+    let gone = a.delete(&format!("/api/permissions/{id}")).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT);
+    let r = a
+        .post("/api/permissions", rule("ForBob/", "admin", false))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let album = raw("ForBob/Album/c.png");
+    assert_eq!(bob.get(&album).await.status, StatusCode::OK);
+    let r = a
+        .post("/api/permissions", rule("Library/", "admin", true))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(bob.get(&album).await.status, StatusCode::FORBIDDEN);
+    let set = a.get(&effective).await.json();
+    assert_eq!(set["effective"]["read"], false);
+}
+
+/// Whoever holds `admin` anywhere is told that it takes two-step verification,
+/// unless it is taken from them in the same place.
+#[tokio::test]
+async fn admins_of_one_storage_hear_about_required_2fa() {
+    let env = setup_with(|c| c.require_admin_2fa = true);
+    let mut a = admin(&env).await;
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local','/r');
+                 INSERT INTO user_2fa(user_id,totp_secret,is_enabled) VALUES (1,'x',TRUE);
+                 INSERT INTO groups(name) VALUES ('team');",
+            )?)
+        })
+        .unwrap();
+    let (stef, bob) = (
+        new_user(&mut a, "stef").await,
+        new_user(&mut a, "bob").await,
+    );
+    let sid = a.get("/api/storages").await.json()[0]["id"].clone();
+    let team = a.get("/api/groups").await.json()[0]["id"].clone();
+    let r = a
+        .post(
+            &format!("/api/groups/{team}/members"),
+            json!({"user_id": stef}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let mut told = Vec::new();
+    for (kind, who, set, deny) in [
+        ("user", bob, "read", false),
+        ("group", team.as_i64().unwrap(), "admin", false),
+        ("user", stef, "admin", true),
+    ] {
+        let rule = json!({"principal_type": kind, "principal_id": who, "grant": {set: true},
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        let r = a.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        for name in ["bob", "stef"] {
+            let mut c = Client::new(&env);
+            c.login(name, "password-1").await;
+            told.push(c.get("/api/auth/me").await.json()["admin_needs_2fa"] == true);
+        }
+    }
+    assert_eq!(told, [false, false, false, true, false, false]);
+}
+
+/// Ids of folders tell nobody where a rule was, least of all once it is gone.
+#[tokio::test]
+async fn the_audit_log_says_where_a_rule_was() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob = new_user(&mut a, "bob").await;
+    let rule = json!({"principal_type": "user", "principal_id": bob, "grant": {"read": true},
+        "is_deny": true, "resource_type": "file", "storage_id": sid, "path": "GameA"});
+    let before = audited(&mut a, 0).await.len();
+    let id = a.post("/api/permissions", rule).await.json()["id"].clone();
+    let r = a.delete(&format!("/api/permissions/{id}")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let log = audited(&mut a, before).await;
+    assert_eq!(log.len(), 2);
+    for (action, detail) in &log {
+        assert_eq!(
+            (&detail["storage_id"], &detail["path"]),
+            (&json!(sid), &json!("GameA/")),
+            "{action}"
+        );
+    }
+}
+
+/// Forgetting an item is no way to drop a deny one may not lift.
+#[tokio::test]
+async fn forgetting_an_item_lifts_no_deny() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let rule = |who: i64, path: Option<&str>, set: &str, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": {set: true},
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(bob_id, None, "admin", false),
+        rule(bob_id, Some("GameA/"), "read", true),
+        rule(carol_id, Some("GameB/"), "read", true),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let ids = env
+        .db
+        .write_sync(|c| {
+            c.execute("UPDATE files SET path_status='missing'", [])?;
+            let mut st = c.prepare("SELECT id FROM files ORDER BY path")?;
+            let ids = st.query_map([], |r| r.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+        .unwrap();
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let forget = format!("/api/storages/{sid}/missing/forget");
+    let r = bob.post(&forget, json!({ "ids": [ids[0]] })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // What he could revoke he may forget; a system administrator, anything.
+    let r = bob.post(&forget, json!({ "ids": [ids[1]] })).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(1)));
+    let r = a.post(&forget, json!({ "ids": [ids[0]] })).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(1)));
+}

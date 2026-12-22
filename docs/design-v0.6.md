@@ -1129,7 +1129,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 要點與延伸:
 
 - **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
-- **儲存空間內的符號連結**:可以使用,但連結所在與實際位置兩處的權限都要通過(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
+- **儲存空間內的符號連結**:可以使用,權限由連結所在的路徑決定,但實際位置的規則若明確拒絕,仍然拒絕(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。「明確拒絕」是指那裡的規則對該動作的判定為 deny,或沒提到該動作而 `admin` 的判定為 deny(§6.3.4)。實際位置的規則沒有提到時不算拒絕,因此可以用連結集合一份選集,只授權連結所在的資料夾;換句話說,授權一個資料夾,也就開放了其中連結所指的內容。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
 - **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
 - 雲端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
 - **路徑防護與授權是兩層,都要做**:resolve 通過後,仍須跑 §6.3 的 `read` 權限檢查;絕不把使用者傳入的 path 直接拿去開檔或交給遠端 client。
@@ -1156,7 +1156,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
   - 資料庫:`database.move`
-- 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組記下名稱,撤銷權限記下對象與規則內容,因為 SQLite 會重用 id。
+- 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組記下名稱,撤銷權限記下對象與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。
 - **寫入與被稽核的操作同交易**,確保「做了就一定留痕」;查詢另走唯讀連線。
 - 保留 `AUDIT_RETENTION_DAYS` 天(§8.11)。
 
@@ -1327,7 +1327,7 @@ GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
 GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
-                                          依路徑查有效權限(未 materialize 的路徑也可);已計入 `REQUIRE_ADMIN_2FA` 與符號連結的實際位置
+                                          依路徑查有效權限(未 materialize 的路徑也可);已計入 `REQUIRE_ADMIN_2FA` 與符號連結實際位置的拒絕規則
 ```
 
 - `POST /api/permissions` 對資料夾 / 檔案可改傳 `storage_id` + `path`:於同一交易 materialize `files` 列後授予;授予被拒則一併回滾。授予前檢查主體存在。
@@ -1352,7 +1352,7 @@ POST   /api/files/:id/relink              {path}:把標籤、封面、權限接�
 PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料夾封面
 ```
 
-- **權限規則不隨管理權限搬移**:`relink` / `forget` 需要儲存空間與該項目(relink 另含目的地)的 `manage`;清除帶有權限規則的項目還需要該處的 `admin`。`relink` 時,每一條隨之搬移的權限規則,都要在該規則原本與新的位置有 `admin`,且比照撤銷與授予的限制:deny 不得超出自己在原處的權限,grant 不得超出自己在新處的權限(§6.3.1,系統管理員的例外亦同)——否則只有 `manage` 的人就能把 deny 搬離原資料夾,或把 grant 接到別的資料夾。
+- **權限規則不隨管理權限搬移**:`relink` / `forget` 需要儲存空間與該項目(relink 另含目的地)的 `manage`;清除帶有權限規則的項目還需要能撤銷其中每一條規則(該處的 `admin`;deny 另有 §6.3.1 的限制)。`relink` 時,每一條隨之搬移的權限規則,都要在該規則原本與新的位置有 `admin`,且比照撤銷與授予的限制:deny 不得超出自己在原處的權限,grant 不得超出自己在新處的權限(§6.3.1,系統管理員的例外亦同)——否則只有 `manage` 的人就能把 deny 搬離原資料夾,或把 grant 接到別的資料夾。
 - **掃描設定**存於 `storage_providers.config` 的 `"scan"`:`skip_hidden`、`exclude`(名稱,預設含 `.git`、`node_modules`、`@eaDir`、`Thumbs.db` 等)、`max_depth`、`rescan_hours`(背景每 5 分鐘檢查,依 `last_scan_at` 到期即重掃)。
 - **掃描串流化**:掃描器以 visitor 逐筆交出記錄,Server 每 1000 筆提交一次,記憶體不隨檔案數成長;取消會立即生效,**取消或中斷的掃描不做 missing 清掃**。讀不到的地方(權限、網路磁碟斷線)由掃描器列入 `WalkReport.unread`,其下的既有紀錄維持原狀;整個根目錄是空的(磁碟沒掛載)而資料庫裡有它的項目(包括只貼過標籤的)時,掃描以錯誤結束,同樣不標記。失敗或被取消的排程掃描等到下一個間隔才重試。走訪使用明確的堆疊而非遞迴,極深的目錄樹不會讓程序崩潰。被排除設定涵蓋的既有紀錄也不會被標為 missing。
 - **遺失項目的建議位置**:檔案為同名同大小的現存項目,有多個時取路徑結尾相同最多者。資料夾先以「底下檔案出現在哪裡」投票;沒有結果時,只有唯一一個同名、且比遺失項目更晚出現的資料夾才會建議。

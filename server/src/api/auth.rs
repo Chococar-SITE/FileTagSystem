@@ -284,9 +284,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         let groups = p.groups.clone();
         state
             .db
-            .read(move |c| {
-                crate::perm::resolve(c, uid, &groups, 0, "", crate::models::Action::Admin)
-            })
+            .read(move |c| crate::perm::admin_somewhere(c, uid, &groups))
             .await
             .unwrap_or(false)
     };

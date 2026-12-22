@@ -42,7 +42,7 @@ pub async fn list(
     }
     let (at, mut found, rules) = state
         .files(sid, move |prov| {
-            let at = stat_permitted(prov, &dir, |p| rules.can_see(p))?;
+            let at = stat_permitted(prov, &dir, |fi| rules.can_see_item(fi))?;
             Ok((at, prov.list_dir(&dir)?, rules))
         })
         .await?;
@@ -243,7 +243,7 @@ pub async fn batch(
     let mut infos = Vec::with_capacity(req.targets.len());
     for (sid, paths) in by_storage {
         let rules = state.resolver(&p, sid).await?;
-        let may = move |path: &str| rules.check(path, Action::WriteMeta);
+        let may = |path: &str| rules.check(path, Action::WriteMeta);
         if !paths.iter().all(|p| may(p) || may(&normalize_dir(p))) {
             return Err(Error::forbidden().into());
         }
@@ -252,7 +252,8 @@ pub async fn batch(
                 paths
                     .iter()
                     .map(|p| {
-                        stat_permitted(prov, p, &may).map_err(|e| match e {
+                        let may = |fi: &_| rules.check_item(fi, Action::WriteMeta);
+                        stat_permitted(prov, p, may).map_err(|e| match e {
                             Error::NotFound => Error::invalid("path not found"),
                             e => e,
                         })
