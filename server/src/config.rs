@@ -24,6 +24,48 @@ impl OAuth {
     }
 }
 
+/// Settings that no other program gets to see (see [`crate::transcode`]).
+pub const SECRETS: &[&str] = &[
+    "APP_MASTER_KEY",
+    "APP_JWT_KEY",
+    "ADMIN_PASSWORD",
+    "GITHUB_OAUTH_CLIENT_SECRET",
+    "GOOGLE_OAUTH_CLIENT_SECRET",
+];
+
+/// What converts videos for browsers that cannot play them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transcode {
+    Off,
+    /// The first GPU encoder that works; none of them: off.
+    Auto,
+    Nvenc,
+    Qsv,
+    Vaapi,
+    Amf,
+    Videotoolbox,
+    /// No GPU: a few viewers are enough to keep the whole machine busy.
+    Cpu,
+}
+
+impl Transcode {
+    fn parse(v: &str) -> Option<Self> {
+        Some(match v.to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "nvenc" => Self::Nvenc,
+            "qsv" => Self::Qsv,
+            "vaapi" => Self::Vaapi,
+            "amf" => Self::Amf,
+            "videotoolbox" => Self::Videotoolbox,
+            "cpu" => Self::Cpu,
+            v => match parse_bool(v)? {
+                true => Self::Auto,
+                false => Self::Off,
+            },
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub http_addr: String,
@@ -60,6 +102,11 @@ pub struct Config {
     pub backup_keep: usize,
     /// Admin rights (system or storage) only count once the account has 2FA.
     pub require_admin_2fa: bool,
+    pub transcode: Transcode,
+    /// Videos converted at the same time.
+    pub transcode_max: usize,
+    /// The ffmpeg program; ffprobe is expected beside it.
+    pub ffmpeg: PathBuf,
 }
 
 impl Config {
@@ -96,6 +143,16 @@ impl Config {
             oauth_allow_signup: e.bool("OAUTH_ALLOW_SIGNUP", false),
             backup_keep: e.parse("BACKUP_KEEP", 7),
             require_admin_2fa: e.bool("REQUIRE_ADMIN_2FA", false),
+            transcode: e.get(
+                "TRANSCODE",
+                Transcode::Auto,
+                "auto, off, nvenc, qsv, vaapi, amf, videotoolbox or cpu",
+                Transcode::parse,
+            ),
+            transcode_max: e.get("TRANSCODE_MAX", 2, "a number from 1 to 100", |v| {
+                v.parse().ok().filter(|n| (1..=100).contains(n))
+            }),
+            ffmpeg: PathBuf::from(env_or("FFMPEG", "ffmpeg")),
         };
         if e.errors.is_empty() {
             Ok(cfg)
@@ -129,6 +186,9 @@ impl Config {
             oauth_allow_signup: false,
             backup_keep: 7,
             require_admin_2fa: false,
+            transcode: Transcode::Off,
+            transcode_max: 2,
+            ffmpeg: "ffmpeg".into(),
         }
     }
 }

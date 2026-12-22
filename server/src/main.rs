@@ -177,6 +177,9 @@ async fn run() -> Result<()> {
         state.jobs.clone(),
         state.cfg.clone(),
     ));
+    // Tries the GPU now, not when the first video is opened.
+    let warm = state.clone();
+    tokio::spawn(async move { warm.transcoder().await.is_some() });
     if !cfg.web_dist.join("index.html").is_file() {
         tracing::warn!(
             "no web UI at {} — serving the API only (set WEB_DIST)",
@@ -192,12 +195,25 @@ async fn run() -> Result<()> {
         cfg.http_addr,
         cfg.data_dir.display()
     );
-    axum::serve(
+    let (stop, stopping) = tokio::sync::oneshot::channel();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async {
+        shutdown_signal().await;
+        let _ = stop.send(());
+    });
+    // A download or a video may go on for hours. `docker stop` kills after 10
+    // seconds, so end by ourselves before that.
+    let too_long = async {
+        let _ = stopping.await;
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    };
+    tokio::select! {
+        r = server => r?,
+        _ = too_long => tracing::info!("open downloads were cut off"),
+    }
     Ok(())
 }
 

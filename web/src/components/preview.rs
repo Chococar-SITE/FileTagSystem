@@ -2,8 +2,15 @@
 //! node (never HTML); PDFs and media come from the sandboxed raw endpoint.
 
 use crate::api;
+use crate::player;
 use filetag_shared::paths::{file_name, format_size};
+use filetag_shared::Transcode;
+use leptos::html;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use web_sys::HtmlVideoElement;
 
 #[component]
 pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
@@ -39,10 +46,7 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
                         <img class="pv-media" src=raw.clone() alt="" on:error=move |_| unplayable.set(true)/>
                     }
                     .into_any(),
-                    "video" => view! {
-                        <video class="pv-media" controls src=raw.clone() on:error=move |_| unplayable.set(true)></video>
-                    }
-                    .into_any(),
+                    "video" => view! { <VideoPreview sid=sid path=path.clone() convert=i.transcode/> }.into_any(),
                     "audio" => {
                         view! { <audio controls src=raw.clone() on:error=move |_| unplayable.set(true)></audio> }
                             .into_any()
@@ -79,6 +83,87 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
             </aside>
         </Show>
     }
+}
+
+/// The file itself if the browser can play it. If not, the server may convert
+/// it — on request, since that keeps its GPU busy — for those with the right.
+#[component]
+fn VideoPreview(sid: i64, path: String, convert: Transcode) -> impl IntoView {
+    let raw = api::raw_url(sid, &path);
+    let url = StoredValue::new(api::video_url(sid, &path));
+    let failed = RwSignal::new(false);
+    let converting = RwSignal::new(false);
+    // A video of an unknown kind plays as sound only, without any error.
+    let loaded = move |ev| {
+        let video: HtmlVideoElement = event_target(&ev);
+        if video.video_width() == 0 {
+            failed.set(true);
+        }
+    };
+    let direct = move || {
+        let raw = raw.clone();
+        let explanation = match convert {
+            Transcode::Allowed => "瀏覽器無法播放這部影片，可以改由伺服器轉檔播放。",
+            Transcode::Denied => "瀏覽器無法播放這部影片，而您沒有「影片轉檔」權限，不能使用伺服器轉檔。可以向管理員申請，或下載後用其他程式開啟。",
+            Transcode::Unavailable => "瀏覽器無法播放這部影片（可能是不支援的編碼，或檔案已損壞）。可以下載後用其他程式開啟。",
+        };
+        view! {
+            <Show
+                when=move || failed.get()
+                fallback=move || view! {
+                    <video class="pv-media" controls src=raw.clone() on:loadedmetadata=loaded on:error=move |_| failed.set(true)></video>
+                }
+            >
+                <p class="hint">{explanation}</p>
+            </Show>
+            {(convert == Transcode::Allowed).then(|| view! {
+                <p><button class="btn" class:primary=move || failed.get() on:click=move |_| converting.set(true)>
+                    {move || if failed.get() { "▶ 由伺服器轉檔播放" } else { "沒有畫面或聲音？由伺服器轉檔播放" }}
+                </button></p>
+            })}
+        }
+    };
+    move || {
+        if converting.get() {
+            view! { <Converted url=url.get_value()/> }.into_any()
+        } else {
+            direct().into_any()
+        }
+    }
+}
+
+#[component]
+fn Converted(url: String) -> impl IntoView {
+    let error = RwSignal::new(None::<String>);
+    let video = move || {
+        if let Some(e) = error.get() {
+            return view! {
+                <p class="error">{e}</p>
+                <p><button class="btn" on:click=move |_| error.set(None)>"重試"</button></p>
+            }
+            .into_any();
+        }
+        let node = NodeRef::<html::Video>::new();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        on_cleanup(move || stop.store(true, Ordering::Relaxed));
+        let url = url.clone();
+        node.on_load(move |video| {
+            spawn_local(async move {
+                if let Err(e) = player::play(video, url, stopped.clone()).await {
+                    if !stopped.load(Ordering::Relaxed) {
+                        error.set(Some(e));
+                    }
+                }
+            });
+        });
+        view! {
+            <video class="pv-media" controls node_ref=node></video>
+            <p class="hint">"由伺服器轉檔播放（最高 1080p）。暫停過久會自動中斷，繼續播放時再接上。"</p>
+        }
+        .into_any()
+    };
+    video
 }
 
 #[component]

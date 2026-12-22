@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use filetag_shared::paths::file_name;
-use filetag_shared::{ArchiveEntry, ArchiveListing, PreviewInfo};
+use filetag_shared::{ArchiveEntry, ArchiveListing, PreviewInfo, Transcode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -78,6 +78,16 @@ pub fn kind_for(path: &str) -> Kind {
         "webm" => ("video", "video/webm", true),
         "mov" => ("video", "video/quicktime", true),
         "m4v" => ("video", "video/x-m4v", true),
+        // Hardly any browser plays these: see `video_by_path`.
+        "mkv" => ("video", "video/x-matroska", true),
+        "ogv" | "ogm" => ("video", "video/ogg", true),
+        "avi" | "divx" => ("video", "video/x-msvideo", true),
+        "flv" | "f4v" => ("video", "video/x-flv", true),
+        "wmv" | "asf" => ("video", "video/x-ms-wmv", true),
+        "mpg" | "mpeg" | "m2v" | "vob" => ("video", "video/mpeg", true),
+        "m2ts" | "mts" => ("video", "video/mp2t", true),
+        "3gp" | "3g2" => ("video", "video/3gpp", true),
+        "rm" | "rmvb" => ("video", "application/vnd.rn-realmedia", true),
         "mp3" => ("audio", "audio/mpeg", true),
         "aac" => ("audio", "audio/aac", true),
         "m4a" => ("audio", "audio/mp4", true),
@@ -173,6 +183,7 @@ async fn by_id(state: &AppState, p: &Principal, id: i64) -> ApiResult<(i64, Stri
 
 async fn info_at(
     state: &AppState,
+    p: &Principal,
     (sid, path): (i64, String),
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let p2 = path.clone();
@@ -180,6 +191,13 @@ async fn info_at(
         .files(sid, move |prov| Ok(prov.stat(&p2)?.size))
         .await?;
     let k = kind_for(&path);
+    let transcode = if k.kind != "video" || state.transcoder().await.is_none() {
+        Transcode::Unavailable
+    } else if state.can(p, sid, &path, Action::Transcode).await {
+        Transcode::Allowed
+    } else {
+        Transcode::Denied
+    };
     Ok(axum::Json(PreviewInfo {
         kind: k.kind.into(),
         mime: k.mime.into(),
@@ -187,6 +205,7 @@ async fn info_at(
         streamable: k.streamable,
         truncated: false,
         archive_supported: path.to_ascii_lowercase().ends_with(".zip"),
+        transcode,
     }))
 }
 
@@ -196,7 +215,7 @@ pub async fn info(
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let t = by_id(&state, &p, id).await?;
-    info_at(&state, t).await
+    info_at(&state, &p, t).await
 }
 
 pub async fn info_by_path(
@@ -206,7 +225,7 @@ pub async fn info_by_path(
     Query(q): Query<PathQuery>,
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let t = target(&state, &p, sid, &q.path).await?;
-    info_at(&state, t).await
+    info_at(&state, &p, t).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -332,6 +351,68 @@ async fn raw_at(
         );
     }
     Ok(res)
+}
+
+#[derive(Deserialize)]
+pub struct VideoQuery {
+    #[serde(default)]
+    path: String,
+    /// Seconds into the video.
+    #[serde(default)]
+    start: f64,
+    /// Tells the caller's players apart: each has one conversion at a time.
+    #[serde(default)]
+    player: String,
+}
+
+/// A video converted by the server's GPU while it is sent, for browsers that
+/// cannot play the file itself (§9.9). Takes `transcode` besides `read`.
+/// `X-Duration` is the length of the whole video.
+pub async fn video_by_path(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(sid): Path<i64>,
+    Query(q): Query<VideoQuery>,
+) -> ApiResult<Response> {
+    let (sid, path) = target(&state, &p, sid, &q.path).await?;
+    if !state.can(&p, sid, &path, Action::Transcode).await {
+        return Err(Error::Forbidden("you may not have videos converted".into()).into());
+    }
+    if kind_for(&path).kind != "video"
+        || !(q.start.is_finite() && q.start >= 0.0)
+        || q.player.len() > 64
+    {
+        return Err(Error::invalid("this video cannot be converted").into());
+    }
+    let Some(transcoder) = state.transcoder().await else {
+        return Err(Error::conflict("this server cannot convert videos").into());
+    };
+    let (file, on_disk) = state
+        .files(sid, move |prov| {
+            let (file, _) = prov.open(&path)?;
+            let on_disk = if cfg!(unix) {
+                Default::default() // the opened file is enough
+            } else {
+                prov.local_path(&path)?
+            };
+            Ok((file, on_disk))
+        })
+        .await?;
+    let player = (p.user_id, q.player);
+    let video = transcoder.start(file, on_disk, q.start, player).await?;
+    let mut res = Response::builder()
+        .header(header::CONTENT_TYPE, video.mime)
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        )
+        // nginx would take in the whole video at once, however slowly it is
+        // watched, and keep the GPU busy with that.
+        .header("x-accel-buffering", "no");
+    if let Some(d) = video.duration {
+        res = res.header("x-duration", format!("{d:.3}"));
+    }
+    Ok(res.body(video.body).map_err(Error::internal)?)
 }
 
 trait TakeAsync {

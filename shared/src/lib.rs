@@ -716,6 +716,21 @@ pub struct PreviewInfo {
     pub truncated: bool,
     #[serde(default)]
     pub archive_supported: bool,
+    /// For videos: may the caller have the server convert this one?
+    #[serde(default)]
+    pub transcode: Transcode,
+}
+
+/// Can the server convert a video that the browser cannot play (§9.9)?
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transcode {
+    /// It has no (working) GPU or ffmpeg.
+    #[default]
+    Unavailable,
+    /// It can, but the caller lacks the right.
+    Denied,
+    Allowed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

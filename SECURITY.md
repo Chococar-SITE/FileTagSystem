@@ -24,6 +24,11 @@ This project is in early development; only the latest `main` is supported.
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.
   `.env`、`*.db`、key 檔與本地 `config.toml` 均已被 git 忽略,提交前請再次確認。
 
+## Video Conversion · 影片轉檔
+
+If ffmpeg is installed, the server runs it on the videos in your library for people with the "影片轉檔" right. It is given the opened file, only plain container formats, no network protocols and none of our secrets, but it runs as the server's user and parses untrusted files: **keep ffmpeg up to date**, or set `TRANSCODE=off`.
+安裝了 ffmpeg 時,伺服器會為有「影片轉檔」權限的人以它處理檔案庫裡的影片。它只會拿到已開啟的檔案、只接受一般容器格式、不能使用網路協定,也看不到我們的密鑰;但它以伺服器的身分執行並解析不可信的檔案,**請保持 ffmpeg 更新**,不需要時設 `TRANSCODE=off`。
+
 ## Scope Highlights · 設計中的防護重點
 
 Path-traversal & SSRF guards, JWT algorithm pinning + httpOnly/SameSite cookies + CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.

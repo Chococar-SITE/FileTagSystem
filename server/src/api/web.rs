@@ -42,7 +42,7 @@ pub fn csp_for(html: &str) -> String {
     let hashes = inline_script_hashes(html).join(" ");
     format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' {hashes}; style-src 'self'; \
-         img-src 'self' blob: data:; media-src 'self'; frame-src 'self'; connect-src 'self'; \
+         img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self'; connect-src 'self'; \
          object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
     )
 }

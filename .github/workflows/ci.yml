@@ -77,7 +77,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (web, wasm32)
         run: cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings
+      - name: Install ffmpeg (video conversion tests)
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
       - run: cargo test --workspace
+        env:
+          FFMPEG_REQUIRED: "1"
 
   web:
     name: Web UI (trunk build, browser e2e)
@@ -102,6 +106,8 @@ jobs:
       - name: Build
         working-directory: web
         run: trunk build --release
+      - name: Install ffmpeg (video conversion test)
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
       - name: Browser end-to-end tests (real server + headless Chrome)
         env:
           E2E_REQUIRED: "1"
@@ -159,6 +165,14 @@ jobs:
           cache-from: type=gha
           # Only main writes the layer cache, so PRs can't evict it.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+      # The other base image. There is no GPU here, but it must know them.
+      - name: ffmpeg base image
+        if: needs.changes.outputs.dockerfile == 'true'
+        run: |
+          docker buildx build --load --target ffmpeg -t filetag:ffmpeg .
+          docker run --rm filetag:ffmpeg ffmpeg -hide_banner -encoders > encoders.txt
+          for e in h264_nvenc h264_qsv h264_vaapi libx264 aac; do grep -w "$e" encoders.txt; done
+          docker run --rm filetag:ffmpeg ffmpeg -hide_banner -filters | grep -w zscale
 
   # Single stable status check for branch protection.
   # Skipped build jobs are fine only for a docs-only change.

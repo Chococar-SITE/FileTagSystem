@@ -15,10 +15,15 @@ use leptos::task::spawn_local;
 use leptos_router::components::A;
 use leptos_router::hooks::use_query_map;
 
-const ACTIONS: [(&str, &str, &str); 5] = [
+const ACTIONS: [(&str, &str, &str); 6] = [
     ("read", "讀取", "瀏覽、搜尋、預覽、下載"),
     ("write_meta", "編輯標籤", "貼標籤、設定封面"),
     ("write_file", "修改檔案", "保留給未來的檔案操作"),
+    (
+        "transcode",
+        "影片轉檔",
+        "瀏覽器無法播放的影片，由伺服器的 GPU 轉檔播放（另需讀取）",
+    ),
     ("manage", "管理", "掃描、新增儲存空間、編輯分類詞庫"),
     ("admin", "管理員", "以上全部，並可授予權限"),
 ];
@@ -28,6 +33,7 @@ fn get(s: &PermSet, key: &str) -> bool {
         "read" => s.read,
         "write_meta" => s.write_meta,
         "write_file" => s.write_file,
+        "transcode" => s.transcode,
         "manage" => s.manage,
         _ => s.admin,
     }
@@ -38,6 +44,7 @@ fn set(s: &mut PermSet, key: &str, v: bool) {
         "read" => s.read = v,
         "write_meta" => s.write_meta = v,
         "write_file" => s.write_file = v,
+        "transcode" => s.transcode = v,
         "manage" => s.manage = v,
         _ => s.admin = v,
     }

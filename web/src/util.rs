@@ -123,6 +123,12 @@ pub fn zh_error(msg: &str) -> String {
         "a value with this name already exists here" => "這一層已經有同名的值",
         "alias already exists" => "這個別名已經存在",
         "alias equals the value itself" => "別名不能和標籤本身相同",
+        "the server is converting as many videos as it can, try later" => {
+            "伺服器同時轉檔的影片已達上限，請稍後再試"
+        }
+        "this server cannot convert videos" => "這台伺服器無法轉檔",
+        "this video cannot be converted" => "這部影片無法轉檔（檔案可能已損壞）",
+        "you may not have videos converted" => "您沒有使用伺服器轉檔的權限",
         "archive listing supports zip only" => "只支援列出 zip 的內容",
         "archive too large to list" => "壓縮檔太大，無法列出內容",
         "at least one active system administrator must remain" => {

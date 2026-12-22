@@ -97,10 +97,16 @@ pub async fn renew() -> ApiResult<bool> {
 }
 
 async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<Response> {
-    let res = send_once(m, url, body.as_ref()).await?;
+    retrying(url, async || send_once(m, url, body.as_ref()).await).await
+}
+
+/// Sends a request to `url`, and again with a new access token if the old one
+/// has expired.
+async fn retrying(url: &str, once: impl AsyncFn() -> ApiResult<Response>) -> ApiResult<Response> {
+    let res = once().await?;
     if res.status() == 401 && !is_sign_in(url) {
         if renew().await? {
-            return check(send_once(m, url, body.as_ref()).await?).await;
+            return check(once().await?).await;
         }
         ON_UNAUTHORIZED.with(|c| {
             if let Some(f) = c.borrow().as_ref() {
@@ -384,6 +390,20 @@ pub fn thumb_url(storage: i64, path: &str, version: Option<&str>) -> String {
 
 pub fn raw_url(storage: i64, path: &str) -> String {
     format!("/api/storages/{storage}/raw?path={}", enc(path))
+}
+
+/// A video the server converts while sending it; see [`crate::player`].
+pub fn video_url(storage: i64, path: &str) -> String {
+    format!("/api/storages/{storage}/video?path={}", enc(path))
+}
+
+/// A response whose body is read bit by bit, until `signal` ends it.
+pub async fn open_stream(url: &str, signal: &web_sys::AbortSignal) -> ApiResult<Response> {
+    let once = async || {
+        let req = Request::get(url).abort_signal(Some(signal));
+        req.send().await.map_err(net)
+    };
+    retrying(url, once).await
 }
 
 pub async fn preview_info(storage: i64, path: &str) -> ApiResult<PreviewInfo> {

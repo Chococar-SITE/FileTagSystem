@@ -1241,6 +1241,7 @@ dependencies = [
  "encoding_rs",
  "filetag-scanner",
  "filetag-shared",
+ "futures-util",
  "hex",
  "hmac",
  "http-body-util",

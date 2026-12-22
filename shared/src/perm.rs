@@ -9,15 +9,18 @@ pub enum Action {
     Read,
     WriteMeta,
     WriteFile,
+    /// Have the server convert videos the browser cannot play (§9.9).
+    Transcode,
     Manage,
     Admin,
 }
 
 impl Action {
-    pub const ALL: [Action; 5] = [
+    pub const ALL: [Action; 6] = [
         Action::Read,
         Action::WriteMeta,
         Action::WriteFile,
+        Action::Transcode,
         Action::Manage,
         Action::Admin,
     ];
@@ -82,6 +85,8 @@ pub struct PermSet {
     #[serde(default)]
     pub write_file: bool,
     #[serde(default)]
+    pub transcode: bool,
+    #[serde(default)]
     pub manage: bool,
     #[serde(default)]
     pub admin: bool,
@@ -93,6 +98,7 @@ impl PermSet {
             Action::Read => self.read,
             Action::WriteMeta => self.write_meta,
             Action::WriteFile => self.write_file,
+            Action::Transcode => self.transcode,
             Action::Manage => self.manage,
             Action::Admin => self.admin,
         }

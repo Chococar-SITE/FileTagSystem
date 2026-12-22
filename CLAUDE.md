@@ -39,6 +39,7 @@
 - **SSRF**(SMB/FTP/S3):封鎖私網段與 `169.254.169.254`,DNS 解析後驗 IP(防 rebinding),驗 302 / 預簽名 URL 目標。(§7.3)
 - **JWT / Token**:鎖定演算法(拒 `alg=none`、RS256→HS256 降級);token 放 **httpOnly + SameSite cookie**(非 `localStorage`)+ CSRF;OAuth 驗 `state`、PKCE、`redirect_uri` 白名單,帳號連結要 `email_verified`;refresh 每次輪替 + 重放偵測。(§6.4)
 - **預覽內容一律當不可信**:`X-Content-Type-Options: nosniff`、嚴格 CSP(raw 端點帶 `sandbox`;HTML/SVG 以 `text/plain` 送出);前端文字只以**文字節點**呈現,**絕不**用 `inner_html`;防 zip-slip、解壓 / 解碼炸彈(尺寸 / 像素上限)、文字與列目錄大小上限;`Content-Disposition` 過濾 CRLF。(§9.5)
+- **外部程式(ffmpeg)**:只經 `transcode.rs` 的 `command()` 執行(移除 `config::SECRETS`、離開即終止);輸入一律是已開啟並驗證過的檔案,加 `-protocol_whitelist file` + `-format_whitelist`,否則 HLS / concat「影片」可讀取伺服器上的其他檔案。新增機密設定時要加進 `SECRETS`。用 GPU 需 `transcode` 權限,瀏覽器能播的不需要。(§9.9)
 - **其他**:登入限流 + 鎖定、登入失敗訊息不可列舉;敏感操作寫 `audit_log`(與操作**同交易**:用 `db.write_tx(|c| ..)`,在同一個閉包內呼叫 `audit::log`);對外**通用錯誤碼**(`api/error.rs` 只把 `Error::Invalid/Conflict/Forbidden` 的訊息給使用者,`Db/Io/Internal` 一律 500 "internal error"),不外洩 SQL / stack / 檔案路徑。變更型請求另有 `Origin` 檢查。(§7.4, §7.5, §7.2)
 
 ## 開發慣例
@@ -46,11 +47,11 @@
 - **Cargo workspace**(根目錄 `Cargo.toml`;成員 `scanner` / `shared` / `server` / `web` / `e2e`,`default-members` 只含前三者)。CI 檢查:
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
-  - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。
+  - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。影片轉檔的測試需要 `ffmpeg`(以 `TRANSCODE=cpu` 執行,不需 GPU),同樣會略過;`FFMPEG_REQUIRED=1` 改為失敗。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **檔案 I/O 不可佔用資料庫連線**:`catalog::provider` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
-- **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
+- **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
 - 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080)。
 - 部署:`Dockerfile`(`scratch` + 靜態 musl 執行檔、非 root;base image 以 digest 釘選)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像(`v*-rc1` 這類後綴 = 預覽版,不動 `latest`);在 Actions 頁手動執行 Release 是只建置不發佈的演練。CI 另有 Windows 建置/測試與 Docker 建置。
