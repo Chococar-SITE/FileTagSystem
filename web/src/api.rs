@@ -4,10 +4,14 @@
 use crate::util::enc;
 use filetag_shared::*;
 use gloo_net::http::{Request, RequestBuilder, Response};
+use js_sys::{Array, Promise};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{future_to_promise, JsFuture};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
@@ -34,6 +38,11 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 thread_local! {
     static ON_UNAUTHORIZED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    /// The changes on their way to the server, and their answers to come.
+    /// Clicking again because nothing seems to happen must not make a second
+    /// storage, nor an error out of what has worked: both clicks get the same
+    /// answer.
+    static SENDING: RefCell<HashMap<String, Promise>> = RefCell::default();
 }
 
 /// Registers what to do when the session is gone (show the login page).
@@ -41,7 +50,7 @@ pub fn set_on_unauthorized(f: impl Fn() + 'static) {
     ON_UNAUTHORIZED.with(|c| *c.borrow_mut() = Some(Box::new(f)));
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum M {
     Get,
     Post,
@@ -96,8 +105,41 @@ pub async fn renew() -> ApiResult<bool> {
     check(r).await.map(|_| true)
 }
 
-async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<Response> {
-    retrying(url, async || send_once(m, url, body.as_ref()).await).await
+/// Returns the text of the answer.
+async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
+    if matches!(m, M::Get) {
+        return request(m, url, body).await;
+    }
+    let key = format!("{m:?} {url} {body:?}");
+    let answer = SENDING.with(|s| {
+        let mut sending = s.borrow_mut();
+        let start = || {
+            let (key, url) = (key.clone(), url.to_string());
+            future_to_promise(async move {
+                let r = request(m, &url, body).await;
+                SENDING.with(|s| s.borrow_mut().remove(&key));
+                // A promise carries JavaScript values.
+                r.map(JsValue::from)
+                    .map_err(|e| Array::of2(&e.status.into(), &e.message.into()).into())
+            })
+        };
+        sending.entry(key.clone()).or_insert_with(start).clone()
+    });
+    JsFuture::from(answer)
+        .await
+        .map(|text| text.as_string().unwrap_or_default())
+        .map_err(|e| {
+            let e: Array = e.unchecked_into();
+            ApiError {
+                status: e.get(0).as_f64().unwrap_or_default() as u16,
+                message: e.get(1).as_string().unwrap_or_default(),
+            }
+        })
+}
+
+async fn request(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
+    let once = async || send_once(m, url, body.as_ref()).await;
+    retrying(url, once).await?.text().await.map_err(net)
 }
 
 /// Sends a request to `url`, and again with a new access token if the old one
@@ -131,7 +173,7 @@ async fn check(res: Response) -> ApiResult<Response> {
 }
 
 async fn json<T: DeserializeOwned>(m: M, url: &str, body: Option<Value>) -> ApiResult<T> {
-    send(m, url, body).await?.json::<T>().await.map_err(net)
+    serde_json::from_str(&send(m, url, body).await?).map_err(net)
 }
 
 async fn empty(m: M, url: &str, body: Option<Value>) -> ApiResult<()> {

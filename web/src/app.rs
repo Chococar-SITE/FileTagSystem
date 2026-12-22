@@ -6,6 +6,7 @@ use crate::pages::{
     AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, TagsPage,
 };
 use filetag_shared::{FieldType, MeResponse, User};
+use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
@@ -211,7 +212,7 @@ pub fn App() -> impl IntoView {
             }>
                 <Show when=move || user.get().is_some() fallback=|| view! { <LoginPage/> }>
                     <NavBar/>
-                    <main class="main">
+                    <main class="main" on:click:capture=one_click>
                         {move || session.admin_needs_2fa.get().then(|| view! {
                             <div class="card policy-banner">
                                 "系統要求管理員先啟用兩步驟驗證，啟用後才能使用管理功能。"
@@ -246,6 +247,22 @@ fn ToBrowser() -> impl IntoView {
         ..Default::default()
     };
     view! { <Redirect path="/browser" options/> }
+}
+
+/// A double click counts as one. After the first the list may have moved up,
+/// and the second would revoke the next rule as well; or it would send a form
+/// again that stays filled in.
+fn one_click(ev: MouseEvent) {
+    let target: web_sys::Element = event_target(&ev);
+    if ev.detail() > 1
+        && matches!(
+            target.closest(".actions button, [type=submit]"),
+            Ok(Some(_))
+        )
+    {
+        ev.prevent_default();
+        ev.stop_propagation();
+    }
 }
 
 #[component]
