@@ -260,9 +260,13 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
         .map(|(k, v)| {
             let v = v.trim();
             let quoted = ['"', '\''].iter().find_map(|q| {
-                let (inside, rest) = v.strip_prefix(*q)?.rsplit_once(*q)?;
-                let rest = rest.trim_start();
-                (rest.is_empty() || rest.starts_with('#')).then_some(inside)
+                let v = v.strip_prefix(*q)?;
+                // The first quote with nothing but a comment after it, which
+                // may have quotes of its own.
+                v.match_indices(*q).find_map(|(i, _)| {
+                    let rest = v[i + 1..].trim_start();
+                    (rest.is_empty() || rest.starts_with('#')).then_some(&v[..i])
+                })
             });
             let v = quoted.unwrap_or_else(|| {
                 let comment =
@@ -385,7 +389,8 @@ mod tests {
     fn env_file_lines() {
         let got = parse_env_file(
             "# comment\n\nA=1\n B = two words \nC=\"q=u#oted\"\nexport D='x'\nEMPTY=\nnonsense\n\
-             E=false # why\nF=a#b\nG= # only a comment\nH=\"a # b\" # c\nI=it's\tok\t#x\n",
+             E=false # why\nF=a#b\nG= # only a comment\nH=\"a # b\" # c\nI=it's\tok\t#x\n\
+             J=\"a\"b\" # not \"c\"\n",
         );
         let want = [
             ("A", "1"),
@@ -398,6 +403,7 @@ mod tests {
             ("G", ""),
             ("H", "a # b"),
             ("I", "it's\tok"),
+            ("J", "a\"b"),
         ];
         assert_eq!(got.len(), want.len());
         for ((k, v), (wk, wv)) in got.iter().zip(want) {

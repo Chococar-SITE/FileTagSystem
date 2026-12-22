@@ -343,11 +343,8 @@ fn get_created_at(meta: &std::fs::Metadata) -> Option<OffsetDateTime> {
 ///
 /// This function is pure/portable and is used for unit tests on all platforms.
 pub fn is_windows_reserved_name(name: &str) -> bool {
-    // Strip extension if present
-    let stem = match name.rfind('.') {
-        Some(pos) => &name[..pos],
-        None => name,
-    };
+    // Whatever comes after the first dot makes no difference: `NUL.tar.gz`.
+    let stem = name.split('.').next().unwrap_or_default();
     let upper = stem.to_uppercase();
     matches!(
         upper.as_str(),
@@ -404,6 +401,7 @@ mod tests {
         assert!(is_windows_reserved_name("CON.txt"));
         assert!(is_windows_reserved_name("nul.log"));
         assert!(is_windows_reserved_name("COM3.dat"));
+        assert!(is_windows_reserved_name("nul.tar.gz"));
     }
 
     #[test]
@@ -413,6 +411,7 @@ mod tests {
         assert!(!is_windows_reserved_name("LPT10"));
         assert!(!is_windows_reserved_name("COM10"));
         assert!(!is_windows_reserved_name("readme"));
+        assert!(!is_windows_reserved_name(".con"));
         assert!(!is_windows_reserved_name(""));
     }
 
