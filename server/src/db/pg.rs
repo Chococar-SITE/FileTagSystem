@@ -484,9 +484,17 @@ async fn timely<T>(
 }
 
 fn failure(code: ErrorCode, message: impl Into<String>) -> rusqlite::Error {
+    failure_as(code, std::num::NonZeroI32::MIN, message)
+}
+
+fn failure_as(
+    code: ErrorCode,
+    extended_code: std::num::NonZeroI32,
+    message: impl Into<String>,
+) -> rusqlite::Error {
     let e = rusqlite::ffi::Error {
         code,
-        extended_code: std::num::NonZeroI32::MIN,
+        extended_code,
     };
     rusqlite::Error::SqliteFailure(e, Some(message.into()))
 }
@@ -517,7 +525,10 @@ pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
         ),
         None => format!("{e}: {cause}"),
     };
-    failure(code, message)
+    match e.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION) {
+        true => failure_as(code, super::DANGLING, message),
+        false => failure(code, message),
+    }
 }
 
 /// Rewrites a statement in the few places where PostgreSQL has other words for
