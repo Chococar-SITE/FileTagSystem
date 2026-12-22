@@ -135,7 +135,9 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
                 </li>
             </For>
         </ul>
-        {move || vocab.types.get().is_empty().then(|| view! { <p class="hint">"還沒有欄位。先建立「作品」「角色」之類的欄位。"</p> })}
+        {move || vocab.types.with(Vec::is_empty).then(|| view! { <p class="hint">
+            {move || if vocab.loaded.get() { "還沒有欄位。先建立「作品」「角色」之類的欄位。" } else { "載入中…" }}
+        </p> })}
     }
 }
 

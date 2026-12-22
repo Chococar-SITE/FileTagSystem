@@ -63,15 +63,27 @@ pub fn AdminPage() -> impl IntoView {
     let session = expect_context::<Session>();
     let query = use_query_map();
     let tab = Memo::new(move |_| query.with(|q| q.get("tab").unwrap_or_else(|| "users".into())));
-    // Shared lists, refetched after any change.
+    let notice = notice();
+    // Shared lists, refetched after any change. An empty one must not claim
+    // that there are none when they could not be read.
     let version = RwSignal::new(0u32);
     let users = LocalResource::new(move || {
         version.get();
-        async move { api::users().await.unwrap_or_default() }
+        async move {
+            api::users()
+                .await
+                .map_err(|e| notice.err(e))
+                .unwrap_or_default()
+        }
     });
     let groups = LocalResource::new(move || {
         version.get();
-        async move { api::groups().await.unwrap_or_default() }
+        async move {
+            api::groups()
+                .await
+                .map_err(|e| notice.err(e))
+                .unwrap_or_default()
+        }
     });
     let ctx = AdminCtx {
         version,

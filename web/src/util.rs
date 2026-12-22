@@ -42,6 +42,13 @@ pub fn parse_qs(qs: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One parameter of a query string. Not from the router's query map, which
+/// decodes twice: a folder named `50%20off` could not be opened.
+pub fn query_param(qs: &str, key: &str) -> Option<String> {
+    let mut pairs = parse_qs(qs).into_iter();
+    pairs.find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
 pub fn build_qs(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
@@ -250,6 +257,9 @@ mod tests {
         let pairs = parse_qs("?s=1&p=A%2FB%2F&flag");
         assert_eq!(pairs[1], ("p".to_string(), "A/B/".to_string()));
         assert_eq!(pairs[2], ("flag".to_string(), String::new()));
+        let href = browse_href(1, "50%20off/");
+        assert_eq!(query_param(&href[9..], "p").unwrap(), "50%20off/");
+        assert_eq!(query_param("s=1", "p"), None);
     }
 
     #[test]

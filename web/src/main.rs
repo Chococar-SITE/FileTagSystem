@@ -4,6 +4,7 @@
 mod api;
 mod app;
 mod components;
+mod latest;
 mod pages;
 mod player;
 mod util;

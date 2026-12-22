@@ -25,6 +25,13 @@ ul { margin: 0; padding: 0; list-style: none; }
 .error { color: var(--danger); margin: 4px 0; } .center { text-align: center; } .pad { padding: 16px; }
 .spacer, .grow { flex: 1; } .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 [hidden] { display: none !important; }
+/* Instead of a blank page until the program has arrived: seconds on a slow line. */
+@media (scripting: enabled) {
+  body:has(> noscript:only-child)::before { content: "載入中…"; margin: auto; color: var(--muted); }
+}
+/* Not a flash of text when the answer comes at once. */
+.soon { animation: appear 0s .2s backwards; }
+@keyframes appear { from { visibility: hidden; } }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .stack { display: flex; flex-direction: column; gap: 8px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }

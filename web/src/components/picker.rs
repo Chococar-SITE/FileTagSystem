@@ -4,6 +4,7 @@
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
+use crate::latest::latest;
 use crate::util::crumb_label;
 use filetag_shared::{FieldValue, TreeNode, ValueHit};
 use leptos::prelude::*;
@@ -48,15 +49,17 @@ pub fn TagPicker(
             }
         }
     });
-    let tree = LocalResource::new(move || {
-        let ft = field.get();
-        async move {
+    let version = RwSignal::new(0u32);
+    let tree = latest(
+        move || field.get(),
+        version,
+        |ft| async move {
             match ft {
                 Some(ft) => api::tree(ft).await,
                 None => Ok(Vec::new()),
             }
-        }
-    });
+        },
+    );
 
     let pick = move |h: ValueHit| {
         on_pick.try_run(h);
@@ -71,7 +74,7 @@ pub fn TagPicker(
         spawn_local(async move {
             match api::create_value(ft, None, q.trim()).await {
                 Ok(v) => {
-                    tree.refetch();
+                    version.update(|v| *v += 1);
                     pick(ValueHit {
                         breadcrumb: vec![v.value.clone()],
                         value: v,

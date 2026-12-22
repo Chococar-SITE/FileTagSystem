@@ -9,7 +9,7 @@ use filetag_shared::{FieldType, MeResponse, User};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
-use leptos_router::path;
+use leptos_router::{path, NavigateOptions};
 use std::time::Duration;
 
 /// Logged-in user (None → login page) and account flags from `/auth/me`.
@@ -73,14 +73,25 @@ impl Session {
 #[derive(Clone, Copy)]
 pub struct Vocab {
     pub types: RwSignal<Vec<FieldType>>,
+    /// Until then, that there are no types says nothing.
+    pub loaded: RwSignal<bool>,
 }
 
 impl Vocab {
     pub fn reload(&self) {
-        let types = self.types;
+        let v = *self;
         spawn_local(async move {
-            if let Ok(t) = api::field_types().await {
-                types.set(t);
+            loop {
+                match api::field_types().await {
+                    Ok(t) => {
+                        v.types.set(t);
+                        v.loaded.set(true);
+                        break;
+                    }
+                    Err(e) if e.status == 401 => break,
+                    // Every page needs them, and nothing else asks again.
+                    Err(_) => sleep(3_000).await,
+                }
             }
         });
     }
@@ -148,6 +159,7 @@ pub fn App() -> impl IntoView {
     };
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
+        loaded: RwSignal::new(false),
     };
     let notice = Notice {
         msg: RwSignal::new(None),
@@ -207,8 +219,8 @@ pub fn App() -> impl IntoView {
                             </div>
                         })}
                         <Routes fallback=|| view! { <p class="center muted">"找不到頁面"</p> }>
-                            <Route path=path!("/") view=|| view! { <Redirect path="/browser"/> }/>
-                            <Route path=path!("/login") view=|| view! { <Redirect path="/browser"/> }/>
+                            <Route path=path!("/") view=ToBrowser/>
+                            <Route path=path!("/login") view=ToBrowser/>
                             <Route path=path!("/browser") view=BrowserPage/>
                             <Route path=path!("/search") view=SearchPage/>
                             <Route path=path!("/tags") view=TagsPage/>
@@ -224,6 +236,16 @@ pub fn App() -> impl IntoView {
             })}
         </Router>
     }
+}
+
+/// In place of the page it is for, or "back" would lead there and here again.
+#[component]
+fn ToBrowser() -> impl IntoView {
+    let options = NavigateOptions {
+        replace: true,
+        ..Default::default()
+    };
+    view! { <Redirect path="/browser" options/> }
 }
 
 #[component]

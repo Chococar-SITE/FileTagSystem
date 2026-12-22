@@ -2,6 +2,7 @@
 //! node (never HTML); PDFs and media come from the sandboxed raw endpoint.
 
 use crate::api;
+use crate::latest::latest;
 use crate::player;
 use filetag_shared::paths::{file_name, format_size};
 use filetag_shared::Transcode;
@@ -14,15 +15,16 @@ use web_sys::HtmlVideoElement;
 
 #[component]
 pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
-    let info = LocalResource::new(move || {
-        let t = target.get();
-        async move {
+    let info = latest(
+        move || target.get(),
+        RwSignal::new(0),
+        |t| async move {
             match t {
                 Some((s, p)) => api::preview_info(s, &p).await.map(Some),
                 None => Ok(None),
             }
-        }
-    });
+        },
+    );
     let on_key = window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() == "Escape" {
             target.set(None);
