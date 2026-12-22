@@ -177,15 +177,9 @@ impl Auth {
         uid: i64,
         check: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<()> {
-        let key = format!("2fa:{uid}");
-        if !self.limiter.allowed(&key) {
-            return Err(Error::Locked);
-        }
-        if check.await? {
-            self.limiter.reset(&key);
+        if self.throttled(&format!("2fa:{uid}"), check).await? {
             Ok(())
         } else {
-            self.limiter.fail(&key);
             Err(Error::invalid("invalid code"))
         }
     }
