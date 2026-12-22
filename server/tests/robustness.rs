@@ -216,6 +216,36 @@ async fn a_failed_scan_releases_the_storage() {
     }
 }
 
+/// Until PostgreSQL has looked at a table that has grown, a search may take
+/// seconds instead of milliseconds.
+#[tokio::test]
+async fn postgres_looks_at_a_big_scan_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let db = open(d.path());
+    if !db.is_postgres() {
+        return;
+    }
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..10_000 {
+        std::fs::File::create(root.join(i.to_string())).unwrap();
+    }
+    let jobs = Jobs::default();
+    let settings = ScanSettings::default();
+    jobs.start(db.clone(), 1, root, String::new(), settings)
+        .unwrap();
+    while jobs.is_running(1) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let rows: i64 = db
+        .read_sync(|c| {
+            let sql = "SELECT CAST(reltuples AS BIGINT) FROM pg_class WHERE relname='files'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(rows, 10_000);
+}
+
 /// Storage calls that never return (a dead network mount) must not take the
 /// database connections — and so sign-in and everything else — with them.
 #[tokio::test(flavor = "multi_thread")]
@@ -357,7 +387,7 @@ fn large_vocabularies_can_be_searched() {
             assert_eq!(found.len(), 1);
         }
         let facets = search::facets(c, None, &[], false, 5, &mut |_, _| true)?;
-        assert_eq!(facets[0].values[0].count, 1);
+        assert_eq!(facets.fields[0].values[0].count, 1);
         assert_eq!(tags::unused_values(c, 1)?.len() as i64, (n - 2) / 2);
         Ok(())
     })
@@ -867,5 +897,54 @@ async fn an_archive_cannot_claim_more_than_it_has() {
         assert_eq!(list["total"], 2, "{name}");
         assert_eq!(list["entries"][1]["name"], "b/c.txt", "{name}");
         assert_eq!(list["entries"][1]["size"], 5, "{name}");
+    }
+}
+
+/// Somebody else deletes what a request is about while it waits its turn to
+/// write: it is not there, which is no failure of the server.
+#[tokio::test]
+async fn deleted_while_somebody_refers_to_it() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let ft = json!({"name": "角色", "allow_multi": true});
+    let ft = a.post("/api/field-types", ft).await.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "a"});
+    let value = a.post("/api/field-values", value).await.json()["id"].clone();
+    let sid = storage(&mut a, &env.root).await;
+    let tag = json!({"field_type_id": ft, "field_value_id": value});
+    let rule = json!({"principal_type": "user", "principal_id": 1, "resource_type": "file",
+        "storage_id": sid, "path": "GameB", "grant": {"read": true}, "is_deny": false});
+    let target = json!([{"storage_id": sid, "path": "GameB"}]);
+    let batch = json!({"targets": target, "apply": [tag]});
+    let by_path = format!("/api/storages/{sid}/tags");
+    let path = json!({"path": "GameB", "field_type_id": ft, "field_value_id": value});
+    for (url, body, delete) in [
+        (&*by_path, path, "DELETE FROM storage_providers"),
+        ("/api/tags/batch", batch, "DELETE FROM storage_providers"),
+        ("/api/permissions", rule, "DELETE FROM storage_providers"),
+        ("/api/groups", json!({"name": "g"}), "DELETE FROM users"),
+    ] {
+        let (db, (held, holding)) = (env.db.clone(), std::sync::mpsc::channel());
+        let other = std::thread::spawn(move || {
+            db.write_sync(|c| {
+                held.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok(c.execute(delete, [])?)
+            })
+        });
+        holding.recv().unwrap();
+        let r = a.post(url, body).await;
+        other.join().unwrap().unwrap();
+        let answer = (r.status, r.json()["error"].clone());
+        assert_eq!(answer, (StatusCode::NOT_FOUND, json!("not found")), "{url}");
+        // For the next one.
+        env.db
+            .write_sync(|c| {
+                let sql = "INSERT INTO storage_providers(id,name,type,root_path)
+                           VALUES (?1,'main','local',?2) ON CONFLICT DO NOTHING";
+                let root = env.root.clone();
+                Ok(c.execute(sql, filetag_server::db::params![sid, root])?)
+            })
+            .unwrap();
     }
 }

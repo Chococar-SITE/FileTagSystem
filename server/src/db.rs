@@ -83,6 +83,16 @@ const PG_OLDEST: i64 = 14;
 
 const READERS: usize = 4;
 
+/// SQLite's extended code for a foreign key without the row it refers to.
+/// [`pg`] uses it as well.
+const DANGLING: std::num::NonZeroI32 =
+    std::num::NonZeroI32::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY).unwrap();
+
+/// Did a write fail because something it refers to is not there (any more)?
+pub fn is_dangling(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.extended_code == DANGLING)
+}
+
 /// Applies the per-connection PRAGMAs (rule 3 in CLAUDE.md). `foreign_keys` in
 /// particular is per-connection and OFF by default.
 fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> {
@@ -325,6 +335,16 @@ impl Db {
             Ok(())
         })?;
         self.checkpoint().map(drop)
+    }
+
+    /// Has PostgreSQL count what is in `files` after a big scan. It does so by
+    /// itself, but only within minutes; until then it plans for the few files
+    /// there were before, and a search takes seconds instead of milliseconds.
+    pub fn count_files(&self) -> Result<()> {
+        match self.postgres {
+            true => self.write_sync(|c| Ok(c.execute_batch("ANALYZE files")?)),
+            false => Ok(()),
+        }
     }
 
     /// Puts SQLite's log (`-wal`) back into the file, which is then complete by

@@ -14,7 +14,7 @@ use crate::tags::{
     breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT, MAX_NAME,
 };
 use filetag_shared::paths::parse_path_ids;
-use filetag_shared::{Facet, FacetValue, SearchFilter, ValueHit};
+use filetag_shared::{Facet, FacetValue, Facets, SearchFilter, ValueHit};
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -264,13 +264,13 @@ pub fn facets(
     inherit: bool,
     per_field: usize,
     visible: &mut dyn FnMut(i64, &str) -> bool,
-) -> Result<Vec<Facet>> {
+) -> Result<Facets> {
     if inherit && !filters.is_empty() {
         return facets_inherited(c, storage, filters, per_field, visible);
     }
     let sets = expand_all(c, filters)?;
     if sets.iter().any(Vec::is_empty) {
-        return Ok(Vec::new());
+        return Ok(Facets::default());
     }
     let (mut args, mut within) = (Vec::new(), Vec::new());
     if !sets.is_empty() {
@@ -317,7 +317,10 @@ pub fn facets(
     }
     drop(rows);
     drop(st);
-    build_facets(c, ft_names, counts, per_field)
+    Ok(Facets {
+        fields: build_facets(c, ft_names, counts, per_field)?,
+        only_first: None,
+    })
 }
 
 /// Upper bound on items examined for inherited facets (keeps them interactive).
@@ -331,15 +334,18 @@ fn facets_inherited(
     filters: &[SearchFilter],
     per_field: usize,
     visible: &mut dyn FnMut(i64, &str) -> bool,
-) -> Result<Vec<Facet>> {
+) -> Result<Facets> {
     let sets = expand_all(c, filters)?;
     let mut hits = Vec::new();
-    for ids in candidates(c, storage, &sets, true, None, 0)?.chunks(INHERIT_FACET_CAP) {
+    // One more than are counted, to know whether that is all of them.
+    for ids in candidates(c, storage, &sets, true, None, 0)?.chunks(INHERIT_FACET_CAP + 1) {
         hits.extend(matches(c, ids, &sets, true, visible)?);
-        if hits.len() >= INHERIT_FACET_CAP {
+        if hits.len() > INHERIT_FACET_CAP {
             break;
         }
     }
+    let only_first = (hits.len() > INHERIT_FACET_CAP).then_some(INHERIT_FACET_CAP);
+    hits.truncate(INHERIT_FACET_CAP);
     let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     for h in &hits {
         by_storage
@@ -385,7 +391,10 @@ fn facets_inherited(
             counts.entry((ft, anc)).or_default().insert(item);
         }
     }
-    build_facets(c, ft_names, counts, per_field)
+    Ok(Facets {
+        fields: build_facets(c, ft_names, counts, per_field)?,
+        only_first,
+    })
 }
 
 fn build_facets(

@@ -118,15 +118,27 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
             allow_multi: Some(multi.get_untracked()),
             description: Some(desc.get_untracked()),
         };
+        let shown = selected.get_untracked();
         spawn_local(async move {
             match api::create_field_type(&input).await {
                 Ok(ft) => {
-                    name.set(String::new());
-                    desc.set(String::new());
-                    multi.set(false);
-                    close();
                     vocab.reload();
-                    on_select.try_run(ft.id);
+                    // Otherwise the page is gone, or something else has been
+                    // chosen by now, which then keeps the focus, too.
+                    let here = selected.try_get_untracked() == Some(shown);
+                    clear_sent(name, &input.name.unwrap_or_default());
+                    // Otherwise the next one is being typed.
+                    if name.try_with_untracked(String::is_empty) == Some(true) {
+                        desc.set(String::new());
+                        multi.set(false);
+                        match here {
+                            true => close(),
+                            false => creating.set(false),
+                        }
+                    }
+                    if here {
+                        on_select.try_run(ft.id);
+                    }
                 }
                 Err(e) => notice.err(e),
             }
@@ -641,17 +653,24 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
         .into_any(),
         Act::Aliases => view! {
             <div class="chips">
-                {move || aliases.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|a| {
-                    let aid = a.id;
-                    let label = format!("移除別名 {}", a.alias);
-                    view! { <span class="chip"><span class="chip-value">{a.alias}</span>
-                        <button class="chip-x" type="button" title="移除別名" aria-label=label on:click=move |_| spawn_local(async move {
-                            match api::delete_alias(id, aid).await {
-                                Ok(()) => { refocus(); aliases.refetch(); ctx.version.update(|v| *v += 1); }
-                                Err(e) => notice.err(e),
-                            }
-                        })>"×"</button></span> }
-                }).collect_view()}
+                {move || {
+                    let list = match aliases.get() {
+                        None => return view! { <span class="hint">"載入中…"</span> }.into_any(),
+                        Some(Err(e)) => return view! { <span class="error">{e.to_string()}</span> }.into_any(),
+                        Some(Ok(list)) => list,
+                    };
+                    list.into_iter().map(|a| {
+                        let aid = a.id;
+                        let label = format!("移除別名 {}", a.alias);
+                        view! { <span class="chip"><span class="chip-value">{a.alias}</span>
+                            <button class="chip-x" type="button" title="移除別名" aria-label=label on:click=move |_| spawn_local(async move {
+                                match api::delete_alias(id, aid).await {
+                                    Ok(()) => { refocus(); aliases.refetch(); ctx.version.update(|v| *v += 1); }
+                                    Err(e) => notice.err(e),
+                                }
+                            })>"×"</button></span> }
+                    }).collect_view().into_any()
+                }}
             </div>
             <input aria-label="新增別名" placeholder="新增別名（同義詞、外文名…）" prop:value=move || text.get() on:input=move |ev| text.set(event_target_value(&ev))/>
             <button class="btn" type="submit">"加入"</button>

@@ -197,7 +197,7 @@ async fn end_to_end_tagging_flow() {
     assert_eq!(hits[0]["breadcrumb"], json!(["手機遊戲", "明日方舟"]));
     // facets with no filters
     let fac = c.get("/api/search/facets").await.json();
-    assert!(fac
+    assert!(fac["fields"]
         .as_array()
         .unwrap()
         .iter()
@@ -534,7 +534,7 @@ async fn permissions_and_vocab_admin() {
         .await
         .json();
     assert_eq!(
-        fac[0]["values"][0]["count"], 1,
+        fac["fields"][0]["values"][0]["count"], 1,
         "denied items must not be counted: {fac}"
     );
     // bob cannot tag (read only) and cannot grant
@@ -1304,7 +1304,10 @@ async fn admin_rights_need_2fa_when_required() {
         assert_eq!(a.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
     }
     assert_eq!(a.get("/api/storages").await.json(), json!([]));
-    assert_eq!(a.get("/api/search/facets").await.json(), json!([]));
+    assert_eq!(
+        a.get("/api/search/facets").await.json()["fields"],
+        json!([])
+    );
     let search =
         format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
     assert_eq!(a.get(&search).await.json()["results"], json!([]));
@@ -1646,4 +1649,102 @@ async fn forgetting_a_folder_with_what_is_below() {
         .await;
     assert_eq!(r.json()["count"], 1);
     assert_eq!(a.get(&count).await.json()["total"], 3);
+}
+
+/// A folder may have moved to where no scan has been yet. What is in it is
+/// there as soon as it is relinked, whether or not a scan can start.
+#[tokio::test]
+async fn a_relinked_folder_is_there_with_what_is_in_it() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    std::fs::create_dir_all(lib.join("W/Alb/Sub")).unwrap();
+    for f in ["W/Alb/1.txt", "W/Alb/2.txt", "W/Alb/Sub/3.txt"] {
+        std::fs::write(lib.join(f), f).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    std::fs::create_dir(lib.join("V")).unwrap();
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    std::fs::remove_file(lib.join("V/Album/2.txt")).unwrap();
+    a.post(&scan, json!({"path": "W/"})).await;
+    wait_scan(&mut a, sid).await;
+    // Too deep for a scan from now on.
+    let r = a
+        .put(
+            &format!("/api/storages/{sid}"),
+            json!({"scan": {"max_depth": 0}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let missing = format!("/api/storages/{sid}/missing");
+    let list = a.get(&missing).await.json();
+    assert_eq!(list["total"], 5);
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "W/Alb/").unwrap();
+    let r = a
+        .post(
+            &format!("/api/files/{}/relink", folder["file"]["id"]),
+            json!({"path": "V/Album/"}),
+        )
+        .await;
+    assert_eq!(r.json()["count"], 5);
+    let list = a.get(&missing).await.json();
+    let left = list["items"].as_array().unwrap().iter();
+    let left: Vec<_> = left.map(|i| i["file"]["path"].as_str().unwrap()).collect();
+    assert_eq!(left, ["V/Album/2.txt"]);
+}
+
+/// The same if the browser is gone before the answer: a page is easily reloaded
+/// while the folder is looked through.
+#[tokio::test(flavor = "multi_thread")]
+async fn relinking_goes_on_without_the_browser() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    std::fs::create_dir_all(lib.join("W/Alb")).unwrap();
+    for i in 0..3000 {
+        std::fs::write(lib.join(format!("W/Alb/{i}.txt")), "").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    std::fs::create_dir(lib.join("V")).unwrap();
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    a.post(&scan, json!({"path": "W/"})).await;
+    wait_scan(&mut a, sid).await;
+    let count = |of: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM files WHERE {of}");
+        env.db
+            .read_sync(|c| Ok(c.query_row(&sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let id: i64 = env
+        .db
+        .read_sync(|c| {
+            Ok(c.query_row("SELECT id FROM files WHERE path='W/Alb/'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let relink = format!("/api/files/{id}/relink");
+    tokio::select! {
+        biased;
+        r = a.post(&relink, json!({"path": "V/Album/"})) => {
+            assert_eq!(r.status, StatusCode::OK, "too quick to be left");
+        }
+        _ = async {
+            while count("path='V/Album/'") == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    for _ in 0..400 {
+        if count("path_status='missing'") == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{} are still missing", count("path_status='missing'"));
 }

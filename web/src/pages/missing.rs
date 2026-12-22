@@ -96,13 +96,14 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
     let editing = RwSignal::new(it.candidate.is_none());
     let relink = move |_| {
         let t = target.get_untracked();
+        // A name may begin or end with a space, so the path goes as it is.
         if t.trim().is_empty() {
             return;
         }
         spawn_local(async move {
-            match api::relink(id, t.trim()).await {
+            match api::relink(id, &t).await {
                 Ok(r) => {
-                    notice.ok(format!("已對應到 {}（{} 筆紀錄）", t.trim(), r.count));
+                    notice.ok(format!("已對應到 {t}（{} 筆紀錄）", r.count));
                     on_change.try_run(());
                 }
                 Err(e) if e.status == 404 => notice.err("找不到新位置，請確認路徑"),

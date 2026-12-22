@@ -164,7 +164,7 @@ async fn a_right_on_one_folder_is_reachable() {
             .await
             .json();
         assert_eq!(
-            facets.as_array().unwrap().len(),
+            facets["fields"].as_array().unwrap().len(),
             1,
             "only his folder counts"
         );

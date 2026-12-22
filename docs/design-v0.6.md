@@ -910,7 +910,7 @@ ON CONFLICT DO NOTHING;
 |---|---|---|
 | 標籤樹 + 使用次數 | 一次取回整棵樹與別名;具系統層 `manage` 者另附每個值的「直接套用數 / 含子分類的不重複項目數」,未使用的值以灰色標示供清理 | `GET /api/field-types/:id/tree` |
 | 跨欄位找值 | 關鍵字比對值與別名(FTS5 trigram;少於 3 字退回逸出後的 LIKE),結果附欄位名與麵包屑,同名值可分辨;名稱完全相符者排最前,其次是別名完全相符者 | `GET /api/field-values/search?q=` |
-| 分面(drill-down) | 依目前條件統計各欄位的值,樹狀上卷計數(父值涵蓋子孫);無條件時為「依分類瀏覽」入口;含繼承模式時依每個項目的有效標籤計數(上限 5000 項)。每個欄位最多列出 `limit` 個值(預設 30),`more` 為未列出的個數 | `GET /api/search/facets` |
+| 分面(drill-down) | 依目前條件統計各欄位的值,樹狀上卷計數(父值涵蓋子孫);無條件時為「依分類瀏覽」入口;含繼承模式時依每個項目的有效標籤計數(上限 5000 項,超過時 `only_first` 為 5000,介面會說明)。每個欄位最多列出 `limit` 個值(預設 30),`more` 為未列出的個數 | `GET /api/search/facets` |
 | 含繼承搜尋 | 回傳符合資料夾底下**已索引**的內容,並以「最近覆蓋」判定:子層覆蓋了單選欄位就不再符合;結果附 `via` 指出繼承來源 | `GET /api/search?inherit=1` |
 | 列目錄帶標籤 | 每個項目附有效標籤(直接 + 繼承),整批一次查詢(§5.6) | `GET /api/files` |
 | 依路徑查有效標籤 | 尚未 materialize 的項目也能看到繼承來的標籤 | `GET /api/storages/:id/tags?path=` |
@@ -953,7 +953,7 @@ Token 策略(都放在 httpOnly cookie)：
 
 權限可指派給 **使用者** 或 **群組**;使用者的有效權限 = 「指派給自己的」∪「指派給其所屬群組的」。群組讓「對 N 個使用者套同一組權限」不必逐人設定。
 
-> **授予權限本身也要授權(防提權)**:`POST /api/permissions`(§8.8)只有對該資源具 `admin` 者可呼叫,且**不得授予超過自己擁有的權限**(不能把自己沒有的 action 授出去,也不能為比自己權限更高的資源層級設定)。否則具 `manage` / 受限 `admin` 者可藉此擴權。`admin` 等於全部動作,因此授予 `admin` 視同授予每一個動作;資料夾或儲存空間的權限也涵蓋底下,所以授予者在其下任何一處受到的限制都算在內(例如自己在 `Secret/` 被拒絕 `read`,就不能把整個儲存空間的 `read` 或 `admin` 授予別人)。解除拒絕規則等同授予,受相同限制。系統管理員不受「底下」這項限制;設定 deny 不受此限。
+> **授予權限本身也要授權(防提權)**:`POST /api/permissions`(§8.8)只有對該資源具 `admin` 者可呼叫,且**不得授予超過自己擁有的權限**(不能把自己沒有的 action 授出去,也不能為比自己權限更高的資源層級設定)。否則具 `manage` / 受限 `admin` 者可藉此擴權。`admin` 等於全部動作,因此授予 `admin` 視同授予每一個動作;資料夾或儲存空間的權限也涵蓋底下,所以授予者在其下任何一處受到的限制都算在內(例如自己在 `Secret/` 被拒絕 `read`,就不能把整個儲存空間的 `read` 或 `admin` 授予別人)。解除拒絕規則等同授予,受相同限制。系統管理員不受「底下」這項限制;設定 deny 不受此限,因此儲存空間或資料夾的管理員也能在那裡拒絕系統管理員,但系統管理員隨時可以撤銷任何規則,包括在該處拒絕自己 `admin` 的規則。
 
 #### 6.3.2 資源層級
 
@@ -1025,7 +1025,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 針對 §6.1 / §6.2 的 token 與 OAuth 流程補上必要防護:
 
-- **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供,未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它等於登出所有人。
+- **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供(少於 32 個字元時伺服器拒絕啟動),未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它等於登出所有人。
 - **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
@@ -1062,6 +1062,8 @@ PRAGMA synchronous = NORMAL;    -- WAL 下安全且快
 
 > **吞吐天花板**:單寫者讓寫入完全序列化——本機單實例足夠,但「多人同時貼標 / 大量攝入」會排隊。WAL + `busy_timeout` 可吸收尖峰;PostgreSQL 目前也只用一條寫連線,不會因此變快;要更高的寫入併發或水平擴展多實例,還需把掃描工作與登入限流改為跨實例共享——目前都只在單實例成立。
 
+> **PostgreSQL 的統計資訊**:掃描處理了一萬項以上時,結束後立即執行 `ANALYZE files`(20 萬個檔案約 0.1 秒)。autovacuum 要幾分鐘內才會做,在那之前仍照原來的少數檔案規劃查詢:實測 20 萬個檔案的標籤搜尋要 2 至 3 秒,之後不到 0.1 秒。
+
 > **PostgreSQL 的連線**(`db/pg.rs`):在自己的小型 tokio runtime 上執行,對其他程式碼仍是同步介面。唯讀連線設 `default_transaction_read_only`。寫連線持有工作階段層級的 advisory lock,第二台伺服器會被拒絕(§2.4)。連線中斷時,進行中的交易整筆失敗,下一個請求自動重新連線;keepalive 讓雙方在一分鐘左右發現對方已消失。伺服器旁的指令(`export-database`、`recover-admin`)不取得這個鎖,可與伺服器同時執行。
 
 攝入採批次 UPSERT(交易內每數百~千筆 commit 一次),搭配 §3.4 的 `scan_start` 機制偵測外部刪除:
@@ -1091,7 +1093,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 其他規則:
 
 - API 回應與日誌都不含憑證,也不含解密後的明文。
-- **錯誤回應不外洩內部細節**:不把 SQL 錯誤、stack trace、檔案系統路徑回給客戶端(資訊洩漏);對外用通用錯誤碼,細節只寫伺服器端日誌,且日誌同樣不含 token / 明文憑證。
+- **錯誤回應不外洩內部細節**:不把 SQL 錯誤、stack trace、檔案系統路徑回給客戶端(資訊洩漏);對外用通用錯誤碼,細節只寫伺服器端日誌(寫入時所指的項目剛被別人刪除,即外鍵違反,回 404,不算伺服器錯誤),且日誌同樣不含 token / 明文憑證。
 - **遺失主金鑰 = 2FA 需重新設定**(`database.json` 見上)。已啟用 2FA 的帳號仍可用備用碼登入並停用 2FA,或由管理員重設。
 
 #### 抗量子(PQC)
@@ -1125,12 +1127,12 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 2. 從 root 逐層往下,每一層的名稱都要與資料夾列出的相同(見下)。
 3. 遇到符號連結就解析出實際位置,必須仍在 root 之內。以路徑元件比較,`/root-evil` 不會被當成在 `/root` 內。
 4. 實際位置屬於伺服器自己的檔案時,視為不存在。
-5. 開檔後再核對實際開啟的就是剛才找到的那個檔案(`verify_opened`),避免檢查與開啟之間被換成符號連結;不是就重來,連續 5 次都不是則視為不存在。Linux 由核心回報已開啟檔案的位置(`/proc/self/fd`);其他系統只能再找一次比對(macOS 等另外比對 inode),有人在這之間換回去時擋不住。列資料夾同樣以開啟的那個資料夾為準;單獨查詢一個項目的大小與時間(`stat`)不在此限,調換的人仍可能藉此得知另一個檔案的大小。
+5. 開檔後再核對實際開啟的就是剛才找到的那個檔案(`verify_opened`),避免檢查與開啟之間被換成符號連結;不是就重來,連續 5 次都不是則視為不存在。Linux 由核心回報已開啟檔案的位置(`/proc/self/fd`);其他系統只能再找一次比對(macOS 等另外比對 inode),有人在這之間換回去時擋不住。列資料夾同樣以開啟的那個資料夾為準。單獨查詢一個項目的大小與時間(`stat`)不開啟該項目(可能沒有讀取權限,具名管道還會卡住),而是開啟它所在的資料夾、核對位置,再從那個資料夾查它。
 6. 送出內容前,以開啟的檔案再判定一次權限(`storage::open_permitted`):先前查的規則可能屬於被換掉的那個檔案。
 
 要點與延伸:
 
-- **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
+- **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀;同一次查詢或列目錄中,每個資料夾最多讀一次)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
 - **儲存空間內的符號連結**:可以使用,權限由連結所在的路徑決定,但實際位置的規則若明確拒絕,仍然拒絕(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`、`storage::open_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。「明確拒絕」是指那裡的規則對該動作的判定為 deny,或沒提到該動作而 `admin` 的判定為 deny(§6.3.4)。實際位置的規則沒有提到時不算拒絕,因此可以用連結集合一份選集,只授權連結所在的資料夾;換句話說,授權一個資料夾,也就開放了其中連結所指的內容。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
 - **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
 - 雲端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
@@ -1159,7 +1161,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
   - 資料庫:`database.move`
-- 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組記下名稱,撤銷權限記下對象與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。
+- 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組、異動群組成員、合併標籤值(連同欄位)都記下名稱,授予與撤銷權限記下對象(含名稱)與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。`file.forget` 記下總數與前 10 個路徑,以及一併刪除的權限規則(總數 `rule_count`,與篇幅容許的前幾條)。
 - **寫入與被稽核的操作同交易**,確保「做了就一定留痕」;查詢另走唯讀連線。
 - 保留 `AUDIT_RETENTION_DAYS` 天(§8.11)。
 
@@ -1316,7 +1318,7 @@ GET    /api/audit                               稽核紀錄（系統管理員;�
 GET    /api/field-types/:id/tree          整棵值樹 + 別名;具系統層 `manage` 者另附使用次數(`direct`、`subtree`,否則省略)
 DELETE /api/field-types/:id?dry_run=1     刪除欄位的影響數(不刪)
 GET    /api/field-values/:id              單一值(含欄位名、麵包屑、別名)
-GET    /api/search/facets                 分面計數(參數同 /api/search,可無條件;`limit` 為每個欄位最多列出的值,預設 30、最多 200,`more` 為未列出的個數)
+GET    /api/search/facets                 分面計數 {fields, only_first}(參數同 /api/search,可無條件;`limit` 為每個欄位最多列出的值,預設 30、最多 200,`more` 為未列出的個數;`only_first` 不為 null 時只統計了前這麼多項)
 GET    /api/search?...&inherit=1          含繼承搜尋
 GET    /api/storages/:id/tags?path=       依路徑取有效標籤
 GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
@@ -1351,7 +1353,7 @@ DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permis
 POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
 GET    /api/storages/:id/missing          {total, items:[{file, tags, permissions, only_below, candidate}]},本身或其下帶有標籤、封面、權限者在前
 POST   /api/storages/:id/missing/forget   {ids?, all_unused?, below?, dry_run?}:清除遺失紀錄(標籤一併刪除);`all_unused` 不會刪除底下仍帶有資料的資料夾;`below` 連同 `ids` 中資料夾底下的遺失紀錄;`dry_run` 只回傳會清除幾筆
-POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,之後自動重掃
+POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,回應前先到磁碟確認它們在不在(不等掃描),之後自動重掃
 PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料夾封面
 ```
 

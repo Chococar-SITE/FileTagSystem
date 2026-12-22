@@ -583,12 +583,17 @@ pub async fn delete_alias(id: i64, alias_id: i64) -> ApiResult<()> {
     .await
 }
 
-pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<Vec<ValueHit>> {
-    let mut url = format!("/api/field-values/search?limit=30&q={}", enc(q));
+/// The values found, and whether there are more than these.
+pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<(Vec<ValueHit>, bool)> {
+    const MOST: usize = 30;
+    let mut url = format!("/api/field-values/search?limit={}&q={}", MOST + 1, enc(q));
     if let Some(ft) = ft {
         url.push_str(&format!("&field_type_id={ft}"));
     }
-    json(M::Get, &url, None).await
+    let mut hits: Vec<ValueHit> = json(M::Get, &url, None).await?;
+    let more = hits.len() > MOST;
+    hits.truncate(MOST);
+    Ok((hits, more))
 }
 
 // ── administration ───────────────────────────────────────────────────────────
@@ -723,7 +728,7 @@ pub async fn search(q: &SearchQuery) -> ApiResult<SearchResponse> {
     .await
 }
 
-pub async fn facets(q: &SearchQuery) -> ApiResult<Vec<Facet>> {
+pub async fn facets(q: &SearchQuery) -> ApiResult<Facets> {
     let mut q = q.clone();
     q.cursor = None;
     q.limit = Some(30);

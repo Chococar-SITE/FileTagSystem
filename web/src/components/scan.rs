@@ -47,6 +47,8 @@ pub fn ScanControl(
                                 on_done.try_run(());
                             }
                             "cancelled" => notice.ok("已取消掃描（已掃到的部分會保留）"),
+                            // It knows of no scan: the server was restarted.
+                            "idle" => notice.err("伺服器重新啟動，掃描中斷了，請重新掃描"),
                             _ => notice.err(format!(
                                 "掃描失敗：{}",
                                 crate::util::zh_error(st.error.as_deref().unwrap_or_default())
@@ -55,11 +57,13 @@ pub fn ScanControl(
                         status.set(None);
                         break;
                     }
-                    Err(e) => {
+                    Err(e) if matches!(e.status, 401 | 403 | 404) => {
                         notice.err(e);
                         status.set(None);
                         break;
                     }
+                    // The scan goes on without us.
+                    Err(_) => sleep(2_000).await,
                 }
             }
         });
@@ -89,7 +93,6 @@ pub fn ScanControl(
                     status.set(Some(st));
                     follow(s);
                 }
-                Err(e) if e.status == 409 => notice.err("已有掃描在進行中"),
                 Err(e) => notice.err(e),
             }
         });

@@ -29,9 +29,19 @@ fn hit_from_node(n: &TreeNode, ft: i64, ft_name: &str, crumb: &[String]) -> Valu
     }
 }
 
+/// Below the hits of [`api::search_values`], when there are more.
+pub fn more_hits() -> impl IntoView {
+    view! { <li class="hint">"還有更多，請輸入更完整的關鍵字"</li> }
+}
+
+/// What is to be done with the value that is picked.
+pub type Apply = Box<dyn FnOnce(ValueHit)>;
+
+/// `on_pick` is asked at the click what that means: a new value takes a while to
+/// create, and something else may be selected by then.
 #[component]
 pub fn TagPicker(
-    on_pick: Callback<ValueHit>,
+    on_pick: Callback<(), Apply>,
     #[prop(optional, into)] action_label: Option<String>,
 ) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -46,7 +56,7 @@ pub fn TagPicker(
         RwSignal::new(0),
         |(q, ft)| async move {
             if q.is_empty() {
-                Ok(Vec::new())
+                Ok((Vec::new(), false))
             } else {
                 api::search_values(&q, ft).await
             }
@@ -66,8 +76,7 @@ pub fn TagPicker(
 
     let picker = NodeRef::<html::Div>::new();
     let input = NodeRef::<html::Input>::new();
-    let pick = move |h: ValueHit, keyboard: bool| {
-        on_pick.run(h);
+    let picked = move |keyboard: bool| {
         // Even setting it to the same would draw the tree anew.
         if !query.with_untracked(String::is_empty) {
             query.set(String::new());
@@ -80,6 +89,10 @@ pub fn TagPicker(
             };
         }
     };
+    let pick = move |h: ValueHit, keyboard: bool| {
+        on_pick.run(())(h);
+        picked(keyboard);
+    };
 
     let create = move |ev: MouseEvent| {
         let keyboard = ev.detail() == 0;
@@ -87,22 +100,21 @@ pub fn TagPicker(
             return;
         };
         let ft_name = vocab.name_of(ft);
+        let apply = on_pick.run(());
         spawn_local(async move {
             match api::create_value(ft, None, q.trim()).await {
                 Ok(v) => {
                     version.update(|v| *v += 1);
-                    let hit = ValueHit {
+                    apply(ValueHit {
                         breadcrumb: vec![v.value.clone()],
                         value: v,
                         field_type_name: ft_name,
                         aliases: vec![],
-                    };
+                    });
                     // Otherwise the page is gone, or something else is being
                     // looked for by now.
                     if query.try_get_untracked().as_ref() == Some(&q) {
-                        pick(hit, keyboard);
-                    } else {
-                        on_pick.try_run(hit);
+                        picked(keyboard);
                     }
                 }
                 Err(e) if e.status == 403 => notice.err("新增標籤值需要「分類管理」權限"),
@@ -166,7 +178,7 @@ pub fn TagPicker(
                         }.into_any(),
                     };
                 }
-                let exact_exists = results.get().and_then(|r| r.ok()).map(|hits| {
+                let exact_exists = results.get().and_then(|r| r.ok()).map(|(hits, _)| {
                     hits.iter().any(|h| h.value.value.eq_ignore_ascii_case(q.trim()) && Some(h.value.field_type_id) == field.get())
                 });
                 let creatable = session.can_manage.get() && field.get().is_some() && exact_exists == Some(false);
@@ -177,10 +189,10 @@ pub fn TagPicker(
                         {move || match results.get() {
                             None => view! { <li class="hint">"搜尋中…"</li> }.into_any(),
                             Some(Err(e)) => view! { <li class="error">{e.to_string()}</li> }.into_any(),
-                            Some(Ok(hits)) if hits.is_empty() => view! { <li class="hint">"沒有符合的標籤"</li> }.into_any(),
-                            Some(Ok(hits)) => {
+                            Some(Ok((hits, _))) if hits.is_empty() => view! { <li class="hint">"沒有符合的標籤"</li> }.into_any(),
+                            Some(Ok((hits, more))) => {
                                 let action = action.clone();
-                                hits.into_iter().map(|h| {
+                                let hits = hits.into_iter().map(|h| {
                                     let label = crumb_label(&h.breadcrumb, &h.value.value);
                                     let aliases = h.aliases.join("、");
                                     let field_name = h.field_type_name.clone();
@@ -194,7 +206,8 @@ pub fn TagPicker(
                                             </button>
                                         </li>
                                     }
-                                }).collect_view().into_any()
+                                }).collect_view();
+                                view! { {hits}{more.then(more_hits)} }.into_any()
                             }
                         }}
                         {creatable.then(|| view! { <li><button class="pick-item create" on:click=create>{create_label}</button></li> })}

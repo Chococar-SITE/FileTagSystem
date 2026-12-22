@@ -3,7 +3,7 @@
 
 use crate::api;
 use crate::app::{notice, Session};
-use crate::components::ScanControl;
+use crate::components::{ScanControl, StorageSelect};
 use crate::focus::{focus_in, when_gone};
 use crate::latest::latest;
 use crate::pages::database::DatabaseTab;
@@ -17,6 +17,7 @@ use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_query_map;
+use serde_json::Value;
 use wasm_bindgen::JsCast;
 
 const ACTIONS: [(&str, &str, &str); 6] = [
@@ -243,6 +244,12 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
         });
         now
     });
+    // Unless something else is being asked by now.
+    let answered = move |ask: Ask| {
+        if asking.try_get_untracked().flatten() == Some(ask) {
+            asking.set(None);
+        }
+    };
     let active = u.is_active;
     let toggle = move |_| {
         spawn_local(async move {
@@ -267,7 +274,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             match api::update_user(
                 id,
                 &UpdateUserRequest {
-                    password: Some(p),
+                    password: Some(p.clone()),
                     ..Default::default()
                 },
             )
@@ -275,8 +282,11 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             {
                 Ok(()) => {
                     notice.ok("已重設密碼，該使用者的登入已全部登出");
-                    asking.set(None);
-                    pw.set(String::new());
+                    clear_sent(pw, &p);
+                    // Otherwise the next one is being typed.
+                    if pw.try_with_untracked(String::is_empty) == Some(true) {
+                        answered(Ask::Password);
+                    }
                 }
                 Err(e) => notice.err(e),
             }
@@ -291,7 +301,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             match api::update_user(id, &req).await {
                 Ok(()) => {
                     notice.ok("已移除該使用者的兩步驟驗證，並登出所有裝置");
-                    asking.set(None);
+                    answered(Ask::Reset2fa);
                 }
                 Err(e) => notice.err(e),
             }
@@ -359,12 +369,16 @@ fn GroupsTab(ctx: AdminCtx) -> impl IntoView {
     let create = move |ev: SubmitEvent| {
         ev.prevent_default();
         let n = name.get_untracked();
+        let shown = selected.get_untracked();
         spawn_local(async move {
             match api::create_group(&n).await {
                 Ok(r) => {
                     clear_sent(name, &n);
                     ctx.bump();
-                    selected.set(Some(r.id));
+                    // Otherwise another one has been chosen by now.
+                    if selected.try_get_untracked() == Some(shown) {
+                        selected.set(Some(r.id));
+                    }
                 }
                 Err(e) => notice.err(e),
             }
@@ -416,7 +430,7 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
         spawn_local(async move {
             match api::add_member(gid, uid).await {
                 Ok(()) => {
-                    pick.set(String::new());
+                    clear_sent(pick, &uid.to_string());
                     local.update(|v| *v += 1);
                 }
                 Err(e) => notice.err(e),
@@ -502,12 +516,12 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
         ctx.version.get();
         async move { api::permissions().await }
     });
-    let storages = LocalResource::new(|| async { api::storages().await.unwrap_or_default() });
+    let storages = LocalResource::new(|| async { api::storages().await });
 
     let ptype = RwSignal::new(PrincipalType::User);
     let pid = RwSignal::new(String::new());
     let scope = RwSignal::new(Scope::Storage);
-    let sid = RwSignal::new(String::new());
+    let sid = RwSignal::new(None::<i64>);
     let path = RwSignal::new(String::new());
     let grant = RwSignal::new(PermSet {
         read: true,
@@ -521,7 +535,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
             notice.err("請選擇對象");
             return;
         };
-        let storage = sid.get_untracked().parse::<i64>().ok();
+        let storage = sid.get_untracked();
         let req = match scope.get_untracked() {
             Scope::System => GrantRequest {
                 principal_type: ptype.get_untracked(),
@@ -615,10 +629,8 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                 </label>
                 <Show when=move || scope.get() != Scope::System>
                     <label>"儲存空間"
-                        <select required on:change=move |ev| sid.set(event_target_value(&ev)) prop:value=move || sid.get()>
-                            <option value="">"— 選擇 —"</option>
-                            {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
-                        </select>
+                        <StorageSelect storages=storages label="儲存空間" none="— 選擇 —" required=true
+                            value=sid on_pick=Callback::new(move |s| sid.set(s))/>
                     </label>
                 </Show>
                 <Show when=move || scope.get() == Scope::Path>
@@ -677,10 +689,10 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
 #[component]
 fn EffectiveCard(
     ctx: AdminCtx,
-    storages: LocalResource<Vec<filetag_shared::Storage>>,
+    storages: LocalResource<api::ApiResult<Vec<Storage>>>,
 ) -> impl IntoView {
     let user = RwSignal::new(String::new());
-    let sid = RwSignal::new(String::new());
+    let sid = RwSignal::new(None::<i64>);
     let path = RwSignal::new(String::new());
     // What was asked; any change takes that back, along with the answer.
     let asked = RwSignal::new(None::<(i64, Option<i64>, String)>);
@@ -704,8 +716,7 @@ fn EffectiveCard(
         let Ok(uid) = user.get_untracked().parse::<i64>() else {
             return;
         };
-        let storage = sid.get_untracked().parse::<i64>().ok();
-        asked.set(Some((uid, storage, path.get_untracked())));
+        asked.set(Some((uid, sid.get_untracked(), path.get_untracked())));
     };
     view! {
         <form class="card stack" on:submit=check>
@@ -715,10 +726,8 @@ fn EffectiveCard(
                     <option value="">"— 使用者 —"</option>
                     {move || ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view()}
                 </select>
-                <select aria-label="範圍" on:change=move |ev| { sid.set(event_target_value(&ev)); asked.set(None); }>
-                    <option value="">"系統層級"</option>
-                    {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
-                </select>
+                <StorageSelect storages=storages label="範圍" none="系統層級"
+                    value=sid on_pick=Callback::new(move |s| { sid.set(s); asked.set(None); })/>
                 <input class="grow" placeholder="路徑（可留空）" prop:value=move || path.get() on:input=move |ev| { path.set(event_target_value(&ev)); asked.set(None); }/>
                 <button class="btn" type="submit">"檢查"</button>
             </div>
@@ -772,6 +781,58 @@ fn action_label(a: &str) -> &str {
     }
 }
 
+/// What an entry says beyond that, in words; `None` where it is shown as it is
+/// written.
+fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
+    let d: Value = serde_json::from_str(detail).ok()?;
+    let text = |key: &str| d[key].as_str();
+    let line = match action {
+        "field_value.merge" => format!(
+            "{}：{} → {}",
+            text("field")?,
+            text("value")?,
+            text("into_value")?
+        ),
+        "group.change" if !d["add_user"].is_null() => format!("加入 {}", text("username")?),
+        "group.change" if !d["remove_user"].is_null() => format!("移出 {}", text("username")?),
+        "file.forget" => {
+            let some = |key: &str, count: &str, one: &dyn Fn(&Value) -> String| {
+                let shown: Vec<String> = d[key].as_array()?.iter().map(one).collect();
+                let all = d[count].as_u64()? as usize;
+                let more = if all > shown.len() { "…" } else { "" };
+                Some((all, shown.join("、") + more))
+            };
+            let path = |p: &Value| match p.as_str().unwrap_or_default() {
+                "" => "/".to_string(),
+                p => p.to_string(),
+            };
+            let rule = |r: &Value| {
+                let grant: PermSet = serde_json::from_value(r["grant"].clone()).unwrap_or_default();
+                let may = ACTIONS.iter().filter(|(key, _, _)| get(&grant, key));
+                let may: Vec<&str> = may.map(|(_, label, _)| *label).collect();
+                let who = match r["principal"].as_str() {
+                    Some(name) => name.to_string(),
+                    None => format!("#{}", r["principal_id"]),
+                };
+                let effect = if r["is_deny"] == true {
+                    "拒絕"
+                } else {
+                    "允許"
+                };
+                format!("{}：{effect} {who} {}", path(&r["path"]), may.join("／"))
+            };
+            let (n, paths) = some("paths", "count", &path)?;
+            let mut lines = vec![format!("{n} 項：{paths}")];
+            if let Some((n, rules)) = some("rules", "rule_count", &rule) {
+                lines.push(format!("連同 {n} 條權限規則：{rules}"));
+            }
+            return Some(lines);
+        }
+        _ => return None,
+    };
+    Some(vec![line])
+}
+
 #[component]
 fn AuditTab(ctx: AdminCtx) -> impl IntoView {
     const PAGE: usize = 200;
@@ -817,9 +878,12 @@ fn AuditTab(ctx: AdminCtx) -> impl IntoView {
                     <tr class:warn=matches!(&*e.action, "login.fail" | "login.locked")>
                         <td class="nowrap small">{e.created_at.clone()}</td>
                         <td>{move || name_of(e.user_id)}</td>
-                        <td>{action_label(&e.action).to_string()}</td>
+                        <td class="nowrap">{action_label(&e.action).to_string()}</td>
                         <td class="small">{e.resource_type.clone().map(|t| format!("{t} #{}", e.resource_id.map(|i| i.to_string()).unwrap_or_default())).unwrap_or_default()}</td>
-                        <td><code class="small">{e.detail.clone().unwrap_or_default()}</code></td>
+                        <td>{match e.detail.as_deref().and_then(|d| detail_lines(&e.action, d)) {
+                            Some(lines) => lines.into_iter().map(|l| view! { <p class="small detail">{l}</p> }).collect_view().into_any(),
+                            None => view! { <code class="small">{e.detail.clone().unwrap_or_default()}</code> }.into_any(),
+                        }}</td>
                     </tr>
                 </For>
             </tbody>
@@ -1114,5 +1178,48 @@ fn StorageSettings(st: Storage, editing: RwSignal<bool>, on_change: Callback<()>
             <div class="row"><button class="btn primary" type="submit">"儲存"</button>
                 <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
         </form>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn audit_details_in_words() {
+        let lines = |action, detail: Value| detail_lines(action, &detail.to_string());
+        let merged = json!({"field": "角色", "value": "a", "into": 3, "into_value": "b"});
+        let want = Some(vec!["角色：a → b".to_string()]);
+        assert_eq!(lines("field_value.merge", merged), want);
+        let joined = json!({"add_user": 3, "username": "eve"});
+        assert_eq!(lines("group.change", joined).unwrap(), ["加入 eve"]);
+        let left = json!({"remove_user": 3, "username": "eve"});
+        assert_eq!(lines("group.change", left).unwrap(), ["移出 eve"]);
+        let rule = |who: Value, deny| {
+            json!({"principal_type": "user", "principal_id": 3, "principal": who, "is_deny": deny,
+                "grant": PermSet { read: true, manage: true, ..Default::default() },
+                "storage_id": 1, "path": "S/"})
+        };
+        let cleared = json!({"count": 3, "paths": ["S/", "S/a"], "rule_count": 2,
+            "rules": [rule("eve".into(), true), rule(Value::Null, false)]});
+        assert_eq!(
+            lines("file.forget", cleared).unwrap(),
+            [
+                "3 項：S/、S/a…",
+                "連同 2 條權限規則：S/：拒絕 eve 讀取／管理、S/：允許 #3 讀取／管理"
+            ]
+        );
+        // Entries of earlier versions have no names in them.
+        for (action, detail) in [
+            ("field_value.merge", json!({"into": 3})),
+            ("group.change", json!({"add_user": 3})),
+            ("group.change", json!({"deleted": "team"})),
+            ("file.forget", json!({"count": 2})),
+            ("tag.batch", json!({"count": 2})),
+        ] {
+            assert_eq!(lines(action, detail), None, "{action}");
+        }
+        assert_eq!(detail_lines("file.forget", "?"), None);
     }
 }

@@ -1,4 +1,4 @@
-use super::error::ApiResult;
+use super::error::{ApiError, ApiResult};
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
@@ -7,7 +7,7 @@ use crate::db::Connection;
 use crate::error::Error;
 use crate::ingest;
 use crate::models::{Action, Permission};
-use crate::perm::Resolver;
+use crate::perm::{self, Resolver};
 use crate::relink;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -377,6 +377,7 @@ pub async fn forget_missing(
             .db
             .write_tx(move |c| {
                 let gone = targets(c)?;
+                let detail = forgotten(c, id, &gone)?;
                 relink::forget(c, &gone)?;
                 audit::log(
                     c,
@@ -384,7 +385,7 @@ pub async fn forget_missing(
                     audit::FILE_FORGET,
                     Some("storage"),
                     Some(id),
-                    Some(json!({"count": gone.len()})),
+                    Some(detail),
                 )?;
                 Ok(gone.len())
             })
@@ -393,6 +394,27 @@ pub async fn forget_missing(
     Ok(axum::Json(CountResponse {
         count: count as i64,
     }))
+}
+
+/// What the audit log says about the missing rows `gone`, which are about to be
+/// deleted along with their permission rules.
+fn forgotten(c: &Connection, sid: i64, gone: &[i64]) -> Result<serde_json::Value, Error> {
+    let by_id = relink::missing_paths(c, sid, gone)?;
+    let path = |rule: &Permission| rule.resource_id.and_then(|id| by_id.get(&id));
+    let mut paths: Vec<&String> = by_id.values().collect();
+    paths.sort_unstable();
+    let mut detail = json!({
+        "count": gone.len(),
+        "paths": audit::first(paths.into_iter().take(10).map(|p| json!(p))),
+    });
+    let mut rules = perm::list_files(c, gone)?;
+    if !rules.is_empty() {
+        detail["rule_count"] = rules.len().into();
+        rules.sort_by_key(|r| (path(r), r.id));
+        let place = |rule: &Permission| Some((sid, path(rule)?.clone()));
+        detail["rules"] = audit::first(super::admin::rule_details(c, &rules, place)?).into();
+    }
+    Ok(detail)
 }
 
 /// Relinks a remembered item to its new path; a relinked folder is rescanned.
@@ -414,31 +436,65 @@ pub async fn relink_file(
     let admin = state.admin_2fa_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
-    let count = state
-        .db
-        .write_tx(move |c| {
-            let may =
-                |rule: &Permission, from: &str, to: &str| admin && rules.may_move(rule, from, to);
-            let n = relink::relink(c, fid, &target, &may)? as i64;
-            audit::log(
-                c,
-                Some(uid),
-                audit::FILE_RELINK,
-                Some("file"),
-                Some(fid),
-                Some(json!({"from": from, "to": target.path})),
-            )?;
-            Ok(n)
-        })
-        .await?;
-    if to.ends_with('/') && !state.jobs.is_running(sid) {
-        let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
-        let t2 = to.clone();
-        if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
-            let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
+    let is_dir = target.is_dir;
+    // Also to its end if nobody waits for the answer any more: the items would
+    // stay listed as missing.
+    let moved = tokio::spawn(async move {
+        let count = state
+            .db
+            .write_tx(move |c| {
+                let may = |rule: &Permission, from: &str, to: &str| {
+                    admin && rules.may_move(rule, from, to)
+                };
+                let n = relink::relink(c, fid, &target, &may)? as i64;
+                audit::log(
+                    c,
+                    Some(uid),
+                    audit::FILE_RELINK,
+                    Some("file"),
+                    Some(fid),
+                    Some(json!({"from": from, "to": target.path})),
+                )?;
+                Ok(n)
+            })
+            .await?;
+        if is_dir {
+            // The scan may take long, or not start.
+            if let Err(ApiError(e)) = find_missing(&state, sid, to.clone()).await {
+                tracing::warn!("checking the relinked folder: {e}");
+            }
         }
-    }
+        if is_dir && !state.jobs.is_running(sid) {
+            let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
+            let t2 = to.clone();
+            if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
+                let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
+            }
+        }
+        ApiResult::Ok(count)
+    });
+    let count = moved
+        .await
+        .map_err(|e| Error::Internal(format!("relink: {e}")))??;
     Ok(axum::Json(CountResponse { count }))
+}
+
+/// Looks for the missing items of the folder `dir`; those that are there are no
+/// longer missing.
+async fn find_missing(state: &AppState, sid: i64, dir: String) -> ApiResult<()> {
+    let below = dir.clone();
+    let rows = state
+        .db
+        .read(move |c| ingest::missing_in(c, sid, &below))
+        .await?;
+    let found = state
+        .files(sid, move |prov| ingest::found(prov.root(), rows))
+        .await?;
+    state
+        .db
+        .write_tx(move |c| ingest::correct(c, ingest::missing_in(c, sid, &dir)?, &found))
+        .await?;
+    Ok(())
 }
 
 /// Sets or clears a folder's cover image.

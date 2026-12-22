@@ -50,6 +50,18 @@ pub fn log(
     Ok(())
 }
 
+/// The first of `items`, as many as an entry has room for. How many there were
+/// goes beside them.
+pub fn first(items: impl IntoIterator<Item = serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut room = 4000;
+    let mut fits = |item: &serde_json::Value| {
+        let fits = room > 0;
+        room -= item.to_string().len() as i64;
+        fits
+    };
+    items.into_iter().take_while(&mut fits).collect()
+}
+
 /// The newest entries, or the newest older than entry `before`.
 pub fn list(c: &Connection, limit: i64, before: Option<i64>) -> Result<Vec<Entry>> {
     let limit = if (1..=1000).contains(&limit) {
@@ -73,4 +85,17 @@ pub fn list(c: &Connection, limit: i64, before: Option<i64>) -> Result<Vec<Entry
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first;
+    use serde_json::json;
+
+    #[test]
+    fn an_entry_has_little_room() {
+        let many = |len: usize| first((0..1000).map(|_| json!("x".repeat(len)))).len();
+        assert_eq!((many(8), many(998), many(100_000)), (400, 4, 1));
+        assert_eq!(first([]).len(), 0);
+    }
 }

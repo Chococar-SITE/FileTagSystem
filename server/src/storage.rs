@@ -4,8 +4,9 @@
 
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
@@ -198,58 +199,76 @@ impl LocalProvider {
     /// at a time. Each name must be spelled exactly as the folder lists it (see
     /// [`entry_named`]), and a symlink must lead to a place inside the root.
     pub fn resolve(&self, rel: &str) -> Result<PathBuf> {
-        Ok(self.locate(rel)?.abs)
+        Ok(self.locate(rel, &Seen::default())?.abs)
     }
 
     /// [`resolve`](Self::resolve), and where the item really is.
-    fn locate(&self, rel: &str) -> Result<Located> {
+    fn locate(&self, rel: &str, seen: &Seen) -> Result<Located> {
         let clean = clean_rel(rel)?;
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
-        let mut abs = self.root.clone();
-        let mut canonical = self.real_root.clone();
+        let mut at = Located {
+            abs: self.root.clone(),
+            canonical: self.real_root.clone(),
+            real: None,
+        };
         let mut linked = false;
         for name in clean.split('/').filter(|s| !s.is_empty()) {
-            let entry = entry_named(&abs, name)?;
-            abs.push(&entry);
-            if std::fs::symlink_metadata(&abs)?.file_type().is_symlink() {
-                linked = true;
-                canonical = std::fs::canonicalize(&abs)?;
-                if !canonical.starts_with(&self.real_root) {
-                    return Err(Error::PathEscape);
-                }
-            } else {
-                canonical.push(&entry);
-            }
-            if is_private(&canonical) {
-                return Err(Error::NotFound);
-            }
+            let entry = entry_named(&at.abs, name, seen)?;
+            linked |= self.enter(&mut at, &entry)?;
         }
-        let real = linked.then(|| self.real_rel(&canonical)).transpose()?;
-        Ok(Located {
-            abs,
-            canonical,
-            real,
-        })
+        if linked {
+            at.real = Some(self.real_rel(&at.canonical, seen)?);
+        }
+        Ok(at)
     }
 
-    /// The names in a folder, as they are shown.
-    pub fn names(&self, rel: &str) -> Result<HashSet<String>> {
-        std::fs::read_dir(self.resolve(rel)?)?
-            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-            .collect()
+    /// One step down, to the `entry` that the folder `at` lists. Was it a
+    /// symlink? `at.real` is left to the caller.
+    fn enter(&self, at: &mut Located, entry: &OsStr) -> Result<bool> {
+        at.abs.push(entry);
+        let link = std::fs::symlink_metadata(&at.abs)?.is_symlink();
+        if link {
+            at.canonical = std::fs::canonicalize(&at.abs)?;
+            if !at.canonical.starts_with(&self.real_root) {
+                return Err(Error::PathEscape);
+            }
+        } else {
+            at.canonical.push(entry);
+        }
+        if is_private(&at.canonical) {
+            return Err(Error::NotFound);
+        }
+        Ok(link)
+    }
+
+    /// The names in a folder, as they are shown, and whether each is a folder;
+    /// `None` if only [`Provider::stat`] can tell, as with symlinks. The rest
+    /// need no look of their own: that adds up for tens of thousands.
+    pub fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>> {
+        let dir = self.locate(rel, &Seen::default())?;
+        let entry = |e: std::io::Result<std::fs::DirEntry>| {
+            let e = e?;
+            let name = e.file_name();
+            let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
+            let plain =
+                |t: &std::fs::FileType| !t.is_symlink() && !is_private(&dir.canonical.join(&name));
+            let is_dir = kind.filter(plain).map(|t| t.is_dir());
+            Ok((name.to_string_lossy().into_owned(), is_dir))
+        };
+        std::fs::read_dir(&dir.abs)?.map(entry).collect()
     }
 
     /// The canonical path `real` relative to the root. A link may spell the
     /// names differently, too, so they must be the listed ones here as well.
-    fn real_rel(&self, real: &Path) -> Result<String> {
+    fn real_rel(&self, real: &Path, seen: &Seen) -> Result<String> {
         let inside = real.strip_prefix(&self.real_root);
         let mut at = self.real_root.clone();
         let mut names = Vec::new();
         for c in inside.map_err(|_| Error::PathEscape)?.components() {
             let name = c.as_os_str().to_string_lossy().into_owned();
-            at.push(entry_named(&at, &name)?);
+            at.push(entry_named(&at, &name, seen)?);
             names.push(name);
         }
         Ok(names.join("/"))
@@ -266,6 +285,8 @@ struct Names {
 
 impl Names {
     fn read(dir: &Path, hasher: &RandomState) -> Result<Names> {
+        #[cfg(test)]
+        tests::READ.set(tests::READ.get() + 1);
         let (mut plain, mut odd) = (HashSet::new(), Vec::new());
         for entry in std::fs::read_dir(dir)?.flatten() {
             match entry.file_name().into_string() {
@@ -293,6 +314,12 @@ impl Names {
         })
     }
 }
+
+/// Folders read for the question at hand. None is read again for it: while a
+/// folder changes, [`NameCache`] does not keep it, and a thousand links to files
+/// in it would take a thousand readings.
+#[derive(Default)]
+struct Seen(RefCell<HashMap<PathBuf, Arc<Names>>>);
 
 /// Recently read folders: their modification time then, and their names.
 #[derive(Default)]
@@ -337,9 +364,12 @@ impl NameCache {
 /// for `Secret`, `SECRET~1`, `Secret.`, another Unicode normalization — while
 /// permissions and tags belong to the real one: a rule that denies `Secret/`
 /// would not stop someone who asks for `secret/`.
-fn entry_named(dir: &Path, name: &str) -> Result<OsString> {
+fn entry_named(dir: &Path, name: &str, seen: &Seen) -> Result<OsString> {
     static CACHE: LazyLock<(RandomState, Mutex<NameCache>)> = LazyLock::new(Default::default);
     let (hasher, cache) = &*CACHE;
+    if let Some(names) = seen.0.borrow().get(dir) {
+        return names.find(name, hasher).unwrap_or(Err(Error::NotFound));
+    }
     let cache = || cache.lock().unwrap_or_else(PoisonError::into_inner);
     let modified = std::fs::metadata(dir)?.modified().ok();
     if let Some(found) = modified
@@ -357,7 +387,9 @@ fn entry_named(dir: &Path, name: &str) -> Result<OsString> {
             cache().put(dir, m, names.clone());
         }
     }
-    names.find(name, hasher).unwrap_or(Err(Error::NotFound))
+    let found = names.find(name, hasher).unwrap_or(Err(Error::NotFound));
+    seen.0.borrow_mut().insert(dir.to_path_buf(), names);
+    found
 }
 
 impl LocalProvider {
@@ -365,12 +397,25 @@ impl LocalProvider {
     /// the two, a part of the path may have been swapped for a symlink. Linux
     /// tells where an opened file is (`/proc/self/fd`). Elsewhere we look again,
     /// which only somebody who swaps it back in time could get around.
-    fn verify_opened(&self, f: &File, rel: &str, at: &Located) -> Result<bool> {
+    fn verify_opened(&self, f: &File, rel: &str, at: &Located, seen: &Seen) -> Result<bool> {
+        self.verify_at(f, &at.canonical, rel, at, seen)
+    }
+
+    /// [`verify_opened`](Self::verify_opened), where `f` is expected at the
+    /// canonical path `place`: that of the item, or of the folder it is in.
+    fn verify_at(
+        &self,
+        f: &File,
+        place: &Path,
+        rel: &str,
+        at: &Located,
+        seen: &Seen,
+    ) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
             if let Ok(now) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
-                if now == at.canonical {
+                if now == place {
                     return Ok(true);
                 }
                 if !now.starts_with(&self.real_root) {
@@ -379,7 +424,7 @@ impl LocalProvider {
                 if is_private(&now) {
                     return Err(Error::NotFound);
                 }
-                if self.real_rel(&now).is_ok() {
+                if self.real_rel(&now, seen).is_ok() {
                     return Ok(false);
                 }
                 // No such name: deleted since, or on a drive that ignores
@@ -389,14 +434,59 @@ impl LocalProvider {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let (opened, there) = (f.metadata()?, std::fs::metadata(&at.abs)?);
+            let (opened, there) = (f.metadata()?, std::fs::metadata(place)?);
             if (opened.dev(), opened.ino()) != (there.dev(), there.ino()) {
                 return Ok(false);
             }
         }
         #[cfg(not(unix))]
-        let _ = f;
-        Ok(self.locate(rel)? == *at)
+        let _ = (f, place);
+        Ok(self.locate(rel, seen)? == *at)
+    }
+
+    /// What there is at the path `rel`, found `at` this place; `None` if the
+    /// path changed meanwhile.
+    fn look(&self, rel: &str, at: Located, seen: &Seen) -> Result<Option<FileInfo>> {
+        // Not by opening the item: that takes the right to read it, and blocks
+        // on a named pipe. (`O_PATH` would do, but the static (musl) build
+        // cannot ask for it: its `O_ACCMODE` includes that flag, and Rust
+        // removes it.) The folder it is in will do, once that one is open.
+        #[cfg(target_os = "linux")]
+        let (meta, same) = {
+            use std::os::fd::AsRawFd;
+            let name = at.canonical.file_name();
+            let (dir, name) = match at.canonical.parent().zip(name) {
+                Some(inside) if at.canonical != self.real_root => inside,
+                _ => (&*at.canonical, OsStr::new(".")),
+            };
+            // With the dot it opens nothing but folders.
+            let open = File::open(dir.join("."))?;
+            let held = PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
+            let base = if held.is_dir() { &held } else { dir };
+            let meta = std::fs::symlink_metadata(base.join(name))?;
+            let same = !meta.is_symlink() && self.verify_at(&open, dir, rel, &at, seen)?;
+            (meta, same)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (meta, same) = {
+            let meta = std::fs::metadata(&at.abs)?;
+            (meta, self.locate(rel, seen)? == at)
+        };
+        let rel = clean_rel(rel)?;
+        Ok(same.then(|| to_info(&rel, at.real, &meta)))
+    }
+
+    /// [`Provider::stat`] of the symlink `entry`, just listed in the folder
+    /// `dir`; `rel` is its path.
+    fn follow(&self, dir: &Located, entry: &OsStr, rel: &str, seen: &Seen) -> Result<FileInfo> {
+        let mut at = Located {
+            abs: dir.abs.clone(),
+            canonical: dir.canonical.clone(),
+            real: None,
+        };
+        self.enter(&mut at, entry)?;
+        at.real = Some(self.real_rel(&at.canonical, seen)?);
+        self.look(rel, at, seen)?.ok_or(Error::NotFound)
     }
 
     /// A program may just have saved the file anew: that happens once, not
@@ -415,7 +505,8 @@ impl LocalProvider {
     /// The [`File`] has to be kept while reading: the entries are looked up
     /// through it, by the static (musl) build at least.
     fn try_read_dir(&self, rel: &str) -> Result<Option<(std::fs::ReadDir, Located, Option<File>)>> {
-        let at = self.locate(rel)?;
+        let seen = Seen::default();
+        let at = self.locate(rel, &seen)?;
         // Check first: opening a named pipe would block until somebody writes
         // to it.
         if !std::fs::metadata(&at.abs)?.is_dir() {
@@ -425,7 +516,7 @@ impl LocalProvider {
         {
             use std::os::fd::AsRawFd;
             let dir = File::open(&at.abs)?;
-            if !self.verify_opened(&dir, rel, &at)? {
+            if !self.verify_opened(&dir, rel, &at, &seen)? {
                 return Ok(None);
             }
             // The one that is open, whatever is at its path by now.
@@ -434,12 +525,13 @@ impl LocalProvider {
             }
         }
         let rd = std::fs::read_dir(&at.abs)?;
-        Ok((self.locate(rel)? == at).then_some((rd, at, None)))
+        Ok((self.locate(rel, &seen)? == at).then_some((rd, at, None)))
     }
 
     /// [`Provider::open`]; `None` if the path changed meanwhile.
     fn try_open(&self, rel: &str) -> Result<Option<(File, FileInfo)>> {
-        let at = self.locate(rel)?;
+        let seen = Seen::default();
+        let at = self.locate(rel, &seen)?;
         // Check first: Windows refuses to open() a directory ("access
         // denied"), which would otherwise surface as a 500, and opening a
         // named pipe would block until somebody writes to it.
@@ -451,7 +543,7 @@ impl LocalProvider {
             return Err(Error::invalid("not a regular file"));
         }
         let f = File::open(&at.abs)?;
-        if !self.verify_opened(&f, rel, &at)? {
+        if !self.verify_opened(&f, rel, &at, &seen)? {
             return Ok(None);
         }
         let meta = f.metadata()?;
@@ -556,6 +648,7 @@ impl Provider for LocalProvider {
         let (rd, at, _open) = Self::retry(|| self.try_read_dir(rel))?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
+        let seen = Seen::default();
         let mut out: Vec<FileInfo> = Vec::new();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
@@ -573,7 +666,7 @@ impl Provider for LocalProvider {
             };
             let child_rel = below(base);
             let info = if meta.file_type().is_symlink() {
-                match self.stat(&child_rel) {
+                match self.follow(&at, &entry.file_name(), &child_rel, &seen) {
                     Ok(info) => info,
                     Err(_) => continue,
                 }
@@ -593,9 +686,10 @@ impl Provider for LocalProvider {
     }
 
     fn stat(&self, rel: &str) -> Result<FileInfo> {
-        let Located { abs, real, .. } = self.locate(rel)?;
-        let meta = std::fs::metadata(abs)?;
-        Ok(to_info(&clean_rel(rel)?, real, &meta))
+        Self::retry(|| {
+            let seen = Seen::default();
+            self.look(rel, self.locate(rel, &seen)?, &seen)
+        })
     }
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
@@ -625,6 +719,11 @@ pub fn build_provider(kind: &str, root: &str) -> Result<Box<dyn Provider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times this test has read a folder for its names.
+        pub(super) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn tree() -> (tempfile::TempDir, LocalProvider) {
         let d = tempfile::tempdir().unwrap();
@@ -683,8 +782,10 @@ mod tests {
         // Simulates the race: whatever `resolve()` saw, the handle that was
         // actually opened is judged by where it really lives.
         let (d, p) = tree();
-        let at = p.locate("top.txt").unwrap();
-        let opened = |path: PathBuf| p.verify_opened(&File::open(path).unwrap(), "top.txt", &at);
+        let seen = Seen::default();
+        let at = p.locate("top.txt", &seen).unwrap();
+        let opened =
+            |path: PathBuf| p.verify_opened(&File::open(path).unwrap(), "top.txt", &at, &seen);
         assert!(opened(p.root().join("top.txt")).unwrap());
         let outside = opened(d.path().join("secret.txt"));
         assert!(matches!(outside, Err(Error::PathEscape)));
@@ -705,15 +806,16 @@ mod tests {
         let (x, aside) = (p.root().join("x"), p.root().join("aside"));
         std::fs::create_dir(&x).unwrap();
         std::fs::write(x.join("f.txt"), b"hello").unwrap();
-        let before = p.locate("x/f.txt").unwrap();
+        let seen = Seen::default();
+        let before = p.locate("x/f.txt", &seen).unwrap();
         std::fs::rename(&x, &aside).unwrap();
         symlink("a/b", &x).unwrap();
         let f = File::open(&before.abs).unwrap();
-        assert!(!p.verify_opened(&f, "x/f.txt", &before).unwrap());
+        assert!(!p.verify_opened(&f, "x/f.txt", &before, &seen).unwrap());
         // Without the help of the kernel, too: the file has been deleted.
         std::fs::remove_file(p.root().join("a/b/f.txt")).unwrap();
         std::fs::write(p.root().join("a/b/f.txt"), b"hello").unwrap();
-        assert!(!p.verify_opened(&f, "x/f.txt", &before).unwrap());
+        assert!(!p.verify_opened(&f, "x/f.txt", &before, &seen).unwrap());
         assert_eq!(p.open("x/f.txt").unwrap().1.real.unwrap(), "a/b/f.txt");
     }
 
@@ -737,6 +839,55 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(failed.is_none(), "{failed:?}");
         });
+    }
+
+    /// Somebody swaps a folder for a link time and again: `stat` never tells
+    /// the size of a file elsewhere as if it were the one asked for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_swapped_path_tells_nothing_about_another_file() {
+        let (_d, p) = tree();
+        let at = |rel: &str| p.root().join(rel);
+        std::fs::create_dir(at("x")).unwrap();
+        std::fs::write(at("x/f.txt"), b"mine").unwrap();
+        std::os::unix::fs::symlink("a/b", at("link")).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::rename(at("x"), at("aside")).unwrap();
+                    std::fs::rename(at("link"), at("x")).unwrap();
+                    std::fs::rename(at("x"), at("link")).unwrap();
+                    std::fs::rename(at("aside"), at("x")).unwrap();
+                }
+            });
+            let told = (0..20_000).filter_map(|_| p.stat("x/f.txt").ok());
+            let mut told = told.map(|f| (f.size, f.real));
+            let wrong = told.find(|(size, real)| match real.as_deref() {
+                None | Some("x/f.txt") => *size != 4,
+                _ => *size != 5,
+            });
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(wrong, None);
+        });
+    }
+
+    /// Links to files in a folder that is changing: it is read once, not again
+    /// for each of them.
+    #[cfg(unix)]
+    #[test]
+    fn many_links_take_one_look_at_the_folder() {
+        let (_d, p) = tree();
+        for i in 0..100 {
+            std::fs::write(p.root().join(format!("a/{i}")), b"x").unwrap();
+            let link = p.root().join(format!("a/b/{i}"));
+            std::os::unix::fs::symlink(format!("../{i}"), link).unwrap();
+        }
+        let before = READ.get();
+        let listed = p.list_dir("a/b").unwrap();
+        assert_eq!(listed.iter().filter(|f| f.real.is_some()).count(), 100);
+        // The root, `a` and `a/b`: for the way there, and for all the links.
+        assert!(READ.get() - before <= 6, "{}", READ.get() - before);
     }
 
     #[test]

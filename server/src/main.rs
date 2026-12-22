@@ -363,10 +363,8 @@ fn jwt_keyfile(cfg: &Config) -> std::path::PathBuf {
 
 /// JWT signing key: `APP_JWT_KEY`, else a keyfile beside the master keyfile.
 fn load_jwt_key(cfg: &Config) -> Result<Vec<u8>> {
-    if let Ok(v) = std::env::var("APP_JWT_KEY") {
-        if !v.is_empty() {
-            return Ok(v.into_bytes());
-        }
+    if !cfg.jwt_key.is_empty() {
+        return Ok(cfg.jwt_key.clone().into_bytes());
     }
     let path = jwt_keyfile(cfg);
     match std::fs::read(&path) {
