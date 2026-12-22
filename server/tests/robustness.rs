@@ -583,3 +583,57 @@ async fn returned_items_are_no_longer_missing() {
     let left = ["GameA/art", "GameA/bundle.zip", "GameB/"];
     assert_eq!(missing(&env.db), left);
 }
+
+/// The walk passes over links, what lies below them, and excluded names. If
+/// such an item was missing, a scan notices all the same that it is there.
+#[cfg(unix)]
+#[test]
+fn what_a_scan_passes_over_is_found_again() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    for dir in ["Real", "New/node_modules"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for f in ["Real/b.txt", "New/node_modules/n.txt"] {
+        std::fs::write(root.join(f), b"x").unwrap();
+    }
+    symlink("../Real/b.txt", root.join("New/ln.txt")).unwrap();
+    symlink("../Real", root.join("New/lnd")).unwrap();
+    let db = open(d.path());
+    // As after their folder was relinked to where it is now.
+    db.write_sync(|c| {
+        for path in [
+            "New/ln.txt",
+            "New/lnd",
+            "New/lnd/b.txt",
+            "New/lnd/gone.txt",
+            "New/node_modules/gone.txt",
+            "New/node_modules/n.txt",
+        ] {
+            c.execute(
+                "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (1,?,FALSE,'missing')",
+                [path],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    scan(&db, &root).unwrap();
+    let left = ["New/lnd", "New/lnd/gone.txt", "New/node_modules/gone.txt"];
+    assert_eq!(
+        missing(&db),
+        left,
+        "a folder, not a file; and two not there"
+    );
+
+    // Where the links lead is away for a while.
+    std::fs::rename(root.join("Real"), d.path().join("away")).unwrap();
+    scan(&db, &root).unwrap();
+    for path in ["New/ln.txt", "New/lnd/b.txt", "Real/", "Real/b.txt"] {
+        assert!(missing(&db).iter().any(|m| m == path), "{path}");
+    }
+    std::fs::rename(d.path().join("away"), root.join("Real")).unwrap();
+    scan(&db, &root).unwrap();
+    assert_eq!(missing(&db), left);
+}

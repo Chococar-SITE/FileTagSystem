@@ -34,12 +34,15 @@ pub struct FileInfo {
 pub struct PrivatePaths {
     /// Files and folders, with everything below.
     paths: Vec<PathBuf>,
+    /// The data folder: the files right in it, which may be earlier databases
+    /// and exports of any name. Not the folders, which may be someone's library.
+    data_dir: Option<PathBuf>,
     /// The database: also its `-wal`, `-shm` and `.bak-v*` siblings.
     db: Option<PathBuf>,
 }
 
 impl PrivatePaths {
-    pub fn new(db: &Path, paths: &[PathBuf]) -> Self {
+    pub fn new(db: &Path, data_dir: &Path, paths: &[PathBuf]) -> Self {
         // Resolve the parent, so files that do not exist yet are covered too.
         let real = |p: &Path| -> Option<PathBuf> {
             let name = p.file_name()?;
@@ -49,6 +52,7 @@ impl PrivatePaths {
         };
         PrivatePaths {
             paths: paths.iter().filter_map(|p| real(p)).collect(),
+            data_dir: std::fs::canonicalize(data_dir).ok(),
             db: real(db),
         }
     }
@@ -56,7 +60,11 @@ impl PrivatePaths {
     /// Is the canonical path `p` one of them?
     pub fn contains(&self, p: &Path) -> bool {
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let kind = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type());
         self.paths.iter().any(|x| p.starts_with(x))
+            || self.data_dir.as_deref().is_some_and(|dir| {
+                p.parent() == Some(dir) && !kind(p).is_ok_and(|k| k.is_dir() || k.is_symlink())
+            })
             || self.db.as_deref().is_some_and(|db| {
                 p.parent() == db.parent()
                     && matches!((name(p), name(db)), (Some(p), Some(db)) if p.starts_with(&db))
@@ -189,6 +197,13 @@ impl LocalProvider {
         }
         let real = linked.then(|| self.real_rel(&real)).transpose()?;
         Ok((abs, real))
+    }
+
+    /// The names in a folder, as they are shown.
+    pub fn names(&self, rel: &str) -> Result<HashSet<String>> {
+        std::fs::read_dir(self.resolve(rel)?)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect()
     }
 
     /// The canonical path `real` relative to the root. A link may spell the
@@ -526,27 +541,39 @@ mod tests {
     fn the_servers_own_files_are_private() {
         let d = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
-        std::fs::create_dir(root.join("keys")).unwrap();
+        for dir in ["keys", "db"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
         let private = PrivatePaths::new(
-            &d.path().join("filetag.db"),
+            &d.path().join("db/site.db"),
+            d.path(),
             &[
                 d.path().join("thumbnails"),
                 d.path().join("keys/master.key"),
             ],
         );
+        std::fs::create_dir(root.join("library")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("library", root.join("link")).unwrap();
         for p in [
+            "db/site.db",
+            "db/site.db-wal",
+            "db/site.db.bak-v4",
+            // An earlier database, and an export.
             "filetag.db",
-            "filetag.db-wal",
-            "filetag.db.bak-v4",
+            "filetag-new.db",
             "thumbnails",
             "thumbnails/ab/x.png",
             "keys/master.key",
         ] {
             assert!(private.contains(&root.join(p)), "{p}");
         }
-        for p in ["library/a.txt", "sub/filetag.db", "keys", "thumbnails2"] {
+        for p in ["library", "library/a.txt", "keys", "db/other.db"] {
             assert!(!private.contains(&root.join(p)), "{p}");
         }
+        // Where a link leads is what counts.
+        #[cfg(unix)]
+        assert!(!private.contains(&root.join("link")));
     }
 
     #[cfg(target_os = "linux")]

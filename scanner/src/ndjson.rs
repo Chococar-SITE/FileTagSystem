@@ -19,8 +19,17 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
-    /// Serialize to a compact JSON line (no trailing newline included).
-    pub fn to_json_line(&self) -> String {
-        serde_json::to_string(self).expect("FileRecord serialization is infallible")
+    /// Serialize to a compact JSON line (no trailing newline included), which
+    /// begins with the `root` that `path` is relative to, if given.
+    pub fn to_json_line(&self, root: Option<&str>) -> String {
+        #[derive(Serialize)]
+        struct Line<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            root: Option<&'a str>,
+            #[serde(flatten)]
+            record: &'a FileRecord,
+        }
+        serde_json::to_string(&Line { root, record: self })
+            .expect("FileRecord serialization is infallible")
     }
 }

@@ -218,10 +218,10 @@ async fn run() -> Result<()> {
     let jwt_key = at("JWT keyfile", &jwt_keyfile(&cfg), load_jwt_key(&cfg))?;
     filetag_server::storage::set_private(PrivatePaths::new(
         &cfg.db_path,
+        &cfg.data_dir,
         &[
             cfg.data_dir.join("backups"),
             cfg.data_dir.join("thumbnails"),
-            cfg.data_dir.join("database.json"),
             cfg.keyfile_path.clone(),
             jwt_keyfile(&cfg),
             ".env".into(),
