@@ -46,30 +46,50 @@ impl Drop for Server {
     }
 }
 
+/// Whether a server answers there. A connection alone proves nothing: it may
+/// be another program's, or even lead back to itself.
+fn healthy(addr: &str) -> bool {
+    let ask = || {
+        let mut s = TcpStream::connect(addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut answer = [0; 12];
+        s.read_exact(&mut answer)?;
+        std::io::Result::Ok(&answer == b"HTTP/1.1 200")
+    };
+    ask().unwrap_or(false)
+}
+
 /// `url`: a PostgreSQL database, or nothing for SQLite.
 fn start(url: String) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap().to_string();
-    drop(free);
-    let child = program(dir.path(), &addr)
-        .env("ADMIN_PASSWORD", PASSWORD)
-        .env("DATABASE_URL", &url)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let server = Server {
-        child,
-        addr,
-        url,
-        dir,
-    };
-    let start = Instant::now();
-    while TcpStream::connect(&server.addr).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(30), "does not start");
-        std::thread::sleep(Duration::from_millis(50));
+    // The free port may be taken by someone else before the server has it.
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        let child = program(dir.path(), &addr)
+            .env("ADMIN_PASSWORD", PASSWORD)
+            .env("DATABASE_URL", &url)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut server = Server {
+            child,
+            addr,
+            url: url.clone(),
+            dir,
+        };
+        let start = Instant::now();
+        while server.child.try_wait().unwrap().is_none() {
+            if healthy(&server.addr) {
+                return server;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "does not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
-    server
+    panic!("the server ends at once");
 }
 
 impl Server {

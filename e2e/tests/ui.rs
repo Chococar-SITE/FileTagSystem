@@ -88,12 +88,12 @@ fn start_server() -> Option<Server> {
 
 fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
     let password = [("ADMIN_PASSWORD", ADMIN_PASS)];
-    launch(&[&password, env].concat(), Stdio::inherit())
+    launch(&[&password, env].concat(), false)
 }
 
 /// A server that has not been set up, and the code to do so from its log.
 fn start_new_server() -> Option<(Server, String)> {
-    let mut server = launch(&[], Stdio::piped())?;
+    let mut server = launch(&[], true)?;
     let mut log = BufReader::new(server.child.stderr.take().unwrap()).lines();
     let code = log
         .find_map(|l| Some(l.unwrap().split_once("設定碼:")?.1.trim().to_string()))
@@ -103,7 +103,8 @@ fn start_new_server() -> Option<(Server, String)> {
     Some((server, code))
 }
 
-fn launch(env: &[(&str, &str)], stderr: Stdio) -> Option<Server> {
+/// `log`: the caller reads what the server writes.
+fn launch(env: &[(&str, &str)], log: bool) -> Option<Server> {
     let bin = std::env::var("E2E_SERVER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"));
@@ -135,38 +136,53 @@ fn launch(env: &[(&str, &str)], stderr: Stdio) -> Option<Server> {
         .write_all("<b>not html</b>".as_bytes())
         .unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let base = format!("http://127.0.0.1:{port}");
-    let child = Command::new(&bin)
-        .env_remove("ADMIN_PASSWORD")
-        .env_remove("DB_PATH")
-        .env_remove("DATABASE_URL")
-        .env("HTTP_ADDR", format!("127.0.0.1:{port}"))
-        .env("DATA_DIR", dir.path().join("data"))
-        .env("APP_KEYFILE", dir.path().join("keys/master.key"))
-        .env("WEB_DIST", &web)
-        .env("RUST_LOG", "warn")
-        .envs(env.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .expect("start server");
-    let server = Server {
-        child,
-        base,
-        library,
-        _dir: dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
+    // The free port may be taken by someone else before the server has it.
+    for _ in 0..5 {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        let mut child = Command::new(&bin)
+            .env_remove("ADMIN_PASSWORD")
+            .env_remove("DB_PATH")
+            .env_remove("DATABASE_URL")
+            .env("HTTP_ADDR", &addr)
+            .env("DATA_DIR", dir.path().join("data"))
+            .env("APP_KEYFILE", dir.path().join("keys/master.key"))
+            .env("WEB_DIST", &web)
+            .env("RUST_LOG", "warn")
+            .envs(env.iter().copied())
+            .stdout(Stdio::null())
+            .stderr(if log {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
+            .spawn()
+            .expect("start server");
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            let healthy = Command::new(&bin)
+                .arg("healthcheck")
+                .env("HTTP_ADDR", &addr)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            if healthy.success() {
+                return Some(Server {
+                    child,
+                    base: format!("http://{addr}"),
+                    library,
+                    _dir: dir,
+                });
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
-    Some(server)
+    panic!("the server ends at once");
 }
 
 fn browser() -> Option<Browser> {
