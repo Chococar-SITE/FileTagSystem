@@ -6,6 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
+use headless_chrome::protocol::cdp::Emulation;
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::Write;
@@ -632,6 +633,175 @@ fn leaving_mid_scan_filters_and_selects() {
         "document.querySelector('form select')?.selectedOptions[0]?.textContent ?? ''",
         "每天",
     );
+}
+
+impl Ui {
+    /// Runs a statement in the page.
+    fn run(&self, js: &str) {
+        self.tab.evaluate(&format!("{js}; 0"), false).unwrap();
+    }
+
+    /// The button of the row with this name.
+    fn row_button(&self, name: &str, title: &str) -> headless_chrome::Element<'_> {
+        self.xpath(&format!(
+            "//div[contains(@class,'row-item')][.//button[normalize-space(.)='{name}']]//button[@title='{title}']"
+        ))
+    }
+
+    fn open(&self, folder: &str) {
+        self.xpath(&format!(
+            "//button[contains(@class,'name') and normalize-space(.)='{folder}']"
+        ))
+        .click()
+        .unwrap();
+    }
+}
+
+const FOCUS: &str =
+    "(() => { const e = document.activeElement; return e.title || e.ariaLabel; })()";
+
+/// A folder that does not answer holds up no other one, and meanwhile offers
+/// nothing of the last; every name can be opened; "back" leads back.
+#[test]
+fn getting_around() {
+    let Some(server) = start_server() else { return };
+    let odd = "50%20off & 100% #1?";
+    std::fs::create_dir_all(server.library.join(odd)).unwrap();
+    std::fs::write(server.library.join(odd).join("found.txt"), b"x").unwrap();
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    for (name, dir) in [("first", ""), ("second", "作品A")] {
+        ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": server.library.join(dir)}),
+        );
+    }
+    ui.go("/search");
+    ui.see("依分類瀏覽");
+    ui.nav("/browser");
+    ui.wait_count(".row-item", 3);
+    ui.run("history.back()");
+    ui.see("依分類瀏覽");
+    ui.wait_text("document.title", "搜尋 · FileTag");
+
+    ui.nav("/browser");
+    ui.open(odd);
+    ui.xpath("//button[normalize-space(.)='found.txt']");
+    ui.wait_text("document.title", &format!("{odd} · FileTag"));
+    ui.run("history.back()");
+    ui.wait_count(".row-item", 3);
+
+    ui.run(
+        "window.answer = fetch; window.fetch = r =>
+           /files.*path=(%E4%BD%9C%E5%93%81A%2F)?$/.test(r.url) ? new Promise(() => {}) : answer(r)",
+    );
+    ui.open("作品A");
+    ui.wait_count(".row-item", 0);
+    ui.run("window.fetch = r => /files.*A%2F$/.test(r.url) ? new Promise(() => {}) : answer(r)");
+    ui.click_text("button", "根目錄");
+    ui.open("作品B");
+    ui.xpath("//button[normalize-space(.)='cover.png']");
+}
+
+/// The keyboard gets into the preview and back out; a double click is one
+/// click; on a phone, a long page leaves the tabs their room.
+#[test]
+fn keyboard_double_click_and_phone() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.go("/browser");
+    ui.open("作品A");
+    ui.row_button("readme.txt", "預覽").focus().unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.see("<b>not html</b>");
+    ui.wait_text(FOCUS, "關閉");
+    ui.tab.press_key("Escape").unwrap();
+    ui.wait_count(".drawer", 0);
+    ui.wait_text(FOCUS, "預覽");
+    ui.row_button("readme.txt", "標籤").focus().unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(FOCUS, "項目的標籤");
+
+    let grant = |action: &str| {
+        serde_json::json!({"principal_type": "user", "principal_id": 1,
+            "resource_type": "storage", "resource_id": st["id"], "grant": {action: true}})
+    };
+    for action in ["read", "write_meta", "manage"] {
+        ui.api("POST", "/api/permissions", grant(action));
+    }
+    ui.go("/admin?tab=perms");
+    let rules = || {
+        let all = ui.api("GET", "/api/permissions", Value::Null);
+        all.as_array().expect("permissions").len()
+    };
+    let before = rules();
+    let double_click = "(async () => {
+        const { x, y } = document.querySelector('.table .actions button').getBoundingClientRect();
+        for (const detail of [1, 2]) {
+            const click = new MouseEvent('click', { detail, bubbles: true, cancelable: true });
+            document.elementFromPoint(x + 9, y + 9).dispatchEvent(click);
+            await new Promise(done => setTimeout(done, 300));
+        }
+    })()";
+    ui.wait_count(".table .actions button", before);
+    ui.tab.evaluate(double_click, true).unwrap();
+    ui.wait_count(".table .actions button", before - 1);
+    assert_eq!(rules(), before - 1);
+
+    // Nothing seems to happen, so the button is pressed again.
+    ui.go("/admin?tab=groups");
+    ui.fill("input[placeholder='新群組名稱']", "編輯");
+    ui.run(
+        "window.answer = fetch;
+         window.fetch = r => new Promise(done => setTimeout(done, 500)).then(() => answer(r))",
+    );
+    for _ in 0..2 {
+        ui.run("document.querySelector('.split form button').click()");
+    }
+    ui.xpath("//button[contains(@class,'field-item')][.='編輯']");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ui.count(".toast-err"), 0, "it has worked");
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 340, "height": 500, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/admin?tab=perms");
+    ui.wait_count(".table .actions button", before - 1);
+    for part in [".tabs", ".table"] {
+        let height = format!("String(document.querySelector('{part}').offsetHeight > 30)");
+        ui.wait_text(&height, "true");
+    }
+    // The tabs scroll sideways: the open one is in view, also after a change.
+    let in_view = "(() => {
+        const [tabs, open] = ['.tabs', '.tabs .active'].map(
+            css => document.querySelector(css).getBoundingClientRect());
+        return String(open.left >= tabs.left && open.right <= tabs.right);
+    })()";
+    ui.go("/admin?tab=audit");
+    ui.wait_text(in_view, "true");
+    ui.run("document.querySelector('.tabs a').click()");
+    ui.wait_text(
+        "document.querySelector('.tabs .active').textContent",
+        "儲存空間",
+    );
+    ui.wait_text(in_view, "true");
 }
 
 /// Someone with read access to a single folder finds it, and is offered only
