@@ -150,6 +150,7 @@ pub fn zh_error(msg: &str) -> String {
         "cannot move a value into its own subtree" => "不能移到自己的子分類底下",
         "covers are set on folders" => "只有資料夾能設定封面",
         "current password is incorrect" => "目前的密碼不正確",
+        filetag_shared::MOVING => "資料庫正在搬移，完成之前無法修改，請稍後再試",
         "that is the database in use" => "目前使用的就是這個資料庫",
         "the CA certificate cannot be read; it must be in PEM format" => {
             "無法讀取憑證機構的憑證，格式必須是 PEM（以 -----BEGIN CERTIFICATE----- 開頭）"

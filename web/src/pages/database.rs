@@ -22,7 +22,15 @@ pub fn DatabaseTab() -> impl IntoView {
                     break;
                 };
                 match answer {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        // Old news: this page now shows the database moved to.
+                        if !known
+                            && s.moving
+                                .as_ref()
+                                .is_some_and(|m| !m.running && m.error.is_none())
+                        {
+                            s.moving = None;
+                        }
                         let running = s.moving.as_ref().is_some_and(|m| m.running);
                         status.set(Some(s));
                         if !running {

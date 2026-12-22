@@ -149,9 +149,9 @@ impl ReadPool {
 pub struct Db {
     write: Arc<Mutex<Connection>>,
     read: Arc<ReadPool>,
-    /// Everything has moved to another database: nothing may be written here
-    /// any more, as nobody would see it.
-    replaced: Arc<AtomicBool>,
+    /// Everything is being moved to another database, or has been: what was
+    /// written here now would be lost.
+    closed: Arc<AtomicBool>,
     postgres: bool,
 }
 
@@ -209,7 +209,7 @@ impl Db {
                 conns: Mutex::new(readers),
                 available: Condvar::new(),
             }),
-            replaced: Arc::default(),
+            closed: Arc::default(),
             postgres,
         }
     }
@@ -221,32 +221,43 @@ impl Db {
 
     /// Runs `f` on the single write connection (blocking).
     pub fn write_sync<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        // Before and after waiting for the connection: it can take a while.
+        self.must_be_open()?;
         // A panic elsewhere while holding the lock rolled its transaction back
         // during unwinding, so the connection is sound. Refusing it would turn
         // one bug in one request into "nothing can be saved until a restart".
         let mut conn = self.write.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_replaced() {
-            return Err(Error::internal("the site has moved to another database"));
-        }
+        self.must_be_open()?;
         f(&mut conn)
     }
 
-    /// Runs `f` (which copies everything to another database) while nothing
-    /// else can write; if it succeeds, nothing ever will again.
+    fn must_be_open(&self) -> Result<()> {
+        match self.closed.load(Ordering::Acquire) {
+            true => Err(Error::Moving),
+            false => Ok(()),
+        }
+    }
+
+    /// Runs `f`, which copies everything to another database, while nothing
+    /// can be written here. If it succeeds, nothing ever can again.
     pub fn replace_with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        struct Reopen<'a>(&'a AtomicBool);
+        impl Drop for Reopen<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         self.write_sync(|c| {
+            self.closed.store(true, Ordering::Release);
+            let reopen = Reopen(&self.closed);
             let out = f(c)?;
-            self.replaced.store(true, Ordering::Release);
+            std::mem::forget(reopen);
             Ok(out)
         })
     }
 
     pub fn is_postgres(&self) -> bool {
         self.postgres
-    }
-
-    pub fn is_replaced(&self) -> bool {
-        self.replaced.load(Ordering::Acquire)
     }
 
     /// Runs `f` on a read connection off the async runtime.
@@ -533,6 +544,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
         (dir, db)
+    }
+
+    #[test]
+    fn nothing_is_written_once_replaced() {
+        let (_d, db) = file_db();
+        let add = |name: &str| db.write_sync(|c| crate::auth::create_group(c, name));
+        let closed = |r: Result<i64>| assert!(matches!(r, Err(Error::Moving)), "{r:?}");
+        let failed = db.replace_with(|_| {
+            closed(add("during")); // Refused at once, not after waiting.
+            Err::<(), _>(Error::internal("failed"))
+        });
+        assert!(matches!(failed, Err(Error::Internal(_))));
+        add("after a failure").unwrap();
+        db.replace_with(|_| Ok(())).unwrap();
+        closed(add("too late"));
+        let n = |c: &Connection| {
+            Ok(c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?)
+        };
+        assert_eq!(db.read_sync(n).unwrap(), 1);
     }
 
     #[test]
