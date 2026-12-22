@@ -109,14 +109,14 @@ cargo run --release -p filetag-server                          # 監聽 0.0.0.0:
 
 - **首次啟動的網頁**:選 PostgreSQL 並填位址。提供管理者帳號(例如 `postgres`)時,會自動建立資料庫與一個只能用它的低權限帳號;管理者密碼只用這一次,不會儲存。
 - **之後更換**:「管理 → 資料庫」把全部內容搬到另一個資料庫,不必重新啟動。原本的資料庫會保留不動。
-- **環境變數**:`DATABASE_URL=postgres://帳號:密碼@主機:5432/資料庫`,優先於網頁上的選擇。第一次用它啟動時,若該資料庫是空的,會把現有 SQLite 檔案的內容複製過去。
+- **環境變數**:`DATABASE_URL=postgres://帳號:密碼@主機:5432/資料庫`,優先於網頁上的選擇。第一次用它啟動時,若該資料庫是空的,會把目前使用的資料庫(SQLite 檔案,或先前在網頁上選的)複製過去。
 
 用 PostgreSQL 時要注意:
 
 - 除非資料庫就在本機,`DATABASE_URL` 的連線預設加密並驗證憑證。加密連線需要 **PostgreSQL 18 以上**:更早的版本只提供 NIST 曲線(預設 P-256),而本系統不使用它。自己的 CA 用 `?sslrootcert=/path/ca.pem`;私有網路內可用 `?sslmode=disable` 關閉加密。要抗量子,在 PostgreSQL(搭配 OpenSSL 3.5 以上)設 `ssl_groups = 'X25519MLKEM768:X25519'`。
 - 請直接連到 PostgreSQL,不要經過 transaction 模式的連線池(如 PgBouncer)。一個資料庫同時只能給一台伺服器使用。
 - 每日備份仍是 `<DATA_DIR>/backups` 裡的 SQLite 檔案。`filetag-server export-database <檔案>` 可隨時把全部內容寫成一個新的 SQLite 檔案,伺服器執行中也可以。
-- 從 `DATABASE_URL` 換回 SQLite:停止伺服器,執行 `filetag-server export-database <DATA_DIR>/filetag-new.db`(Docker:`docker compose run --rm filetag export-database /data/filetag-new.db`),再把 `DATABASE_URL` 換成 `DB_PATH=<那個檔案>` 並啟動。
+- 從 `DATABASE_URL` 換回 SQLite:停止伺服器,執行 `filetag-server export-database <DATA_DIR>/filetag-new.db`(Docker:`docker compose run --rm filetag export-database /data/filetag-new.db`),再把 `DATABASE_URL` 換成 `DB_PATH=<那個檔案>` 並啟動。`<DATA_DIR>/database.json` 存在的話,先移走。
 
 ### 用 Docker 部署
 
@@ -286,14 +286,14 @@ On the first start, open http://localhost:8080: the page asks for a database (se
 
 - **On the first start**, in the web UI: choose PostgreSQL and enter its address. Given an administrator's account (such as `postgres`), it makes the database and an account that can use nothing else; the administrator's password is used once and never stored.
 - **Later**: 管理 → 資料庫 (Admin → Database) moves everything to another database without a restart. The old one is left as it is.
-- **Environment variable**: `DATABASE_URL=postgres://user:password@host:5432/database` wins over what was chosen in the web UI. If that database is empty on the first start, the content of the existing SQLite file is copied into it.
+- **Environment variable**: `DATABASE_URL=postgres://user:password@host:5432/database` wins over what was chosen in the web UI. If that database is empty on the first start, everything in the database used until then (the SQLite file, or the one chosen in the web UI) is copied into it.
 
 With PostgreSQL:
 
 - Unless the server is on the same machine, connections made with `DATABASE_URL` are encrypted and the certificate is checked. Encryption takes **PostgreSQL 18 or later**: earlier versions only offer a NIST curve there (P-256 by default), which this program does not use. Add `?sslrootcert=/path/ca.pem` for a CA of your own, or `?sslmode=disable` for no encryption within a private network. For a post-quantum key exchange, set `ssl_groups = 'X25519MLKEM768:X25519'` in PostgreSQL (with OpenSSL 3.5 or later).
 - Connect to PostgreSQL directly, not through a pooler in transaction mode (such as PgBouncer). Only one server can use a database at a time.
 - Daily backups are still SQLite files in `<DATA_DIR>/backups`. `filetag-server export-database <file>` writes everything to a new SQLite file at any time, also while the server runs.
-- To go back from `DATABASE_URL` to SQLite: stop the server, run `filetag-server export-database <DATA_DIR>/filetag-new.db` (Docker: `docker compose run --rm filetag export-database /data/filetag-new.db`), replace `DATABASE_URL` with `DB_PATH=<that file>` and start.
+- To go back from `DATABASE_URL` to SQLite: stop the server, run `filetag-server export-database <DATA_DIR>/filetag-new.db` (Docker: `docker compose run --rm filetag export-database /data/filetag-new.db`), replace `DATABASE_URL` with `DB_PATH=<that file>` and start. If there is a `<DATA_DIR>/database.json`, move it away first.
 
 ### Deploy with Docker
 

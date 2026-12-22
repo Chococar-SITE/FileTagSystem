@@ -8,24 +8,29 @@
 //! booleans are converted to what a column is.
 
 use crate::error::Error;
+use futures_util::TryStreamExt;
 use rusqlite::types::Value;
 use rusqlite::ErrorCode;
 use rusqlite::Result;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::config::{Host, SslMode, TargetSessionAttrs};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{accepts, to_sql_checked, FromSql, IsNull, ToSql, Type};
-use tokio_postgres::{Client, Config, NoTls, Row};
+use tokio_postgres::{Client, Config, NoTls, Row, RowStream};
 
 /// Statements kept ready per connection.
 const STATEMENTS: usize = 256;
+
+/// Rows fetched at a time.
+const PAGE: usize = 1000;
 
 /// How to reach a database.
 #[derive(Clone)]
@@ -168,6 +173,44 @@ pub struct Session {
     role: Role,
     live: RefCell<Option<Live>>,
     transaction: Cell<Progress>,
+    /// Has it been connected before?
+    before: Cell<bool>,
+    unread: RefCell<Weak<Mutex<Rows>>>,
+}
+
+/// The answer to a query. A long one is fetched as it is read: with a big
+/// library it would take hundreds of megabytes.
+pub struct Rows {
+    here: VecDeque<Row>,
+    rest: Option<Pin<Box<RowStream>>>,
+}
+
+impl Rows {
+    pub fn next(&mut self) -> Result<Option<Row>> {
+        if self.here.is_empty() {
+            self.fetch(PAGE).map_err(error)?;
+        }
+        Ok(self.here.pop_front())
+    }
+
+    fn fetch(&mut self, most: usize) -> std::result::Result<(), tokio_postgres::Error> {
+        let Some(mut rest) = self.rest.take() else {
+            return Ok(());
+        };
+        let (rows, rest) = wait(async move {
+            let mut rows = Vec::new();
+            while rows.len() < most {
+                match rest.try_next().await? {
+                    Some(row) => rows.push(row),
+                    None => return Ok((rows, None)),
+                }
+            }
+            Ok((rows, Some(rest)))
+        })?;
+        self.here.extend(rows);
+        self.rest = rest;
+        Ok(())
+    }
 }
 
 /// What a connection is for.
@@ -195,17 +238,31 @@ enum Progress {
     Failed,
 }
 
-/// Settings of every connection. The last ones have the server notice soon that
-/// we are gone, and with us our lock.
+/// Settings of every connection. Compiling a query takes longer than ours run.
+/// The last ones have the server notice soon that we are gone, and with us our
+/// lock, even in the middle of a query (not possible if it runs on Windows).
 const SETUP: &str = "SET search_path = public;
     SET client_min_messages = warning;
     SET standard_conforming_strings = on;
+    SET lock_timeout = '10s';
+    SET jit = off;
     SET tcp_keepalives_idle = 30;
     SET tcp_keepalives_interval = 10;
-    SET tcp_keepalives_count = 3;";
+    SET tcp_keepalives_count = 3;
+    DO $$ BEGIN
+        PERFORM set_config('client_connection_check_interval', '5s', false);
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END $$;";
 
-/// How long the previous server gets to end.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Of those that read: somebody is waiting, or has given up long ago. And what
+/// a query looks for matters for how it is best run, more than the time to
+/// think about it.
+const READER: &str = "SET default_transaction_read_only = on;
+    SET statement_timeout = '60s';
+    SET plan_cache_mode = force_custom_plan;";
+
+/// For a server that lets us connect but then does not answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 impl Session {
     pub fn new(target: Arc<Target>, role: Role) -> Self {
@@ -214,10 +271,17 @@ impl Session {
             role,
             live: RefCell::new(None),
             transaction: Cell::new(Progress::None),
+            before: Cell::new(false),
+            unread: RefCell::default(),
         }
     }
 
     fn client(&self) -> Result<Arc<Client>> {
+        // An answer that has not been read blocks the next one.
+        if let Some(rows) = self.unread.take().upgrade() {
+            let mut rows = rows.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.fetch(usize::MAX).map_err(error)?;
+        }
         let mut live = self.live.borrow_mut();
         if let Some(l) = live.as_ref().filter(|l| !l.client.is_closed()) {
             return Ok(l.client.clone());
@@ -230,33 +294,10 @@ impl Session {
             ));
         }
         *live = None;
-        let client = Arc::new(connect(&self.target)?);
-        let (c, role) = (client.clone(), self.role);
-        let ready = wait(async move {
-            let read_only = role == Role::Reader;
-            let mode = format!("{SETUP} SET default_transaction_read_only = {read_only}");
-            c.batch_execute(&mode).await?;
-            if role != Role::SoleWriter {
-                return Ok(true);
-            }
-            let start = tokio::time::Instant::now();
-            loop {
-                let lock = "SELECT pg_try_advisory_lock(7311584027363911)";
-                if c.query_one(lock, &[]).await?.try_get(0)? {
-                    return Ok(true);
-                }
-                if start.elapsed() > PATIENCE {
-                    return Ok(false);
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        });
-        if !ready.map_err(error)? {
-            return Err(failure(
-                ErrorCode::DatabaseLocked,
-                "another server is using this database",
-            ));
-        }
+        // At first the previous server may need a moment to end.
+        let patience = Duration::from_secs(if self.before.get() { 1 } else { 10 });
+        let client = Arc::new(wait(connect(self.target.clone(), self.role, patience))?);
+        self.before.set(true);
         *live = Some(Live {
             client: client.clone(),
             statements: HashMap::new(),
@@ -286,15 +327,26 @@ impl Session {
         error(e)
     }
 
-    pub fn query(&self, sql: &str, values: Vec<Value>) -> Result<Vec<Row>> {
+    pub fn query(&self, sql: &str, values: Vec<Value>) -> Result<Arc<Mutex<Rows>>> {
         let client = self.client()?;
         let st = self.statement(&client, sql)?;
-        wait(async move {
-            let params: Vec<_> = values.into_iter().map(Encoded).collect();
-            let params: Vec<_> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-            client.query(&st, &params).await
-        })
-        .map_err(|e| self.failed(e))
+        let params: Vec<_> = values.into_iter().map(Encoded).collect();
+        let rest = wait(async move { client.query_raw(&st, params).await });
+        let mut rows = Rows {
+            here: VecDeque::new(),
+            rest: Some(Box::pin(rest.map_err(|e| self.failed(e))?)),
+        };
+        // Only a writer has something to undo after an error, so all of them
+        // happen here.
+        let most = if self.role == Role::Reader {
+            PAGE
+        } else {
+            usize::MAX
+        };
+        rows.fetch(most).map_err(|e| self.failed(e))?;
+        let rows = Arc::new(Mutex::new(rows));
+        *self.unread.borrow_mut() = Arc::downgrade(&rows);
+        Ok(rows)
     }
 
     pub fn execute(&self, sql: &str, values: Vec<Value>) -> Result<usize> {
@@ -310,7 +362,7 @@ impl Session {
     }
 
     pub fn execute_many(&self, sql: &str, sets: Vec<Vec<Value>>) -> Result<()> {
-        use futures_util::{stream, StreamExt, TryStreamExt};
+        use futures_util::{stream, StreamExt};
         let client = self.client()?;
         let st = self.statement(&client, sql)?;
         wait(async move {
@@ -360,20 +412,23 @@ impl Session {
     }
 }
 
-fn connect(target: &Target) -> Result<Client> {
+/// Connects, and for the only writer also takes the lock.
+async fn connect(target: Arc<Target>, role: Role, patience: Duration) -> Result<Client> {
     let mut config = target.config.clone();
     config
         .application_name("filetag")
         .connect_timeout(Duration::from_secs(10))
+        // Not a standby, which would refuse every change.
+        .target_session_attrs(TargetSessionAttrs::ReadWrite)
         // Notice a server that is gone without a word.
         .tcp_user_timeout(Duration::from_secs(30))
         .keepalives_idle(Duration::from_secs(30))
         .keepalives_interval(Duration::from_secs(10))
         .keepalives_retries(3);
     let tls = target.tls.clone();
-    wait(async move {
+    let client = timely(async move {
         // The connection is driven by a task of its own, until it ends.
-        Ok(match tls {
+        let client = match tls {
             Some(tls) => {
                 let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls);
                 let (client, connection) = config.connect(tls).await?;
@@ -385,9 +440,41 @@ fn connect(target: &Target) -> Result<Client> {
                 tokio::spawn(connection);
                 client
             }
-        })
+        };
+        client.batch_execute(SETUP).await?;
+        if role == Role::Reader {
+            client.batch_execute(READER).await?;
+        }
+        Ok(client)
     })
-    .map_err(error)
+    .await?;
+    let start = tokio::time::Instant::now();
+    while role == Role::SoleWriter {
+        let lock = "SELECT pg_try_advisory_lock(7311584027363911)";
+        if timely(client.query_one(lock, &[])).await?.get(0) {
+            break;
+        }
+        if start.elapsed() > patience {
+            return Err(failure(
+                ErrorCode::DatabaseLocked,
+                "another server is using this database",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(client)
+}
+
+async fn timely<T>(
+    work: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
+) -> Result<T> {
+    match tokio::time::timeout(ANSWER_WITHIN, work).await {
+        Ok(done) => done.map_err(error),
+        Err(_) => Err(failure(
+            ErrorCode::SystemIoFailure,
+            "error connecting to server: timed out",
+        )),
+    }
 }
 
 fn failure(code: ErrorCode, message: impl Into<String>) -> rusqlite::Error {
@@ -400,6 +487,9 @@ fn failure(code: ErrorCode, message: impl Into<String>) -> rusqlite::Error {
 
 /// The same kind of error as SQLite's, with PostgreSQL's words.
 pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
+    let cause = e.source().map(|c| c.to_string()).unwrap_or_default();
+    // It will not get better by trying again.
+    let refused = ["fatal alert", "invalid peer certificate"];
     let code = match e.code() {
         Some(c) if c.code().starts_with("23") => ErrorCode::ConstraintViolation,
         Some(c) if *c == SqlState::READ_ONLY_SQL_TRANSACTION => ErrorCode::ReadOnly,
@@ -410,18 +500,16 @@ pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
             ErrorCode::DatabaseBusy
         }
         Some(_) => ErrorCode::Unknown,
+        None if refused.iter().any(|r| cause.contains(r)) => ErrorCode::Unknown,
         None => ErrorCode::SystemIoFailure,
     };
-    let message = match (e.as_db_error(), e.source()) {
-        (Some(d), _) => format!("{} (SQLSTATE {})", d.message(), d.code().code()),
-        (None, Some(cause)) => {
-            let mut m = format!("{e}: {cause}");
-            if m.contains("HandshakeFailure") {
-                m += " (PostgreSQL 17 and earlier only offer the curve P-256, which is not used here)";
-            }
-            m
-        }
-        (None, None) => e.to_string(),
+    let message = match e.as_db_error() {
+        Some(d) => format!("{} (SQLSTATE {})", d.message(), d.code().code()),
+        None if cause.is_empty() => e.to_string(),
+        None if cause.contains("HandshakeFailure") => format!(
+            "{e}: {cause} (PostgreSQL 17 and earlier only offer the curve P-256, which is not used here)"
+        ),
+        None => format!("{e}: {cause}"),
     };
     failure(code, message)
 }
@@ -429,11 +517,22 @@ pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
 /// Rewrites a statement in the few places where PostgreSQL has other words for
 /// what SQLite does. Quoted text and comments stay as they are.
 pub fn translate(sql: &str) -> String {
-    // Many ids as one parameter.
-    let sql = sql.replace(
-        "SELECT value FROM json_each(?)",
-        "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS json))",
-    );
+    // Many ids as one parameter. As an array, PostgreSQL knows how many they are
+    // and how common, without which it would often choose a bad plan.
+    let ids = "(CAST(translate(?, '[]', '{}') AS BIGINT[]))";
+    let sql = sql
+        .replace(
+            "NOT IN (SELECT value FROM json_each(?))",
+            &format!("<> ALL {ids}"),
+        )
+        .replace(
+            "IN (SELECT value FROM json_each(?))",
+            &format!("= ANY {ids}"),
+        )
+        .replace(
+            "SELECT value FROM json_each(?)",
+            &format!("SELECT unnest{ids}"),
+        );
     let mut out = String::with_capacity(sql.len() + 32);
     let mut rest = sql.as_str();
     let mut last = 0;
@@ -529,6 +628,19 @@ impl ToSql for Encoded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_server_is_given_up_on() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        for tls in ["disable", "require"] {
+            let url = format!("postgres://me:x@127.0.0.1:{port}/db?sslmode={tls}");
+            let target = Arc::new(Target::parse(&url).unwrap());
+            let e = Session::new(target, Role::Reader).batch("SELECT 1");
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("timed out"), "{e}");
+        }
+    }
 
     #[test]
     fn statements_are_translated() {

@@ -11,6 +11,7 @@
 use super::pg;
 use rusqlite::types::{FromSql, Value, ValueRef};
 use rusqlite::Result;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A connection to the database, whichever it is.
 pub struct Connection(pub(super) Backend);
@@ -186,7 +187,7 @@ impl Statement<'_> {
         let values = params.values();
         Ok(match &mut self.0 {
             Prepared::Lite(st) => Rows::Lite(st.query(lite(&values))?),
-            Prepared::Pg(s, sql) => Rows::Pg(s.query(sql, values)?.into_iter(), None),
+            Prepared::Pg(s, sql) => Rows::Pg(s.query(sql, values)?, None),
         })
     }
 
@@ -221,11 +222,8 @@ impl Statement<'_> {
 
 pub enum Rows<'s> {
     Lite(rusqlite::Rows<'s>),
-    /// All of them, and the current one.
-    Pg(
-        std::vec::IntoIter<tokio_postgres::Row>,
-        Option<tokio_postgres::Row>,
-    ),
+    /// With the current one.
+    Pg(Arc<Mutex<pg::Rows>>, Option<tokio_postgres::Row>),
 }
 
 impl Rows<'_> {
@@ -234,7 +232,7 @@ impl Rows<'_> {
         Ok(match self {
             Rows::Lite(rows) => rows.next()?.map(Row::Lite),
             Rows::Pg(rows, current) => {
-                *current = rows.next();
+                *current = rows.lock().unwrap_or_else(PoisonError::into_inner).next()?;
                 current.as_ref().map(Row::Pg)
             }
         })

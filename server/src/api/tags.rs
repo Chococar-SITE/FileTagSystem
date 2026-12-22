@@ -444,12 +444,20 @@ pub async fn facets(
         .read(move |c| {
             // Count only items the caller may read, so denied subfolders do
             // not leak through the numbers.
-            let mut resolvers: HashMap<i64, Option<crate::perm::Resolver>> = HashMap::new();
+            let storages = match q.storage_id {
+                Some(sid) => vec![sid],
+                None => crate::catalog::list_storages(c)?
+                    .iter()
+                    .map(|s| s.id)
+                    .collect(),
+            };
+            let mut resolvers = HashMap::new();
+            for sid in storages {
+                resolvers.insert(sid, crate::perm::Resolver::load(c, uid, &groups, sid)?);
+            }
             let mut visible = |sid: i64, path: &str| -> bool {
                 resolvers
-                    .entry(sid)
-                    .or_insert_with(|| crate::perm::Resolver::load(c, uid, &groups, sid).ok())
-                    .as_ref()
+                    .get(&sid)
                     .is_some_and(|r| r.check(path, Action::Read))
             };
             search::facets(

@@ -204,9 +204,9 @@ async fn run() -> Result<()> {
     ));
 
     let place = database::configured(&cfg, &keys)?;
-    let site = Site::new(cfg.clone(), keys, jwt_key);
+    let site = Site::new(cfg.clone(), keys.clone(), jwt_key);
     match place {
-        Some(place) => start(&site, place, &cfg)?,
+        Some(place) => start(&site, place, &cfg, &keys)?,
         None => {
             let code = site.ask();
             // Like a password: on the terminal only.
@@ -253,10 +253,10 @@ async fn run() -> Result<()> {
 }
 
 /// Opens the database and puts the server in charge.
-fn start(site: &Arc<Site>, place: Place, cfg: &Config) -> Result<()> {
+fn start(site: &Arc<Site>, place: Place, cfg: &Config, keys: &KeyRing) -> Result<()> {
     let db = match &place {
-        Place::File(path) => at("database", path, database::open(&place, cfg))?,
-        Place::Postgres(_) => database::open(&place, cfg).map_err(|e| {
+        Place::File(path) => at("database", path, database::open(&place, cfg, keys))?,
+        Place::Postgres(_) => database::open(&place, cfg, keys).map_err(|e| {
             let name = database::describe(&place).0;
             Error::internal(format!("database {name}: {e}"))
         })?,

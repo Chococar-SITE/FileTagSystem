@@ -226,18 +226,20 @@ pub async fn status(
 ) -> ApiResult<axum::Json<DatabaseStatus>> {
     super::admin::sys_admin(&state, &p).await?;
     let site = site(&state)?;
-    let (place, encrypted) = site
-        .now()
+    // First: once a move is over, the new database is in charge.
+    let moving = site.moving().clone();
+    let now = site.now();
+    let (place, encrypted) = now
         .place
         .as_ref()
         .map(database::describe)
         .unwrap_or_default();
     Ok(axum::Json(DatabaseStatus {
-        postgres: state.db.is_postgres(),
+        postgres: matches!(now.place, Some(Place::Postgres(_))),
         place,
         encrypted,
         fixed: !site.cfg.database_url.is_empty(),
-        moving: site.moving().clone(),
+        moving,
     }))
 }
 
@@ -313,6 +315,10 @@ impl Site {
             }
         };
         let before = self.now().place.as_ref().map(database::describe);
+        // Now, not when nothing can be written any more.
+        if database::check(to)?.users > 0 {
+            return Err(Error::conflict("the new database already has data in it"));
+        }
         let prepared = database::prepare(to)?;
         let moved = old.db.replace_with(|from| {
             let state = self.state(prepared.open(&self.cfg, Some(from), step)?)?;
