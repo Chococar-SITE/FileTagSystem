@@ -654,6 +654,7 @@ fn action_label(a: &str) -> &str {
     match a {
         "login" => "登入",
         "login.fail" => "登入失敗",
+        "login.pending" => "密碼正確，待驗證碼",
         "tag.apply" => "貼標籤",
         "tag.remove" => "移除標籤",
         "tag.batch" => "批次標籤",

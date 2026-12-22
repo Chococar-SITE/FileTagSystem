@@ -47,21 +47,21 @@ async fn require_visible(state: &AppState, p: &Principal, id: i64) -> ApiResult<
 }
 
 /// The root must be an existing directory on the server.
-fn check_root(root: &str) -> crate::error::Result<String> {
-    let root = root.trim();
+async fn check_root(root: &str) -> ApiResult<String> {
+    let root = root.trim().to_string();
     if root.is_empty() {
-        return Err(Error::invalid("root_path is required"));
+        return Err(Error::invalid("root_path is required").into());
     }
-    let p = std::path::Path::new(root);
-    if !p.is_absolute() {
-        return Err(Error::invalid("root_path must be an absolute path"));
+    let path = std::path::PathBuf::from(&root);
+    if !path.is_absolute() {
+        return Err(Error::invalid("root_path must be an absolute path").into());
     }
-    if !p.is_dir() {
-        return Err(Error::invalid(
-            "root_path is not an existing folder on the server",
-        ));
+    // Off the runtime's threads: asking a dead network mount may take minutes.
+    let is_dir = tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir());
+    if !is_dir {
+        return Err(Error::invalid("root_path is not an existing folder on the server").into());
     }
-    Ok(root.to_string())
+    Ok(root)
 }
 
 pub async fn create(
@@ -85,7 +85,7 @@ pub async fn create(
         .filter(|n| !n.is_empty())
         .ok_or_else(|| Error::invalid("name is required"))?
         .to_string();
-    let root = check_root(req.root_path.as_deref().unwrap_or(""))?;
+    let root = check_root(req.root_path.as_deref().unwrap_or("")).await?;
     let scan = catalog::validate_scan_settings(&req.scan.clone().unwrap_or_default())?;
     let uid = p.user_id;
     let st = state
@@ -136,7 +136,7 @@ pub async fn update(
     let root = match req.root_path.as_deref().map(str::trim) {
         Some(r) if r != current.root_path => {
             require_root_change(&state, &p, id).await?;
-            Some(check_root(r)?)
+            Some(check_root(r).await?)
         }
         _ => None,
     };
@@ -180,7 +180,7 @@ pub async fn set_root(
     Json(req): Json<RootReq>,
 ) -> ApiResult<StatusCode> {
     require_root_change(&state, &p, id).await?;
-    let root = check_root(&req.root_path)?;
+    let root = check_root(&req.root_path).await?;
     let uid = p.user_id;
     state
         .db
@@ -239,6 +239,8 @@ pub async fn remove(
             )
         })
         .await?;
+    // SQLite may give the id to the next storage, which was never scanned.
+    state.jobs.forget(id);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -320,6 +322,7 @@ pub async fn missing(
 }
 
 /// Forgets missing rows (selected ids, and/or every one carrying nothing).
+/// Dropping an item's permission rules takes `admin` on it.
 pub async fn forget_missing(
     State(state): State<AppState>,
     p: Principal,
@@ -327,11 +330,14 @@ pub async fn forget_missing(
     Json(req): Json<ForgetRequest>,
 ) -> ApiResult<axum::Json<CountResponse>> {
     p.require(&state, id, "", Action::Manage).await?;
+    let rules = state.resolver(&p, id).await?;
+    let admin = state.admin_2fa_gate(&p).await.is_ok();
     let uid = p.user_id;
     let count = state
         .db
         .write_tx(move |c| {
-            let n = relink::forget(c, id, &req.ids, req.all_unused)?;
+            let may = |path: &str, a: Action| (a != Action::Admin || admin) && rules.check(path, a);
+            let n = relink::forget(c, id, &req.ids, req.all_unused, &may)?;
             audit::log(
                 c,
                 Some(uid),
@@ -347,6 +353,9 @@ pub async fn forget_missing(
 }
 
 /// Relinks a remembered item to its new path; a relinked folder is rescanned.
+/// Takes `manage` on both places, and `admin` if permission rules move along:
+/// otherwise a manager could take a deny off one folder or put a grant on
+/// another.
 pub async fn relink_file(
     State(state): State<AppState>,
     p: Principal,
@@ -356,14 +365,16 @@ pub async fn relink_file(
     let f = state.db.read(move |c| catalog::get_file(c, fid)).await?;
     let sid = f.storage_id;
     p.require(&state, sid, "", Action::Manage).await?;
-    let raw = req.path.clone();
-    let target = state.files(sid, move |prov| prov.stat(&raw)).await?;
+    p.require(&state, sid, &f.path, Action::Manage).await?;
+    let target = state.stat_for(&p, sid, &req.path, Action::Manage).await?;
+    let admin = state.can(&p, sid, &f.path, Action::Admin).await
+        && state.can(&p, sid, &target.path, Action::Admin).await;
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
     let count = state
         .db
         .write_tx(move |c| {
-            let n = relink::relink(c, fid, &target)? as i64;
+            let n = relink::relink(c, fid, &target, admin)? as i64;
             audit::log(
                 c,
                 Some(uid),

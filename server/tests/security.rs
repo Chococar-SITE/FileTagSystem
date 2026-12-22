@@ -245,6 +245,97 @@ async fn storage_rights_stay_inside_the_storage() {
     );
 }
 
+/// Someone who manages a storage but is no administrator of it can put moved
+/// items back, but not carry permission rules from one place to another or
+/// drop them; and learns nothing about places that are off limits.
+#[tokio::test]
+async fn moving_or_forgetting_items_does_not_move_permissions() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Secret", "Open", "Plain"] {
+        std::fs::create_dir(root.join(d)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |path: Option<&str>, set: serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": bob_id, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(
+            None,
+            json!({"read": true, "write_meta": true, "manage": true}),
+            false,
+        ),
+        rule(Some("Secret/"), json!({"read": true, "manage": true}), true),
+        rule(Some("Open/"), json!({"write_file": true}), false),
+        rule(Some("Plain/"), json!({"read": true}), true),
+    ] {
+        assert_eq!(
+            a.post("/api/permissions", r).await.status,
+            StatusCode::CREATED
+        );
+    }
+    let id_of = |path: &str| {
+        let path = path.to_string();
+        env.db
+            .write_sync(move |c| {
+                c.execute(
+                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?1,?2,1,'missing')
+                     ON CONFLICT(storage_id,path) DO UPDATE SET path_status='missing'",
+                    rusqlite::params![sid, path],
+                )?;
+                Ok(c.query_row("SELECT id FROM files WHERE path=?", [&path], |r| r.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let (secret, open, gone) = (id_of("Secret/"), id_of("Open/"), id_of("Gone/"));
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let relink = |id: i64, to: &str| (format!("/api/files/{id}/relink"), json!({ "path": to }));
+    let forget = format!("/api/storages/{sid}/missing/forget");
+
+    // The deny on Secret/ would end up on GameB/.
+    let (url, body) = relink(secret, "GameB/");
+    assert_eq!(bob.post(&url, body).await.status, StatusCode::FORBIDDEN);
+    // The grant on Open/ would end up there.
+    let (url, body) = relink(open, "GameB/");
+    let r = bob.post(&url, body.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("permission rules"));
+    // Secret/ exists, Nowhere/ does not: the same answer.
+    for to in ["Secret/", "Secret/nothing"] {
+        let (url, body) = relink(gone, to);
+        assert_eq!(
+            bob.post(&url, body).await.status,
+            StatusCode::FORBIDDEN,
+            "{to}"
+        );
+    }
+    for id in [secret, open] {
+        let r = bob.post(&forget, json!({ "ids": [id] })).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    // Without rules both work, and an administrator may do all of it.
+    let (to_gone, body_gone) = relink(gone, "GameB/");
+    assert_eq!(bob.post(&to_gone, body_gone).await.status, StatusCode::OK);
+    let lost = id_of("Lost/");
+    let r = bob.post(&forget, json!({ "ids": [lost] })).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(1)));
+    let (url, body) = relink(open, "GameA/");
+    assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+}
+
 /// Behind a proxy only the address the proxy itself appended counts.
 #[tokio::test]
 async fn forwarded_headers_cannot_be_forged() {

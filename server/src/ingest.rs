@@ -139,9 +139,9 @@ impl<'a> Ingestor<'a> {
     /// `missing`. Only call after a COMPLETE walk — after a cancel the unseen
     /// rows are merely unvisited. `unread` (relative to the scanned folder)
     /// lists places the walk could not look into: rows at or below them are
-    /// left alone, since a failed read is no evidence that anything is gone. The scanned folder itself is excluded (the
-    /// scanner does not emit its root), as are never-scanned rows
-    /// (`last_scanned IS NULL`: tag-only rows).
+    /// left alone, since a failed read is no evidence that anything is gone.
+    /// The scanned folder itself is excluded (the scanner does not emit its
+    /// root), as are never-scanned rows (`last_scanned IS NULL`: tag-only rows).
     pub fn finish(mut self, unread: &[String]) -> Result<i64> {
         self.flush()?;
         let (sid, prefix, start) = (
@@ -243,7 +243,15 @@ pub fn run_scan(
         progress.store(ing.processed(), Ordering::Relaxed);
         true
     })
-    .map_err(Error::invalid)?;
+    .map_err(|e| {
+        // It names the folder on the server, which is not everyone's business.
+        tracing::warn!("scan of storage {storage_id}: {e}");
+        Error::invalid(if prefix.is_empty() {
+            "the storage's folder is not available"
+        } else {
+            "the folder cannot be read"
+        })
+    })?;
     if let Some(e) = failure {
         return Err(e);
     }
@@ -407,6 +415,11 @@ impl Jobs {
                 && matches!(j.status.state.as_str(), "error" | "cancelled")
                 && j.finished.is_some_and(|t| t.elapsed() < wait)
         })
+    }
+
+    /// Drops what is known about scans of a deleted storage.
+    pub fn forget(&self, id: i64) {
+        self.jobs().remove(&id);
     }
 
     pub fn cancel(&self, id: i64) -> bool {

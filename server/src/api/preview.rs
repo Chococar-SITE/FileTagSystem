@@ -25,7 +25,6 @@ use tokio_util::io::ReaderStream;
 const THUMB_MAX_DIM: u32 = 256;
 const THUMB_INPUT_LIMIT: u64 = 50 << 20;
 const ARCHIVE_MAX_ENTRIES: usize = 10_000;
-const ARCHIVE_MAX_SIZE: i64 = 2 << 30;
 /// Bytes of a zip's index read before giving up. Every entry is kept in
 /// memory, so a crafted archive that is nothing but index would exhaust it.
 const ARCHIVE_INDEX_LIMIT: u64 = 16 << 20;
@@ -65,11 +64,10 @@ pub struct Kind {
 }
 
 pub fn kind_for(path: &str) -> Kind {
-    let ext = path
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    let (kind, mime, streamable) = match ext.as_str() {
+    // `README` counts as its own extension.
+    let name = file_name(path).to_ascii_lowercase();
+    let ext = name.rsplit_once('.').map_or(name.as_str(), |(_, e)| e);
+    let (kind, mime, streamable) = match ext {
         "jpg" | "jpeg" => ("image", "image/jpeg", false),
         "png" => ("image", "image/png", false),
         "gif" => ("image", "image/gif", false),
@@ -87,9 +85,15 @@ pub fn kind_for(path: &str) -> Kind {
         "opus" => ("audio", "audio/opus", true),
         "wav" => ("audio", "audio/wav", true),
         "flac" => ("audio", "audio/flac", true),
-        "txt" | "md" | "csv" | "log" | "json" | "yaml" | "yml" | "toml" | "ini" | "go" | "js"
-        | "ts" | "rs" | "py" | "c" | "h" | "cpp" | "java" | "sh" | "srt" | "ass" | "html"
-        | "htm" | "svg" | "xml" | "css" => ("text", "text/plain; charset=utf-8", false),
+        "txt" | "text" | "md" | "markdown" | "rst" | "tex" | "csv" | "tsv" | "log" | "nfo"
+        | "diz" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf"
+        | "properties" | "reg" | "xml" | "html" | "htm" | "svg" | "css" | "scss" | "less"
+        | "srt" | "ass" | "ssa" | "vtt" | "lrc" | "cue" | "m3u" | "m3u8" | "pls" | "opml"
+        | "go" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "vue" | "rs" | "py" | "c" | "h"
+        | "cc" | "cpp" | "hpp" | "cs" | "java" | "kt" | "swift" | "rb" | "php" | "pl" | "lua"
+        | "r" | "sql" | "sh" | "bat" | "cmd" | "ps1" | "gd" | "shader" | "glsl" | "hlsl"
+        | "diff" | "patch" | "sha256" | "md5" | "sfv" | "url" | "readme" | "license"
+        | "changelog" | "makefile" | "dockerfile" => ("text", "text/plain; charset=utf-8", false),
         "docx" => (
             "office",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -131,11 +135,20 @@ pub fn kind_for(path: &str) -> Kind {
     }
 }
 
-/// Strips characters that could break out of a Content-Disposition header.
-pub fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\') && !c.is_control())
-        .collect()
+/// `inline` with the name to save under. The plain form is for old clients:
+/// headers are ASCII, so everything else is replaced there — as is whatever
+/// could end the quoted text. The other form carries the real name.
+fn content_disposition(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '%' => '_',
+            ' '..='~' => c,
+            _ => '_',
+        })
+        .collect();
+    let full = filetag_shared::enc(name);
+    format!("inline; filename=\"{plain}\"; filename*=UTF-8''{full}")
 }
 
 #[derive(Deserialize)]
@@ -295,7 +308,7 @@ async fn raw_at(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("inline; filename=\"{}\"", sanitize_filename(file_name(&fpath))),
+            content_disposition(file_name(&fpath)),
         )
         .header(header::CACHE_CONTROL, "private, max-age=300")
         // Frameable only by our own UI (preview drawer); PDFs need the browser
@@ -400,10 +413,7 @@ async fn archive_at(
     }
     let entries = state
         .files(sid, move |prov| {
-            let (file, fi) = prov.open(&path)?;
-            if fi.size > ARCHIVE_MAX_SIZE {
-                return Err(Error::invalid("archive too large to list"));
-            }
+            let (file, _) = prov.open(&path)?;
             let left = Rc::new(Cell::new(ARCHIVE_INDEX_LIMIT));
             let reader = std::io::BufReader::new(Metered {
                 inner: file,
@@ -507,9 +517,10 @@ async fn thumb_for(
     if kind_for(&source.path).kind != "image" {
         return Err(ApiError(Error::NotFound));
     }
-    // Cache key covers path + mtime + size, so edits invalidate naturally.
+    // Cache key covers path + mtime + size, so edits invalidate naturally;
+    // and a version, for changes in how thumbnails are made.
     let key = hex::encode(Sha256::digest(format!(
-        "{sid}\0{}\0{:?}\0{}",
+        "2\0{sid}\0{}\0{:?}\0{}",
         source.path, source.modified, source.size
     )));
     let cache = state
@@ -517,7 +528,7 @@ async fn thumb_for(
         .data_dir
         .join("thumbnails")
         .join(&key[..2])
-        .join(format!("{key}.png"));
+        .join(key);
     if let Ok(data) = tokio::fs::read(&cache).await {
         // Refresh the entry's age so eviction is least-recently-used.
         let c2 = cache.clone();
@@ -526,7 +537,7 @@ async fn thumb_for(
                 let _ = f.set_modified(std::time::SystemTime::now());
             }
         });
-        return Ok(png(data));
+        return Ok(thumb_response(data));
     }
     let _slot = state.thumb_slots.acquire().await.map_err(Error::internal)?;
     let spath = source.path.clone();
@@ -548,13 +559,13 @@ async fn thumb_for(
             let _ = tokio::fs::write(&cache, &thumb).await;
         }
     }
-    Ok(png(thumb))
+    Ok(thumb_response(thumb))
 }
 
-fn png(data: Vec<u8>) -> Response {
+fn thumb_response(data: Vec<u8>) -> Response {
     (
         [
-            (header::CONTENT_TYPE, "image/png"),
+            (header::CONTENT_TYPE, crate::thumbnail::mime(&data)),
             (header::CACHE_CONTROL, "private, max-age=86400"),
         ],
         data,
@@ -607,6 +618,12 @@ mod tests {
         assert_eq!(kind_for("x.html").mime, "text/plain; charset=utf-8");
         assert_eq!(kind_for("x.svg").kind, "text");
         assert_eq!(kind_for("noext").kind, "unknown");
-        assert_eq!(sanitize_filename("a\"b\r\nc\\d.txt"), "abcd.txt");
+        assert_eq!(kind_for("v1.2/README").kind, "text");
+        assert_eq!(kind_for("v1.mp4/data").kind, "unknown");
+        assert_eq!(
+            content_disposition("第 1\"話\r\n\\.txt"),
+            "inline; filename=\"_ 1_____.txt\"; \
+             filename*=UTF-8''%E7%AC%AC%201%22%E8%A9%B1%0D%0A%5C.txt"
+        );
     }
 }

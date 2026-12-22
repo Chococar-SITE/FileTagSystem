@@ -215,7 +215,9 @@ pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::erro
         if !due || jobs.is_running(st.id) || jobs.gave_up_within(st.id, interval) {
             continue;
         }
-        let root = catalog::provider(&st).and_then(|p| p.local_path(""));
+        // Not checked here: if the folder is gone, the scan reports it, where
+        // people look, and is not tried again on every tick.
+        let root = catalog::provider(&st).map(|p| p.root().to_path_buf());
         match root {
             Ok(root) => {
                 if jobs

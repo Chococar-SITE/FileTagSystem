@@ -68,10 +68,11 @@ impl TokenBucket {
     }
 }
 
-/// Failure counter that locks a key for `lockout` after `max` failures.
 /// Failures in the current window, window start, locked-until.
 type LockState = (u32, Instant, Option<Instant>);
 
+/// Failure counter that locks a key for `lockout` after `max` failures
+/// (0 = never).
 pub struct Lockout {
     inner: Mutex<HashMap<String, LockState>>,
     max: u32,

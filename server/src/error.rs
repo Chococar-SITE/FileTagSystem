@@ -63,10 +63,11 @@ impl From<rusqlite::Error> for Error {
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error::NotFound
-        } else {
-            Error::Io(e)
+        use std::io::ErrorKind as K;
+        match e.kind() {
+            // Below a file, or longer than any name can be: not there either.
+            K::NotFound | K::NotADirectory | K::InvalidFilename => Error::NotFound,
+            _ => Error::Io(e),
         }
     }
 }

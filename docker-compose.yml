@@ -1,5 +1,10 @@
 # Example deployment. Copy .env.example to .env and set APP_MASTER_KEY (and
 # ADMIN_PASSWORD for the first start). Then:  docker compose up -d
+#
+# The server runs as user 65532, not as root. It must be able to write to /data
+# and /keys, and to read your library. Docker prepares the named volumes below
+# for it. To use folders of the host instead (./data:/data), or if you already
+# do, hand them over first:  sudo chown -R 65532:65532 data keys
 services:
   filetag:
     build: .
@@ -9,8 +14,12 @@ services:
       - "8080:8080"
     env_file: .env
     volumes:
-      - ./data:/data            # SQLite DB + thumbnail cache
-      - ./keys:/keys            # generated keyfiles (if APP_MASTER_KEY is unset)
+      - data:/data              # SQLite DB, its daily backups, thumbnail cache
+      - keys:/keys              # generated keyfiles; back this up as well
       # Your files, mounted READ-ONLY — the server never writes to them.
       # Add it in the UI as a storage with root path /library.
       - /path/to/your/library:/library:ro
+
+volumes:
+  data:
+  keys:

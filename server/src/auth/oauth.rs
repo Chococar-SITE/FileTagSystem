@@ -1,7 +1,7 @@
 //! OAuth 2 login with `state` + PKCE (S256) (§6.4). Accounts are linked or
 //! created only from a provider-verified email.
 
-use super::users::get_user;
+use super::users::{get_user, MAX_USERNAME};
 use super::{hash_password, Auth, LoginOutcome};
 use crate::error::{Error, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
@@ -61,6 +61,7 @@ fn derive_username(email: &str) -> String {
     let s: String = local
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(MAX_USERNAME - 8) // room for a number
         .collect();
     if s.is_empty() {
         "user".into()
@@ -194,7 +195,10 @@ impl Auth {
         }
         let provider = provider.to_string();
         let allow_signup = self.oauth_allow_signup;
-        let hash = hash_password(&random_url(24))?; // unusable password for OAuth-only accounts
+        // Unusable password for OAuth-only accounts.
+        let hash = tokio::task::spawn_blocking(|| hash_password(&random_url(24)))
+            .await
+            .map_err(Error::internal)??;
         let uid = self
             .db
             .write(move |c| {
@@ -279,6 +283,7 @@ mod tests {
         assert_ne!(new_state(), new_state());
         assert_eq!(derive_username("a.b+c@x.com"), "a.bc");
         assert_eq!(derive_username("@x"), "user");
+        assert!(derive_username(&"a".repeat(300)).len() < MAX_USERNAME);
     }
 
     #[tokio::test]

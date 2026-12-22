@@ -4,7 +4,7 @@
 //! of index.html's inline scripts, so no `'unsafe-inline'` is needed.
 
 use super::AppState;
-use axum::http::{header, HeaderValue, Request};
+use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::middleware::{from_fn, Next};
 use axum::response::Response;
 use axum::Router;
@@ -58,8 +58,15 @@ pub fn attach(app: Router<AppState>, dist: &Path) -> Router<AppState> {
     let headers = from_fn(move |req: Request<axum::body::Body>, next: Next| {
         let csp = csp.clone();
         async move {
-            let is_asset = req.uri().path().contains('.') && !req.uri().path().ends_with(".html");
+            let is_asset = req.uri().path().contains('.');
             let mut res: Response = next.run(req).await;
+            // Asset names carry a hash of their content, so they never change.
+            // But an asset of another version is answered with index.html (or
+            // an error), and keeping *that* for a year would break the page.
+            let html = |v: &HeaderValue| v.as_bytes().starts_with(b"text/html");
+            let is_asset = is_asset
+                && (res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED)
+                && !res.headers().get(header::CONTENT_TYPE).is_some_and(html);
             let h = res.headers_mut();
             h.insert(header::CONTENT_SECURITY_POLICY, csp);
             h.insert(

@@ -49,6 +49,32 @@ pub fn normalize_dir(p: &str) -> String {
     }
 }
 
+/// Orders names the way people number things: `第2話` before `第10話`, and
+/// without regard to case.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (mut x, mut y) = (a, b);
+    while let (Some(c), Some(d)) = (x.chars().next(), y.chars().next()) {
+        let (n, m) = (digits(x), digits(y));
+        let (order, skip) = if n > 0 && m > 0 {
+            let (p, q) = (
+                x[..n].trim_start_matches('0'),
+                y[..m].trim_start_matches('0'),
+            );
+            (p.len().cmp(&q.len()).then_with(|| p.cmp(q)), (n, m))
+        } else {
+            let order = c.to_lowercase().cmp(d.to_lowercase());
+            (order, (c.len_utf8(), d.len_utf8()))
+        };
+        if order.is_ne() {
+            return order;
+        }
+        (x, y) = (&x[skip.0..], &y[skip.1..]);
+    }
+    // One is the beginning of the other, or they differ in case or zeros only.
+    x.len().cmp(&y.len()).then_with(|| a.cmp(b))
+}
+
 /// Human-readable byte size.
 pub fn format_size(bytes: i64) -> String {
     const K: f64 = 1024.0;
@@ -90,6 +116,25 @@ mod tests {
         assert_eq!(parent_dir("a/"), "");
         assert_eq!(normalize_dir("/a/b"), "a/b/");
         assert_eq!(normalize_dir(""), "");
+    }
+
+    #[test]
+    fn numbers_sort_by_value() {
+        let mut v = vec![
+            "第10話", "b", "第2話", "A", "a", "x1y10", "x1y9", "x01y9", "9", "010", "第2話b", "",
+        ];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            v,
+            [
+                "", "9", "010", "A", "a", "b", "x01y9", "x1y9", "x1y10", "第2話", "第2話b",
+                "第10話"
+            ]
+        );
+        // Far more digits than any integer type holds.
+        let (small, big) = ("1".repeat(40), "2".repeat(40));
+        assert!(natural_cmp(&small, &big).is_lt());
+        assert!(natural_cmp("a", "a").is_eq());
     }
 
     #[test]
