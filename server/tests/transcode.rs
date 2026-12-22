@@ -293,3 +293,22 @@ async fn the_sound_of_a_recording_is_found() {
     let r = w.admin.get(&w.url("video", "GameB/app.ts")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
+
+/// Millions of pictures for one moment: looking ten seconds ahead, there is no
+/// end to them, and the list was kept in memory.
+#[tokio::test]
+async fn a_video_with_too_much_at_once_is_refused() {
+    let Some(mut w) = world().await else { return };
+    let file = Path::new(&w.env.root).join("GameB/dense.flv");
+    let args: Vec<_> = "-f lavfi -i testsrc2=s=64x48:r=25:d=0.2 -c:v flv1"
+        .split(' ')
+        .collect();
+    ffmpeg(&args, &file);
+    let url = w.url("video", "GameB/dense.flv");
+    assert_eq!(w.admin.get(&url).await.status, StatusCode::OK);
+    let mut flv = std::fs::read(&file).unwrap();
+    let picture = b"\x09\0\0\x02\0\0\0\0\0\0\0\x22\0\0\0\0\x0d";
+    flv.extend(picture.repeat(400_000));
+    std::fs::write(&file, flv).unwrap();
+    assert_eq!(w.admin.get(&url).await.status, StatusCode::BAD_REQUEST);
+}
