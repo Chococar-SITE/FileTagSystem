@@ -68,6 +68,21 @@ fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> &'static str {
     "SELECT value FROM json_each(?)"
 }
 
+/// Items carrying one of the values that follow.
+const TAGGED: &str = "SELECT ff.file_id FROM file_fields ff WHERE ff.field_value_id IN";
+
+/// Items carrying one of the values that follow, and all below them. "Below a
+/// folder" is an index range on (storage_id, path): a folder `A/` covers
+/// exactly the paths in ["A/", "A0") since '0' is the byte after '/', and the
+/// root (`''`) covers all. A tagged file covers only itself. Nearest-wins
+/// overrides are checked afterwards (`apply_overrides`).
+const COVERED: &str = "SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id
+    JOIN files t ON t.storage_id = a.storage_id AND t.path >= a.path AND t.path <
+        CASE WHEN a.path = '' THEN '\u{10ffff}'
+             WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0'
+             ELSE a.path || '\u{1}' END
+    WHERE ff.field_value_id IN";
+
 /// Searches; returns hits plus the keyset cursor for the next page.
 pub fn search(
     c: &Connection,
@@ -94,51 +109,24 @@ pub fn search(
         sets.push(ids);
     }
 
+    // Most selective set first so INTERSECT converges early (§5.4 C).
+    sets.sort_by_key(Vec::len);
     let mut args: Vec<Value> = Vec::new();
-    let mut sql = String::from(
-        "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path FROM files f WHERE ",
-    );
-    if inherit {
-        // Candidates: items that are, or sit below, an item carrying a value of
-        // EVERY filter. Driven from the most selective filter's tagged items;
-        // "below a folder" is an index range on (storage_id, path): a folder
-        // `A/` covers exactly the paths in ["A/", "A0") since '0' is the byte
-        // after '/', and the root (`''`) covers all. A tagged file covers only
-        // itself. Nearest-wins overrides are checked afterwards
-        // (apply_overrides).
-        sets.sort_by_key(Vec::len);
-        const COVER: &str = "CASE WHEN a.path = '' THEN '\u{10ffff}' WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || '\u{1}' END";
-        let first = &sets[0];
-        let mut parts = vec![format!(
-            "f.id IN (SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id
-                      JOIN files t ON t.storage_id = a.storage_id AND t.path >= a.path AND t.path < ({})
-                      WHERE ff.field_value_id IN ({}))",
-            COVER,
-            in_clause(first, &mut args)
-        )];
-        for ids in &sets[1..] {
-            parts.push(format!(
-                "EXISTS (SELECT 1 FROM file_fields ff JOIN files a ON a.id = ff.file_id
-                         WHERE ff.field_value_id IN ({}) AND a.storage_id = f.storage_id
-                           AND f.path >= a.path AND f.path < ({COVER}))",
+    let subs: Vec<String> = sets
+        .iter()
+        .map(|ids| {
+            format!(
+                "{} ({})",
+                if inherit { COVERED } else { TAGGED },
                 in_clause(ids, &mut args)
-            ));
-        }
-        sql.push_str(&parts.join(" AND "));
-    } else {
-        // Most selective set first so INTERSECT converges early (§5.4 C).
-        sets.sort_by_key(Vec::len);
-        let subs: Vec<String> = sets
-            .iter()
-            .map(|ids| {
-                format!(
-                    "SELECT file_id FROM file_fields WHERE field_value_id IN ({})",
-                    in_clause(ids, &mut args)
-                )
-            })
-            .collect();
-        sql.push_str(&format!("f.id IN ({})", subs.join(" INTERSECT ")));
-    }
+            )
+        })
+        .collect();
+    let mut sql = format!(
+        "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path FROM files f
+         WHERE f.id IN ({})",
+        subs.join(" INTERSECT ")
+    );
     if let Some(s) = storage {
         sql.push_str(" AND f.storage_id = ?");
         args.push(Value::Integer(s));
