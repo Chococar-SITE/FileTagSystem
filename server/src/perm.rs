@@ -238,10 +238,11 @@ impl Resolver {
 
     /// May the subject take the rule `p` off the item at `path`? Lifting a deny
     /// hands the denied actions back, so it is limited like a grant (§6.3.1):
-    /// nobody but a system admin may lift one that restricts themselves.
+    /// nobody but a system admin may lift one that restricts themselves. And a
+    /// system admin may do so even where a rule denies them `admin`.
     pub fn may_drop(&self, p: &Permission, path: &str) -> bool {
-        self.check(path, Action::Admin)
-            && (!p.is_deny || self.may_hand_out(path, &p.grant) || self.system_admin())
+        self.system_admin()
+            || self.check(path, Action::Admin) && (!p.is_deny || self.may_hand_out(path, &p.grant))
     }
 
     /// May the subject take the rule `p` from one item to another? As if they
@@ -423,19 +424,19 @@ pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
     )?)
 }
 
-/// Revokes a permission. The revoker needs `admin` on the row's resource, and
-/// for a deny a bit more (see [`Resolver::may_drop`]).
+/// Revokes a permission. The revoker needs `admin` on the row's resource or on
+/// the system, and for a deny a bit more (see [`Resolver::may_drop`]).
 pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<Permission> {
     let p = permission_target(c, id)?;
     let (sid, path) = resource_context(c, &p).unwrap_or((0, String::new()));
     let rules = Resolver::load(c, revoker, groups, sid)?;
-    if !rules.check(&path, Action::Admin) {
-        return Err(Error::forbidden());
-    }
     if !rules.may_drop(&p, &path) {
-        return Err(Error::Forbidden(
-            "cannot lift a restriction beyond your own permissions".into(),
-        ));
+        return Err(match rules.check(&path, Action::Admin) {
+            true => {
+                Error::Forbidden("cannot lift a restriction beyond your own permissions".into())
+            }
+            false => Error::forbidden(),
+        });
     }
     c.execute("DELETE FROM permissions WHERE id=?", [id])?;
     ensure_admin_remains(c)?;
@@ -923,6 +924,17 @@ mod tests {
             assert!(forbidden(revoke(c, 10, &[], denied)), "their own deny");
             assert_eq!(revoke(c, 10, &[], given)?.principal_id, 20);
             assert_eq!(revoke(c, 1, &[], denied)?.principal_id, 10);
+            // Whoever administers only this place can deny a system admin
+            // `admin` there, but not keep them from taking that back.
+            let own = grant(c, 10, &[], &storage(1, ADMIN, true))?;
+            assert!(!resolve(c, 1, &[], 1, "a/", Action::Admin)?);
+            assert_eq!(revoke(c, 1, &[], own)?.principal_id, 1);
+            assert!(resolve(c, 1, &[], 1, "a/", Action::Admin)?);
+            // Those denied it on the system itself are no system admins.
+            grant_raw(c, &p(2, ResourceType::System, None, ADMIN, false))?;
+            grant_raw(c, &p(2, ResourceType::System, None, ADMIN, true))?;
+            let given = grant_raw(c, &storage(20, READ, false))?;
+            assert!(forbidden(revoke(c, 2, &[], given)));
             Ok(())
         })
         .unwrap();
