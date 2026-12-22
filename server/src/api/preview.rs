@@ -58,6 +58,46 @@ impl<R: Seek> Seek for Metered<R> {
     }
 }
 
+/// Refuses the end record of a zip64 archive if it claims a larger index than
+/// we would read, and sets `left` to 0. The zip crate reserves memory for whatever that
+/// record claims, before it reads on, and a program that cannot get the memory
+/// it asks for ends at once.
+struct Plausible<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Plausible<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    /// The crate reads each record in one go.
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_exact(buf)?;
+        let number = |at: usize| {
+            let bytes = buf.get(at..at + 8)?;
+            Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        };
+        if let (true, Some(length), Some(entries)) =
+            (buf.starts_with(b"PK\x06\x06"), number(4), number(32))
+        {
+            // No entry takes less than 46 bytes.
+            if length.max(entries.saturating_mul(46)) > ARCHIVE_INDEX_LIMIT {
+                self.left.set(0);
+                return Err(std::io::Error::other("archive index too large"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Seek> Seek for Plausible<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 pub struct Kind {
     pub kind: &'static str,
     pub mime: &'static str,
@@ -571,10 +611,13 @@ async fn archive_at(
         .files(sid, move |prov| {
             let (file, _) = open_permitted(prov, &path, |fi| rules.check_item(fi, Action::Read))?;
             let left = Rc::new(Cell::new(ARCHIVE_INDEX_LIMIT));
-            let reader = std::io::BufReader::new(Metered {
-                inner: file,
+            let reader = Plausible {
+                inner: std::io::BufReader::new(Metered {
+                    inner: file,
+                    left: left.clone(),
+                }),
                 left: left.clone(),
-            });
+            };
             let zip = zip::ZipArchive::new(reader).map_err(|_| {
                 Error::invalid(if left.get() == 0 {
                     "archive too large to list"
