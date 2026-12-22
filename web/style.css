@@ -212,6 +212,7 @@ progress { width: 100%; accent-color: var(--accent); }
 .table tr.warn td { background: rgba(214, 51, 108, .06); }
 .table code { word-break: break-all; }
 .nowrap { white-space: nowrap; }
+.table .detail { margin: 0; max-height: 8em; overflow: auto; }
 .badge.on { background: rgba(43, 138, 62, .14); color: var(--ok); }
 .badge.deny { background: rgba(214, 51, 108, .12); color: var(--danger); }
 .split { display: flex; gap: 14px; align-items: flex-start; }
@@ -284,7 +285,7 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .split > .card:first-child { width: auto; }
   .table { display: block; overflow-x: auto; }
   .table:has(code) { word-break: keep-all; }
-  .table td:has(> code) { min-width: 260px; }
+  .table td:has(> code, > .detail) { min-width: 260px; }
   .table td:has(> .chips) { min-width: 140px; }
   .table td.actions .small:not(.btn) { white-space: normal; text-align: left; }
   .tree { --step: 12px; }

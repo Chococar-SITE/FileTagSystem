@@ -232,13 +232,14 @@ pub async fn add_member(
         .db
         .write_tx(move |c| {
             auth::add_member(c, gid, req.user_id)?;
+            let user = auth::get_user(c, req.user_id)?;
             audit::log(
                 c,
                 Some(uid),
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(gid),
-                Some(json!({"add_user": req.user_id})),
+                Some(json!({"add_user": user.id, "username": user.username})),
             )?;
             Ok(())
         })
@@ -256,6 +257,7 @@ pub async fn remove_member(
     state
         .db
         .write_tx(move |c| {
+            let user = auth::get_user(c, uid)?;
             auth::remove_member(c, gid, uid)?;
             audit::log(
                 c,
@@ -263,7 +265,7 @@ pub async fn remove_member(
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(gid),
-                Some(json!({"remove_user": uid})),
+                Some(json!({"remove_user": uid, "username": user.username})),
             )?;
             Ok(())
         })
@@ -271,18 +273,32 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What the audit log says about a rule. An item's id alone would tell nobody
-/// which one it is.
-fn rule_detail(c: &Connection, p: &Permission) -> serde_json::Value {
-    let mut detail = json!({"principal_type": p.principal_type, "principal_id": p.principal_id,
-           "grant": p.grant, "is_deny": p.is_deny});
-    if p.resource_type == ResourceType::File {
-        if let Ok((sid, path)) = perm::resource_context(c, p) {
+/// What the audit log says about `rules`, each with the storage and path of its
+/// item, if it has one. Ids alone would tell nobody whom and what they were
+/// about.
+pub(super) fn rule_details(
+    c: &Connection,
+    rules: &[Permission],
+    place: impl Fn(&Permission) -> Option<(i64, String)>,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let names = perm::principal_names(c, rules)?;
+    let detail = |p: &Permission| {
+        let mut detail = json!({"principal_type": p.principal_type, "principal_id": p.principal_id,
+            "principal": names.get(&(p.principal_type, p.principal_id)),
+            "grant": p.grant, "is_deny": p.is_deny});
+        if let Some((sid, path)) = place(p) {
             detail["storage_id"] = sid.into();
             detail["path"] = path.into();
         }
-    }
-    detail
+        detail
+    };
+    Ok(rules.iter().map(detail).collect())
+}
+
+fn rule_detail(c: &Connection, p: &Permission) -> Result<Option<serde_json::Value>, Error> {
+    let is_item = p.resource_type == ResourceType::File;
+    let place = |p: &Permission| is_item.then(|| perm::resource_context(c, p).ok()).flatten();
+    Ok(rule_details(c, std::slice::from_ref(p), place)?.pop())
 }
 
 /// Grants (or denies) on behalf of the caller with anti-escalation (§6.3.1).
@@ -342,7 +358,7 @@ pub async fn grant(
                 audit::PERM_GRANT,
                 Some(req.resource_type.as_str()),
                 req.resource_id,
-                Some(rule_detail(c, &req)),
+                rule_detail(c, &req)?,
             )?;
             Ok(id)
         })
@@ -368,7 +384,7 @@ pub async fn revoke(
                 audit::PERM_REVOKE,
                 Some(removed.resource_type.as_str()),
                 removed.resource_id,
-                Some(rule_detail(c, &removed)),
+                rule_detail(c, &removed)?,
             )?;
             Ok(())
         })

@@ -316,6 +316,8 @@ pub async fn merge(
     state
         .db
         .write_tx(move |c| {
+            let (from, into) = (tags::get_value(c, id)?, tags::get_value(c, req.target_id)?);
+            let field = tags::get_field_type(c, from.field_type_id)?;
             tags::merge_value(c, id, req.target_id)?;
             audit::log(
                 c,
@@ -323,7 +325,8 @@ pub async fn merge(
                 audit::VALUE_MERGE,
                 Some("field_value"),
                 Some(id),
-                Some(json!({"into": req.target_id})),
+                Some(json!({"field": field.name, "value": from.value,
+                    "into": into.id, "into_value": into.value})),
             )
         })
         .await?;

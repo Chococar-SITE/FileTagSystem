@@ -11,6 +11,7 @@ use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
 use crate::storage::FileInfo;
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
+use std::collections::HashMap;
 
 /// One permission row relevant to a target.
 #[derive(Debug, Clone, PartialEq)]
@@ -498,6 +499,27 @@ pub fn list_files(c: &Connection, ids: &[i64]) -> Result<Vec<Permission>> {
          FROM permissions WHERE resource_type='file' AND resource_id IN (SELECT value FROM json_each(?))",
     )?;
     let rows = st.query_map([crate::catalog::id_list(ids)], perm_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The names of the users and groups that `rules` are about.
+pub fn principal_names(
+    c: &Connection,
+    rules: &[Permission],
+) -> Result<HashMap<(PrincipalType, i64), String>> {
+    let ids: Vec<i64> = rules.iter().map(|p| p.principal_id).collect();
+    let ids = crate::catalog::id_list(&ids);
+    let mut st = c.prepare(
+        "SELECT TRUE, id, username FROM users WHERE id IN (SELECT value FROM json_each(?))
+         UNION ALL SELECT FALSE, id, name FROM groups WHERE id IN (SELECT value FROM json_each(?))",
+    )?;
+    let rows = st.query_map([&ids, &ids], |r| {
+        let kind = match r.get(0)? {
+            true => PrincipalType::User,
+            false => PrincipalType::Group,
+        };
+        Ok(((kind, r.get(1)?), r.get(2)?))
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

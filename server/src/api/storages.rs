@@ -7,7 +7,7 @@ use crate::db::Connection;
 use crate::error::Error;
 use crate::ingest;
 use crate::models::{Action, Permission};
-use crate::perm::Resolver;
+use crate::perm::{self, Resolver};
 use crate::relink;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -377,6 +377,7 @@ pub async fn forget_missing(
             .db
             .write_tx(move |c| {
                 let gone = targets(c)?;
+                let detail = forgotten(c, id, &gone)?;
                 relink::forget(c, &gone)?;
                 audit::log(
                     c,
@@ -384,7 +385,7 @@ pub async fn forget_missing(
                     audit::FILE_FORGET,
                     Some("storage"),
                     Some(id),
-                    Some(json!({"count": gone.len()})),
+                    Some(detail),
                 )?;
                 Ok(gone.len())
             })
@@ -393,6 +394,27 @@ pub async fn forget_missing(
     Ok(axum::Json(CountResponse {
         count: count as i64,
     }))
+}
+
+/// What the audit log says about the missing rows `gone`, which are about to be
+/// deleted along with their permission rules.
+fn forgotten(c: &Connection, sid: i64, gone: &[i64]) -> Result<serde_json::Value, Error> {
+    let by_id = relink::missing_paths(c, sid, gone)?;
+    let path = |rule: &Permission| rule.resource_id.and_then(|id| by_id.get(&id));
+    let mut paths: Vec<&String> = by_id.values().collect();
+    paths.sort_unstable();
+    let mut detail = json!({
+        "count": gone.len(),
+        "paths": audit::first(paths.into_iter().take(10).map(|p| json!(p))),
+    });
+    let mut rules = perm::list_files(c, gone)?;
+    if !rules.is_empty() {
+        detail["rule_count"] = rules.len().into();
+        rules.sort_by_key(|r| (path(r), r.id));
+        let place = |rule: &Permission| Some((sid, path(rule)?.clone()));
+        detail["rules"] = audit::first(super::admin::rule_details(c, &rules, place)?).into();
+    }
+    Ok(detail)
 }
 
 /// Relinks a remembered item to its new path; a relinked folder is rescanned.

@@ -830,6 +830,98 @@ async fn the_audit_log_says_what_was_removed() {
     assert_eq!(log[3], ("user.delete".into(), json!({"username": "bob"})));
 }
 
+/// So do changes that take something along: a value merged into another, a
+/// membership, and a missing item with its rules.
+#[tokio::test]
+async fn the_audit_log_says_what_went_along() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let field = json!({"name": "角色", "allow_multi": true});
+    let field = a.post("/api/field-types", field).await.json()["id"].clone();
+    let mut values = Vec::new();
+    for name in ["old", "new"] {
+        let v = json!({"field_type_id": field, "value": name});
+        values.push(a.post("/api/field-values", v).await.json()["id"].clone());
+    }
+    let eve = new_user(&mut a, "eve").await;
+    let team = a.post("/api/groups", json!({"name": "team"})).await.json()["id"].clone();
+    let sid = storage(&mut a, &env.root).await;
+    let lib = std::path::Path::new(&env.root).join("Gone");
+    std::fs::create_dir(&lib).unwrap();
+    for i in 0..100 {
+        std::fs::write(lib.join(format!("{i:03}.txt")), b"").unwrap();
+    }
+    let rule = |path: String| {
+        json!({"principal_type": "user", "principal_id": eve, "grant": {"read": true},
+            "is_deny": true, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    for i in 0..30 {
+        let r = a
+            .post("/api/permissions", rule(format!("Gone/{i:03}.txt")))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let r = a.post("/api/permissions", rule("Gone".into())).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    env.db
+        .write_sync(|c| {
+            c.execute_many(
+                &format!("INSERT INTO files(storage_id, path, is_dir) VALUES ({sid}, ?, FALSE)"),
+                (100..400).map(|i| [format!("Gone/{i}.txt")]),
+            )?;
+            Ok(c.execute("UPDATE files SET path_status='missing'", [])?)
+        })
+        .unwrap();
+    let list = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    let items = list["items"].as_array().unwrap();
+    let gone = items.iter().find(|i| i["file"]["path"] == "Gone/").unwrap();
+    std::fs::remove_dir_all(&lib).unwrap();
+
+    let before = audited(&mut a, 0).await.len();
+    let merge = format!("/api/field-values/{}/merge", values[0]);
+    let r = a.post(&merge, json!({"target_id": values[1]})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let members = format!("/api/groups/{team}/members");
+    let r = a.post(&members, json!({ "user_id": eve })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = a.delete(&format!("{members}/{eve}")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let forget = json!({"ids": [gone["file"]["id"]], "below": true});
+    let r = a
+        .post(&format!("/api/storages/{sid}/missing/forget"), forget)
+        .await;
+    assert_eq!(r.json()["count"], 331);
+
+    let log = audited(&mut a, before).await;
+    let merged = json!({"field": "角色", "value": "old", "into": values[1], "into_value": "new"});
+    assert_eq!(log[0], ("field_value.merge".into(), merged));
+    let detail = json!({"add_user": eve, "username": "eve"});
+    assert_eq!(log[1], ("group.change".into(), detail));
+    let detail = json!({"remove_user": eve, "username": "eve"});
+    assert_eq!(log[2], ("group.change".into(), detail));
+    let (action, detail) = &log[3];
+    assert_eq!(action, "file.forget");
+    assert_eq!(
+        (&detail["count"], &detail["rule_count"]),
+        (&json!(331), &json!(31))
+    );
+    let paths = detail["paths"].as_array().unwrap();
+    assert_eq!(
+        (&paths[0], &paths[1]),
+        (&json!("Gone/"), &json!("Gone/000.txt"))
+    );
+    let rules = detail["rules"].as_array().unwrap();
+    assert_eq!(
+        rules[0],
+        json!({"principal_type": "user", "principal_id": eve, "principal": "eve", "is_deny": true,
+            "grant": rules[0]["grant"], "storage_id": sid, "path": "Gone/"})
+    );
+    assert_eq!(rules[0]["grant"]["read"], true);
+    // Some of so many are enough.
+    assert_eq!(paths.len(), 10);
+    assert!((5..=20).contains(&rules.len()), "{}", rules.len());
+}
+
 /// Over HTTPS every cookie that gets somebody in is `Secure`.
 #[tokio::test]
 async fn cookies_are_secure_over_https() {

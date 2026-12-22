@@ -17,6 +17,7 @@ use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_query_map;
+use serde_json::Value;
 use wasm_bindgen::JsCast;
 
 const ACTIONS: [(&str, &str, &str); 6] = [
@@ -780,6 +781,58 @@ fn action_label(a: &str) -> &str {
         "file.relink" => "重新對應路徑",
         "cover.set" => "設定封面",
         "2fa.change" => "兩步驟驗證異動",
+/// What an entry says beyond that, in words; `None` where it is shown as it is
+/// written.
+fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
+    let d: Value = serde_json::from_str(detail).ok()?;
+    let text = |key: &str| d[key].as_str();
+    let line = match action {
+        "field_value.merge" => format!(
+            "{}：{} → {}",
+            text("field")?,
+            text("value")?,
+            text("into_value")?
+        ),
+        "group.change" if !d["add_user"].is_null() => format!("加入 {}", text("username")?),
+        "group.change" if !d["remove_user"].is_null() => format!("移出 {}", text("username")?),
+        "file.forget" => {
+            let some = |key: &str, count: &str, one: &dyn Fn(&Value) -> String| {
+                let shown: Vec<String> = d[key].as_array()?.iter().map(one).collect();
+                let all = d[count].as_u64()? as usize;
+                let more = if all > shown.len() { "…" } else { "" };
+                Some((all, shown.join("、") + more))
+            };
+            let path = |p: &Value| match p.as_str().unwrap_or_default() {
+                "" => "/".to_string(),
+                p => p.to_string(),
+            };
+            let rule = |r: &Value| {
+                let grant: PermSet = serde_json::from_value(r["grant"].clone()).unwrap_or_default();
+                let may = ACTIONS.iter().filter(|(key, _, _)| get(&grant, key));
+                let may: Vec<&str> = may.map(|(_, label, _)| *label).collect();
+                let who = match r["principal"].as_str() {
+                    Some(name) => name.to_string(),
+                    None => format!("#{}", r["principal_id"]),
+                };
+                let effect = if r["is_deny"] == true {
+                    "拒絕"
+                } else {
+                    "允許"
+                };
+                format!("{}：{effect} {who} {}", path(&r["path"]), may.join("／"))
+            };
+            let (n, paths) = some("paths", "count", &path)?;
+            let mut lines = vec![format!("{n} 項：{paths}")];
+            if let Some((n, rules)) = some("rules", "rule_count", &rule) {
+                lines.push(format!("連同 {n} 條權限規則：{rules}"));
+            }
+            return Some(lines);
+        }
+        _ => return None,
+    };
+    Some(vec![line])
+}
+
         "database.move" => "搬移資料庫",
         other => other,
     }
@@ -830,9 +883,12 @@ fn AuditTab(ctx: AdminCtx) -> impl IntoView {
                     <tr class:warn=matches!(&*e.action, "login.fail" | "login.locked")>
                         <td class="nowrap small">{e.created_at.clone()}</td>
                         <td>{move || name_of(e.user_id)}</td>
-                        <td>{action_label(&e.action).to_string()}</td>
+                        <td class="nowrap">{action_label(&e.action).to_string()}</td>
                         <td class="small">{e.resource_type.clone().map(|t| format!("{t} #{}", e.resource_id.map(|i| i.to_string()).unwrap_or_default())).unwrap_or_default()}</td>
-                        <td><code class="small">{e.detail.clone().unwrap_or_default()}</code></td>
+                        <td>{match e.detail.as_deref().and_then(|d| detail_lines(&e.action, d)) {
+                            Some(lines) => lines.into_iter().map(|l| view! { <p class="small detail">{l}</p> }).collect_view().into_any(),
+                            None => view! { <code class="small">{e.detail.clone().unwrap_or_default()}</code> }.into_any(),
+                        }}</td>
                     </tr>
                 </For>
             </tbody>
@@ -1124,6 +1180,49 @@ fn StorageSettings(st: Storage, editing: RwSignal<bool>, on_change: Callback<()>
         <form class="stack" on:submit=save>
             <StorageFields f=form/>
             <p class="hint">"變更根目錄時，資料夾結構必須相同；所有標籤會保留，儲存後會自動重新掃描找出對不上的項目。"</p>
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn audit_details_in_words() {
+        let lines = |action, detail: Value| detail_lines(action, &detail.to_string());
+        let merged = json!({"field": "角色", "value": "a", "into": 3, "into_value": "b"});
+        let want = Some(vec!["角色：a → b".to_string()]);
+        assert_eq!(lines("field_value.merge", merged), want);
+        let joined = json!({"add_user": 3, "username": "eve"});
+        assert_eq!(lines("group.change", joined).unwrap(), ["加入 eve"]);
+        let left = json!({"remove_user": 3, "username": "eve"});
+        assert_eq!(lines("group.change", left).unwrap(), ["移出 eve"]);
+        let rule = |who: Value, deny| {
+            json!({"principal_type": "user", "principal_id": 3, "principal": who, "is_deny": deny,
+                "grant": PermSet { read: true, manage: true, ..Default::default() },
+                "storage_id": 1, "path": "S/"})
+        };
+        let cleared = json!({"count": 3, "paths": ["S/", "S/a"], "rule_count": 2,
+            "rules": [rule("eve".into(), true), rule(Value::Null, false)]});
+        assert_eq!(
+            lines("file.forget", cleared).unwrap(),
+            [
+                "3 項：S/、S/a…",
+                "連同 2 條權限規則：S/：拒絕 eve 讀取／管理、S/：允許 #3 讀取／管理"
+            ]
+        );
+        // Entries of earlier versions have no names in them.
+        for (action, detail) in [
+            ("field_value.merge", json!({"into": 3})),
+            ("group.change", json!({"add_user": 3})),
+            ("group.change", json!({"deleted": "team"})),
+            ("file.forget", json!({"count": 2})),
+            ("tag.batch", json!({"count": 2})),
+        ] {
+            assert_eq!(lines(action, detail), None, "{action}");
+        }
+        assert_eq!(detail_lines("file.forget", "?"), None);
+    }
+}
             <div class="row"><button class="btn primary" type="submit">"儲存"</button>
                 <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
         </form>

@@ -1161,7 +1161,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
   - 資料庫:`database.move`
-- 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組記下名稱,撤銷權限記下對象與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。
+- 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組、異動群組成員、合併標籤值(連同欄位)都記下名稱,授予與撤銷權限記下對象(含名稱)與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。`file.forget` 記下總數與前 10 個路徑,以及一併刪除的權限規則(總數 `rule_count`,與篇幅容許的前幾條)。
 - **寫入與被稽核的操作同交易**,確保「做了就一定留痕」;查詢另走唯讀連線。
 - 保留 `AUDIT_RETENTION_DAYS` 天(§8.11)。
 
