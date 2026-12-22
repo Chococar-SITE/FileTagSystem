@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::storage::{LocalProvider, Provider};
 use filetag_scanner::ndjson::FileRecord;
 use filetag_scanner::scan::{walk, ScanOptions};
+use filetag_shared::paths::{ancestor_paths, file_name, parent_dir};
 use filetag_shared::{ScanSettings, ScanStatus};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -143,18 +144,19 @@ impl<'a> Ingestor<'a> {
         Ok(())
     }
 
-    /// Flushes, then flags rows under `prefix` that this scan did not see as
-    /// `missing`, as far as `gone` confirms it: the walk passes over links, and
-    /// rows made for a tag meanwhile were never scanned. Only call after a
-    /// COMPLETE walk — after a cancel the unseen rows are merely unvisited.
-    /// `unread` (relative to the scanned folder) lists places the walk could
-    /// not look into: rows at or below them are left alone, since a failed read
-    /// is no evidence that anything is gone. The scanned folder itself, which
-    /// the scanner does not emit, is there, and so are those above it.
+    /// Flushes, then has another look at the rows under `prefix` that this scan
+    /// did not see: the walk passes over links and excluded names, and rows made
+    /// for a tag were never scanned. Those that `wrong` returns change between
+    /// `missing` and `ok`. Only call after a COMPLETE walk — after a cancel the
+    /// unseen rows are merely unvisited. `unread` (relative to the scanned
+    /// folder) lists places the walk could not look into: nothing at or below
+    /// them becomes missing, since a failed read is no evidence that anything is
+    /// gone. The scanned folder itself, which the scanner does not emit, is
+    /// there, and so are those above it.
     pub fn finish(
         mut self,
         unread: &[String],
-        gone: impl FnOnce(Vec<Known>) -> Result<Vec<Known>>,
+        wrong: impl FnOnce(Vec<Known>) -> Result<Vec<Known>>,
     ) -> Result<Scanned> {
         self.flush()?;
         let (sid, prefix, start) = (
@@ -171,29 +173,35 @@ impl<'a> Ingestor<'a> {
         };
         let unseen = |c: &Connection| -> Result<Vec<Known>> {
             let mut st = c.prepare(
-                "SELECT id, path FROM files
+                "SELECT id, path, path_status = 'missing' FROM files
                  WHERE storage_id=? AND (last_scanned IS NULL OR last_scanned < ?)
-                   AND path_status <> 'missing'
                    AND substr(path, 1, length(?)) = ? AND path <> ?",
             )?;
             let rows = st.query_map(params![sid, start, prefix, prefix, prefix], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok(Known {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    missing: r.get(2)?,
+                })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         };
-        let mut candidates = self.db.read_sync(unseen)?;
-        candidates.retain(|(_, path)| !excluded_by(&settings, path) && !unknown(path));
+        let mut rows = self.db.read_sync(unseen)?;
+        rows.retain(|r| r.missing || !(excluded_by(&settings, &r.path) || unknown(&r.path)));
         // This touches the disk, so not while holding a connection.
-        let gone: HashSet<Known> = gone(candidates)?.into_iter().collect();
+        let wrong: HashSet<Known> = wrong(rows)?.into_iter().collect();
         self.db.write_tx_sync(|tx| {
-            if !gone.is_empty() {
+            if !wrong.is_empty() {
                 // Some may have been moved to where they are now since then.
-                let still = unseen(tx)?.into_iter().filter(|row| gone.contains(row));
-                let ids: Vec<i64> = still.map(|(id, _)| id).collect();
-                tx.execute(
-                    "UPDATE files SET path_status='missing' WHERE id IN (SELECT value FROM json_each(?))",
-                    [catalog::id_list(&ids)],
-                )?;
+                let mut rows = unseen(tx)?;
+                rows.retain(|r| wrong.contains(r));
+                for (missing, status) in [(false, "missing"), (true, "ok")] {
+                    let ids = rows.iter().filter(|r| r.missing == missing).map(|r| r.id);
+                    tx.execute(
+                        "UPDATE files SET path_status=? WHERE id IN (SELECT value FROM json_each(?))",
+                        params![status, catalog::id_list(&ids.collect::<Vec<_>>())],
+                    )?;
+                }
             }
             if prefix.is_empty() {
                 catalog::mark_scanned(tx, sid, &ts())?;
@@ -213,46 +221,57 @@ impl<'a> Ingestor<'a> {
     }
 }
 
-/// Id and path of a remembered item.
-pub type Known = (i64, String);
+/// A remembered item, and whether it is flagged as `missing`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Known {
+    pub id: i64,
+    pub path: String,
+    pub missing: bool,
+}
 
-/// Which of `rows` are no longer there, in the storage whose folder is `root`.
-fn gone(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<Known>> {
+/// Which of `rows` are flagged wrongly, in the storage whose folder is `root`:
+/// as missing though they are there, or the reverse. A row whose folder cannot
+/// be read is right for all one can tell.
+fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<Known>> {
     let prov = LocalProvider::new(root)?;
-    rows.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-    let mut out: Vec<Known> = Vec::new();
-    let mut gone_dir: Option<String> = None;
-    for (id, path) in rows {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::conflict("cancelled"));
-        }
-        let below = gone_dir.as_deref().is_some_and(|dir| path.starts_with(dir));
-        if below || !exists(&prov, &path) {
-            if !below && path.ends_with('/') {
-                gone_dir = Some(path.clone());
+    // Folder by folder, each one after those above it.
+    rows.sort_by_cached_key(|r| parent_dir(&r.path));
+    let mut out = Vec::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    for rows in rows.chunk_by(|a, b| parent_dir(&a.path) == parent_dir(&b.path)) {
+        let dir = parent_dir(&rows[0].path);
+        let names = match ancestor_paths(&dir).iter().any(|d| gone.contains(&**d)) {
+            true => Err(Error::NotFound),
+            false => prov.names(&dir),
+        };
+        for row in rows {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::conflict("cancelled"));
             }
-            out.push((id, path));
+            // Asking the disk for each name that is not listed would not do: it
+            // may answer to another spelling, and settling that takes reading
+            // the whole folder again.
+            let there = match &names {
+                Ok(names) if names.contains(file_name(&row.path)) => match prov.stat(&row.path) {
+                    Ok(fi) => fi.path == row.path, // or a file is now a folder, or the reverse
+                    Err(Error::NotFound | Error::PathEscape) => false,
+                    Err(_) => continue,
+                },
+                Ok(_) | Err(Error::NotFound | Error::PathEscape) => false,
+                Err(_) => continue,
+            };
+            if !there && row.path.ends_with('/') {
+                gone.insert(&row.path);
+            }
+            if there == row.missing {
+                out.push(row.clone());
+            }
         }
     }
     if !root.is_dir() {
         return Err(Error::conflict("the storage's folder is not available"));
     }
     Ok(out)
-}
-
-/// Whether `path` can still be opened, or may be there for all one can tell.
-fn exists(prov: &LocalProvider, path: &str) -> bool {
-    // Usually this settles it, without reading the folder for its names. Only
-    // names that are not valid Unicode are not found this way.
-    let on_disk = prov.root().join(path);
-    let quick = std::fs::symlink_metadata(on_disk).map_err(Error::from);
-    if matches!(quick, Err(Error::NotFound)) && !path.contains(char::REPLACEMENT_CHARACTER) {
-        return false;
-    }
-    match prov.stat(path) {
-        Ok(fi) => fi.path == path, // else a file is now a folder, or the reverse
-        Err(e) => !matches!(e, Error::NotFound | Error::PathEscape),
-    }
 }
 
 /// What a completed scan covered.
@@ -345,7 +364,7 @@ pub fn run_scan(
             "the storage folder is empty; nothing was marked missing",
         ));
     }
-    let scanned = ing.finish(&report.unread, |rows| gone(&top, rows, cancel))?;
+    let scanned = ing.finish(&report.unread, |rows| wrong(&top, rows, cancel))?;
     progress.store(scanned.items, Ordering::Relaxed);
     Ok(scanned)
 }
@@ -564,7 +583,10 @@ mod tests {
         }
         // Of the rows this scan did not see, only what is really gone counts.
         let there = |rows: Vec<Known>| {
-            assert_eq!(rows.iter().map(|r| &r.1).collect::<Vec<_>>(), ["tagonly/"]);
+            assert_eq!(
+                rows.iter().map(|r| &r.path).collect::<Vec<_>>(),
+                ["tagonly/"]
+            );
             Ok(Vec::new())
         };
         assert_eq!(ing.finish(&[], there).unwrap().items, 4);
@@ -578,10 +600,14 @@ mod tests {
             })
             .unwrap();
         assert!(last.is_some(), "full scan records completion");
+        let gone = |mut rows: Vec<Known>| {
+            rows.retain(|r| !r.missing);
+            Ok(rows)
+        };
         std::thread::sleep(std::time::Duration::from_millis(2));
         // Rescan only "a/" with nothing inside: a/x.txt → missing, but neither
         // "a/" itself (not emitted for the scan root) nor anything outside.
-        Ingestor::new(&db, 1, "a/").finish(&[], Ok).unwrap();
+        Ingestor::new(&db, 1, "a/").finish(&[], gone).unwrap();
         assert_eq!(status(&db, "a/x.txt"), "missing");
         assert_eq!(status(&db, "a/"), "ok");
         assert_eq!(status(&db, "b/y.txt"), "ok");
@@ -595,10 +621,10 @@ mod tests {
         for r in [rec("a/", true), rec("ab.txt", false), rec("c.txt", false)] {
             ing.push(r).unwrap();
         }
-        ing.finish(&[], Ok).unwrap();
+        ing.finish(&[], gone).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         Ingestor::new(&db, 1, "")
-            .finish(&["a/".into(), "c.txt".into()], Ok)
+            .finish(&["a/".into(), "c.txt".into()], gone)
             .unwrap();
         for (path, want) in [
             ("a/", "ok"),

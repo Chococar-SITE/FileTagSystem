@@ -193,6 +193,13 @@ impl LocalProvider {
         let mut names = Vec::new();
         for c in inside.map_err(|_| Error::PathEscape)?.components() {
             let name = c.as_os_str().to_string_lossy().into_owned();
+    /// The names in a folder, as they are shown.
+    pub fn names(&self, rel: &str) -> Result<HashSet<String>> {
+        std::fs::read_dir(self.resolve(rel)?)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect()
+    }
+
             at.push(entry_named(&at, &name)?);
             names.push(name);
         }
