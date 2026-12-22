@@ -3,7 +3,7 @@
 //! (or stronger) permission on top (§6.3).
 
 use crate::error::{Error, Result};
-use filetag_shared::paths::{ancestor_paths, file_name, natural_cmp, normalize_dir};
+use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -118,17 +118,23 @@ pub fn stat_permitted(
     let ok = match &found {
         Ok(fi) => may(fi),
         Err(_) => {
-            let mut above = ancestor_paths(rel).into_iter().skip(1);
-            match above.find_map(|dir| Some((prov.stat(&dir).ok()?.real, dir))) {
-                Some((Some(real), dir)) => may(&FileInfo {
+            // The last folder that is there. Below one that is not, there is
+            // nothing either, so this takes a few looks however deep `rel` is.
+            let ends: Vec<usize> = rel.match_indices('/').map(|(i, _)| i).collect();
+            let there = ends.partition_point(|&i| prov.stat(&rel[..i]).is_ok());
+            let real = there.checked_sub(1).and_then(|last| {
+                let (dir, below) = rel.split_at(ends[last] + 1);
+                let real = normalize_dir(&prov.stat(dir).ok()?.real?);
+                Some(format!("{real}{below}"))
+            });
+            real.is_none()
+                || may(&FileInfo {
                     path: rel.to_string(),
                     is_dir: false,
                     size: 0,
                     modified: None,
-                    real: Some(format!("{real}{}", &rel[dir.len()..])),
-                }),
-                _ => true,
-            }
+                    real,
+                })
         }
     };
     if ok {
@@ -350,6 +356,10 @@ impl LocalProvider {
     }
 }
 
+/// No file system holds a longer path. This is what Windows allows, in UTF-16
+/// units, and as many bytes as the scanner takes; Linux stops at 4096 bytes.
+const MAX_PATH: usize = 32_767;
+
 /// Lexically normalizes a root-relative path: rejects control characters and
 /// drive/root prefixes, drops `.`/empty segments, and collapses `..` against a
 /// virtual root so it can never climb out. Returns the path without leading or
@@ -382,7 +392,11 @@ pub fn clean_rel(rel: &str) -> Result<String> {
             }
         }
     }
-    Ok(parts.join("/"))
+    let clean = parts.join("/");
+    if clean.encode_utf16().count() > MAX_PATH {
+        return Err(Error::NotFound);
+    }
+    Ok(clean)
 }
 
 fn lexical_clean(p: &Path) -> PathBuf {
@@ -666,6 +680,8 @@ mod tests {
         assert_eq!(p.stat("x/../a/./b").unwrap().path, "a/b/");
         assert_eq!(p.list_dir("../a/b").unwrap()[0].path, "a/b/f.txt");
         assert_eq!(clean_rel("/../x/../../y/").unwrap(), "y");
+        assert!(clean_rel(&"字".repeat(MAX_PATH)).is_ok());
+        assert!(clean_rel(&"字".repeat(MAX_PATH + 1)).is_err());
         assert!(matches!(p.open("a/"), Err(Error::IsDir)));
         assert!(matches!(p.stat("nope"), Err(Error::NotFound)));
     }
