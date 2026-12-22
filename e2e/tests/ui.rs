@@ -781,7 +781,9 @@ fn keyboard_double_click_and_phone() {
         serde_json::json!({"name": "lib", "root_path": server.library}),
     );
     ui.go("/browser");
-    ui.open("作品A");
+    ui.wait_count(".row-item", 2);
+    ui.double_click(".row-item .name");
+    ui.wait_text("decodeURIComponent(location.search)", "?s=1&p=作品A/");
     ui.row_button("readme.txt", "預覽").focus().unwrap();
     ui.tab.press_key("Enter").unwrap();
     ui.see("<b>not html</b>");

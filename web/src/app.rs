@@ -275,12 +275,17 @@ fn ToBrowser() -> impl IntoView {
 
 /// A double click counts as one. After the first the list may have changed,
 /// and the second would revoke the next rule, or apply another tag, as well;
-/// or it would send a form again that stays filled in.
+/// or it would send a form again that stays filled in. In a list of files it
+/// would open something in the folder that the first has opened; the boxes
+/// there may be ticked as fast as one likes.
 fn one_click(ev: MouseEvent) {
     let target: web_sys::Element = event_target(&ev);
     if ev.detail() > 1
         && matches!(
-            target.closest(".actions button, [type=submit], .pick-item, .facet-item, .chip-x"),
+            target.closest(
+                ".actions button, [type=submit], .pick-item, .facet-item, .chip-x, \
+                 .row-item :is(a, button)"
+            ),
             Ok(Some(_))
         )
     {
