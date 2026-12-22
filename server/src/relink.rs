@@ -3,12 +3,13 @@
 //! remembered about them (tags, cover, permissions) to their new path.
 
 use crate::catalog::{files_by_ids, get_file};
+use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::storage::FileInfo;
 use crate::tags::direct_chips;
 use filetag_shared::{MissingItem, MissingList};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
 
 const LIST_CAP: usize = 500;
@@ -33,7 +34,7 @@ fn present_by_name(c: &Connection, storage_id: i64, wanted: &HashSet<String>) ->
     )?;
     let mut rows = st.query([storage_id])?;
     while let Some(r) = rows.next()? {
-        let path = r.get_ref(0)?.as_str().map_err(Error::internal)?;
+        let path = r.text(0)?;
         let name = file_name(path);
         if !wanted.contains(name) {
             continue;
@@ -65,7 +66,7 @@ fn twin<'a>(
 fn missing_below(c: &Connection, storage_id: i64, dir: &str) -> Result<Vec<(String, Option<i64>)>> {
     // `A/` covers exactly the paths in ["A/", "A0"): '0' is the byte after '/'.
     let end = format!("{}0", dir.trim_end_matches('/'));
-    let mut st = c.prepare_cached(
+    let mut st = c.prepare(
         "SELECT path, size_bytes FROM files
          WHERE storage_id=? AND path_status='missing' AND path > ? AND path < ? AND NOT is_dir
          LIMIT 20",
@@ -123,7 +124,7 @@ pub fn missing_items(
         let mut rows = st.query([storage_id])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            if visible(r.get_ref(1)?.as_str().map_err(Error::internal)?) {
+            if visible(r.text(1)?) {
                 out.push(r.get(0)?);
             }
         }
@@ -162,7 +163,7 @@ pub fn missing_items(
             continue;
         };
         let permissions = c
-            .prepare_cached(
+            .prepare(
                 "SELECT count(*) FROM permissions WHERE resource_type='file' AND resource_id=?",
             )?
             .query_row([id], |r| r.get(0))?;
@@ -234,10 +235,7 @@ pub fn forget(
         ))?;
         let mut rows = st.query([storage_id])?;
         while let Some(r) = rows.next()? {
-            if may(
-                r.get_ref(1)?.as_str().map_err(Error::internal)?,
-                Action::Manage,
-            ) {
+            if may(r.text(1)?, Action::Manage) {
                 targets.push(r.get(0)?);
             }
         }
@@ -258,7 +256,7 @@ pub fn forget(
         // one would later show some unrelated new file.
         c.execute(
             "UPDATE files SET thumbnail_path=NULL WHERE thumbnail_path LIKE 'file:%'
-               AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS INTEGER))",
+               AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS BIGINT))",
             [],
         )?;
     }
@@ -304,6 +302,7 @@ pub fn relink(c: &Connection, file_id: i64, target: &FileInfo, admin: bool) -> R
     let mut n = 0;
     for (id, path) in rows {
         let new_path = format!("{}{}", target.path, &path[old.path.len()..]);
+        crate::catalog::must_fit(c, &new_path)?;
         let existing: Option<i64> = c
             .query_row(
                 "SELECT id FROM files WHERE storage_id=? AND path=?",
@@ -322,12 +321,13 @@ pub fn relink(c: &Connection, file_id: i64, target: &FileInfo, admin: bool) -> R
             Some(tid) => {
                 // Multi-value fields: add; single-value: keep the target's own value.
                 c.execute(
-                    "INSERT OR IGNORE INTO file_fields(file_id, field_type_id, field_value_id)
+                    "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
                      SELECT ?1, ff.field_type_id, ff.field_value_id FROM file_fields ff
                      JOIN field_types ft ON ft.id = ff.field_type_id
                      WHERE ff.file_id=?2
                        AND (ft.allow_multi OR NOT EXISTS
-                            (SELECT 1 FROM file_fields t WHERE t.file_id=?1 AND t.field_type_id=ff.field_type_id))",
+                            (SELECT 1 FROM file_fields t WHERE t.file_id=?1 AND t.field_type_id=ff.field_type_id))
+                     ON CONFLICT DO NOTHING",
                     params![tid, id],
                 )?;
                 c.execute(
@@ -397,13 +397,13 @@ mod tests {
         db.write_sync(|c| {
             c.execute_batch(
                 "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
-                 INSERT INTO field_types(id,name,allow_multi) VALUES (1,'作品',0),(2,'角色',1);
+                 INSERT INTO field_types(id,name,allow_multi) VALUES (1,'作品',FALSE),(2,'角色',TRUE);
                  INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'A','/1/'),(2,1,'B','/2/'),(3,2,'x','/3/'),(4,2,'y','/4/');
                  INSERT INTO files(id,storage_id,path,is_dir,path_status) VALUES
-                   (10,1,'Old/',1,'missing'),(11,1,'Old/a.png',0,'missing'),(12,1,'Old/sub/',1,'missing'),
-                   (20,1,'New/',1,'ok'),(21,1,'New/a.png',0,'ok'),(30,1,'Other/',1,'ok');
+                   (10,1,'Old/',TRUE,'missing'),(11,1,'Old/a.png',FALSE,'missing'),(12,1,'Old/sub/',TRUE,'missing'),
+                   (20,1,'New/',TRUE,'ok'),(21,1,'New/a.png',FALSE,'ok'),(30,1,'Other/',TRUE,'ok');
                  INSERT INTO file_fields VALUES (10,1,1),(10,2,3),(11,2,4),(20,1,2);
-                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',5,'file',10,1);
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',5,'file',10,TRUE);
                  UPDATE files SET thumbnail_path='file:11' WHERE id=30;",
             )?;
             // missing list: tagged first, with a same-name candidate
@@ -446,7 +446,7 @@ mod tests {
                  INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'v','/1/');
                  INSERT INTO files(id,storage_id,path,path_status) VALUES (1,1,'gone.txt','missing'),(2,1,'tagged.txt','missing'),(3,1,'here.txt','ok');
                  INSERT INTO file_fields VALUES (2,1,1);
-                 INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',1,'file:1'),(9,1,'B/',1,'file:3');",
+                 INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',TRUE,'file:1'),(9,1,'B/',TRUE,'file:3');",
             )?;
             let any = |_: &str, _: Action| true;
             assert_eq!(forget(c, 1, &[3], true, &any)?, 1); // here.txt untouched; gone.txt removed
@@ -454,12 +454,11 @@ mod tests {
             let n: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             assert_eq!(n, 3);
             // the cover that pointed at gone.txt is dropped, the other kept
-            let covers: String = c.query_row(
-                "SELECT group_concat(path || coalesce(thumbnail_path, '-')) FROM (SELECT * FROM files WHERE is_dir ORDER BY id)",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(covers, "A/-,B/file:3");
+            let covers = c
+                .prepare("SELECT thumbnail_path FROM files WHERE is_dir ORDER BY id")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<Option<String>>>>()?;
+            assert_eq!(covers, [None, Some("file:3".into())]);
             Ok(())
         })
         .unwrap();

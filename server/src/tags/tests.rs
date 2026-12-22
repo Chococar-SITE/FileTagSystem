@@ -1,10 +1,10 @@
 use super::*;
 use crate::db::test_db;
+use crate::db::Connection;
 use crate::error::Error;
 use crate::search;
 use crate::storage::FileInfo;
 use filetag_shared::{FieldTypeInput, SearchFilter};
-use rusqlite::Connection;
 
 fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
     create_field_type(
@@ -29,12 +29,11 @@ fn dir(p: &str) -> FileInfo {
 }
 
 fn storage(c: &Connection) -> i64 {
-    c.execute(
+    c.insert(
         "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local','/r')",
         [],
     )
-    .unwrap();
-    c.last_insert_rowid()
+    .unwrap()
 }
 
 #[test]
@@ -212,7 +211,7 @@ fn apply_validates_type_and_single_value() {
         // the DB trigger is a safety net for single-value fields
         let raw = c.execute(
             "INSERT INTO file_fields(file_id, field_type_id, field_value_id) VALUES (?,?,?)",
-            rusqlite::params![fid, work, ark.id],
+            crate::db::params![fid, work, ark.id],
         );
         assert!(raw.is_err());
         // turning multi off is refused while an item has two values
@@ -496,10 +495,10 @@ fn inherit_search_scales_with_matches_not_library_size() {
                     2 => ("Tagged0/".to_string(), format!("f{i}.png")),
                     n => (format!("D{n}/"), format!("f{i}.png")),
                 };
-                st.execute(rusqlite::params![sid, format!("{dir}{name}"), false])?;
+                st.execute(crate::db::params![sid, format!("{dir}{name}"), false])?;
             }
             for d in ["Tagged/", "Tagged-x/", "Tagged0/"] {
-                st.execute(rusqlite::params![sid, d, true])?;
+                st.execute(crate::db::params![sid, d, true])?;
             }
         }
         tx.commit()?;
@@ -521,6 +520,9 @@ fn inherit_search_scales_with_matches_not_library_size() {
         assert_eq!(n, 1001); // the folder + its 1000 items
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "inherit search took {took:?}");
+        if c.is_postgres() {
+            return Ok(());
+        }
         // The descendant range is answered from the (storage_id, path) index.
         let plan: Vec<String> = c
             .prepare(

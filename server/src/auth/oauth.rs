@@ -3,10 +3,11 @@
 
 use super::users::{get_user, MAX_USERNAME};
 use super::{hash_password, Auth, LoginOutcome};
+use crate::db::params;
 use crate::error::{Error, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -247,11 +248,10 @@ impl Auth {
                             username = format!("{base}{i}");
                             i += 1;
                         }
-                        tx.execute(
+                        tx.insert(
                             "INSERT INTO users(username, email, password_hash) VALUES (?,?,?)",
                             params![username, ou.email, hash],
-                        )?;
-                        tx.last_insert_rowid()
+                        )?
                     }
                 };
                 tx.execute(

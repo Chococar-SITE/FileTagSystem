@@ -147,10 +147,9 @@ pub fn purge(
         } else {
             0
         };
-        c.execute_batch("PRAGMA optimize;")?;
         Ok((tokens, audit))
     })?;
-    db.checkpoint()?;
+    db.tidy()?;
     Ok(res)
 }
 
@@ -316,7 +315,7 @@ mod tests {
             for (h, exp) in [("a", &past), ("b", &future)] {
                 c.execute(
                     "INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES (1,?,'f',?)",
-                    rusqlite::params![h, exp],
+                    crate::db::params![h, exp],
                 )?;
             }
             c.execute_batch(

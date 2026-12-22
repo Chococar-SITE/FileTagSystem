@@ -8,12 +8,12 @@
 //! for drill-down.
 
 use crate::db::escape_like;
+use crate::db::{params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::tags::{breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT};
 use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{Facet, FacetValue, SearchFilter, ValueHit};
 use rusqlite::types::Value;
-use rusqlite::{params_from_iter, Connection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +55,7 @@ pub fn expand(c: &Connection, f: &SearchFilter) -> Result<Vec<i64>> {
     };
     let mut st =
         c.prepare("SELECT id FROM field_values WHERE field_type_id=? AND path LIKE ? || '%'")?;
-    let rows = st.query_map(rusqlite::params![f.field_type_id, path], |r| r.get(0))?;
+    let rows = st.query_map(crate::db::params![f.field_type_id, path], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -106,7 +106,7 @@ pub fn search(
         // after '/'. A tagged file covers only itself. Nearest-wins overrides
         // are checked afterwards (apply_overrides).
         sets.sort_by_key(Vec::len);
-        const COVER: &str = "CASE WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || char(1) END";
+        const COVER: &str = "CASE WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || '\u{1}' END";
         let first = &sets[0];
         let mut parts = vec![format!(
             "f.id IN (SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id
@@ -411,7 +411,9 @@ pub fn search_values(
         50
     };
     let mut args: Vec<Value> = Vec::new();
-    let mut sql = if keyword.chars().count() >= 3 {
+    // PostgreSQL has no such index here: with it, the whole vocabulary (it is
+    // words, not files) is looked through.
+    let mut sql = if keyword.chars().count() >= 3 && !c.is_postgres() {
         // Quote as a phrase so FTS5 operators in user input are inert.
         args.push(Value::Text(format!("\"{}\"", keyword.replace('"', "\"\""))));
         format!(

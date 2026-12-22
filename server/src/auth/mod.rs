@@ -199,6 +199,30 @@ impl Auth {
 }
 
 impl Auth {
+    /// Has somebody who is signed in enter their password again (throttled like
+    /// a login).
+    pub async fn confirm_password(&self, uid: i64, password: &str) -> Result<()> {
+        let key = format!("pw:{uid}");
+        if !self.limiter.allowed(&key) {
+            return Err(Error::Locked);
+        }
+        let sql = "SELECT password_hash FROM users WHERE id=?";
+        let hash: String = self
+            .db
+            .read(move |c| Ok(c.query_row(sql, [uid], |r| r.get(0))?))
+            .await?;
+        let password = password.to_string();
+        let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &password))
+            .await
+            .map_err(Error::internal)?;
+        if !ok {
+            self.limiter.fail(&key);
+            return Err(Error::invalid("current password is incorrect"));
+        }
+        self.limiter.reset(&key);
+        Ok(())
+    }
+
     /// Self-service password change: verifies the current password (throttled
     /// like a login), stores the new hash, and revokes every refresh token so
     /// other sessions end. Returns a fresh token pair for the caller.
@@ -208,33 +232,12 @@ impl Auth {
         current: &str,
         new: &str,
     ) -> Result<(String, String)> {
-        let key = format!("pw:{uid}");
-        if !self.limiter.allowed(&key) {
-            return Err(Error::Locked);
-        }
         validate_password(new)?;
-        let hash = self
-            .db
-            .read(move |c| {
-                Ok(
-                    c.query_row("SELECT password_hash FROM users WHERE id=?", [uid], |r| {
-                        r.get::<_, String>(0)
-                    })?,
-                )
-            })
-            .await?;
-        let (cur, newpw) = (current.to_string(), new.to_string());
-        let (ok, new_hash) = tokio::task::spawn_blocking(move || {
-            (verify_password(&hash, &cur), hash_password(&newpw))
-        })
-        .await
-        .map_err(Error::internal)?;
-        if !ok {
-            self.limiter.fail(&key);
-            return Err(Error::invalid("current password is incorrect"));
-        }
-        self.limiter.reset(&key);
-        let new_hash = new_hash?;
+        self.confirm_password(uid, current).await?;
+        let new = new.to_string();
+        let new_hash = tokio::task::spawn_blocking(move || hash_password(&new))
+            .await
+            .map_err(Error::internal)??;
         self.db
             .write_tx(move |c| {
                 set_password_hash(c, uid, &new_hash)?;

@@ -1,10 +1,10 @@
 //! Vocabulary governance (§5.11): merge duplicates, usage counts, unused values.
 
 use super::vocab::{get_value, query_values, FV_SELECT};
+use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{FieldValue, Usage};
-use rusqlite::{params, Connection};
 use std::collections::HashSet;
 
 /// Folds value `id` into `target`: applications are repointed (deduped, and
@@ -31,7 +31,9 @@ pub fn merge_value(c: &Connection, id: i64, target: i64) -> Result<()> {
         ));
     }
     c.execute(
-        "UPDATE OR IGNORE file_fields SET field_value_id=? WHERE field_value_id=?",
+        "UPDATE file_fields SET field_value_id=?1 WHERE field_value_id=?2
+           AND NOT EXISTS (SELECT 1 FROM file_fields t
+                           WHERE t.file_id=file_fields.file_id AND t.field_value_id=?1)",
         params![target, id],
     )?;
     c.execute("DELETE FROM file_fields WHERE field_value_id=?", [id])?;

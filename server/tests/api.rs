@@ -586,7 +586,7 @@ async fn refresh_rotation_and_replay() {
     env.db
         .write_sync(|c| {
             Ok(c.execute(
-                "UPDATE refresh_tokens SET revoked_at=datetime('now','-1 minute') WHERE revoked_at IS NOT NULL",
+                "UPDATE refresh_tokens SET revoked_at='2026-01-01 00:00:00' WHERE revoked_at IS NOT NULL",
                 [],
             )?)
         })

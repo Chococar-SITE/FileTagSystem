@@ -1,8 +1,9 @@
 use super::hash_password;
+use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::models::{Group, PrincipalType};
 use filetag_shared::User;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::OptionalExtension;
 
 fn user_from_row(r: &Row) -> rusqlite::Result<User> {
     Ok(User {
@@ -45,7 +46,7 @@ pub fn insert_user(c: &Connection, username: &str, email: &str, hash: &str) -> R
         "" => format!("{username}@local"),
         e => e.to_string(),
     };
-    c.execute(
+    c.insert(
         "INSERT INTO users(username, email, password_hash) VALUES (?,?,?)",
         params![username, email, hash],
     )
@@ -56,8 +57,7 @@ pub fn insert_user(c: &Connection, username: &str, email: &str, hash: &str) -> R
             Error::conflict("username or email already exists")
         }
         e => e.into(),
-    })?;
-    Ok(c.last_insert_rowid())
+    })
 }
 
 /// Minimal password policy (length; bcrypt only uses the first 72 bytes).
@@ -219,7 +219,7 @@ pub fn create_group(c: &Connection, name: &str) -> Result<i64> {
     if name.is_empty() {
         return Err(Error::invalid("name required"));
     }
-    c.execute("INSERT INTO groups(name) VALUES (?)", [name])
+    c.insert("INSERT INTO groups(name) VALUES (?)", [name])
         .map_err(|e| match e {
             rusqlite::Error::SqliteFailure(f, _)
                 if f.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -227,8 +227,7 @@ pub fn create_group(c: &Connection, name: &str) -> Result<i64> {
                 Error::conflict("group already exists")
             }
             e => e.into(),
-        })?;
-    Ok(c.last_insert_rowid())
+        })
 }
 
 pub fn list_groups(c: &Connection) -> Result<Vec<Group>> {

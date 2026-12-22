@@ -39,7 +39,7 @@ async fn concurrent_refresh_keeps_the_session() {
     env.db
         .write_sync(|c| {
             Ok(c.execute(
-                "UPDATE refresh_tokens SET revoked_at=datetime('now','-5 minutes') WHERE revoked_at IS NOT NULL",
+                "UPDATE refresh_tokens SET revoked_at='2026-01-01 00:00:00' WHERE revoked_at IS NOT NULL",
                 [],
             )?)
         })
@@ -86,7 +86,10 @@ async fn deleted_users_token_is_not_inherited_by_a_reused_id() {
     eve.login("eve", "password-1").await;
     assert_eq!(eve.get("/api/auth/me").await.status, StatusCode::OK);
     a.delete(&format!("/api/users/{id}")).await;
-    assert_eq!(new_user(&mut a, "victim").await, id, "id is reused");
+    let next = new_user(&mut a, "victim").await;
+    if !env.db.is_postgres() {
+        assert_eq!(next, id, "id is reused");
+    }
     assert_eq!(
         eve.get("/api/auth/me").await.status,
         StatusCode::UNAUTHORIZED
@@ -423,9 +426,9 @@ async fn moving_or_forgetting_items_does_not_move_permissions() {
         env.db
             .write_sync(move |c| {
                 c.execute(
-                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?1,?2,1,'missing')
+                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?1,?2,TRUE,'missing')
                      ON CONFLICT(storage_id,path) DO UPDATE SET path_status='missing'",
-                    rusqlite::params![sid, path],
+                    filetag_server::db::params![sid, path],
                 )?;
                 Ok(c.query_row("SELECT id FROM files WHERE path=?", [&path], |r| r.get::<_, i64>(0))?)
             })
@@ -552,11 +555,11 @@ async fn operator_can_recover_a_locked_out_admin() {
     env.db
         .write_tx_sync(|c| {
             c.execute_batch(
-                "UPDATE users SET is_active=0 WHERE username='admin';
-                 INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (1,'x',1);
+                "UPDATE users SET is_active=FALSE WHERE username='admin';
+                 INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (1,'x',TRUE);
                  DELETE FROM permissions;
                  INSERT INTO permissions(principal_type,principal_id,resource_type,can_admin,is_deny)
-                   VALUES ('user',1,'system',1,1);",
+                   VALUES ('user',1,'system',TRUE,TRUE);",
             )?;
             Ok(())
         })

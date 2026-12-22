@@ -1,13 +1,15 @@
 //! FileTagSystem server entry point.
 
-use filetag_server::api::{router, AppState};
+use filetag_server::api::Site;
 use filetag_server::config::Config;
 use filetag_server::crypto::{self, KeyRing};
-use filetag_server::db::Db;
+use filetag_server::database::{self, Place};
+use filetag_server::db::{self, Db};
 use filetag_server::error::{Error, Result};
 use filetag_server::storage::PrivatePaths;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -17,10 +19,60 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         std::process::exit(healthcheck(&filetag_server::config::http_addr()));
     }
-    if std::env::args().nth(1).as_deref() == Some("recover-admin") {
-        std::process::exit(recover_admin(std::env::args().nth(2)));
+    match std::env::args().nth(1).as_deref() {
+        Some("recover-admin") => std::process::exit(recover_admin(std::env::args().nth(2))),
+        Some("export-database") => std::process::exit(export_database(std::env::args().nth(2))),
+        _ => serve(),
     }
-    serve();
+}
+
+/// The database, for a command that works beside a running server.
+fn open_beside() -> std::result::Result<Db, String> {
+    let cfg = Config::from_env()?;
+    let run = || {
+        // The key is only read: a command must not make one.
+        let key = std::fs::read_to_string(&cfg.keyfile_path).unwrap_or_default();
+        let key = match cfg.master_key_b64.trim() {
+            "" if key.is_empty() => crypto::generate_key().to_vec(),
+            "" => crypto::parse_key(&key)?,
+            key => crypto::parse_key(key)?,
+        };
+        match database::configured(&cfg, &KeyRing::new(&key, &[])?)? {
+            Some(Place::Postgres(target)) => Db::connect(target, false),
+            Some(Place::File(path)) if path.exists() => Db::open(&path),
+            _ => Err(Error::internal(format!(
+                "no database at {}",
+                cfg.db_path.display()
+            ))),
+        }
+    };
+    run().map_err(|e| e.to_string())
+}
+
+/// `filetag-server export-database <file>`: writes everything to a new SQLite
+/// file, whichever database is in use. As `filetag.db` in an empty data folder
+/// it is a complete database again.
+fn export_database(file: Option<String>) -> i32 {
+    let run = || -> std::result::Result<String, String> {
+        let file = file.ok_or("which file?")?;
+        if Path::new(&file).exists() {
+            return Err(format!("{file} exists already"));
+        }
+        open_beside()?
+            .read_sync(|c| db::snapshot(c, Path::new(&file)))
+            .map_err(|e| e.to_string())?;
+        Ok(file)
+    };
+    match run() {
+        Ok(file) => {
+            println!("written: {file}");
+            0
+        }
+        Err(e) => {
+            eprintln!("export-database: {e}");
+            1
+        }
+    }
 }
 
 /// `filetag-server recover-admin [username]`: for an operator who is locked
@@ -32,13 +84,9 @@ fn recover_admin(username: Option<String>) -> i32 {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin".into());
     let run = || -> std::result::Result<String, String> {
-        let cfg = Config::from_env()?;
-        if !cfg.db_path.exists() {
-            return Err(format!("no database at {}", cfg.db_path.display()));
-        }
+        let db = open_beside()?;
         let password = crypto::random_hex(16);
         let hash = filetag_server::auth::hash_password(&password).map_err(|e| e.to_string())?;
-        let db = Db::open(&cfg.db_path).map_err(|e| e.to_string())?;
         db.write_tx_sync(|c| {
             let id = filetag_server::auth::recover_admin(c, &username, &hash)?;
             filetag_server::audit::log(
@@ -139,54 +187,37 @@ async fn run() -> Result<()> {
     };
     let keys = KeyRing::new(&master, &[])?;
     let jwt_key = at("JWT keyfile", &jwt_keyfile(&cfg), load_jwt_key(&cfg))?;
-    let db = at("database", &cfg.db_path, Db::open(&cfg.db_path))?;
     filetag_server::storage::set_private(PrivatePaths::new(
         &cfg.db_path,
         &[
             cfg.data_dir.join("backups"),
             cfg.data_dir.join("thumbnails"),
+            cfg.data_dir.join("database.json"),
             cfg.keyfile_path.clone(),
             jwt_keyfile(&cfg),
             ".env".into(),
         ],
     ));
 
-    let state = AppState::new(cfg.clone(), db, keys, &jwt_key)?;
-    let admin_user = std::env::var("ADMIN_USERNAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "admin".into());
-    let (admin_pass, generated) = match std::env::var("ADMIN_PASSWORD")
-        .ok()
-        .filter(|s| !s.is_empty())
-    {
-        Some(p) => (p, false),
-        None => (crypto::random_hex(16), true),
-    };
-    if state.bootstrap(&admin_user, &admin_pass)? {
-        if generated {
-            // Printed once, to the operator's terminal only — never to a log file by design.
-            eprintln!("bootstrap: created admin user {admin_user:?} with password {admin_pass:?} — change it now");
-        } else {
-            tracing::info!("bootstrap: created admin user {admin_user:?} from ADMIN_PASSWORD");
+    let place = database::configured(&cfg, &keys)?;
+    let site = Site::new(cfg.clone(), keys, jwt_key);
+    match place {
+        Some(place) => start(&site, place, &cfg)?,
+        None => {
+            let code = site.ask();
+            // Like a password: on the terminal only.
+            eprintln!(
+                "\n  This server is new. Open its web page to set it up.\n  這台伺服器尚未設定，請用瀏覽器開啟它的網頁完成設定。\n\n  Setup code / 設定碼:  {code}\n"
+            );
         }
     }
-
-    tokio::spawn(filetag_server::maintenance::run(
-        state.db.clone(),
-        state.jobs.clone(),
-        state.cfg.clone(),
-    ));
-    // Tries the GPU now, not when the first video is opened.
-    let warm = state.clone();
-    tokio::spawn(async move { warm.transcoder().await.is_some() });
     if !cfg.web_dist.join("index.html").is_file() {
         tracing::warn!(
             "no web UI at {} — serving the API only (set WEB_DIST)",
             cfg.web_dist.display()
         );
     }
-    let app = router(state);
+    let app = site.router();
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr)
         .await
         .map_err(|e| Error::internal(format!("HTTP_ADDR {}: {e}", cfg.http_addr)))?;
@@ -214,6 +245,34 @@ async fn run() -> Result<()> {
         r = server => r?,
         _ = too_long => tracing::info!("open downloads were cut off"),
     }
+    Ok(())
+}
+
+/// Opens the database and puts the server in charge.
+fn start(site: &Arc<Site>, place: Place, cfg: &Config) -> Result<()> {
+    let db = match &place {
+        Place::File(path) => at("database", path, database::open(&place, cfg))?,
+        Place::Postgres(_) => database::open(&place, cfg).map_err(|e| {
+            let name = database::describe(&place).0;
+            Error::internal(format!("database {name}: {e}"))
+        })?,
+    };
+    let state = site.state(db)?;
+    let env = |k| std::env::var(k).ok().filter(|s| !s.is_empty());
+    let admin_user = env("ADMIN_USERNAME").unwrap_or_else(|| "admin".into());
+    let (admin_pass, generated) = match env("ADMIN_PASSWORD") {
+        Some(p) => (p, false),
+        None => (crypto::random_hex(16), true),
+    };
+    if state.bootstrap(&admin_user, "", &admin_pass)? {
+        if generated {
+            // Printed once, to the operator's terminal only — never to a log file by design.
+            eprintln!("bootstrap: created admin user {admin_user:?} with password {admin_pass:?} — change it now");
+        } else {
+            tracing::info!("bootstrap: created admin user {admin_user:?} from ADMIN_PASSWORD");
+        }
+    }
+    site.run(state, place);
     Ok(())
 }
 

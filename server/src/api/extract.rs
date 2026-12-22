@@ -46,7 +46,7 @@ impl FromRequestParts<AppState> for Principal {
                             EXISTS (SELECT 1 FROM user_sessions
                                     WHERE id=?2 AND user_id=?1 AND revoked_at IS NULL)
                      FROM users WHERE id=?1",
-                    rusqlite::params![uid, sid],
+                    crate::db::params![uid, sid],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 Ok((

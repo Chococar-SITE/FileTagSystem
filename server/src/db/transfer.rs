@@ -1,0 +1,309 @@
+//! Copies everything from one database to another, whichever kind they are.
+
+use super::{latest_version, params_from_iter, schema_version, Connection};
+use crate::error::{Error, Result};
+use rusqlite::types::Value;
+
+/// A table: its name, how many of its first columns are the key, and all its
+/// columns. Tables come after those they refer to.
+type Table = (&'static str, usize, &'static str);
+
+/// Everything but the full-text index, which SQLite keeps up to date itself.
+/// A test compares this with what is really there.
+const TABLES: &[Table] = &[
+    ("storage_providers", 1, "id, name, type, root_path, config, created_at, last_scan_at"),
+    ("files", 1, "id, storage_id, path, is_dir, parent_id, thumbnail_path, path_status, size_bytes, created_at_fs, modified_at_fs, last_scanned, created_at"),
+    ("field_types", 1, "id, name, allow_multi, created_at, description"),
+    ("field_values", 1, "id, field_type_id, parent_id, value, path, created_at"),
+    ("file_fields", 3, "file_id, field_type_id, field_value_id"),
+    ("field_value_aliases", 1, "id, field_value_id, alias, created_at"),
+    ("users", 1, "id, username, email, password_hash, is_active, created_at, session_epoch"),
+    ("groups", 1, "id, name, created_at"),
+    ("user_groups", 2, "user_id, group_id"),
+    ("user_oauth", 1, "id, user_id, provider, provider_id, created_at"),
+    ("user_2fa", 1, "id, user_id, totp_secret, is_enabled, created_at, last_used_step"),
+    ("user_backup_codes", 1, "id, user_id, code_hash, used_at, created_at"),
+    ("refresh_tokens", 1, "id, user_id, token_hash, family_id, expires_at, revoked_at, created_at"),
+    ("user_sessions", 1, "id, user_id, created_at, last_seen_at, ip, user_agent, revoked_at"),
+    ("permissions", 1, "id, principal_type, principal_id, resource_type, resource_id, can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, created_at, can_transcode"),
+    ("audit_log", 1, "id, user_id, action, resource_type, resource_id, detail, created_at"),
+];
+
+/// Rows held in memory at a time.
+const PAGE: usize = 5000;
+
+/// Rows done, and in total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub done: i64,
+    pub total: i64,
+}
+
+fn count(c: &Connection, table: &str) -> Result<i64> {
+    Ok(c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+}
+
+/// Is there nothing in it but the tables themselves?
+pub fn is_empty(c: &Connection) -> Result<bool> {
+    for (table, ..) in TABLES {
+        let any = format!("SELECT EXISTS (SELECT 1 FROM {table})");
+        if c.query_row(&any, [], |r| r.get(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Copies everything in `from` to `to`, which must be empty. Either all of it
+/// arrives, or nothing. Copied is what is in `from` at the start.
+pub fn copy(from: &Connection, to: &mut Connection, step: impl Fn(Progress)) -> Result<()> {
+    let from = &*from.snapshot()?;
+    if schema_version(from)? != latest_version() || schema_version(to)? != latest_version() {
+        return Err(Error::internal("the databases are not of the same version"));
+    }
+    let to = to.transaction()?;
+    if !is_empty(&to)? {
+        return Err(Error::conflict("the new database already has data in it"));
+    }
+    // An item or value may refer to one with a higher number.
+    to.raw_batch(if to.is_postgres() {
+        "SET CONSTRAINTS ALL DEFERRED"
+    } else {
+        "PRAGMA defer_foreign_keys = ON"
+    })?;
+    let mut progress = Progress { done: 0, total: 0 };
+    for (table, ..) in TABLES {
+        progress.total += count(from, table)?;
+    }
+    step(progress);
+    for table in TABLES {
+        let before = progress.done;
+        copy_table(from, &to, *table, |rows| {
+            progress.done += rows;
+            step(progress);
+        })
+        .map_err(|e| match e {
+            Error::Db(e) => Error::internal(format!("copying {}: {e}", table.0)),
+            e => e,
+        })?;
+        if count(&to, table.0)? != progress.done - before {
+            return Err(Error::internal(format!(
+                "copying {}: rows are missing",
+                table.0
+            )));
+        }
+    }
+    if to.is_postgres() {
+        // Those of `user_sessions` are random.
+        let numbered = |t: &&Table| t.2.starts_with("id, ") && t.0 != "user_sessions";
+        for (table, ..) in TABLES.iter().filter(numbered) {
+            to.raw_batch(&format!(
+                "SELECT setval(pg_get_serial_sequence('{table}', 'id'), max(id)) FROM {table}
+                 HAVING max(id) IS NOT NULL"
+            ))?;
+        }
+    }
+    to.commit()?;
+    Ok(())
+}
+
+fn copy_table(
+    from: &Connection,
+    to: &Connection,
+    (table, key, columns): Table,
+    mut copied: impl FnMut(i64),
+) -> Result<()> {
+    let names: Vec<&str> = columns.split(", ").collect();
+    let marks = |n| super::placeholders(n);
+    let insert = format!(
+        "INSERT INTO {table}({columns}) VALUES ({})",
+        marks(names.len())
+    );
+    let keys = names[..key].join(", ");
+    let first = format!("SELECT {columns} FROM {table} ORDER BY {keys} LIMIT {PAGE}");
+    let next = format!(
+        "SELECT {columns} FROM {table} WHERE ({keys}) > ({}) ORDER BY {keys} LIMIT {PAGE}",
+        marks(key)
+    );
+    let mut last: Option<Vec<Value>> = None;
+    loop {
+        let mut st = from.prepare(if last.is_some() { &next } else { &first })?;
+        let rows = st.query_map(params_from_iter(last.iter().flatten()), |r| {
+            (0..names.len()).map(|i| r.get(i)).collect()
+        })?;
+        let rows = rows.collect::<rusqlite::Result<Vec<Vec<Value>>>>()?;
+        if table == "files" {
+            refuse_long_paths(to, &rows)?;
+        }
+        let n = rows.len();
+        last = rows.last().map(|r| r[..key].to_vec());
+        to.execute_many(&insert, rows.into_iter().map(params_from_iter))?;
+        copied(n as i64);
+        if n < PAGE {
+            return Ok(());
+        }
+    }
+}
+
+fn refuse_long_paths(to: &Connection, files: &[Vec<Value>]) -> Result<()> {
+    for path in files.iter().filter_map(|r| r.get(2)) {
+        if let Value::Text(path) = path {
+            if !to.fits(path) {
+                return Err(Error::conflict(format!(
+                    "the path {path:?} is too long for PostgreSQL"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{params, test_db, Db};
+    use std::collections::BTreeMap;
+
+    /// Something in every table, some of it awkward.
+    fn fill(db: &Db) {
+        db.write_tx_sync(|c| {
+            c.execute_batch(
+                "INSERT INTO storage_providers(id,name,type,root_path,config) VALUES (3,'庫','local','/r','{}');
+                 INSERT INTO field_types(id,name,allow_multi,description) VALUES (1,'作品',FALSE,'x'),(2,'角色',TRUE,'');
+                 INSERT INTO field_values(id,field_type_id,parent_id,value,path) VALUES
+                   (9,1,NULL,'root','/9/'),(4,1,9,'O''Neil \"?1\" %_','/9/4/'),(5,2,NULL,'🙂','/5/');
+                 INSERT INTO field_value_aliases(id,field_value_id,alias) VALUES (7,4,'Doctor');
+                 INSERT INTO users(id,username,email,password_hash,is_active,session_epoch) VALUES (2,'ann','a@x','h',TRUE,4),(6,'Ben','b@x','h',FALSE,0);
+                 INSERT INTO groups(id,name) VALUES (1,'g');
+                 INSERT INTO user_groups VALUES (2,1),(6,1);
+                 INSERT INTO user_oauth(user_id,provider,provider_id) VALUES (2,'github','1');
+                 INSERT INTO user_2fa(user_id,totp_secret,is_enabled,last_used_step) VALUES (2,'k:c',TRUE,99);
+                 INSERT INTO user_backup_codes(user_id,code_hash,used_at) VALUES (2,'c1',CURRENT_TIMESTAMP),(2,'c2',NULL);
+                 INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES (2,'t','fam','2030-01-01T00:00:00Z');
+                 INSERT INTO user_sessions(id,user_id,ip) VALUES ('fam',2,'::1');
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read,is_deny) VALUES ('user',2,'system',NULL,TRUE,FALSE),('group',1,'storage',3,NULL,TRUE);
+                 INSERT INTO audit_log(user_id,action,detail) VALUES (2,'login','{\"ip\":\"::1\"}'),(NULL,'x',NULL);
+                 INSERT INTO files(id,storage_id,path,is_dir,parent_id,size_bytes) VALUES (20000,3,'A/',TRUE,NULL,NULL);",
+            )?;
+            // More than one page; children before their parent.
+            let files = (1..=PAGE as i64 + 1).map(|i| {
+                let size = (i % 2 == 0).then_some(i64::MAX - i);
+                (i, format!("A/{i}\t名.txt"), size)
+            });
+            for (i, path, size) in files {
+                c.execute(
+                    "INSERT INTO files(id,storage_id,path,is_dir,parent_id,size_bytes,path_status) VALUES (?,3,?,NULL,20000,?,'missing')",
+                    params![i, path, size],
+                )?;
+            }
+            c.execute_batch("INSERT INTO file_fields VALUES (20000,1,4),(1,2,5)")?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn everything(c: &Connection) -> BTreeMap<&'static str, Vec<Vec<Value>>> {
+        let all = |(table, _, columns): &Table| {
+            let n = columns.split(", ").count();
+            let sql = format!("SELECT {columns} FROM {table} ORDER BY {columns}");
+            let mut st = c.prepare(&sql).unwrap();
+            let rows = st.query_map([], |r| (0..n).map(|i| r.get(i)).collect());
+            let rows = rows.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            (*table, rows)
+        };
+        TABLES.iter().map(all).collect()
+    }
+
+    #[test]
+    fn copies_are_complete_and_can_be_used() {
+        let (dir, a) = test_db();
+        fill(&a);
+        // To a file, from it to a database like the first, and back.
+        let file = dir.path().join("copy.db");
+        a.read_sync(|c| crate::db::snapshot(c, &file)).unwrap();
+        assert!(!dir.path().join("copy.db.tmp-wal").exists());
+        let lite = Db::open(&file).unwrap();
+        let (_dir, b) = test_db();
+        let steps = std::cell::RefCell::new(Vec::new());
+        b.write_sync(|to| lite.read_sync(|from| copy(from, to, |p| steps.borrow_mut().push(p))))
+            .unwrap();
+        let want = a.read_sync(|c| Ok(everything(c))).unwrap();
+        assert!(want.values().all(|rows| !rows.is_empty()));
+        for db in [&lite, &b] {
+            let got = db.read_sync(|c| Ok(everything(c))).unwrap();
+            for (table, rows) in &want {
+                assert!(got[table] == *rows, "{table} differs");
+            }
+        }
+        let steps = steps.into_inner();
+        let total: usize = want.values().map(Vec::len).sum();
+        let end = Progress {
+            done: total as i64,
+            total: total as i64,
+        };
+        assert_eq!(steps.last(), Some(&end));
+
+        for db in [&lite, &b] {
+            // New rows do not collide with the copied ones …
+            let id = db
+                .write_sync(|c| crate::catalog::create_storage(c, "new", "local", "/n"))
+                .unwrap();
+            assert_eq!(id, 4);
+            // … and names are found.
+            let hits = db
+                .read_sync(|c| crate::search::search_values(c, "doct", None, 5))
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+        }
+        // Nothing is ever overwritten.
+        let again = b.write_sync(|to| lite.read_sync(|from| copy(from, to, |_| ())));
+        assert!(matches!(again, Err(Error::Conflict(_))));
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind() {
+        let (_d, a) = test_db();
+        fill(&a);
+        let (_d2, b) = test_db();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.write_sync(|to| {
+                a.read_sync(|from| copy(from, to, |p| assert!(p.done < p.total / 2, "stopped")))
+            })
+        }));
+        assert!(r.is_err());
+        assert!(b.read_sync(is_empty).unwrap());
+        assert!(b.write_sync(|c| is_empty(c)).unwrap());
+        // The one it was read from is not stuck in the middle of something.
+        a.write_sync(|c| crate::catalog::create_storage(c, "new", "local", "/n"))
+            .unwrap();
+    }
+
+    #[test]
+    fn no_table_or_column_is_forgotten() {
+        let (_d, db) = test_db();
+        let sql = if db.is_postgres() {
+            "SELECT CAST(table_name AS TEXT), CAST(column_name AS TEXT)
+             FROM information_schema.columns WHERE table_schema='public'"
+        } else {
+            "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
+             WHERE m.type='table'"
+        };
+        let mut real: Vec<(String, String)> = db
+            .read_sync(|c| {
+                let mut st = c.prepare(sql)?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        real.retain(|(t, _)| {
+            !(t.starts_with("field_value_fts") || t.starts_with("sqlite_") || t == "schema_version")
+        });
+        let mut listed: Vec<(String, String)> = TABLES
+            .iter()
+            .flat_map(|(t, _, columns)| columns.split(", ").map(|c| (t.to_string(), c.into())))
+            .collect();
+        real.sort();
+        listed.sort();
+        assert_eq!(real, listed);
+    }
+}

@@ -9,13 +9,14 @@
 
 use super::Auth;
 use crate::clock;
+use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use filetag_shared::SessionInfo;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
 /// How long a just-rotated token may be repeated (SQLite datetime modifier).
-const RETRY_WINDOW: &str = "-20 seconds";
+const RETRY_WINDOW: clock::Duration = clock::Duration::seconds(20);
 
 pub(crate) fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -151,11 +152,12 @@ impl Auth {
     /// Was `tok` rotated moments ago, with its successor still unused? (False
     /// after a logout, which revokes the successor too.)
     fn just_rotated(c: &Connection, id: i64, family: &str, successor: &str) -> Result<bool> {
+        let since = clock::sqlite(clock::now() - RETRY_WINDOW);
         Ok(c.query_row(
             "SELECT EXISTS (SELECT 1 FROM refresh_tokens t JOIN refresh_tokens s
                             ON s.token_hash=?3 AND s.family_id=?2 AND s.revoked_at IS NULL
-                            WHERE t.id=?1 AND t.revoked_at >= datetime('now', ?4))",
-            params![id, family, hash_token(successor), RETRY_WINDOW],
+                            WHERE t.id=?1 AND t.revoked_at >= ?4)",
+            params![id, family, hash_token(successor), since],
             |r| r.get(0),
         )?)
     }

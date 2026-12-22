@@ -29,6 +29,7 @@ pub const SECRETS: &[&str] = &[
     "APP_MASTER_KEY",
     "APP_JWT_KEY",
     "ADMIN_PASSWORD",
+    "DATABASE_URL",
     "GITHUB_OAUTH_CLIENT_SECRET",
     "GOOGLE_OAUTH_CLIENT_SECRET",
 ];
@@ -71,6 +72,10 @@ pub struct Config {
     pub http_addr: String,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
+    /// PostgreSQL, instead of the SQLite file at `db_path`; empty: not set.
+    pub database_url: String,
+    /// Something was set that says how to start, so do so without asking.
+    pub unattended: bool,
     /// APP_MASTER_KEY (base64, 32 bytes); empty → keyfile.
     pub master_key_b64: String,
     /// Out-of-tree keyfile fallback.
@@ -123,6 +128,10 @@ impl Config {
         let cfg = Config {
             http_addr: http_addr(),
             db_path,
+            database_url: env("DATABASE_URL").trim().into(),
+            unattended: ["ADMIN_PASSWORD", "DB_PATH"]
+                .iter()
+                .any(|k| !env(k).is_empty()),
             data_dir,
             master_key_b64: env("APP_MASTER_KEY"),
             keyfile_path: PathBuf::from(env_or("APP_KEYFILE", "filetag-master.key")),
@@ -167,6 +176,8 @@ impl Config {
             http_addr: "127.0.0.1:0".into(),
             data_dir: dir.to_path_buf(),
             db_path: dir.join("t.db"),
+            database_url: String::new(),
+            unattended: true,
             master_key_b64: String::new(),
             keyfile_path: dir.join("master.key"),
             access_ttl: Duration::from_secs(900),

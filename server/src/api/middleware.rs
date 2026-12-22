@@ -3,14 +3,15 @@
 //! defence-in-depth on top of SameSite=Strict cookies, §6.4).
 
 use super::error::error_response;
-use super::AppState;
-use crate::ratelimit::limit_key;
+use crate::config::Config;
+use crate::ratelimit::{limit_key, TokenBucket};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::compression::CompressionLayer;
@@ -33,11 +34,38 @@ fn compression() -> CompressionLayer<impl Predicate> {
     )
 }
 
-pub fn global(app: Router<AppState>, state: AppState) -> Router<AppState> {
+/// What the middleware needs of the server, which may not be set up yet.
+#[derive(Clone)]
+pub struct Front {
+    pub cfg: Arc<Config>,
+    limiter: Arc<TokenBucket>,
+    /// Separate, 10× larger bucket for media bytes (thumbnails, raw), which
+    /// a single page requests by the dozen.
+    media_limiter: Arc<TokenBucket>,
+}
+
+impl Front {
+    pub fn new(cfg: Arc<Config>) -> Self {
+        let bucket = |times| {
+            let (rate, burst) = (cfg.api_rate_per_sec, cfg.api_rate_burst);
+            Arc::new(TokenBucket::new(rate * times, burst * times))
+        };
+        Front {
+            limiter: bucket(1.0),
+            media_limiter: bucket(10.0),
+            cfg,
+        }
+    }
+}
+
+pub fn global<S>(app: Router<S>, front: Front) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     app.layer(compression())
-        .layer(from_fn_with_state(state.clone(), rate_limit))
-        .layer(from_fn_with_state(state.clone(), origin_check))
-        .layer(from_fn_with_state(state, security_headers))
+        .layer(from_fn_with_state(front.clone(), rate_limit))
+        .layer(from_fn_with_state(front.clone(), origin_check))
+        .layer(from_fn_with_state(front, security_headers))
         .layer(CatchPanicLayer::custom(|_| {
             tracing::error!("handler panicked");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -48,8 +76,8 @@ pub fn global(app: Router<AppState>, state: AppState) -> Router<AppState> {
 /// then only the entry our own proxy appended: proxies add to the RIGHT, so
 /// everything further left is whatever the client chose to send. Trusting the
 /// leftmost entry would let anyone dodge limits and forge audit entries.
-pub fn client_ip(state: &AppState, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    let hops = state.cfg.trust_proxy;
+pub fn client_ip(cfg: &Config, headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    let hops = cfg.trust_proxy;
     let forwarded = (hops > 0)
         .then(|| forwarded_ip(headers, hops))
         .flatten()
@@ -78,9 +106,9 @@ fn forwarded_ip(headers: &HeaderMap, hops: usize) -> Option<IpAddr> {
 }
 
 /// The public host this request was addressed to, as seen by the browser.
-fn public_hosts<'a>(state: &AppState, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> {
+fn public_hosts<'a>(cfg: &Config, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> {
     // Many proxies rewrite Host and pass the original along.
-    let forwarded = (state.cfg.trust_proxy > 0)
+    let forwarded = (cfg.trust_proxy > 0)
         .then(|| headers.get("x-forwarded-host"))
         .flatten()
         .and_then(|v| v.to_str().ok())
@@ -95,16 +123,16 @@ pub fn peer(req: &Request) -> Option<SocketAddr> {
         .map(|c| c.0)
 }
 
-async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn rate_limit(State(front): State<Front>, req: Request, next: Next) -> Response {
     if req.uri().path() != "/api/health" && req.uri().path().starts_with("/api/") {
-        let ip = limit_key(&client_ip(&state, req.headers(), peer(&req)));
+        let ip = limit_key(&client_ip(&front.cfg, req.headers(), peer(&req)));
         let path = req.uri().path();
         let media = *req.method() == axum::http::Method::GET
             && (path.ends_with("/thumbnail") || path.ends_with("/raw"));
         let bucket = if media {
-            &state.media_limiter
+            &front.media_limiter
         } else {
-            &state.limiter
+            &front.limiter
         };
         if !bucket.allow(&ip) {
             let mut r = error_response(StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded");
@@ -116,7 +144,7 @@ async fn rate_limit(State(state): State<AppState>, req: Request, next: Next) -> 
     next.run(req).await
 }
 
-async fn origin_check(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn origin_check(State(front): State<Front>, req: Request, next: Next) -> Response {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe {
         if let Some(origin) = req
@@ -126,7 +154,8 @@ async fn origin_check(State(state): State<AppState>, req: Request, next: Next) -
         {
             let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
             if origin_host.is_empty()
-                || !public_hosts(&state, req.headers()).any(|h| h.eq_ignore_ascii_case(origin_host))
+                || !public_hosts(&front.cfg, req.headers())
+                    .any(|h| h.eq_ignore_ascii_case(origin_host))
             {
                 return error_response(StatusCode::FORBIDDEN, "cross-origin request refused");
             }
@@ -135,7 +164,7 @@ async fn origin_check(State(state): State<AppState>, req: Request, next: Next) -
     next.run(req).await
 }
 
-async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
+async fn security_headers(State(front): State<Front>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     // Process isolation: no cross-origin window may script us, and no other
@@ -148,7 +177,7 @@ async fn security_headers(State(state): State<AppState>, req: Request, next: Nex
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    if state.cfg.cookie_secure {
+    if front.cfg.cookie_secure {
         // Served over HTTPS: pin browsers to it.
         h.insert(
             header::STRICT_TRANSPORT_SECURITY,

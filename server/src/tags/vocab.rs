@@ -1,12 +1,13 @@
 //! Field types, the value tree, and aliases.
 
 use crate::db::placeholders;
+use crate::db::{params, params_from_iter, Connection, Params, Row};
 use crate::error::{Error, Result};
 use filetag_shared::paths::natural_cmp;
 use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{Alias, DryRun, FieldType, FieldTypeInput, FieldValue, TreeNode, ValueHit};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
 
 const MAX_NAME: usize = 200;
@@ -43,7 +44,7 @@ const FT_SELECT: &str = "SELECT id, name, allow_multi, description FROM field_ty
 
 fn ft_name_taken(c: &Connection, name: &str, except: Option<i64>) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT 1 FROM field_types WHERE lower(name)=lower(?) AND id IS NOT ?",
+        "SELECT 1 FROM field_types WHERE lower(name)=lower(?) AND id IS DISTINCT FROM ?",
         params![name, except],
         |_| Ok(()),
     )
@@ -64,11 +65,11 @@ pub fn create_field_type(c: &Connection, input: &FieldTypeInput) -> Result<Field
         .unwrap_or("")
         .trim()
         .to_string();
-    c.execute(
+    let id = c.insert(
         "INSERT INTO field_types(name, allow_multi, description) VALUES (?,?,?)",
         params![name, input.allow_multi.unwrap_or(false), desc],
     )?;
-    get_field_type(c, c.last_insert_rowid())
+    get_field_type(c, id)
 }
 
 pub fn list_field_types(c: &Connection) -> Result<Vec<FieldType>> {
@@ -166,7 +167,7 @@ pub(crate) const FV_SELECT: &str =
 pub(crate) fn query_values(
     c: &Connection,
     sql: &str,
-    args: impl rusqlite::Params,
+    args: impl Params,
 ) -> Result<Vec<FieldValue>> {
     let mut st = c.prepare(sql)?;
     let rows = st.query_map(args, fv_from_row)?;
@@ -202,7 +203,7 @@ fn sibling_taken(
 ) -> Result<bool> {
     Ok(c.query_row(
         "SELECT 1 FROM field_values
-             WHERE field_type_id=? AND parent_id IS ? AND lower(value)=lower(?) AND id IS NOT ?",
+             WHERE field_type_id=? AND parent_id IS NOT DISTINCT FROM ? AND lower(value)=lower(?) AND id IS DISTINCT FROM ?",
         params![ft, parent, value, except],
         |_| Ok(()),
     )
@@ -258,11 +259,10 @@ pub fn create_value(
             "a value with this name already exists here",
         ));
     }
-    c.execute(
+    let id = c.insert(
         "INSERT INTO field_values(field_type_id, parent_id, value, path) VALUES (?,?,?,'')",
         params![ft, parent, value],
     )?;
-    let id = c.last_insert_rowid();
     let path = format!("{parent_path}{id}/");
     c.execute(
         "UPDATE field_values SET path=? WHERE id=?",
@@ -538,14 +538,11 @@ pub fn add_alias(c: &Connection, value_id: i64, alias: &str) -> Result<Alias> {
     if dup.is_some() {
         return Err(Error::conflict("alias already exists"));
     }
-    c.execute(
+    let id = c.insert(
         "INSERT INTO field_value_aliases(field_value_id, alias) VALUES (?,?)",
         params![value_id, alias],
     )?;
-    Ok(Alias {
-        id: c.last_insert_rowid(),
-        alias,
-    })
+    Ok(Alias { id, alias })
 }
 
 /// Removes an alias, scoped to its value so ids from other values are refused.

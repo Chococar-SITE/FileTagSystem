@@ -5,10 +5,11 @@
 //! with ONE query (§6.3.5) and decided in memory.
 
 use crate::db::placeholders;
+use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 /// One permission row relevant to a target.
 #[derive(Debug, Clone, PartialEq)]
@@ -231,7 +232,7 @@ pub fn resolve_effective(
 // ── administration ───────────────────────────────────────────────────────────
 
 fn insert(c: &Connection, p: &Permission) -> Result<i64> {
-    c.execute(
+    Ok(c.insert(
         "INSERT INTO permissions(principal_type, principal_id, resource_type, resource_id,
             can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode)
          VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -248,8 +249,7 @@ fn insert(c: &Connection, p: &Permission) -> Result<i64> {
             p.is_deny,
             p.grant.transcode
         ],
-    )?;
-    Ok(c.last_insert_rowid())
+    )?)
 }
 
 /// Inserts with NO authorization check — bootstrap/seed only.
@@ -363,7 +363,7 @@ pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
     ))
 }
 
-fn perm_from_row(r: &rusqlite::Row) -> rusqlite::Result<Permission> {
+fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {
     let pt: String = r.get(1)?;
     let rt: String = r.get(3)?;
     Ok(Permission {
@@ -393,7 +393,7 @@ pub fn list_resource(
     let mut st = c.prepare(
         "SELECT id, principal_type, principal_id, resource_type, resource_id,
                 can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
-         FROM permissions WHERE resource_type=? AND resource_id IS ? ORDER BY id",
+         FROM permissions WHERE resource_type=? AND resource_id IS NOT DISTINCT FROM ? ORDER BY id",
     )?;
     let rows = st.query_map(params![rt.as_str(), resource_id], perm_from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -420,7 +420,7 @@ pub fn list_views(
          LEFT JOIN storage_providers s ON p.resource_type='storage' AND s.id=p.resource_id
          LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id
          LEFT JOIN storage_providers fs ON fs.id=f.storage_id
-         WHERE (?1 IS NULL OR p.resource_type=?1) AND (?2 IS NULL OR p.resource_id=?2)
+         WHERE (p.resource_type=?1 OR ?1 IS NULL) AND (p.resource_id=?2 OR ?2 IS NULL)
          ORDER BY p.resource_type, p.resource_id, p.id",
     )?;
     let rows = st.query_map(params![rt.map(|r| r.as_str()), resource_id], |r| {
@@ -539,7 +539,7 @@ mod tests {
     fn seed(c: &Connection) {
         c.execute_batch(
             "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
-             INSERT INTO files(id,storage_id,path,is_dir) VALUES (10,1,'a/',1),(11,1,'a/b/',1),(12,1,'ab/',1);",
+             INSERT INTO files(id,storage_id,path,is_dir) VALUES (10,1,'a/',TRUE),(11,1,'a/b/',TRUE),(12,1,'ab/',TRUE);",
         )
         .unwrap();
     }
@@ -568,7 +568,7 @@ mod tests {
             assert!(!resolve(c, 7, &[], 1, "%", Action::Read)?);
             // a rule on a FILE covers only that file, not same-prefix names
             c.execute(
-                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',0)",
+                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (20,1,'a.txt',FALSE)",
                 [],
             )?;
             grant_raw(

@@ -3,12 +3,12 @@
 use super::vocab::{breadcrumbs, get_value};
 use crate::catalog::materialize;
 use crate::db::placeholders;
+use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::storage::FileInfo;
 use filetag_shared::paths::ancestor_paths;
 use filetag_shared::{EffectiveField, FieldRef, TagChip};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection};
 use std::collections::{HashMap, HashSet};
 
 /// Applies a value to a materialized item. The field type is taken from the

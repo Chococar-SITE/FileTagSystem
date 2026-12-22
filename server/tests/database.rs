@@ -1,0 +1,471 @@
+//! Choosing a database on the first start, and moving to another one. What
+//! needs PostgreSQL runs only with `TEST_DATABASE_URL` (see `db::open_for_test`).
+
+mod common;
+
+use axum::http::StatusCode;
+use common::*;
+use filetag_server::api::Site;
+use filetag_server::config::Config;
+use filetag_server::crypto::{generate_key, random_hex, KeyRing};
+use filetag_server::database::{self, Place};
+use filetag_server::db::{self, Connection, Db, Target};
+use filetag_server::error::Error;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A server that has not been set up, as `main` starts it.
+struct New {
+    cfg: Config,
+    keys: KeyRing,
+    site: Arc<Site>,
+    code: String,
+}
+
+fn new_server(dir: &Path) -> New {
+    let mut cfg = Config::for_tests(dir);
+    cfg.unattended = false;
+    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
+    assert!(database::configured(&cfg, &keys).unwrap().is_none());
+    let site = Site::new(cfg.clone(), keys.clone(), vec![7; 64]);
+    let code = site.ask();
+    New {
+        cfg,
+        keys,
+        site,
+        code,
+    }
+}
+
+impl New {
+    fn client(&self) -> Client {
+        let peer = std::net::SocketAddr::from(([10, 0, 0, 1], 5555));
+        let app = self.site.router();
+        Client {
+            app: app.layer(axum::extract::connect_info::MockConnectInfo(peer)),
+            cookies: HashMap::new(),
+        }
+    }
+
+    fn request(&self, database: &Value) -> Value {
+        json!({"code": self.code, "database": database,
+            "admin": {"username": "boss", "password": ADMIN_PASS}})
+    }
+
+    async fn set_up(&self, database: &Value) -> Client {
+        let mut c = self.client();
+        let r = c.post("/api/setup", self.request(database)).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", text(&r));
+        assert_eq!(c.login("boss", ADMIN_PASS).await.status, StatusCode::OK);
+        c
+    }
+}
+
+fn text(r: &Resp) -> String {
+    String::from_utf8_lossy(&r.body).into_owned()
+}
+
+/// The PostgreSQL server for tests: how to ask for a new database there.
+struct Pg {
+    target: Target,
+    new: Value,
+}
+
+fn postgres() -> Option<Pg> {
+    let url = std::env::var("TEST_DATABASE_URL").ok()?;
+    let u = url::Url::parse(&url).unwrap();
+    let name = format!("ft_test_{}", random_hex(8));
+    let new = json!({"kind": "postgres",
+        "host": u.host_str(), "port": u.port().unwrap_or(5432), "tls": "off",
+        "database": name, "user": name,
+        "admin": {"username": u.username(), "password": u.password()}});
+    Some(Pg {
+        target: Target::parse(&url).unwrap(),
+        new,
+    })
+}
+
+impl Pg {
+    fn admin(&self) -> Connection {
+        db::connection(self.target.clone())
+    }
+    fn exists(&self, what: &str) -> bool {
+        let name = self.new["database"].as_str().unwrap();
+        let sql = match what {
+            "role" => "SELECT count(*) FROM pg_roles WHERE rolname = CAST(? AS TEXT)",
+            _ => "SELECT count(*) FROM pg_database WHERE datname = CAST(? AS TEXT)",
+        };
+        self.admin()
+            .query_row(sql, [name], |r| r.get::<_, i64>(0))
+            .unwrap()
+            > 0
+    }
+}
+
+impl Drop for Pg {
+    fn drop(&mut self) {
+        let name = self.new["database"].as_str().unwrap();
+        let c = self.admin();
+        let _ = c.execute_batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"));
+        let _ = c.execute_batch(&format!("DROP ROLE IF EXISTS {name}"));
+    }
+}
+
+async fn moved(c: &mut Client, database: &Value) -> Value {
+    let body = json!({"password": ADMIN_PASS, "database": database});
+    let r = c.post("/api/database/move", body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", text(&r));
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let s = c.get("/api/database").await.json();
+        if s["moving"]["running"] == false {
+            return s;
+        }
+    }
+    panic!("it takes too long");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_server_asks_for_everything() {
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let mut c = new.client();
+    let r = c.get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["error"], filetag_shared::SETUP_REQUIRED);
+    assert_eq!(c.get("/api/health").await.status, StatusCode::OK);
+
+    let sqlite = json!({"kind": "sqlite"});
+    // Only with the code from the log, and not with an account that is no use.
+    let mut wrong = new.request(&sqlite);
+    wrong["code"] = "0".repeat(16).into();
+    for path in ["/api/setup", "/api/setup/check"] {
+        let r = c.post(path, wrong.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let mut weak = new.request(&sqlite);
+    weak["admin"]["password"] = "short".into();
+    let mut nobody = new.request(&sqlite);
+    nobody["admin"] = Value::Null;
+    for body in [weak, nobody] {
+        let r = c.post("/api/setup", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", text(&r));
+    }
+
+    let mut c = new.set_up(&sqlite).await;
+    assert_eq!(c.get("/api/auth/me").await.json()["is_admin"], true);
+    let status = c.get("/api/database").await.json();
+    assert_eq!(status["postgres"], false);
+    assert_eq!(status["place"], "t.db");
+    // Once only; and the next start does not ask again.
+    let r = c.post("/api/setup", new.request(&sqlite)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let next = database::configured(&new.cfg, &new.keys).unwrap();
+    assert!(matches!(next, Some(Place::File(p)) if p == new.cfg.db_path));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn databases_and_accounts_are_made() {
+    let Some(pg) = postgres() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let mut c = new.client();
+    let check = c.post("/api/setup/check", new.request(&pg.new)).await;
+    assert_eq!(check.status, StatusCode::OK, "{}", text(&check));
+    assert_eq!(check.json()["users"], 0);
+    assert!(!pg.exists("role"), "a check changes nothing");
+
+    let mut c = new.set_up(&pg.new).await;
+    let status = c.get("/api/database").await.json();
+    assert_eq!(status["postgres"], true);
+    let (role, sup, others): (bool, bool, bool) = pg
+        .admin()
+        .query_row(
+            "SELECT rolcreatedb OR rolcreaterole, rolsuper,
+                    has_database_privilege('public', CAST(?1 AS TEXT), 'CONNECT')
+             FROM pg_roles WHERE rolname = CAST(?1 AS TEXT)",
+            [pg.new["user"].as_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((role, sup, others), (false, false, false));
+
+    // The next start finds it, and can sign in; the password is not readable.
+    let saved = std::fs::read_to_string(d.path().join("database.json")).unwrap();
+    assert!(!saved.contains("admin"), "{saved}");
+    let Some(Place::Postgres(t)) = database::configured(&new.cfg, &new.keys).unwrap() else {
+        panic!("not saved")
+    };
+    let password = String::from_utf8(t.config.get_password().unwrap().to_vec()).unwrap();
+    assert!(password.len() > 30 && !saved.contains(&password));
+    let users = Db::connect(t, false)
+        .unwrap()
+        .read_sync(filetag_server::auth::count_users)
+        .unwrap();
+    assert_eq!(users, 1);
+    let other = KeyRing::new(&generate_key(), &[]).unwrap();
+    assert!(database::configured(&new.cfg, &other).is_err());
+
+    // Another server must not take over what exists …
+    let d2 = tempfile::tempdir().unwrap();
+    let second = new_server(d2.path());
+    let r = second
+        .client()
+        .post("/api/setup", second.request(&pg.new))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", text(&r));
+    assert!(pg.exists("role") && pg.exists("database"));
+    // … nor use it at the same time, but it sees that a site is in there.
+    let mut own = pg.new.clone();
+    own["admin"] = Value::Null;
+    own["password"] = password.into();
+    let mut c2 = second.client();
+    let r = c2.post("/api/setup/check", second.request(&own)).await;
+    assert_eq!(r.json()["users"], 1, "{}", text(&r));
+    let r = c2.post("/api/setup", second.request(&own)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(text(&r).contains("another server"), "{}", text(&r));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mistakes_are_explained_and_undone() {
+    let Some(pg) = postgres() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let mut c = new.client();
+    let with = |key: &str, v: Value| {
+        let mut db = pg.new.clone();
+        db[key] = v;
+        db
+    };
+    for (db, part) in [
+        (with("host", "".into()), "address"),
+        (with("port", 1.into()), "error connecting"),
+        (with("user", "x".repeat(64).into()), "account"),
+        (with("tls", "public".into()), "TLS"),
+        (with("tls", "ca".into()), "PEM"),
+        (
+            with("admin", json!({"username": "nobody", "password": "x"})),
+            "28P01",
+        ),
+        (
+            with("admin", json!({"username": "bad\u{0}", "password": "x"})),
+            "",
+        ),
+    ] {
+        for path in ["/api/setup/check", "/api/setup"] {
+            let r = c.post(path, new.request(&db)).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{part}: {}", text(&r));
+            assert!(text(&r).contains(part), "{part}: {}", text(&r));
+        }
+    }
+    // It turns out late that the first account is not possible.
+    let mut body = new.request(&pg.new);
+    body["admin"] = Value::Null;
+    let r = c.post("/api/setup", body).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(!pg.exists("role") && !pg.exists("database"));
+
+    // Somebody else's database is left alone.
+    let mine = db::connection(pg.target.clone());
+    let name = pg.new["database"].as_str().unwrap();
+    mine.execute_batch(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let mut target = pg.target.clone();
+    target.config.dbname(name);
+    let theirs = db::connection(target.clone());
+    theirs.execute_batch("CREATE TABLE users (x INT)").unwrap();
+    let err = Db::connect(target, true).err().unwrap();
+    assert!(
+        matches!(&err, Error::Conflict(m) if m.contains("users")),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_can_move_there_and_back() {
+    let Some(pg) = postgres() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let root = d.path().join("lib");
+    std::fs::create_dir_all(root.join("A")).unwrap();
+    std::fs::write(root.join("A/x.txt"), b"hello").unwrap();
+    let sqlite = json!({"kind": "sqlite"});
+    let mut c = new.set_up(&sqlite).await;
+    let sid = storage(&mut c, &root.to_string_lossy()).await;
+    let ft = c
+        .post("/api/field-types", json!({"name": "作品"}))
+        .await
+        .json()["id"]
+        .clone();
+    let v = c
+        .post(
+            "/api/field-values",
+            json!({"field_type_id": ft, "value": "明日方舟"}),
+        )
+        .await
+        .json()["id"]
+        .clone();
+    let r = c
+        .post(
+            &format!("/api/storages/{sid}/tags"),
+            json!({"path": "A/", "field_type_id": ft, "field_value_id": v}),
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", text(&r));
+    let look = async |c: &mut Client| {
+        let q = format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
+        let found = c.get(&q).await;
+        assert_eq!(found.status, StatusCode::OK, "{}", text(&found));
+        let users = c.get("/api/users").await.json();
+        (found.json(), users)
+    };
+    let before = look(&mut c).await;
+    assert!(before.0.to_string().contains("A/"), "{}", before.0);
+
+    // Not without the password, nor to where it is.
+    let r = c
+        .post(
+            "/api/database/move",
+            json!({"password": "wrong", "database": pg.new}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c
+        .post(
+            "/api/database/move",
+            json!({"password": ADMIN_PASS, "database": sqlite}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    // A failed attempt changes nothing.
+    let mut bad = pg.new.clone();
+    bad["port"] = 1.into();
+    let s = moved(&mut c, &bad).await;
+    assert!(s["moving"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("error connecting"));
+    assert_eq!(s["postgres"], false);
+    assert_eq!(look(&mut c).await, before);
+
+    // There: still signed in, and everything is found.
+    let s = moved(&mut c, &pg.new).await;
+    assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+    assert_eq!(s["postgres"], true);
+    assert_eq!(s["moving"]["done"], s["moving"]["total"]);
+    assert_eq!(look(&mut c).await, before);
+    let r = c
+        .post(
+            "/api/field-types",
+            json!({"name": "角色", "allow_multi": true}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", text(&r));
+    let next = database::configured(&new.cfg, &new.keys).unwrap();
+    assert!(matches!(next, Some(Place::Postgres(_))));
+
+    // And back, to a new file beside the old one.
+    let s = moved(&mut c, &sqlite).await;
+    assert_eq!(s["moving"]["error"], Value::Null, "{s}");
+    assert_eq!(s["postgres"], false);
+    assert_eq!(look(&mut c).await, before);
+    let types = c.get("/api/field-types").await.json();
+    assert_eq!(types.as_array().unwrap().len(), 2, "{types}");
+    let next = database::configured(&new.cfg, &new.keys).unwrap();
+    assert!(matches!(next, Some(Place::File(_))));
+    let old = std::fs::read_dir(d.path())
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("t.db.old-")
+        })
+        .count();
+    assert!(old >= 1);
+    let log = c.get("/api/audit").await.json();
+    let moves: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "database.move")
+        .collect();
+    assert_eq!(moves.len(), 2, "{log}");
+    assert!(!log
+        .to_string()
+        .contains(pg.new["admin"]["password"].as_str().unwrap()));
+}
+
+/// With `DATABASE_URL` set for the first time, what was in the file comes along.
+#[test]
+fn a_database_address_brings_the_file_along() {
+    let Some(pg) = postgres() else { return };
+    let name = pg.new["database"].as_str().unwrap();
+    pg.admin()
+        .execute_batch(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_tests(d.path());
+    let file = Db::open(&cfg.db_path).unwrap();
+    file.write_sync(|c| filetag_server::auth::create_user(c, "ann", "", "password123"))
+        .unwrap();
+    drop(file);
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let (server, _) = url.rsplit_once('/').unwrap();
+    cfg.database_url = format!("{server}/{name}");
+    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
+    let place = database::configured(&cfg, &keys).unwrap().unwrap();
+    for _ in 0..2 {
+        let db = database::open(&place, &cfg).unwrap();
+        let users = db.read_sync(filetag_server::auth::list_users).unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].username, "ann");
+    }
+}
+
+/// The database server restarts: requests fail in between, not afterwards.
+#[test]
+fn lost_connections_are_made_again() {
+    if postgres().is_none() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let db = db::open_for_test(d.path());
+    let add = |name: &str| db.write_sync(|c| filetag_server::auth::create_group(c, name));
+    let count = || {
+        db.read_sync(
+            |c| Ok(c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?),
+        )
+    };
+    add("one").unwrap();
+    assert_eq!(count().unwrap(), 1);
+    let cut = |c: &Connection| {
+        c.query_row(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    db.write_sync(|c| Ok(cut(c))).unwrap(); // the readers'
+    assert_eq!(count().unwrap(), 1);
+    // The writer's, in the middle of a change: that is undone as a whole.
+    let r = db.write_tx_sync(|c| {
+        filetag_server::auth::create_group(c, "two")?;
+        db.read_sync(|r| {
+            // Readers may do this to connections of the same account.
+            cut(r);
+            Ok(())
+        })?;
+        filetag_server::auth::create_group(c, "three")
+    });
+    assert!(r.is_err());
+    assert_eq!(count().unwrap(), 1);
+    add("two").unwrap();
+    assert_eq!(count().unwrap(), 2);
+}

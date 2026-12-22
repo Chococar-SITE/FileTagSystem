@@ -1,12 +1,22 @@
-//! SQLite access (§4.0, §7.1). One write connection behind a mutex — the server
-//! is the sole writer, which serializes writes and rules out "database is
-//! locked" — plus a small pool of read-only connections that WAL lets run
-//! concurrently. Every connection gets the mandatory PRAGMAs; `foreign_keys`
-//! in particular is per-connection and OFF by default.
+//! The database (§4.0, §7.1): SQLite in a file, or PostgreSQL. One write
+//! connection behind a mutex — the server is the sole writer, which serializes
+//! writes and rules out "database is locked" — plus a small pool of read-only
+//! connections that run concurrently.
+
+mod pg;
+mod sql;
+pub mod transfer;
+
+pub use pg::{Target, Tls};
+pub use sql::{
+    params, params_from_iter, Connection, Param, Params, Row, Rows, Statement, Transaction,
+};
 
 use crate::error::{Error, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
+use sql::Backend;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
@@ -52,16 +62,48 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     ),
 ];
 
+/// The versions after [`PG_FIRST`], for PostgreSQL. Numbers and meaning are the
+/// same as in `MIGRATIONS`.
+const PG_MIGRATIONS: &[(i64, &str, &str)] = &[];
+
+/// PostgreSQL starts here, not with version 1.
+const PG_FIRST: (i64, &str, &str) = (
+    8,
+    "0008_init.sql",
+    include_str!("db/postgres/0008_init.sql"),
+);
+
+/// The oldest PostgreSQL this is tested with.
+const PG_OLDEST: i64 = 14;
+
 const READERS: usize = 4;
 
-/// Applies the per-connection PRAGMAs (rule 3 in CLAUDE.md).
-fn configure(conn: &Connection, writer: bool) -> rusqlite::Result<()> {
+/// Applies the per-connection PRAGMAs (rule 3 in CLAUDE.md). `foreign_keys` in
+/// particular is per-connection and OFF by default.
+fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     if writer {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     }
     conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    conn.set_prepared_statement_cache_capacity(64);
     Ok(())
+}
+
+/// The one connection that writes to the file at `path`, up to date.
+fn open_file(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let fresh = !path.exists();
+    let c = rusqlite::Connection::open(path)?;
+    if fresh {
+        owner_only(path)?; // SQLite gives -wal and -shm the same mode
+    }
+    configure(&c, true)?;
+    let mut c = Connection(Backend::Lite(c));
+    migrate(&mut c)?;
+    Ok(c)
 }
 
 struct ReadPool {
@@ -107,46 +149,57 @@ impl ReadPool {
 pub struct Db {
     write: Arc<Mutex<Connection>>,
     read: Arc<ReadPool>,
-    path: PathBuf,
+    /// Everything has moved to another database: nothing may be written here
+    /// any more, as nobody would see it.
+    replaced: Arc<AtomicBool>,
 }
 
 impl Db {
-    /// Opens (creating if needed) and migrates the database at `path`.
+    /// Opens (creating if needed) and migrates the SQLite database at `path`.
     pub fn open(path: &Path) -> Result<Db> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let fresh = !path.exists();
-        let mut w = Connection::open(path)?;
-        if fresh {
-            owner_only(path)?; // SQLite gives -wal and -shm the same mode
-        }
-        configure(&w, true)?;
-        migrate(&mut w)?;
-
-        let mut readers = Vec::with_capacity(READERS);
-        for _ in 0..READERS {
-            let r = Connection::open_with_flags(
+        let writer = open_file(path)?;
+        let readers = (0..READERS).map(|_| {
+            let r = rusqlite::Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_URI,
             )?;
             configure(&r, false)?;
-            readers.push(r);
-        }
-        Ok(Db {
-            write: Arc::new(Mutex::new(w)),
+            Ok(Connection(Backend::Lite(r)))
+        });
+        let readers = readers.collect::<Result<_>>()?;
+        Ok(Db::new(writer, readers))
+    }
+
+    /// Connects to and migrates a PostgreSQL database. With `sole`, refuses if
+    /// a server is using it already.
+    pub fn connect(target: Target, sole: bool) -> Result<Db> {
+        let target = Arc::new(target);
+        let role = if sole {
+            pg::Role::SoleWriter
+        } else {
+            pg::Role::Writer
+        };
+        let writer = pg::Session::new(target.clone(), role);
+        let mut writer = Connection(Backend::Pg(writer));
+        migrate(&mut writer)?;
+        let readers = (0..READERS)
+            .map(|_| pg::Session::new(target.clone(), pg::Role::Reader))
+            .map(|s| Connection(Backend::Pg(s)))
+            .collect();
+        Ok(Db::new(writer, readers))
+    }
+
+    fn new(writer: Connection, readers: Vec<Connection>) -> Db {
+        Db {
+            write: Arc::new(Mutex::new(writer)),
             read: Arc::new(ReadPool {
                 conns: Mutex::new(readers),
                 available: Condvar::new(),
             }),
-            path: path.to_path_buf(),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+            replaced: Arc::default(),
+        }
     }
 
     /// Runs `f` on a read-only connection (blocking).
@@ -160,7 +213,28 @@ impl Db {
         // during unwinding, so the connection is sound. Refusing it would turn
         // one bug in one request into "nothing can be saved until a restart".
         let mut conn = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_replaced() {
+            return Err(Error::internal("the site has moved to another database"));
+        }
         f(&mut conn)
+    }
+
+    /// Runs `f` (which copies everything to another database) while nothing
+    /// else can write; if it succeeds, nothing ever will again.
+    pub fn replace_with<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.write_sync(|c| {
+            let out = f(c)?;
+            self.replaced.store(true, Ordering::Release);
+            Ok(out)
+        })
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        self.read.with(|c| c.is_postgres())
+    }
+
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
     }
 
     /// Runs `f` on a read connection off the async runtime.
@@ -211,43 +285,69 @@ impl Db {
             .map_err(|e| Error::internal(format!("blocking task: {e}")))?
     }
 
-    /// Truncates the WAL (§7.1 maintenance).
-    pub fn checkpoint(&self) -> Result<()> {
+    /// Lets the database tidy up after a purge.
+    pub fn tidy(&self) -> Result<()> {
         self.write_sync(|c| {
-            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            // PostgreSQL does this by itself.
+            if let Backend::Lite(c) = &c.0 {
+                c.execute_batch("PRAGMA optimize;")?;
+                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            }
             Ok(())
         })
     }
 }
 
-pub fn schema_version(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+pub fn schema_version(c: &Connection) -> Result<i64> {
+    match &c.0 {
+        Backend::Lite(c) => Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?),
+        Backend::Pg(_) => {
+            let made = "SELECT to_regclass('public.schema_version') IS NOT NULL";
+            if !c.query_row(made, [], |r| r.get(0))? {
+                return Ok(0);
+            }
+            Ok(c.query_row("SELECT version FROM schema_version", [], |r| r.get(0))?)
+        }
+    }
 }
 
-/// Applies pending migrations in order, one transaction each, tracked by
-/// `PRAGMA user_version` (§4.4). A file-backed DB with pending migrations is
-/// first copied to `<db>.bak-v<N>` so a failed upgrade can be rolled back.
-/// A database written by a newer version is refused: running on a schema this
+fn latest_version() -> i64 {
+    MIGRATIONS.last().map_or(0, |(v, _, _)| *v)
+}
+
+/// Applies pending migrations in order, tracked by a version number (§4.4). A
+/// database written by a newer version is refused: running on a schema this
 /// program does not know could silently lose data.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
+    if conn.is_postgres() {
+        check_postgres(conn)?;
+    }
     let current = schema_version(conn)?;
-    let latest = MIGRATIONS.last().map_or(0, |(v, _, _)| *v);
+    let latest = latest_version();
     if current > latest {
         return Err(Error::internal(format!(
             "the database (schema v{current}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup"
         )));
     }
-    let pending: Vec<_> = MIGRATIONS.iter().filter(|(v, _, _)| *v > current).collect();
-    if pending.is_empty() {
+    if current == latest {
         return Ok(());
     }
-    if current > 0 {
-        if let Some(path) = conn.path().map(PathBuf::from).filter(|p| p.exists()) {
+    match conn.0 {
+        Backend::Lite(_) => migrate_sqlite(conn, current),
+        Backend::Pg(_) => migrate_postgres(conn),
+    }
+}
+
+/// One transaction for each version. A file with data in it is first copied to
+/// `<db>.bak-v<N>`, so that a failed upgrade can be rolled back.
+fn migrate_sqlite(conn: &mut Connection, current: i64) -> Result<()> {
+    if let (1.., Backend::Lite(c)) = (current, &conn.0) {
+        if let Some(path) = c.path().map(PathBuf::from).filter(|p| p.exists()) {
             let bak = path.with_extension(format!("db.bak-v{current}"));
             snapshot(conn, &bak)?;
         }
     }
-    for (version, name, body) in pending {
+    for (version, name, body) in MIGRATIONS.iter().filter(|(v, _, _)| *v > current) {
         let tx = conn.transaction()?;
         tx.execute_batch(body)
             .map_err(|e| Error::internal(format!("db: migration {name}: {e}")))?;
@@ -258,18 +358,102 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Writes a consistent copy of the database to `target`, readable by its owner
-/// only, replacing an earlier file there (say, from an interrupted attempt)
-/// just when the new copy is complete.
+/// All versions in one transaction: either every one of them works, or the
+/// database stays as it was.
+fn migrate_postgres(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    // Another program may be about to do the same.
+    tx.execute_batch("SELECT pg_advisory_xact_lock(7311584027363912)")?;
+    let current = schema_version(&tx)?;
+    if current == 0 {
+        must_be_unused(&tx)?;
+        tx.execute_batch("CREATE TABLE schema_version (version BIGINT NOT NULL)")?;
+        tx.execute_batch("INSERT INTO schema_version VALUES (0)")?;
+    }
+    let first = (current == 0).then_some(&PG_FIRST);
+    let later = PG_MIGRATIONS.iter().filter(|(v, _, _)| *v > current);
+    for (version, name, body) in first.into_iter().chain(later) {
+        tx.raw_batch(body)
+            .map_err(|e| Error::internal(format!("db: migration {name}: {e}")))?;
+        tx.execute("UPDATE schema_version SET version=?", [version])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Is this PostgreSQL database another program's? Names such as `users` are
+/// likely to be in use then.
+pub fn must_be_unused(c: &Connection) -> Result<()> {
+    let table: Option<String> = c.query_row(
+        "SELECT CAST(min(tablename) AS TEXT) FROM pg_tables WHERE schemaname='public'",
+        [],
+        |r| r.get(0),
+    )?;
+    match table {
+        None => Ok(()),
+        Some(name) => Err(Error::conflict(format!(
+            "the database is not empty: it has a table {name:?}"
+        ))),
+    }
+}
+
+/// Can this server and database be used?
+pub fn check_postgres(c: &Connection) -> Result<()> {
+    let (version, encoding): (i64, String) = c.query_row(
+        "SELECT CAST(current_setting('server_version_num') AS BIGINT) / 10000,
+                current_setting('server_encoding')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if version < PG_OLDEST {
+        return Err(Error::conflict(format!(
+            "PostgreSQL {version} is too old: {PG_OLDEST} or later is needed"
+        )));
+    }
+    if encoding != "UTF8" {
+        return Err(Error::conflict(format!(
+            "the database's encoding is {encoding}, but must be UTF8"
+        )));
+    }
+    Ok(())
+}
+
+/// A connection to a PostgreSQL database that need not be ours: nothing is
+/// checked or changed.
+pub fn connection(target: Target) -> Connection {
+    let session = pg::Session::new(Arc::new(target), pg::Role::Writer);
+    Connection(Backend::Pg(session))
+}
+
+/// [`export`], without following the progress.
 pub fn snapshot(conn: &Connection, target: &Path) -> Result<()> {
+    export(conn, target, |_| ())
+}
+
+/// Writes a consistent copy of the database to `target`, as an SQLite file
+/// readable by its owner only, replacing an earlier file there (say, from an
+/// interrupted attempt) just when the new copy is complete.
+pub fn export(conn: &Connection, target: &Path, step: impl Fn(transfer::Progress)) -> Result<()> {
     let mut tmp = target.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     if tmp.exists() {
         std::fs::remove_file(&tmp)?; // VACUUM INTO refuses an existing file
     }
-    conn.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
-    owner_only(&tmp)?;
+    match &conn.0 {
+        Backend::Lite(c) => {
+            c.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
+            owner_only(&tmp)?;
+        }
+        Backend::Pg(_) => {
+            let mut copy = open_file(&tmp)?;
+            transfer::copy(conn, &mut copy, step)?;
+            // One file, without a log beside it.
+            if let Backend::Lite(c) = &copy.0 {
+                c.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+            }
+        }
+    }
     std::fs::rename(&tmp, target)?;
     Ok(())
 }
@@ -305,10 +489,26 @@ pub fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// A new, empty database for a test. `TEST_DATABASE_URL` (the address of a
+/// PostgreSQL server where databases can be made) has all tests use that.
+#[doc(hidden)]
+pub fn open_for_test(dir: &Path) -> Db {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        return Db::open(&dir.join("t.db")).expect("open db");
+    };
+    let mut target = Target::parse(&url).expect("TEST_DATABASE_URL");
+    let name = format!("ft_test_{}", crate::crypto::random_hex(8));
+    pg::Session::new(Arc::new(target.clone()), pg::Role::Writer)
+        .batch(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .expect("create database");
+    target.config.dbname(&name);
+    Db::connect(target, true).expect("open db")
+}
+
 #[cfg(test)]
 pub(crate) fn test_db() -> (tempfile::TempDir, Db) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = Db::open(&dir.path().join("t.db")).expect("open db");
+    let db = open_for_test(dir.path());
     (dir, db)
 }
 
@@ -316,9 +516,16 @@ pub(crate) fn test_db() -> (tempfile::TempDir, Db) {
 mod tests {
     use super::*;
 
+    /// SQLite, whatever the other tests use.
+    fn file_db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.db")).unwrap();
+        (dir, db)
+    }
+
     #[test]
     fn pragmas_on_every_connection() {
-        let (_d, db) = test_db();
+        let (_d, db) = file_db();
         let fk: i64 = db
             .write_sync(|c| Ok(c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?))
             .unwrap();
@@ -339,7 +546,7 @@ mod tests {
 
     #[test]
     fn migrations_versioned_and_idempotent() {
-        let (dir, db) = test_db();
+        let (dir, db) = file_db();
         let v = db.read_sync(schema_version).unwrap();
         assert_eq!(v, MIGRATIONS.last().unwrap().0);
         drop(db);
@@ -375,7 +582,7 @@ mod tests {
 
     #[test]
     fn fts5_trigram_available() {
-        let (_d, db) = test_db();
+        let (_d, db) = file_db();
         db.write_sync(|c| {
             c.execute_batch(
                 "INSERT INTO field_types(id,name) VALUES (1,'t');
