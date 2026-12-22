@@ -206,7 +206,7 @@ pub struct Storage {
 }
 
 /// Per-storage scan settings (§3.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScanSettings {
     /// Skip every name starting with `.`.
     #[serde(default)]

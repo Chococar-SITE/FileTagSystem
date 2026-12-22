@@ -26,6 +26,10 @@ pub fn MissingPage() -> impl IntoView {
         version.get();
         async move { api::missing(s).await }
     });
+    let items = Memo::new(move |_| match list.get() {
+        Some(Ok(m)) => m.items,
+        _ => Vec::new(),
+    });
     let bump = move || version.update(|v| *v += 1);
     let forget_unused = move |_| {
         spawn_local(async move {
@@ -61,15 +65,20 @@ pub fn MissingPage() -> impl IntoView {
                                 <button class="btn" on:click=forget_unused title="只清除沒有標籤、封面或權限的紀錄">"清除所有沒有標籤的紀錄"</button>
                             })}
                         </div>
-                        <table class="table">
-                            <thead><tr><th>"項目"</th><th>"保留的資料"</th><th>"處理"</th></tr></thead>
-                            <tbody>
-                                {m.items.into_iter().map(|it| view! { <MissingRow it=it sid=sid.get_untracked() on_change=Callback::new(move |_| bump())/> }).collect_view()}
-                            </tbody>
-                        </table>
                     }.into_any()
                 }
             }}
+            <Show when=move || !items.with(Vec::is_empty)>
+                <table class="table">
+                    <thead><tr><th>"項目"</th><th>"保留的資料"</th><th>"處理"</th></tr></thead>
+                    <tbody>
+                        // The other rows stay, with what is being typed in them.
+                        <For each=move || items.get() key=|i| (i.file.id, i.file.path.clone()) let(it)>
+                            <MissingRow it=it sid=sid.get_untracked() on_change=Callback::new(move |_| bump())/>
+                        </For>
+                    </tbody>
+                </table>
+            </Show>
         </div>
     }
 }

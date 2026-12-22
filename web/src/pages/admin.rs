@@ -187,7 +187,7 @@ fn UsersTab(ctx: AdminCtx) -> impl IntoView {
     view! {
         <form class="card row" on:submit=create>
             <b>"新增使用者"</b>
-            <input placeholder="帳號" required prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/>
+            <input placeholder="帳號" autocapitalize="none" spellcheck="false" required prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/>
             <input placeholder="Email（可留空）" type="email" prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev))/>
             <input placeholder="初始密碼（≥ 8 字元）" type="password" autocomplete="new-password" required minlength="8"
                 prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
@@ -197,7 +197,10 @@ fn UsersTab(ctx: AdminCtx) -> impl IntoView {
         <table class="table">
             <thead><tr><th>"帳號"</th><th>"Email"</th><th>"狀態"</th><th></th></tr></thead>
             <tbody>
-                {move || ctx.users().into_iter().map(|u| { let is_me = me() == u.id; view! { <UserRow u=u ctx=ctx is_me=is_me/> } }).collect_view()}
+                // A row whose user did not change stays, with what is being typed in it.
+                <For each=move || ctx.users() key=|u| (u.id, u.username.clone(), u.email.clone(), u.is_active) let(u)>
+                    <UserRow is_me=me() == u.id u=u ctx=ctx/>
+                </For>
             </tbody>
         </table>
     }
@@ -362,8 +365,14 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
     let local = RwSignal::new(0u32);
     let members = LocalResource::new(move || {
         local.get();
-        async move { api::group_members(gid).await.unwrap_or_default() }
+        async move { api::group_members(gid).await }
     });
+    let others = move || {
+        let members = members.get().and_then(Result::ok).unwrap_or_default();
+        let mut users = ctx.users();
+        users.retain(|u| members.iter().all(|m| m.id != u.id));
+        users
+    };
     let pick = RwSignal::new(String::new());
     let confirm = RwSignal::new(false);
     let add = move |ev: SubmitEvent| {
@@ -414,10 +423,12 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
             <h4>"成員"</h4>
             <div class="chips">
                 {move || {
-                    let ms = members.get().unwrap_or_default();
-                    if ms.is_empty() {
-                        return view! { <span class="hint">"尚無成員"</span> }.into_any();
-                    }
+                    let ms = match members.get() {
+                        None => return view! { <span class="hint">"載入中…"</span> }.into_any(),
+                        Some(Err(e)) => return view! { <span class="error">{e.to_string()}</span> }.into_any(),
+                        Some(Ok(ms)) if ms.is_empty() => return view! { <span class="hint">"尚無成員"</span> }.into_any(),
+                        Some(Ok(ms)) => ms,
+                    };
                     ms.into_iter().map(|u| {
                         let uid = u.id;
                         let label = format!("將 {} 移出群組", u.username);
@@ -429,12 +440,10 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
             <form class="row" on:submit=add>
                 <select required aria-label="使用者" on:change=move |ev| pick.set(event_target_value(&ev)) prop:value=move || pick.get()>
                     <option value="">"— 加入使用者 —"</option>
-                    {move || {
-                        let current: Vec<i64> = members.get().unwrap_or_default().iter().map(|u| u.id).collect();
-                        ctx.users().into_iter().filter(|u| !current.contains(&u.id)).map(|u| view! {
-                            <option value=u.id.to_string()>{u.username}</option>
-                        }).collect_view()
-                    }}
+                    // Keyed: otherwise the chosen option may turn into another user's.
+                    <For each=others key=|u| u.id let(u)>
+                        <option value=u.id.to_string()>{u.username}</option>
+                    </For>
                 </select>
                 <button class="btn" type="submit">"加入"</button>
             </form>
@@ -879,13 +888,48 @@ fn StorageFields(f: StorageForm) -> impl IntoView {
 
 #[component]
 fn StoragesTab() -> impl IntoView {
-    let notice = notice();
     let version = RwSignal::new(0u32);
     let storages = LocalResource::new(move || {
         version.get();
         async move { api::storages().await }
     });
+    // The cards stay when reading the list again fails.
+    let list = Memo::new(move |old: Option<&Vec<Storage>>| match storages.get() {
+        Some(Ok(new)) => new,
+        _ => old.cloned().unwrap_or_default(),
+    });
     let adding = RwSignal::new(false);
+    let on_change = Callback::new(move |_| version.update(|v| *v += 1));
+    view! {
+        <div class="row">
+            <p class="hint grow">"儲存空間是伺服器上的一個資料夾。掃描會建立索引並找出被搬走或刪除的項目；搬移根目錄時標籤都會保留。"</p>
+            <button class="btn primary" on:click=move |_| adding.update(|a| *a = !*a)>"＋ 新增儲存空間"</button>
+        </div>
+        <Show when=move || adding.get()>
+            <NewStorage adding=adding on_change=on_change/>
+        </Show>
+        {move || match storages.get() {
+            None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+            Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+            Some(Ok(list)) if list.is_empty() => view! { <p class="hint">"還沒有儲存空間。"</p> }.into_any(),
+            Some(Ok(_)) => ().into_any(),
+        }}
+        // All a card shows but the last scan, so that the end of a scan does
+        // not close its settings while they are being edited.
+        <For each=move || list.get() key=|s| (s.id, s.name.clone(), s.root_path.clone(), s.scan.clone()) let(st)>
+            {
+                let id = st.id;
+                let last_scan = Memo::new(move |_| list.with(|l| l.iter().find(|s| s.id == id)?.last_scan_at.clone()));
+                view! { <StorageCard st=st last_scan=last_scan on_change=on_change/> }
+            }
+        </For>
+    }
+}
+
+/// Made anew each time it is opened, so it starts out empty.
+#[component]
+fn NewStorage(adding: RwSignal<bool>, on_change: Callback<()>) -> impl IntoView {
+    let notice = notice();
     let form = StorageForm::new(None);
     let add = move |ev: SubmitEvent| {
         ev.prevent_default();
@@ -897,64 +941,32 @@ fn StoragesTab() -> impl IntoView {
                     notice.ok(format!("已新增「{}」，開始掃描", st.name));
                     let _ = api::scan(st.id, None).await;
                     adding.set(false);
-                    version.update(|v| *v += 1);
-                }
-                Err(e) => notice.err(e),
-            }
-        })
-    };
-    view! {
-        <div class="row">
-            <p class="hint grow">"儲存空間是伺服器上的一個資料夾。掃描會建立索引並找出被搬走或刪除的項目；搬移根目錄時標籤都會保留。"</p>
-            <button class="btn primary" on:click=move |_| adding.update(|a| *a = !*a)>"＋ 新增儲存空間"</button>
-        </div>
-        <Show when=move || adding.get()>
-            <form class="card stack" on:submit=add>
-                <h3>"新增儲存空間"</h3>
-                <StorageFields f=form/>
-                <div class="row"><button class="btn primary" type="submit">"新增並掃描"</button>
-                    <button class="btn ghost" type="button" on:click=move |_| adding.set(false)>"取消"</button></div>
-            </form>
-        </Show>
-        {move || match storages.get() {
-            None => view! { <p class="hint">"載入中…"</p> }.into_any(),
-            Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-            Some(Ok(list)) if list.is_empty() => view! { <p class="hint">"還沒有儲存空間。"</p> }.into_any(),
-            Some(Ok(list)) => list.into_iter().map(|st| view! {
-                <StorageCard st=st on_change=Callback::new(move |_| version.update(|v| *v += 1))/>
-            }).collect_view().into_any(),
-        }}
-    }
-}
-
-#[component]
-fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
-    let notice = notice();
-    let id = st.id;
-    let editing = RwSignal::new(false);
-    let impact = RwSignal::new(None::<StorageImpact>);
-    let form = StorageForm::new(Some(&st));
-    let old_root = st.root_path.clone();
-    let save = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        let input = form.input();
-        let moved = input.root_path.as_deref() != Some(old_root.as_str());
-        spawn_local(async move {
-            match api::update_storage(id, &input).await {
-                Ok(_) => {
-                    editing.set(false);
-                    if moved {
-                        notice.ok("根目錄已更新，正在重新掃描以驗證");
-                        let _ = api::scan(id, None).await;
-                    } else {
-                        notice.ok("已儲存");
-                    }
                     on_change.try_run(());
                 }
                 Err(e) => notice.err(e),
             }
         })
     };
+    view! {
+        <form class="card stack" on:submit=add>
+            <h3>"新增儲存空間"</h3>
+            <StorageFields f=form/>
+            <div class="row"><button class="btn primary" type="submit">"新增並掃描"</button>
+                <button class="btn ghost" type="button" on:click=move |_| adding.set(false)>"取消"</button></div>
+        </form>
+    }
+}
+
+#[component]
+fn StorageCard(
+    st: Storage,
+    last_scan: Memo<Option<String>>,
+    on_change: Callback<()>,
+) -> impl IntoView {
+    let notice = notice();
+    let id = st.id;
+    let editing = RwSignal::new(false);
+    let impact = RwSignal::new(None::<StorageImpact>);
     let ask_delete = move |_| {
         spawn_local(async move {
             match api::storage_impact(id).await {
@@ -993,11 +1005,10 @@ fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
         });
         parts.join(" · ")
     };
-    let last = st
-        .last_scan_at
-        .clone()
-        .map(|t| t.chars().take(16).collect::<String>().replace('T', " "))
-        .unwrap_or_else(|| "從未".into());
+    let last = move || match last_scan.get() {
+        Some(t) => t.chars().take(16).collect::<String>().replace('T', " "),
+        None => "從未".into(),
+    };
     view! {
         <div class="card stack">
             <div class="row">
@@ -1008,7 +1019,7 @@ fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
                 <button class="btn ghost" on:click=move |_| editing.update(|e| *e = !*e)>"設定"</button>
                 <button class="btn danger" on:click=ask_delete>"刪除"</button>
             </div>
-            <p class="muted small"><code>{st.root_path.clone()}</code>{format!(" · 上次完整掃描：{last} (UTC) · {summary}")}</p>
+            <p class="muted small"><code>{st.root_path.clone()}</code>{move || format!(" · 上次完整掃描：{} (UTC) · {summary}", last())}</p>
             {move || impact.get().map(|i| view! {
                 <div class="confirm">
                     <p>{format!("將刪除 {} 筆索引紀錄、{} 個項目的標籤與 {} 條權限規則（實際檔案不會被刪除）。無法復原。", i.files, i.tagged, i.permissions)}</p>
@@ -1017,13 +1028,44 @@ fn StorageCard(st: Storage, on_change: Callback<()>) -> impl IntoView {
                 </div>
             })}
             <Show when=move || editing.get()>
-                <form class="stack" on:submit={ let save = save.clone(); save }>
-                    <StorageFields f=form/>
-                    <p class="hint">"變更根目錄時，資料夾結構必須相同；所有標籤會保留，儲存後會自動重新掃描找出對不上的項目。"</p>
-                    <div class="row"><button class="btn primary" type="submit">"儲存"</button>
-                        <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
-                </form>
+                <StorageSettings st=st.clone() editing=editing on_change=on_change/>
             </Show>
         </div>
+    }
+}
+
+/// Made anew each time it is opened, so it starts from what is stored.
+#[component]
+fn StorageSettings(st: Storage, editing: RwSignal<bool>, on_change: Callback<()>) -> impl IntoView {
+    let notice = notice();
+    let form = StorageForm::new(Some(&st));
+    let old_root = st.root_path;
+    let save = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let input = form.input();
+        let old_root = old_root.clone();
+        spawn_local(async move {
+            match api::update_storage(st.id, &input).await {
+                Ok(new) => {
+                    editing.set(false);
+                    if new.root_path != old_root {
+                        notice.ok("根目錄已更新，正在重新掃描以驗證");
+                        let _ = api::scan(st.id, None).await;
+                    } else {
+                        notice.ok("已儲存");
+                    }
+                    on_change.try_run(());
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    view! {
+        <form class="stack" on:submit=save>
+            <StorageFields f=form/>
+            <p class="hint">"變更根目錄時，資料夾結構必須相同；所有標籤會保留，儲存後會自動重新掃描找出對不上的項目。"</p>
+            <div class="row"><button class="btn primary" type="submit">"儲存"</button>
+                <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
+        </form>
     }
 }
