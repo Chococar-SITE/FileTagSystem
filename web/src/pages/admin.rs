@@ -12,7 +12,6 @@ use filetag_shared::{
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::components::A;
 use leptos_router::hooks::use_query_map;
 
 const ACTIONS: [(&str, &str, &str); 6] = [
@@ -91,12 +90,15 @@ pub fn AdminPage() -> impl IntoView {
         groups,
     };
     let link = move |key: &'static str, label: &'static str| {
-        view! { <A href=format!("/admin?tab={key}") attr:class=move || if tab.get() == key { "tab active" } else { "tab" }>{label}</A> }
+        let current = move || tab.get() == key;
+        // Not `<A>`, to which all of them are the current page.
+        view! { <a href=format!("/admin?tab={key}") class="tab" class:active=current
+        aria-current=move || current().then_some("page")>{label}</a> }
     };
     view! {
         <Show when=move || session.is_admin.get() fallback=|| view! { <p class="center muted pad">"需要系統管理員權限。"</p> }>
             <div class="page wide">
-                <nav class="tabs">
+                <nav class="tabs" aria-label="管理">
                     {link("storages", "儲存空間")}
                     {link("users", "使用者")}
                     {link("groups", "群組")}
@@ -400,13 +402,14 @@ fn GroupDetail(g: Group, ctx: AdminCtx, on_deleted: Callback<()>) -> impl IntoVi
                     }
                     ms.into_iter().map(|u| {
                         let uid = u.id;
+                        let label = format!("將 {} 移出群組", u.username);
                         view! { <span class="chip"><span class="chip-value">{u.username}</span>
-                            <button class="chip-x" title="移出群組" on:click=move |_| remove(uid)>"×"</button></span> }
+                            <button class="chip-x" title="移出群組" aria-label=label on:click=move |_| remove(uid)>"×"</button></span> }
                     }).collect_view().into_any()
                 }}
             </div>
             <form class="row" on:submit=add>
-                <select required on:change=move |ev| pick.set(event_target_value(&ev)) prop:value=move || pick.get()>
+                <select required aria-label="使用者" on:change=move |ev| pick.set(event_target_value(&ev)) prop:value=move || pick.get()>
                     <option value="">"— 加入使用者 —"</option>
                     {move || {
                         let current: Vec<i64> = members.get().unwrap_or_default().iter().map(|u| u.id).collect();
@@ -535,7 +538,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                     </select>
                 </label>
                 <label>" "
-                    <select required on:change=move |ev| pid.set(event_target_value(&ev)) prop:value=move || pid.get()>
+                    <select required aria-label="選擇對象" on:change=move |ev| pid.set(event_target_value(&ev)) prop:value=move || pid.get()>
                         <option value="">"— 選擇 —"</option>
                         {move || match ptype.get() {
                             PrincipalType::User => ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view().into_any(),
@@ -644,11 +647,11 @@ fn EffectiveCard(
         <form class="card stack" on:submit=check>
             <h3>"檢查有效權限"</h3>
             <div class="row">
-                <select required on:change=move |ev| { user.set(event_target_value(&ev)); result.set(None); }>
+                <select required aria-label="使用者" on:change=move |ev| { user.set(event_target_value(&ev)); result.set(None); }>
                     <option value="">"— 使用者 —"</option>
                     {move || ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view()}
                 </select>
-                <select on:change=move |ev| { sid.set(event_target_value(&ev)); result.set(None); }>
+                <select aria-label="範圍" on:change=move |ev| { sid.set(event_target_value(&ev)); result.set(None); }>
                     <option value="">"系統層級"</option>
                     {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
                 </select>

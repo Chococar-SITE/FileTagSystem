@@ -172,13 +172,13 @@ pub fn SearchPage() -> impl IntoView {
                                 let (set_a, set_b) = (set_q.clone(), set_q.clone());
                                 view! {
                                     <div class="filter">
-                                        <span class="grow">{label}</span>
+                                        <span class="grow">{label.clone()}</span>
                                         <button class="toggle" class:on=strict
                                             title="開：只找剛好是這個值；關：也包含它底下的子分類"
                                             on:click=move |_| { let mut nq = q.get_untracked(); nq.filters[i].strict = !strict; set_a(nq); }>
                                             {if strict { "僅此值" } else { "含子分類" }}
                                         </button>
-                                        <button class="chip-x" title="移除條件"
+                                        <button class="chip-x" title="移除條件" aria-label=format!("移除條件 {label}")
                                             on:click=move |_| { let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
                                     </div>
                                 }
@@ -291,7 +291,8 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
     let (sid, path, is_dir) = (r.storage_id, r.path.clone(), r.is_dir);
     view! {
         <div class="card result">
-            <a class="card-thumb" href=open_href.clone()>
+            // The name below is the same link.
+            <a class="card-thumb" href=open_href.clone() tabindex="-1" aria-hidden="true">
                 {move || if failed.get() {
                     view! { <span class="icon big">{if is_dir { "📁" } else { "📄" }}</span> }.into_any()
                 } else {

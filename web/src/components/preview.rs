@@ -6,6 +6,7 @@ use crate::latest::latest;
 use crate::player;
 use filetag_shared::paths::{file_name, format_size};
 use filetag_shared::Transcode;
+use leptos::ev::MouseEvent;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -25,12 +26,6 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
             }
         },
     );
-    let on_key = window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() == "Escape" {
-            target.set(None);
-        }
-    });
-    on_cleanup(move || on_key.remove());
     // The browser says it cannot show the image or play the file.
     let unplayable = RwSignal::new(false);
     let body = move || {
@@ -75,15 +70,40 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
     };
     view! {
         <Show when=move || target.get().is_some()>
-            <div class="overlay" on:click=move |_| target.set(None)></div>
-            <aside class="drawer" role="dialog" aria-label="預覽">
-                <header class="drawer-head">
-                    <h3>{move || target.get().map(|(_, p)| file_name(&p).to_string()).unwrap_or_default()}</h3>
-                    <button class="btn ghost" on:click=move |_| target.set(None) aria-label="關閉">"×"</button>
-                </header>
-                <div class="drawer-body">{body}</div>
-            </aside>
+            <Drawer target=target>{body}</Drawer>
         </Show>
+    }
+}
+
+/// Being a modal `<dialog>`, it keeps the keyboard's focus inside, closes with
+/// Escape and gives the focus back to the button that opened it.
+#[component]
+fn Drawer(target: RwSignal<Option<(i64, String)>>, children: Children) -> impl IntoView {
+    let dialog = NodeRef::<html::Dialog>::new();
+    dialog.on_load(|d| {
+        let _ = d.show_modal();
+    });
+    // Only `close` gives the focus back; the event then clears the target.
+    let close = move || {
+        if let Some(d) = dialog.get_untracked() {
+            d.close();
+        }
+    };
+    // The dialog's parts cover all of it: a click on itself was one beside it.
+    let beside = move |ev: MouseEvent| {
+        if ev.target() == ev.current_target() {
+            close();
+        }
+    };
+    view! {
+        <dialog class="drawer" aria-label="預覽" node_ref=dialog
+            on:click=beside on:close=move |_| target.set(None)>
+            <header class="drawer-head">
+                <h3>{move || target.get().map(|(_, p)| file_name(&p).to_string()).unwrap_or_default()}</h3>
+                <button class="btn ghost" on:click=move |_| close() aria-label="關閉">"×"</button>
+            </header>
+            <div class="drawer-body">{children()}</div>
+        </dialog>
     }
 }
 

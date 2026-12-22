@@ -421,6 +421,12 @@ fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
             }
         });
     };
+    let button = {
+        let value = l.value.clone();
+        move |a: Act, what: &'static str, icon: &'static str| {
+            view! { <button class="icon-btn" title=what aria-label=format!("{what}：{value}") on:click=move |_| act(a)>{icon}</button> }
+        }
+    };
     let alias_note = (!l.aliases.is_empty()).then(|| format!("別名：{}", l.aliases.join("、")));
     let value = l.value.clone();
     view! {
@@ -436,12 +442,12 @@ fn TreeLine(l: Line, ctx: TreeCtx) -> impl IntoView {
                 <span class="count" title="直接 · 含子分類">{format!("{} · {}", l.direct, l.subtree)}</span>
                 <span class="spacer"></span>
                 <span class="tree-actions" hidden=move || !ctx.editable.get()>
-                    <button class="icon-btn" title="新增子值" on:click=move |_| act(Act::AddChild)>"＋"</button>
-                    <button class="icon-btn" title="重新命名" on:click=move |_| act(Act::Rename)>"✏️"</button>
-                    <button class="icon-btn" title="別名" on:click=move |_| act(Act::Aliases)>"≈"</button>
-                    <button class="icon-btn" title="移動到…" on:click=move |_| act(Act::Move)>"↕"</button>
-                    <button class="icon-btn" title="合併到…" on:click=move |_| act(Act::Merge)>"⇢"</button>
-                    <button class="icon-btn" title="刪除" on:click=move |_| act(Act::Delete)>"🗑"</button>
+                    {button(Act::AddChild, "新增子值", "＋")}
+                    {button(Act::Rename, "重新命名", "✏️")}
+                    {button(Act::Aliases, "別名", "≈")}
+                    {button(Act::Move, "移動到…", "↕")}
+                    {button(Act::Merge, "合併到…", "⇢")}
+                    {button(Act::Delete, "刪除", "🗑")}
                 </span>
             </div>
             {move || ctx.active.get().filter(|(a, _)| *a == id).map(|(_, a)| view! { <NodeAction id=id value=value.clone() act=a ctx=ctx/> })}
@@ -534,7 +540,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
         }
         .into_any(),
         Act::Move | Act::Merge => view! {
-            <select required on:change=move |ev| target.set(event_target_value(&ev))>
+            <select required aria-label="目標" on:change=move |ev| target.set(event_target_value(&ev))>
                 <option value="">{if act == Act::Move { "— 選擇新位置 —" } else { "— 合併到 —" }}</option>
                 {(act == Act::Move).then(|| view! { <option value="root">"（最上層）"</option> })}
                 {move || targets().into_iter().map(|(i, l)| view! { <option value=i.to_string()>{l}</option> }).collect_view()}
@@ -547,8 +553,9 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
             <div class="chips">
                 {move || aliases.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|a| {
                     let aid = a.id;
+                    let label = format!("移除別名 {}", a.alias);
                     view! { <span class="chip"><span class="chip-value">{a.alias}</span>
-                        <button class="chip-x" type="button" on:click=move |_| spawn_local(async move {
+                        <button class="chip-x" type="button" title="移除別名" aria-label=label on:click=move |_| spawn_local(async move {
                             match api::delete_alias(id, aid).await {
                                 Ok(()) => { aliases.refetch(); ctx.version.update(|v| *v += 1); }
                                 Err(e) => notice.err(e),

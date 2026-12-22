@@ -7,11 +7,13 @@ use crate::latest::latest;
 use crate::util::{browse_href, group_fields, query_param, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
 use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, TagChip, ValueHit};
+use leptos::ev::MouseEvent;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_url};
 use leptos_router::NavigateOptions;
+use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort {
@@ -376,6 +378,21 @@ pub fn BrowserPage() -> impl IntoView {
     }
 }
 
+fn focus_on(css: &str) {
+    if let Ok(Some(el)) = document().query_selector(css) {
+        let _ = el.unchecked_into::<web_sys::HtmlElement>().focus();
+    }
+}
+
+/// The panel comes after all rows of the list: too far to tab to. A click with
+/// the mouse (`detail` counts those) leaves the focus alone.
+fn follow_to_panel(ev: &MouseEvent) {
+    if ev.detail() == 0 {
+        // Once it is there.
+        request_animation_frame(|| focus_on(".side"));
+    }
+}
+
 #[component]
 fn Row(
     entry: FileEntry,
@@ -411,17 +428,21 @@ fn Row(
     };
     let open = {
         let e = entry.clone();
-        move |_| {
+        move |ev| {
             if e.is_dir {
                 go.run(e.path.clone());
             } else {
                 focus.set(Some(e.clone()));
+                follow_to_panel(&ev);
             }
         }
     };
     let tag_btn = {
         let e = entry.clone();
-        move |_| focus.set(Some(e.clone()))
+        move |ev| {
+            focus.set(Some(e.clone()));
+            follow_to_panel(&ev);
+        }
     };
     let pv = {
         let p = path.clone();
@@ -444,8 +465,8 @@ fn Row(
             <span class="spacer"></span>
             <span class="muted small nowrap">{entry.modified_at_fs.as_deref().and_then(local_date)}</span>
             <span class="muted small nowrap size">{entry.size_bytes.map(format_size).unwrap_or_default()}</span>
-            <button class="icon-btn" class:none=is_dir title="預覽" on:click=pv>"👁"</button>
-            <button class="icon-btn" title="標籤" on:click=tag_btn>"🏷"</button>
+            <button class="icon-btn" class:none=is_dir title="預覽" aria-label=format!("預覽 {name}") on:click=pv>"👁"</button>
+            <button class="icon-btn tag-btn" title="標籤" aria-label=format!("{name} 的標籤") on:click=tag_btn>"🏷"</button>
         </div>
     }
 }
@@ -471,6 +492,12 @@ fn TagPanel(
             async move { api::effective_tags(sid, &p).await }
         }
     });
+    let close = move |ev: MouseEvent| {
+        if ev.detail() == 0 {
+            focus_on(".row-item.focused .tag-btn");
+        }
+        focus.set(None);
+    };
     let refresh = move || {
         local.update(|v| *v += 1);
         version.update(|v| *v += 1);
@@ -503,10 +530,10 @@ fn TagPanel(
         }
     };
     view! {
-        <aside class="side">
+        <aside class="side" tabindex="-1" aria-label="項目的標籤">
             <header class="side-head">
                 <h3 title=path.clone()>{if entry.is_dir { "📁 " } else { "📄 " }}{file_name(&path).to_string()}</h3>
-                <button class="btn ghost" on:click=move |_| focus.set(None) aria-label="關閉">"×"</button>
+                <button class="btn ghost" on:click=close aria-label="關閉">"×"</button>
             </header>
             <section>
                 <h4>"標籤"</h4>

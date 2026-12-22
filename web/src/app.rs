@@ -5,11 +5,14 @@ use crate::pages::sleep;
 use crate::pages::{
     AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, TagsPage,
 };
+use crate::util::query_param;
+use filetag_shared::paths::file_name;
 use filetag_shared::{FieldType, MeResponse, User};
 use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
+use leptos_router::hooks::use_location;
 use leptos_router::{path, NavigateOptions};
 use std::time::Duration;
 
@@ -213,6 +216,7 @@ pub fn App() -> impl IntoView {
                 <Show when=move || user.get().is_some() fallback=|| view! { <LoginPage/> }>
                     <NavBar/>
                     <main class="main" on:click:capture=one_click>
+                        <PageTitle/>
                         {move || session.admin_needs_2fa.get().then(|| view! {
                             <div class="card policy-banner">
                                 "系統要求管理員先啟用兩步驟驗證，啟用後才能使用管理功能。"
@@ -232,9 +236,13 @@ pub fn App() -> impl IntoView {
                     </main>
                 </Show>
             </Show>
-            {move || notice.msg.get().map(|(m, err)| view! {
-                <div class="toast" class:toast-err=err role="status">{m}</div>
-            })}
+            // Always there: screen readers announce what changes in such an
+            // element, not what comes with one.
+            <div role="status">
+                {move || notice.msg.get().map(|(m, err)| view! {
+                    <div class="toast" class:toast-err=err>{m}</div>
+                })}
+            </div>
         </Router>
     }
 }
@@ -265,6 +273,39 @@ fn one_click(ev: MouseEvent) {
     }
 }
 
+/// Where we are: for the tab, the history and bookmarks, and as the heading
+/// that screen readers look for.
+#[component]
+fn PageTitle() -> impl IntoView {
+    let location = use_location();
+    let title = Memo::new(move |_| {
+        let name = match location.pathname.get().as_str() {
+            "/browser" => {
+                let path = location.search.with(|q| query_param(q, "p"));
+                let path = path.unwrap_or_default();
+                return match file_name(&path) {
+                    "" => "瀏覽".to_string(),
+                    folder => folder.to_string(),
+                };
+            }
+            "/search" => "搜尋",
+            "/tags" => "分類管理",
+            "/account" => "我的帳號",
+            "/missing" => "遺失的項目",
+            "/admin" => "管理",
+            _ => "找不到頁面",
+        };
+        name.to_string()
+    });
+    Effect::new(move |_| {
+        let title = format!("{} · FileTag", title.get());
+        // Later: the page being left would get this title in the history.
+        set_timeout(move || document().set_title(&title), Duration::ZERO);
+    });
+    on_cleanup(|| document().set_title("FileTag"));
+    view! { <h1 class="sr-only">{title}</h1> }
+}
+
 #[component]
 fn NavBar() -> impl IntoView {
     let session = expect_context::<Session>();
@@ -281,7 +322,7 @@ fn NavBar() -> impl IntoView {
         });
     };
     view! {
-        <nav class="nav">
+        <nav class="nav" aria-label="主選單">
             <span class="brand">"🏷 FileTag"</span>
             <A href="/browser">"瀏覽"</A>
             <A href="/search">"搜尋"</A>

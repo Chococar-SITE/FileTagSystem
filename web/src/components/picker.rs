@@ -113,6 +113,7 @@ pub fn TagPicker(
                 </select>
                 <input
                     type="search"
+                    aria-label="輸入標籤或別名"
                     placeholder="輸入標籤或別名…"
                     prop:value=move || query.get()
                     on:input=move |ev| query.set(event_target_value(&ev))
