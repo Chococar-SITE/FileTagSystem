@@ -113,15 +113,10 @@ pub struct PathQuery {
 
 /// Resolves `?path=` in a storage to a normalized file path and checks `read`.
 async fn target(state: &AppState, p: &Principal, sid: i64, raw: &str) -> ApiResult<(i64, String)> {
-    let raw = raw.to_string();
-    let fi = state
-        .db
-        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
-        .await?;
+    let fi = state.stat_for(p, sid, raw, Action::Read).await?;
     if fi.is_dir {
         return Err(Error::IsDir.into());
     }
-    p.require(state, sid, &fi.path, Action::Read).await?;
     Ok((sid, fi.path))
 }
 
@@ -136,8 +131,7 @@ async fn info_at(
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let p2 = path.clone();
     let size = state
-        .db
-        .read(move |c| Ok(catalog::provider(c, sid)?.stat(&p2)?.size))
+        .files(sid, move |prov| Ok(prov.stat(&p2)?.size))
         .await?;
     let k = kind_for(&path);
     Ok(axum::Json(PreviewInfo {
@@ -220,9 +214,7 @@ async fn raw_at(
 ) -> ApiResult<Response> {
     let path = fpath.clone();
     let (link, opened) = state
-        .db
-        .read(move |c| {
-            let prov = catalog::provider(c, sid)?;
+        .files(sid, move |prov| {
             Ok(match prov.link(&path)? {
                 Some(url) => (Some(url), None),
                 None => (None, Some(prov.open(&path)?)),
@@ -325,9 +317,8 @@ async fn text_at(
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     let cap = state.cfg.text_preview_cap;
     let (text, truncated) = state
-        .db
-        .read(move |c| {
-            let (file, fi) = catalog::provider(c, sid)?.open(&path)?;
+        .files(sid, move |prov| {
+            let (file, fi) = prov.open(&path)?;
             let mut buf = Vec::new();
             file.take(cap).read_to_end(&mut buf)?;
             Ok((
@@ -370,9 +361,8 @@ async fn archive_at(
         return Err(Error::invalid("archive listing supports zip only").into());
     }
     let entries = state
-        .db
-        .read(move |c| {
-            let (file, fi) = catalog::provider(c, sid)?.open(&path)?;
+        .files(sid, move |prov| {
+            let (file, fi) = prov.open(&path)?;
             if fi.size > ARCHIVE_MAX_SIZE {
                 return Err(Error::invalid("archive too large to list"));
             }
@@ -428,33 +418,27 @@ async fn thumb_for(
     sid: i64,
     raw_path: &str,
 ) -> ApiResult<Response> {
-    let raw = raw_path.to_string();
-    let fi = state
-        .db
-        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
-        .await?;
-    p.require(state, sid, &fi.path, Action::Read).await?;
+    let fi = state.stat_for(p, sid, raw_path, Action::Read).await?;
     let source: FileInfo = if fi.is_dir {
         let dir = fi.path.clone();
-        let cover = state
+        // The chosen cover, else the first image in the folder.
+        let d2 = dir.clone();
+        let chosen: Option<String> = state
             .db
             .read(move |c| {
-                let prov = catalog::provider(c, sid)?;
-                if let Some(row) = catalog::get_file_by_path(c, sid, &dir)? {
-                    if let Some(id) = row
-                        .thumbnail_path
-                        .as_deref()
-                        .and_then(|t| t.strip_prefix("file:"))
-                        .and_then(|s| s.parse::<i64>().ok())
-                    {
-                        if let Ok(cover) = catalog::get_file(c, id) {
-                            if cover.storage_id == sid {
-                                if let Ok(fi) = prov.stat(&cover.path) {
-                                    return Ok(Some(fi));
-                                }
-                            }
-                        }
-                    }
+                let id = catalog::get_file_by_path(c, sid, &d2)?
+                    .and_then(|row| row.thumbnail_path)
+                    .and_then(|t| t.strip_prefix("file:")?.parse::<i64>().ok());
+                Ok(id
+                    .and_then(|id| catalog::get_file(c, id).ok())
+                    .filter(|cover| cover.storage_id == sid)
+                    .map(|cover| cover.path))
+            })
+            .await?;
+        let cover = state
+            .files(sid, move |prov| {
+                if let Some(fi) = chosen.and_then(|p| prov.stat(&p).ok()) {
+                    return Ok(Some(fi));
                 }
                 Ok(prov
                     .list_dir(&dir)?
@@ -495,9 +479,8 @@ async fn thumb_for(
     let _slot = state.thumb_slots.acquire().await.map_err(Error::internal)?;
     let spath = source.path.clone();
     let data = state
-        .db
-        .read(move |c| {
-            let (file, _) = catalog::provider(c, sid)?.open(&spath)?;
+        .files(sid, move |prov| {
+            let (file, _) = prov.open(&spath)?;
             let mut buf = Vec::new();
             file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
             Ok(buf)

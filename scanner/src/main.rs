@@ -66,10 +66,11 @@ fn main() {
                 max_path_length: max_path_length.unwrap_or(32767),
                 follow_symlinks,
                 exclude,
+                skip: |_| false,
             };
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            scan::scan_and_emit(&opts, &mut out);
+            finish(emit(&opts, &mut out));
         }
         None => {
             // Config-file or interactive mode
@@ -80,6 +81,7 @@ fn main() {
                     Ok(cfg) => {
                         let stdout = std::io::stdout();
                         let mut out = stdout.lock();
+                        let mut ok = true;
                         for target in &cfg.scan.targets {
                             let root = PathBuf::from(target);
                             let limits = cfg.scan.limits.as_ref();
@@ -92,9 +94,11 @@ fn main() {
                                     .unwrap_or(32767),
                                 follow_symlinks: false,
                                 exclude: Vec::new(),
+                                skip: |_| false,
                             };
-                            scan::scan_and_emit(&opts, &mut out);
+                            ok &= emit(&opts, &mut out);
                         }
+                        finish(ok);
                     }
                     Err(e) => {
                         eprintln!("error: failed to load config: {e}");
@@ -106,6 +110,24 @@ fn main() {
                 interactive_mode(&config_path);
             }
         }
+    }
+}
+
+/// Scans one target to `out`; `false` (after saying why) when that failed.
+fn emit(opts: &scan::ScanOptions, out: &mut impl std::io::Write) -> bool {
+    match scan::scan_and_emit(opts, out) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("error: {e}");
+            false
+        }
+    }
+}
+
+/// Scripts must be able to tell a failed scan from an empty folder.
+fn finish(ok: bool) {
+    if !ok {
+        std::process::exit(1);
     }
 }
 
@@ -160,6 +182,7 @@ fn interactive_mode(config_path: &std::path::Path) {
     // Run scan now
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    let mut ok = true;
     for target in &cfg.scan.targets {
         let root = PathBuf::from(target);
         let limits = cfg.scan.limits.as_ref();
@@ -170,9 +193,11 @@ fn interactive_mode(config_path: &std::path::Path) {
             max_path_length: limits.and_then(|l| l.max_path_length).unwrap_or(32767),
             follow_symlinks: false,
             exclude: Vec::new(),
+            skip: |_| false,
         };
-        scan::scan_and_emit(&opts, &mut out);
+        ok &= emit(&opts, &mut out);
     }
+    finish(ok);
 }
 
 /// Detect available mount points / drive letters.
@@ -229,7 +254,7 @@ fn detect_linux_mounts() -> Vec<String> {
                     if skip_types.contains(&fstype) {
                         continue;
                     }
-                    mounts.push(mount_point.to_string());
+                    mounts.push(unescape_mount(mount_point));
                 }
             }
         }
@@ -242,4 +267,25 @@ fn detect_linux_mounts() -> Vec<String> {
         mounts.push("/".to_string());
     }
     mounts
+}
+
+/// `/proc/mounts` writes blanks and backslashes as octal (`My\040Disk`).
+#[cfg(not(windows))]
+fn unescape_mount(s: &str) -> String {
+    [
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\134", "\\"),
+    ]
+    .iter()
+    .fold(s.to_string(), |acc, (from, to)| acc.replace(from, to))
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    #[test]
+    fn mount_points_with_blanks() {
+        assert_eq!(super::unescape_mount("/mnt/My\\040Disk"), "/mnt/My Disk");
+    }
 }

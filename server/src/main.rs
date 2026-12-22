@@ -4,10 +4,12 @@ use filetag_server::api::{router, AppState};
 use filetag_server::config::Config;
 use filetag_server::crypto::{self, KeyRing};
 use filetag_server::db::Db;
+use filetag_server::storage::PrivatePaths;
 use std::net::SocketAddr;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
+    filetag_server::config::load_env_file();
     // `filetag-server healthcheck`: the container HEALTHCHECK (the image has
     // no shell or curl), so it must not start the server or touch the DB.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
@@ -126,6 +128,15 @@ async fn run() -> filetag_server::error::Result<()> {
     let keys = KeyRing::new(&master, &[])?;
     let jwt_key = load_jwt_key(&cfg)?;
     let db = Db::open(&cfg.db_path)?;
+    filetag_server::storage::set_private(PrivatePaths::new(
+        &cfg.db_path,
+        &[
+            cfg.data_dir.join("backups"),
+            cfg.data_dir.join("thumbnails"),
+            cfg.keyfile_path.clone(),
+            jwt_keyfile(&cfg),
+        ],
+    ));
 
     let state = AppState::new(cfg.clone(), db, keys, &jwt_key)?;
     let admin_user = std::env::var("ADMIN_USERNAME")
@@ -153,6 +164,12 @@ async fn run() -> filetag_server::error::Result<()> {
         state.jobs.clone(),
         state.cfg.clone(),
     ));
+    if !cfg.web_dist.join("index.html").is_file() {
+        tracing::warn!(
+            "no web UI at {} — serving the API only (set WEB_DIST)",
+            cfg.web_dist.display()
+        );
+    }
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
     tracing::info!(
@@ -193,6 +210,13 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
+fn jwt_keyfile(cfg: &Config) -> std::path::PathBuf {
+    cfg.keyfile_path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("filetag-jwt.key")
+}
+
 /// JWT signing key: `APP_JWT_KEY`, else a keyfile beside the master keyfile.
 fn load_jwt_key(cfg: &Config) -> filetag_server::error::Result<Vec<u8>> {
     if let Ok(v) = std::env::var("APP_JWT_KEY") {
@@ -200,11 +224,7 @@ fn load_jwt_key(cfg: &Config) -> filetag_server::error::Result<Vec<u8>> {
             return Ok(v.into_bytes());
         }
     }
-    let path = cfg
-        .keyfile_path
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("filetag-jwt.key");
+    let path = jwt_keyfile(cfg);
     if let Ok(data) = std::fs::read(&path) {
         return Ok(data);
     }

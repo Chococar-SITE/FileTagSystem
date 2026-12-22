@@ -246,20 +246,15 @@ pub async fn scan(
         serde_json::from_slice(&body).map_err(|_| Error::invalid("invalid request body"))?
     };
     let raw = req.path.unwrap_or_default();
-    let (st, prefix, root) = state
-        .db
-        .read(move |c| {
-            let st = catalog::get_storage(c, id)?;
-            let prov = catalog::provider(c, id)?;
-            let fi = prov.stat(&raw)?;
-            if !fi.is_dir && !fi.path.is_empty() {
-                return Err(Error::invalid("only folders can be scanned"));
-            }
-            let root = prov.local_path(&fi.path)?;
-            Ok((st, fi.path, root))
-        })
+    let fi = state.stat_for(&p, id, &raw, Action::Manage).await?;
+    if !fi.is_dir && !fi.path.is_empty() {
+        return Err(Error::invalid("only folders can be scanned").into());
+    }
+    let prefix = fi.path.clone();
+    let root = state
+        .files(id, move |prov| prov.local_path(&fi.path))
         .await?;
-    p.require(&state, id, &prefix, Action::Manage).await?;
+    let st = state.db.read(move |c| catalog::get_storage(c, id)).await?;
     state
         .jobs
         .start(state.db.clone(), id, root, prefix, st.scan)?;
@@ -337,10 +332,7 @@ pub async fn relink_file(
     let sid = f.storage_id;
     p.require(&state, sid, "", Action::Manage).await?;
     let raw = req.path.clone();
-    let target = state
-        .db
-        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
-        .await?;
+    let target = state.files(sid, move |prov| prov.stat(&raw)).await?;
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
     let count = state
@@ -361,11 +353,7 @@ pub async fn relink_file(
     if to.ends_with('/') && !state.jobs.is_running(sid) {
         let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
         let t2 = to.clone();
-        if let Ok(root) = state
-            .db
-            .read(move |c| catalog::provider(c, sid)?.local_path(&t2))
-            .await
-        {
+        if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
             let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
         }
     }
@@ -379,16 +367,13 @@ pub async fn set_cover(
     Path(sid): Path<i64>,
     Json(req): Json<CoverRequest>,
 ) -> ApiResult<StatusCode> {
-    let (folder_raw, image_raw) = (req.folder.clone(), req.image.clone());
-    let (folder, image) = state
-        .db
-        .read(move |c| {
-            let prov = catalog::provider(c, sid)?;
-            let folder = prov.stat(&folder_raw)?;
-            let image = image_raw.map(|i| prov.stat(&i)).transpose()?;
-            Ok((folder, image))
-        })
+    let folder = state
+        .stat_for(&p, sid, &req.folder, Action::WriteMeta)
         .await?;
+    let image = match &req.image {
+        Some(i) => Some(state.stat_for(&p, sid, i, Action::Read).await?),
+        None => None,
+    };
     if !folder.is_dir || folder.path.is_empty() {
         return Err(Error::invalid("covers are set on folders").into());
     }
@@ -396,10 +381,7 @@ pub async fn set_cover(
         if img.is_dir || super::preview::kind_for(&img.path).kind != "image" {
             return Err(Error::invalid("the cover must be an image file").into());
         }
-        p.require(&state, sid, &img.path, Action::Read).await?;
     }
-    p.require(&state, sid, &folder.path, Action::WriteMeta)
-        .await?;
     let uid = p.user_id;
     state
         .db

@@ -36,13 +36,20 @@ pub fn ScanControl(
                     Ok(st) => {
                         match st.state.as_str() {
                             "done" => {
-                                notice.ok(format!("掃描完成：{} 個項目", st.processed));
+                                notice.ok(if st.unread == 0 {
+                                    format!("掃描完成：{} 個項目", st.processed)
+                                } else {
+                                    format!(
+                                        "掃描完成：{} 個項目；有 {} 處讀不到，那裡的紀錄維持原狀",
+                                        st.processed, st.unread
+                                    )
+                                });
                                 on_done.try_run(());
                             }
                             "cancelled" => notice.ok("已取消掃描（已掃到的部分會保留）"),
                             _ => notice.err(format!(
                                 "掃描失敗：{}",
-                                st.error.clone().unwrap_or_default()
+                                crate::util::zh_error(st.error.as_deref().unwrap_or_default())
                             )),
                         }
                         status.set(None);

@@ -273,15 +273,11 @@ pub async fn grant(
         return Err(Error::invalid("grant at least one action").into());
     }
     state.admin_2fa_gate(&p).await?;
-    // Folder/file by path: stat (normalizes the path) before the write lock.
-    let target = match (req.resource_type, req.storage_id, req.path.clone()) {
-        (ResourceType::File, Some(sid), Some(raw)) => Some((
-            sid,
-            state
-                .db
-                .read(move |c| catalog::provider(c, sid)?.stat(&raw))
-                .await?,
-        )),
+    // Folder/file by path: look it up (normalizing the path) before the write lock.
+    let target = match (req.resource_type, req.storage_id, &req.path) {
+        (ResourceType::File, Some(sid), Some(raw)) => {
+            Some((sid, state.stat_for(&p, sid, raw, Action::Admin).await?))
+        }
         _ => None,
     };
     let (uid, groups) = (p.user_id, p.groups.clone());
@@ -427,17 +423,23 @@ pub async fn effective(
     Query(q): Query<EffectiveQuery>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     sys_admin(&state, &p).await?;
+    let on_disk = match (ResourceType::parse(&q.resource_type), q.storage_id) {
+        (Some(ResourceType::File), Some(sid)) => {
+            let raw = q.path.clone().unwrap_or_default();
+            Some((
+                sid,
+                state.files(sid, move |prov| prov.stat(&raw)).await?.path,
+            ))
+        }
+        _ => None,
+    };
     let set: PermSet = state
         .db
         .read(move |c| {
             let (sid, path) = match ResourceType::parse(&q.resource_type) {
                 Some(ResourceType::System) => (0, String::new()),
                 Some(ResourceType::Storage) => (q.resource_id.unwrap_or(0), String::new()),
-                Some(ResourceType::File) if q.storage_id.is_some() => {
-                    let sid = q.storage_id.unwrap_or_default();
-                    let fi = catalog::provider(c, sid)?.stat(q.path.as_deref().unwrap_or(""))?;
-                    (sid, fi.path)
-                }
+                Some(ResourceType::File) if on_disk.is_some() => on_disk.unwrap_or_default(),
                 Some(ResourceType::File) => {
                     let f = catalog::get_file(
                         c,

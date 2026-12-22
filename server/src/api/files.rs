@@ -5,6 +5,7 @@ use crate::audit;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
+use crate::storage::clean_rel;
 use crate::tags;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -15,6 +16,7 @@ use filetag_shared::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 const MAX_BATCH: usize = 2000;
 
@@ -32,13 +34,15 @@ pub async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<axum::Json<FileListing>> {
     // Normalize BEFORE the permission check (see storage::clean_rel).
-    let dir = normalize_dir(&crate::storage::clean_rel(&q.path)?);
+    let dir = normalize_dir(&clean_rel(&q.path)?);
     p.require(&state, q.storage_id, &dir, Action::Read).await?;
     let sid = q.storage_id;
+    let d2 = dir.clone();
+    let found = state.files(sid, move |prov| prov.list_dir(&d2)).await?;
     let listing = state
         .db
         .read(move |c| {
-            let mut entries = catalog::list_children(c, sid, &dir)?;
+            let mut entries = catalog::describe(c, sid, found)?;
             let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
             let mut chips = tags::effective_chips_batch(c, sid, &paths)?;
             for e in &mut entries {
@@ -153,14 +157,7 @@ pub async fn tags_by_path(
     Path(sid): Path<i64>,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<axum::Json<Vec<EffectiveField>>> {
-    let path = state
-        .db
-        .read({
-            let raw = q.path.clone();
-            move |c| Ok(catalog::provider(c, sid)?.stat(&raw)?.path)
-        })
-        .await?;
-    p.require(&state, sid, &path, Action::Read).await?;
+    let path = state.stat_for(&p, sid, &q.path, Action::Read).await?.path;
     Ok(axum::Json(
         state
             .db
@@ -176,12 +173,9 @@ pub async fn tag_by_path(
     Path(sid): Path<i64>,
     Json(req): Json<TagByPathRequest>,
 ) -> ApiResult<axum::Json<TagByPathResponse>> {
-    let raw = req.path.clone();
     let fi = state
-        .db
-        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
+        .stat_for(&p, sid, &req.path, Action::WriteMeta)
         .await?;
-    p.require(&state, sid, &fi.path, Action::WriteMeta).await?;
     let uid = p.user_id;
     let file_id = state
         .db
@@ -210,30 +204,42 @@ pub async fn batch(
     if req.apply.is_empty() && req.remove.is_empty() && req.remove_values.is_empty() {
         return Err(Error::invalid("nothing to do").into());
     }
-    let targets = req.targets.clone();
-    let infos = state
-        .db
-        .read(move |c| {
-            let mut out = Vec::with_capacity(targets.len());
-            for t in targets {
-                let fi =
-                    catalog::provider(c, t.storage_id)?
-                        .stat(&t.path)
-                        .map_err(|e| match e {
+    // Per storage: load the rules once, check the names, look them up, and
+    // check again what they resolved to (as in `AppState::stat_for`).
+    let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for t in &req.targets {
+        by_storage
+            .entry(t.storage_id)
+            .or_default()
+            .push(clean_rel(&t.path)?);
+    }
+    let mut infos = Vec::with_capacity(req.targets.len());
+    for (sid, paths) in by_storage {
+        let rules = state.resolver(&p, sid).await?;
+        let may = |path: &str| rules.check(path, Action::WriteMeta);
+        if !paths.iter().all(|p| may(p) || may(&normalize_dir(p))) {
+            return Err(Error::forbidden().into());
+        }
+        let found = state
+            .files(sid, move |prov| {
+                paths
+                    .iter()
+                    .map(|p| {
+                        prov.stat(p).map_err(|e| match e {
                             Error::NotFound => Error::invalid("path not found"),
                             e => e,
-                        })?;
-                out.push(tags::BatchOp {
-                    storage_id: t.storage_id,
-                    fi,
-                });
-            }
-            Ok(out)
-        })
-        .await?;
-    for op in &infos {
-        p.require(&state, op.storage_id, &op.fi.path, Action::WriteMeta)
+                        })
+                    })
+                    .collect::<crate::error::Result<Vec<_>>>()
+            })
             .await?;
+        if !found.iter().all(|fi| may(&fi.path)) {
+            return Err(Error::forbidden().into());
+        }
+        infos.extend(found.into_iter().map(|fi| tags::BatchOp {
+            storage_id: sid,
+            fi,
+        }));
     }
     let uid = p.user_id;
     state
@@ -269,22 +275,27 @@ pub async fn set_thumbnail(
 ) -> ApiResult<StatusCode> {
     let f = file_for(&state, &p, id, Action::WriteMeta).await?;
     let sid = f.storage_id;
-    let raw = req.thumbnail_path;
-    // The cover must be a readable file in the same storage, never an arbitrary path.
+    // The cover must be a readable image in the same storage, never an arbitrary path.
     let fi = state
-        .db
-        .read(move |c| catalog::provider(c, sid)?.stat(&raw))
+        .stat_for(&p, sid, &req.thumbnail_path, Action::Read)
         .await?;
-    if fi.is_dir {
-        return Err(Error::invalid("thumbnail must be a file").into());
+    if fi.is_dir || super::preview::kind_for(&fi.path).kind != "image" {
+        return Err(Error::invalid("the cover must be an image file").into());
     }
-    p.require(&state, sid, &fi.path, Action::Read).await?;
+    let uid = p.user_id;
     state
         .db
         .write_tx(move |c| {
             let thumb_id = catalog::materialize(c, sid, &fi)?;
             catalog::set_thumbnail(c, f.id, &format!("file:{thumb_id}"))?;
-            Ok(())
+            audit::log(
+                c,
+                Some(uid),
+                audit::COVER_SET,
+                Some("file"),
+                Some(f.id),
+                Some(json!({"folder": f.path, "image": fi.path})),
+            )
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)

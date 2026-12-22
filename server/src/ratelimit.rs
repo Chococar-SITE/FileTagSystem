@@ -2,7 +2,7 @@
 //! a failure counter with lockout for logins / 2FA. Single-instance only.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Who a rate limit applies to: an IPv4 address, or an IPv6 /64 — one
@@ -43,7 +43,7 @@ impl TokenBucket {
     }
 
     fn allow_at(&self, key: &str, now: Instant) -> bool {
-        let mut g = self.inner.lock().expect("limiter poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let (buckets, last_sweep) = &mut *g;
         // Drop idle buckets at most once a minute so unique keys can't grow the map unbounded.
         if now.duration_since(*last_sweep) >= Duration::from_secs(60) {
@@ -90,7 +90,7 @@ impl Lockout {
     }
 
     pub fn allowed(&self, key: &str) -> bool {
-        let mut g = self.inner.lock().expect("lockout poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         match g.get(key) {
             Some((_, _, Some(until))) if now < *until => false,
@@ -103,7 +103,7 @@ impl Lockout {
     }
 
     pub fn fail(&self, key: &str) {
-        let mut g = self.inner.lock().expect("lockout poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         // Keep the map bounded: drop idle, unlocked entries.
         if g.len() > 10_000 {
@@ -123,7 +123,10 @@ impl Lockout {
     }
 
     pub fn reset(&self, key: &str) {
-        self.inner.lock().expect("lockout poisoned").remove(key);
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
     }
 }
 

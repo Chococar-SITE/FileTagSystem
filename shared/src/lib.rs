@@ -273,6 +273,9 @@ pub struct ScanStatus {
     /// Folder being scanned (`""` = the whole storage).
     #[serde(default)]
     pub path: String,
+    /// Places that could not be read; what was known about them is kept.
+    #[serde(default)]
+    pub unread: usize,
 }
 
 /// A compact tag shown next to a listed item or search hit.

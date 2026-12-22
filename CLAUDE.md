@@ -29,7 +29,7 @@
 6. **Lazy materialize**:`files` 列存在 ⟺ 被掃描 **OR** 曾貼標 **OR** 設過縮圖 **OR** 指派過權限。列目錄是即時 `ListDir()` 再 `LEFT JOIN files`;**by-path 貼標前先 upsert 出 `files` 列**再寫 `file_fields`。(§2.3, §5.9)
 7. **`allow_multi=FALSE` 無法靠 PK 擋**:`tags::apply` 先清同欄位舊值;遷移 0003 另有 `BEFORE INSERT` trigger 擋單選第二值與「值不屬於該欄位」。**欄位一律由值推得**,不信任呼叫端傳的 `field_type_id`。(§4.1)
 8. **權限解析**:主體 = 使用者 ∪ 其群組;資源鏈最具體→一般(檔案 → 各層父資料夾 → storage → system);停在第一個「提到該 action」的層級,**同層 deny 勝**,整鏈沉默 = **預設拒絕**。用 path 前綴**一條 SQL** 撈完整鏈再判定(前綴比對用 `substr(target,1,length(f.path)) = f.path`,**不要用 LIKE**:資料夾名含 `_`/`%` 會變萬用字元)。**授予權限需 `admin` 且不可超授**(防提權)。(§6.3, §6.4)
-9. **missing 清掃限定掃描前綴內**:標 `missing` 的 `UPDATE` 必加前綴條件(`substr(path,1,length(:root)) = :root`),否則重掃子目錄會誤判前綴外舊列為已刪除。`files.path` 的前綴比對都用 substr;LIKE 只用在 `field_values.path`(只含數字與 `/`)。**取消 / 中斷的掃描絕不清掃**;被掃描設定排除的路徑也不標 missing(`ingest::excluded_by`)。(§3.4, §8.10)
+9. **missing 清掃限定掃描前綴內**:標 `missing` 的 `UPDATE` 必加前綴條件(`substr(path,1,length(:root)) = :root`),否則重掃子目錄會誤判前綴外舊列為已刪除。`files.path` 的前綴比對都用 substr;LIKE 只用在 `field_values.path`(只含數字與 `/`)。**取消 / 中斷的掃描絕不清掃**;讀不到的地方(`WalkReport.unread`)與空的根目錄也不清掃;被掃描設定排除的路徑也不標 missing(`ingest::excluded_by`)。(§3.4, §8.10)
 10. **Schema 遷移**:`PRAGMA user_version` 版本化,`server/src/db/migrations/NNNN_*.sql` 有序套用(登錄於 `db.rs` 的 `MIGRATIONS`),每版單一交易、升級前 `VACUUM INTO` 備份;**絕不在執行期臨時拼 DDL**、不改已發佈的遷移檔。(§4.4)
 
 ## 安全(公開 repo,務必小心)
@@ -49,10 +49,11 @@
   - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
+- **檔案 I/O 不可佔用資料庫連線**:`catalog::provider` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
 - **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
 - 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080)。
-- 部署:`Dockerfile`(`scratch` + 靜態 musl 執行檔、非 root;base image 以 digest 釘選)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像。CI 另有 Windows 建置/測試與 Docker 建置。
+- 部署:`Dockerfile`(`scratch` + 靜態 musl 執行檔、非 root;base image 以 digest 釘選)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像(`v*-rc1` 這類後綴 = 預覽版,不動 `latest`);在 Actions 頁手動執行 Release 是只建置不發佈的演練。CI 另有 Windows 建置/測試與 Docker 建置。
 - 機密一律環境變數,範本見 `.env.example`;**真實 `.env`、`*.db`、keyfile、`config.toml` 已被 `.gitignore` 擋下,勿提交**。
 - 提交前確認沒有把密鑰 / 憑證 / 個資 / 內部路徑寫進任何檔案(本 repo 公開)。
 

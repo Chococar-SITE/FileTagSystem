@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (
@@ -62,12 +62,15 @@ struct ReadPool {
 impl ReadPool {
     fn with<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let conn = {
-            let mut guard = self.conns.lock().expect("read pool poisoned");
+            let mut guard = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(c) = guard.pop() {
                     break c;
                 }
-                guard = self.available.wait(guard).expect("read pool poisoned");
+                guard = self
+                    .available
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         };
         // Return the connection even if `f` panics.
@@ -75,9 +78,11 @@ impl ReadPool {
         impl Drop for Return<'_> {
             fn drop(&mut self) {
                 if let Some(c) = self.1.take() {
-                    if let Ok(mut g) = self.0.conns.lock() {
-                        g.push(c);
-                    }
+                    self.0
+                        .conns
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(c);
                     self.0.available.notify_one();
                 }
             }
@@ -101,7 +106,11 @@ impl Db {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
+        let fresh = !path.exists();
         let mut w = Connection::open(path)?;
+        if fresh {
+            owner_only(path)?; // SQLite gives -wal and -shm the same mode
+        }
         configure(&w, true)?;
         migrate(&mut w)?;
 
@@ -137,10 +146,10 @@ impl Db {
 
     /// Runs `f` on the single write connection (blocking).
     pub fn write_sync<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut conn = self
-            .write
-            .lock()
-            .map_err(|_| Error::internal("write lock poisoned"))?;
+        // A panic elsewhere while holding the lock rolled its transaction back
+        // during unwinding, so the connection is sound. Refusing it would turn
+        // one bug in one request into "nothing can be saved until a restart".
+        let mut conn = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut conn)
     }
 
@@ -208,8 +217,16 @@ pub fn schema_version(conn: &Connection) -> Result<i64> {
 /// Applies pending migrations in order, one transaction each, tracked by
 /// `PRAGMA user_version` (§4.4). A file-backed DB with pending migrations is
 /// first copied to `<db>.bak-v<N>` so a failed upgrade can be rolled back.
+/// A database written by a newer version is refused: running on a schema this
+/// program does not know could silently lose data.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     let current = schema_version(conn)?;
+    let latest = MIGRATIONS.last().map_or(0, |(v, _, _)| *v);
+    if current > latest {
+        return Err(Error::internal(format!(
+            "the database (schema v{current}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup"
+        )));
+    }
     let pending: Vec<_> = MIGRATIONS.iter().filter(|(v, _, _)| *v > current).collect();
     if pending.is_empty() {
         return Ok(());
@@ -217,8 +234,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
     if current > 0 {
         if let Some(path) = conn.path().map(PathBuf::from).filter(|p| p.exists()) {
             let bak = path.with_extension(format!("db.bak-v{current}"));
-            let bak_str = bak.to_string_lossy().replace('\'', "''");
-            conn.execute_batch(&format!("VACUUM INTO '{bak_str}'"))?;
+            snapshot(conn, &bak)?;
         }
     }
     for (version, name, body) in pending {
@@ -229,6 +245,34 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(&format!("PRAGMA user_version = {version}"))?;
         tx.commit()?;
     }
+    Ok(())
+}
+
+/// Writes a consistent copy of the database to `target`, readable by its owner
+/// only, replacing an earlier file there (say, from an interrupted attempt)
+/// just when the new copy is complete.
+pub fn snapshot(conn: &Connection, target: &Path) -> Result<()> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if tmp.exists() {
+        std::fs::remove_file(&tmp)?; // VACUUM INTO refuses an existing file
+    }
+    conn.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
+    owner_only(&tmp)?;
+    std::fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+/// Password hashes and (encrypted) secrets are nobody else's business.
+fn owner_only(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
