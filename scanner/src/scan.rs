@@ -157,23 +157,33 @@ fn read_sorted(
 }
 
 /// Scan `opts.root` and return every record, sorted by path (directories
-/// before their contents) for deterministic output.
+/// before their contents) for deterministic output. `Err` when the root is
+/// unusable.
 pub fn scan_records(opts: &ScanOptions) -> Result<Vec<FileRecord>, String> {
     let mut records: Vec<FileRecord> = Vec::new();
-    walk(opts, |r| {
+    let report = walk(opts, |r| {
         records.push(r);
         true
     })?;
+    // Not to be mistaken for an empty folder.
+    if report.unread.iter().any(String::is_empty) {
+        return Err(format!("root {:?} cannot be read", opts.root));
+    }
     records.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(records)
 }
 
 /// Perform a full scan of `opts.root`, emitting NDJSON lines to `out`.
 /// Entries are collected and sorted before emission for deterministic output.
+/// Each line also names `root`, if given: it tells several scans apart.
 /// `Err` when the root is unusable or the output cannot be written.
-pub fn scan_and_emit<W: Write>(opts: &ScanOptions, out: &mut W) -> Result<(), String> {
+pub fn scan_and_emit<W: Write>(
+    opts: &ScanOptions,
+    root: Option<&str>,
+    out: &mut W,
+) -> Result<(), String> {
     for record in scan_records(opts)? {
-        writeln!(out, "{}", record.to_json_line())
+        writeln!(out, "{}", record.to_json_line(root))
             .map_err(|e| format!("failed to write output: {e}"))?;
     }
     out.flush()
@@ -475,7 +485,7 @@ mod tests {
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        scan_and_emit(&opts, &mut buf).unwrap();
+        scan_and_emit(&opts, None, &mut buf).unwrap();
 
         let output = String::from_utf8(buf).unwrap();
         output
@@ -793,7 +803,9 @@ mod tests {
             ["lib/", "lib/data/"],
             "only that exact path is skipped"
         );
-        assert!(scan_and_emit(&ScanOptions::new(root.join("nope")), &mut Vec::new()).is_err());
+        assert!(
+            scan_and_emit(&ScanOptions::new(root.join("nope")), None, &mut Vec::new()).is_err()
+        );
     }
 
     #[test]
@@ -836,7 +848,7 @@ mod tests {
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        scan_and_emit(&opts, &mut buf).unwrap();
+        scan_and_emit(&opts, None, &mut buf).unwrap();
 
         let output = String::from_utf8(buf).unwrap();
         for line in output.lines() {
@@ -886,7 +898,7 @@ mod tests {
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        scan_and_emit(&opts, &mut buf).unwrap();
+        scan_and_emit(&opts, None, &mut buf).unwrap();
 
         let output = String::from_utf8(buf).unwrap();
         let paths: Vec<String> = output
@@ -910,5 +922,39 @@ mod tests {
             !output.contains(&nested),
             "nested path exceeding limit must be absent"
         );
+    }
+
+    #[test]
+    fn several_roots_can_be_told_apart() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"x").unwrap();
+        let line = |root| {
+            let mut buf = Vec::new();
+            scan_and_emit(&ScanOptions::new(tmp.path()), root, &mut buf).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&buf).unwrap()
+        };
+        let plain = line(None);
+        assert_eq!(plain.get("root"), None);
+        let mut named = line(Some("E:\\"));
+        let root = named.as_object_mut().unwrap().remove("root");
+        assert_eq!(root, Some("E:\\".into()));
+        assert_eq!(named, plain);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_root_is_not_an_empty_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mode = |m| fs::set_permissions(tmp.path(), fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let result = scan_records(&ScanOptions::new(tmp.path()));
+        let privileged = fs::read_dir(tmp.path()).is_ok();
+        mode(0o700);
+        if privileged {
+            eprintln!("SKIP: running with privileges that ignore permissions");
+            return;
+        }
+        assert!(result.unwrap_err().contains("cannot be read"));
     }
 }

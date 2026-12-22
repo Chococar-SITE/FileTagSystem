@@ -273,7 +273,7 @@ max_path_length = 32767
 | 路徑超過 260 字元 | Windows NTFS MAX_PATH 限制 | 使用 `\\?\` 前綴繞過 |
 | 全形路徑分隔符 | 全形斜線 ／（U+FF0F） | 視為檔名中的一般字元,**原樣保留** |
 | 符號連結（symlink） | 可能造成無限迴圈 | 不跟隨;CLI 加上 `--follow-symlinks` 時跟隨,偵測到循環則跳過 |
-| 權限不足 | 無法讀取的資料夾 | 警告並列入 `WalkReport.unread`,繼續掃描 |
+| 權限不足 | 無法讀取的資料夾 | 警告並列入 `WalkReport.unread`,繼續掃描;掃描的根目錄本身無法讀取則是錯誤(CLI 以結束碼 1 結束) |
 | Linux 建立時間 | ext4 等不支援 `created_at` | 存為 `NULL`,不報錯 |
 | Windows 保留名稱 | `CON`、`PRN`、`NUL` 等 | 在 Windows 上略過並警告;其他系統上是一般名稱 |
 
@@ -289,7 +289,7 @@ max_path_length = 32767
 
 掃描器逐筆交出記錄:Server 以函式庫方式在背景執行緒呼叫,CLI 則以 **NDJSON**(每行一筆 JSON 記錄)輸出至 stdout,供其他工具使用。再大的磁碟,Server 也不必把整份結果載入記憶體。
 
-每筆記錄包含:`path`、`is_dir`、`size_bytes`、`modified_at_fs`、`created_at_fs`(取不到的為 `null`)。
+每筆記錄包含:`path`、`is_dir`、`size_bytes`、`modified_at_fs`、`created_at_fs`(取不到的為 `null`)。設定檔與互動模式可能有多個目標,因此每行開頭另有 `root`:該筆 `path` 所屬的目標,與設定檔裡寫的相同。
 
 Server 端的攝入與「外部刪除偵測」流程:
 

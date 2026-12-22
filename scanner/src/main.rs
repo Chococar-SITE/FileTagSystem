@@ -70,7 +70,7 @@ fn main() {
             };
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            finish(emit(&opts, &mut out));
+            finish(emit(&opts, None, &mut out));
         }
         None => {
             // Config-file or interactive mode
@@ -79,26 +79,7 @@ fn main() {
             if config_path.exists() {
                 match config::load_config(&config_path) {
                     Ok(cfg) => {
-                        let stdout = std::io::stdout();
-                        let mut out = stdout.lock();
-                        let mut ok = true;
-                        for target in &cfg.scan.targets {
-                            let root = PathBuf::from(target);
-                            let limits = cfg.scan.limits.as_ref();
-                            let opts = scan::ScanOptions {
-                                root,
-                                max_depth: limits.and_then(|l| l.max_depth),
-                                skip_hidden: limits.and_then(|l| l.skip_hidden).unwrap_or(false),
-                                max_path_length: limits
-                                    .and_then(|l| l.max_path_length)
-                                    .unwrap_or(32767),
-                                follow_symlinks: false,
-                                exclude: Vec::new(),
-                                skip: |_| false,
-                            };
-                            ok &= emit(&opts, &mut out);
-                        }
-                        finish(ok);
+                        finish(emit_all(&cfg.scan));
                     }
                     Err(e) => {
                         eprintln!("error: failed to load config: {e}");
@@ -114,14 +95,31 @@ fn main() {
 }
 
 /// Scans one target to `out`; `false` (after saying why) when that failed.
-fn emit(opts: &scan::ScanOptions, out: &mut impl std::io::Write) -> bool {
-    match scan::scan_and_emit(opts, out) {
+fn emit(opts: &scan::ScanOptions, root: Option<&str>, out: &mut impl std::io::Write) -> bool {
+    match scan::scan_and_emit(opts, root, out) {
         Ok(()) => true,
         Err(e) => {
             eprintln!("error: {e}");
             false
         }
     }
+}
+
+/// Scans the targets of a config to stdout; `false` when any of them failed.
+fn emit_all(cfg: &config::ScanConfig) -> bool {
+    let mut out = std::io::stdout().lock();
+    let limits = cfg.limits.as_ref();
+    let mut ok = true;
+    for target in &cfg.targets {
+        let opts = scan::ScanOptions {
+            max_depth: limits.and_then(|l| l.max_depth),
+            skip_hidden: limits.and_then(|l| l.skip_hidden).unwrap_or(false),
+            max_path_length: limits.and_then(|l| l.max_path_length).unwrap_or(32767),
+            ..scan::ScanOptions::new(target)
+        };
+        ok &= emit(&opts, Some(target), &mut out);
+    }
+    ok
 }
 
 /// Scripts must be able to tell a failed scan from an empty folder.
@@ -180,24 +178,7 @@ fn interactive_mode(config_path: &std::path::Path) {
     }
 
     // Run scan now
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    let mut ok = true;
-    for target in &cfg.scan.targets {
-        let root = PathBuf::from(target);
-        let limits = cfg.scan.limits.as_ref();
-        let opts = scan::ScanOptions {
-            root,
-            max_depth: limits.and_then(|l| l.max_depth),
-            skip_hidden: limits.and_then(|l| l.skip_hidden).unwrap_or(true),
-            max_path_length: limits.and_then(|l| l.max_path_length).unwrap_or(32767),
-            follow_symlinks: false,
-            exclude: Vec::new(),
-            skip: |_| false,
-        };
-        ok &= emit(&opts, &mut out);
-    }
-    finish(ok);
+    finish(emit_all(&cfg.scan));
 }
 
 /// Detect available mount points / drive letters.
