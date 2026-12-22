@@ -63,25 +63,19 @@ impl Auth {
         Ok((secret, url))
     }
 
-    async fn load_secret(&self, uid: i64) -> Result<Option<(String, bool)>> {
-        let row: Option<(Option<String>, bool)> = self
+    async fn load_secret(&self, uid: i64) -> Result<Option<String>> {
+        let sql = "SELECT totp_secret FROM user_2fa WHERE user_id=?";
+        let enc: Option<Option<String>> = self
             .db
-            .read(move |c| {
-                Ok(c.query_row(
-                    "SELECT totp_secret, is_enabled FROM user_2fa WHERE user_id=?",
-                    [uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?)
-            })
+            .read(move |c| Ok(c.query_row(sql, [uid], |r| r.get(0)).optional()?))
             .await?;
-        match row {
-            Some((Some(enc), enabled)) => Ok(Some((self.keys.decrypt_str(&enc)?, enabled))),
-            _ => Ok(None),
-        }
+        enc.flatten()
+            .map(|enc| self.keys.decrypt_str(&enc))
+            .transpose()
     }
 
-    /// Cheap check (no decryption) for per-request policy decisions.
+    /// Without decrypting anything: it is asked often, and must have an answer
+    /// even if the master key was lost.
     pub fn has_2fa(c: &crate::db::Connection, uid: i64) -> Result<bool> {
         Ok(c.query_row(
             "SELECT COALESCE((SELECT is_enabled FROM user_2fa WHERE user_id=?), FALSE)",
@@ -91,7 +85,7 @@ impl Auth {
     }
 
     pub async fn twofa_enabled(&self, uid: i64) -> Result<bool> {
-        Ok(self.load_secret(uid).await?.is_some_and(|(_, e)| e))
+        self.db.read(move |c| Self::has_2fa(c, uid)).await
     }
 
     /// The time step a valid current code belongs to.
@@ -126,7 +120,7 @@ impl Auth {
     /// Verifies a code against the pending secret, enables 2FA, and returns
     /// ten fresh backup codes (shown once).
     pub async fn enable_twofa(&self, uid: i64, code: &str) -> Result<Vec<String>> {
-        let (secret, _) = self
+        let secret = self
             .load_secret(uid)
             .await?
             .ok_or_else(|| Error::invalid("run 2FA setup first"))?;
@@ -177,7 +171,7 @@ impl Auth {
         uid: i64,
         check: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<()> {
-        if self.throttled(&format!("2fa:{uid}"), check).await? {
+        if self.throttled("2fa", uid, check).await? {
             Ok(())
         } else {
             Err(Error::invalid("invalid code"))
@@ -186,18 +180,20 @@ impl Auth {
 
     /// Accepts a current TOTP code or an unused backup code (consumed).
     pub async fn verify_twofa(&self, uid: i64, code: &str) -> Result<bool> {
-        let Some((secret, true)) = self.load_secret(uid).await? else {
+        if !self.twofa_enabled(uid).await? {
             return Ok(false);
-        };
-        if let Some(step) = self.code_step(&secret, code) {
-            // A valid but already-used code is rejected, not retried as a backup code.
-            return self.accept_step(uid, step).await;
         }
         let code = plain_code(code);
-        let Some((a, b)) = code.split_at_checked(5) else {
-            return Ok(false);
-        };
-        let h = hash_token(&format!("{a}-{b}")); // as in `random_backup_code`
+        // Backup codes are longer. They work without the secret, so also when
+        // it cannot be decrypted any more.
+        if code.len() == 6 {
+            let secret = self.load_secret(uid).await?;
+            return match secret.and_then(|s| self.code_step(&s, &code)) {
+                Some(step) => self.accept_step(uid, step).await,
+                None => Ok(false),
+            };
+        }
+        let h = hash_token(&in_groups(&code));
         let n = self
             .db
             .write(move |c| {
@@ -223,11 +219,19 @@ fn audit_change(c: &crate::db::Connection, uid: i64, enabled: bool) -> Result<()
     )
 }
 
+/// 80 random bits: too many to try them all against a stolen hash.
 fn random_backup_code() -> String {
-    let mut b = [0u8; 5];
+    let mut b = [0u8; 10];
     crate::crypto::fill_random(&mut b);
-    let h = hex::encode(b);
-    format!("{}-{}", &h[..5], &h[5..])
+    in_groups(&hex::encode(b))
+}
+
+/// `1357e-0b074-…`: how backup codes are shown and hashed. Those made before
+/// they got longer have two groups.
+fn in_groups(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let groups: Vec<String> = chars.chunks(5).map(String::from_iter).collect();
+    groups.join("-")
 }
 
 #[cfg(test)]
@@ -252,6 +256,7 @@ mod tests {
             .to_string();
         let backups = auth.enable_twofa(uid, &code).await.unwrap();
         assert_eq!(backups.len(), 10);
+        assert_eq!(backups[0].len(), "xxxxx-xxxxx-xxxxx-xxxxx".len());
         // The code used to enable cannot be replayed to log in.
         assert!(
             !auth.verify_twofa(uid, &code).await.unwrap(),
@@ -271,6 +276,15 @@ mod tests {
         let typed = format!(" {} ", backups[1].replace('-', " ").to_uppercase());
         assert!(auth.verify_twofa(uid, &typed).await.unwrap());
         assert!(!auth.verify_twofa(uid, &backups[1]).await.unwrap());
+        // Those made before codes got longer still work, once.
+        let old = "0a1b2-c3d4e";
+        db.write_sync(move |c| {
+            let sql = "INSERT INTO user_backup_codes(user_id, code_hash) VALUES (?,?)";
+            Ok(c.execute(sql, crate::db::params![uid, super::hash_token(old)])?)
+        })
+        .unwrap();
+        assert!(auth.verify_twofa(uid, "0A1B2C3D4E").await.unwrap());
+        assert!(!auth.verify_twofa(uid, old).await.unwrap());
         for junk in ["", "-", "中文字碼", "é"] {
             assert!(!auth.verify_twofa(uid, junk).await.unwrap(), "{junk}");
         }

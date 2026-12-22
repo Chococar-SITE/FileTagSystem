@@ -1,7 +1,7 @@
 //! OAuth 2 login with `state` + PKCE (S256) (§6.4). Accounts are linked or
 //! created only from a provider-verified email.
 
-use super::users::{get_user, MAX_USERNAME};
+use super::users::{session_epoch, MAX_USERNAME};
 use super::{hash_password, Auth, LoginOutcome};
 use crate::db::params;
 use crate::error::{Error, Result};
@@ -262,8 +262,8 @@ impl Auth {
                 Ok(uid)
             })
             .await?;
-        let _ = self.db.read(move |c| get_user(c, uid)).await?;
-        self.finish_login(uid).await
+        let epoch = self.db.read(move |c| session_epoch(c, uid)).await?;
+        self.finish_login(uid, epoch).await
     }
 }
 

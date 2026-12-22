@@ -7,6 +7,7 @@
 //! family is one signed-in device (`user_sessions`), which its owner can list
 //! and sign out individually.
 
+use super::users::is_current;
 use super::Auth;
 use crate::clock;
 use crate::db::{params, Connection};
@@ -30,14 +31,6 @@ pub(crate) fn derive_refresh_key(jwt_key: &[u8]) -> [u8; 32] {
     h.update(b"filetag refresh-token successor v1\0");
     h.update(jwt_key);
     h.finalize().into()
-}
-
-fn session_epoch(c: &Connection, uid: i64) -> Result<i64> {
-    Ok(
-        c.query_row("SELECT session_epoch FROM users WHERE id=?", [uid], |r| {
-            r.get(0)
-        })?,
-    )
 }
 
 /// Ends one session: its refresh tokens and (via `sid`) its access tokens.
@@ -162,8 +155,10 @@ impl Auth {
         )?)
     }
 
-    /// A fresh access + refresh pair in a new family.
-    pub async fn issue_tokens(&self, uid: i64) -> Result<(String, String)> {
+    /// A fresh access + refresh pair in a new family, for somebody whose
+    /// password or code was checked in session epoch `epoch`. If their
+    /// sessions were ended meanwhile, that one must not outlive them.
+    pub async fn issue_tokens(&self, uid: i64, epoch: i64) -> Result<(String, String)> {
         let family = random_token();
         let refresh = random_token();
         let hash = hash_token(&refresh);
@@ -174,6 +169,9 @@ impl Auth {
         let access = self
             .db
             .write_tx(move |c| {
+                if !is_current(c, uid, epoch)? {
+                    return Err(Error::InvalidCredentials);
+                }
                 c.execute(
                     "INSERT INTO user_sessions(id, user_id) VALUES (?,?)",
                     params![family, uid],
@@ -182,7 +180,7 @@ impl Auth {
                     "INSERT INTO refresh_tokens(user_id, token_hash, family_id, expires_at) VALUES (?,?,?,?)",
                     params![uid, hash, family, exp],
                 )?;
-                jwt.issue(uid, session_epoch(c, uid)?, &family)
+                jwt.issue(uid, epoch, &family)
             })
             .await?;
         Ok((access, refresh))

@@ -91,8 +91,8 @@ impl Jwt {
         self.sign(uid, sep, sid, PURPOSE_ACCESS, self.access_ttl)
     }
 
-    pub fn issue_pending(&self, uid: i64) -> Result<String> {
-        self.sign(uid, 0, "", PURPOSE_PENDING, self.pending_ttl)
+    pub fn issue_pending(&self, uid: i64, sep: i64) -> Result<String> {
+        self.sign(uid, sep, "", PURPOSE_PENDING, self.pending_ttl)
     }
 
     fn verify_purpose(&self, token: &str, pur: &str) -> Result<Claims> {
@@ -124,7 +124,7 @@ mod tests {
         let t = j.issue(7, 0, "s").unwrap();
         assert_eq!(j.verify(&t).unwrap().uid, 7);
         assert!(j.verify_pending(&t).is_err());
-        let p = j.issue_pending(7).unwrap();
+        let p = j.issue_pending(7, 0).unwrap();
         assert!(j.verify(&p).is_err());
         assert!(j.verify_pending(&p).is_ok());
     }

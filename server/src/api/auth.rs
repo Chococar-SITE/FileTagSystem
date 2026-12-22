@@ -3,7 +3,7 @@ use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFR
 use super::middleware::client_ip;
 use super::AppState;
 use crate::audit;
-use crate::auth::LoginOutcome;
+use crate::auth::{LoginOutcome, WRONG_PASSWORD};
 use crate::error::Error;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -310,10 +310,15 @@ pub async fn change_password(
     jar: CookieJar,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
-    let (access, refresh) = state
+    let changed = state
         .auth
         .change_password(p.user_id, &req.current, &req.new)
-        .await?;
+        .await;
+    if matches!(&changed, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
+        let (uid, detail) = (Some(p.user_id), json!({"password_change": true}));
+        record(&state, uid, audit::LOGIN_FAIL, detail, (&headers, peer)).await?;
+    }
+    let (access, refresh) = changed?;
     describe(&state, &refresh, &headers, peer).await;
     let sec = secure(&state, &headers);
     Ok((
@@ -435,13 +440,15 @@ pub async fn oauth_callback(
     };
     let sec = secure(&state, &headers);
     let outcome = state.auth.login_with_oauth(&provider, ou).await;
-    if let Ok(o) = &outcome {
-        let (uid, action) = match o {
-            LoginOutcome::Tokens { user, .. } => (user.id, audit::LOGIN),
-            LoginOutcome::TwoFaRequired { user, .. } => (user.id, audit::LOGIN_PENDING),
-        };
+    let event = match &outcome {
+        Ok(LoginOutcome::Tokens { user, .. }) => Some((Some(user.id), audit::LOGIN)),
+        Ok(LoginOutcome::TwoFaRequired { user, .. }) => Some((Some(user.id), audit::LOGIN_PENDING)),
+        Err(Error::Forbidden(_) | Error::InvalidCredentials) => Some((None, audit::LOGIN_FAIL)),
+        Err(_) => None, // trouble here, not a refusal
+    };
+    if let Some((uid, action)) = event {
         let detail = json!({ "provider": provider });
-        record(&state, Some(uid), action, detail, (&headers, peer)).await?;
+        record(&state, uid, action, detail, (&headers, peer)).await?;
     }
     match outcome {
         Ok(LoginOutcome::Tokens {

@@ -84,10 +84,11 @@ pub async fn update_user(
         None => None,
     };
     let uid = p.user_id;
-    state
+    let unlock = hash.is_some() || req.reset_2fa;
+    let user = state
         .db
         .write_tx(move |c| {
-            auth::get_user(c, id)?;
+            let user = auth::get_user(c, id)?;
             if let Some(active) = req.is_active {
                 auth::set_active(c, id, active)?;
             }
@@ -111,9 +112,12 @@ pub async fn update_user(
                     "2fa_reset": req.reset_2fa}),
                 ),
             )?;
-            Ok(())
+            Ok(user)
         })
         .await?;
+    if unlock {
+        state.auth.unlock(id, &user.username);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -130,6 +134,7 @@ pub async fn delete_user(
     state
         .db
         .write_tx(move |c| {
+            let user = auth::get_user(c, id)?;
             auth::delete_user(c, id)?;
             audit::log(
                 c,
@@ -137,7 +142,7 @@ pub async fn delete_user(
                 audit::USER_DELETE,
                 Some("user"),
                 Some(id),
-                None,
+                Some(json!({"username": user.username})),
             )
         })
         .await?;
@@ -192,6 +197,8 @@ pub async fn delete_group(
     state
         .db
         .write_tx(move |c| {
+            let sql = "SELECT name FROM groups WHERE id=?";
+            let name: String = c.query_row(sql, [id], |r| r.get(0))?;
             auth::delete_group(c, id)?;
             audit::log(
                 c,
@@ -199,7 +206,7 @@ pub async fn delete_group(
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(id),
-                Some(json!({"deleted": true})),
+                Some(json!({ "deleted": name })),
             )
         })
         .await?;
@@ -262,6 +269,12 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What the audit log says about a rule, besides the place it is for.
+fn rule_detail(p: &Permission) -> serde_json::Value {
+    json!({"principal_type": p.principal_type, "principal_id": p.principal_id,
+           "grant": p.grant, "is_deny": p.is_deny})
+}
+
 /// Grants (or denies) on behalf of the caller with anti-escalation (§6.3.1).
 /// Granting on a file materializes nothing: the target must already exist.
 pub async fn grant(
@@ -319,10 +332,7 @@ pub async fn grant(
                 audit::PERM_GRANT,
                 Some(req.resource_type.as_str()),
                 req.resource_id,
-                Some(
-                    json!({"principal_type": req.principal_type, "principal_id": req.principal_id,
-                            "grant": req.grant, "is_deny": req.is_deny}),
-                ),
+                Some(rule_detail(&req)),
             )?;
             Ok(id)
         })
@@ -348,7 +358,7 @@ pub async fn revoke(
                 audit::PERM_REVOKE,
                 Some(removed.resource_type.as_str()),
                 removed.resource_id,
-                Some(json!({"permission_id": id})),
+                Some(rule_detail(&removed)),
             )?;
             Ok(())
         })

@@ -203,14 +203,47 @@ pub fn count_users(c: &Connection) -> Result<i64> {
     Ok(c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?)
 }
 
-/// (id, password hash, active) for a username.
-pub(crate) fn credentials(c: &Connection, username: &str) -> Result<Option<(i64, String, bool)>> {
+/// What a password is checked against, and what else counts when it is right.
+pub(crate) struct Credentials {
+    pub id: i64,
+    pub hash: String,
+    pub is_active: bool,
+    /// See [`revoke_sessions`]: a new one while the password is being checked
+    /// means that the result no longer counts.
+    pub epoch: i64,
+}
+
+pub(crate) fn credentials(c: &Connection, username: &str) -> Result<Option<Credentials>> {
     Ok(c.query_row(
-        "SELECT id, password_hash, is_active FROM users WHERE username=?",
+        "SELECT id, password_hash, is_active, session_epoch FROM users WHERE username=?",
         [username],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| {
+            Ok(Credentials {
+                id: r.get(0)?,
+                hash: r.get(1)?,
+                is_active: r.get(2)?,
+                epoch: r.get(3)?,
+            })
+        },
     )
     .optional()?)
+}
+
+pub(crate) fn session_epoch(c: &Connection, id: i64) -> Result<i64> {
+    Ok(
+        c.query_row("SELECT session_epoch FROM users WHERE id=?", [id], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Is `epoch` still the user's, and the account active?
+pub(crate) fn is_current(c: &Connection, id: i64, epoch: i64) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id=? AND is_active AND session_epoch=?)",
+        params![id, epoch],
+        |r| r.get(0),
+    )?)
 }
 
 /// Deletes a principal and its polymorphic permission rows (§4.3), unless that
