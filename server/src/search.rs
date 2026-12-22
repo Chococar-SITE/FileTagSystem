@@ -59,34 +59,91 @@ fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> &'static str {
     "SELECT value FROM json_each(?)"
 }
 
-/// Items carrying one of the values that follow.
-const TAGGED: &str = "SELECT ff.file_id FROM file_fields ff WHERE ff.field_value_id IN";
-
-/// The same with all items below them. "Below a folder" is an index range on
-/// (storage_id, path): a folder `A/` covers exactly the paths in ["A/", "A0")
-/// since '0' is the byte after '/', and the root (`''`) covers all. A tagged
-/// file covers only itself. Nearest-wins overrides are checked afterwards
+/// The ids of the items that may match, in order: those after `cursor`, at most
+/// `limit` of them (`None`: all). With *inherit*, these are the tagged items
+/// and all below them; nearest-wins overrides are checked afterwards
 /// (`apply_overrides`).
-fn covered(c: &Connection) -> String {
+///
+/// Finding a few takes as long as finding all, so ask once. And ask for nothing
+/// but ids: PostgreSQL cannot tell how many match, and with the rest of `files`
+/// in the same statement it may compare every file with every match.
+fn candidates(
+    c: &Connection,
+    storage: Option<i64>,
+    sets: &[Vec<i64>],
+    inherit: bool,
+    limit: Option<i64>,
+    cursor: i64,
+) -> Result<Vec<i64>> {
+    if sets.iter().any(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    // "Below a folder" is an index range on (storage_id, path): a folder `A/`
+    // covers exactly the paths in ["A/", "A0") since '0' is the byte after '/',
+    // and the root (`''`) covers all. A tagged file covers only itself.
     const BELOW: &str = "t.storage_id = a.storage_id AND t.path >= a.path AND t.path <
         CASE WHEN a.path = '' THEN '\u{10ffff}'
              WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0'
              ELSE a.path || '\u{1}' END";
-    // PostgreSQL cannot tell how few items such a range holds, and would rather
-    // compare every file with every tagged item. `OFFSET 0` keeps it from
-    // turning this back into a plain join.
-    let below = if c.is_postgres() {
-        format!("CROSS JOIN LATERAL (SELECT t.id FROM files t WHERE {BELOW} OFFSET 0) t")
+    // For SQLite, `CROSS JOIN` also means: in this order. PostgreSQL cannot
+    // tell how few items such a range holds, and would rather compare every
+    // file with every tagged item. `OFFSET 0` keeps it from turning this back
+    // into a plain join.
+    let (id, below) = if !inherit {
+        ("a.id", String::new())
+    } else if c.is_postgres() {
+        let all = format!("SELECT t.id FROM files t WHERE {BELOW} OFFSET 0");
+        ("t.id", format!("CROSS JOIN LATERAL ({all}) AS t"))
     } else {
-        format!("JOIN files t ON {BELOW}")
+        ("t.id", format!("CROSS JOIN files t ON {BELOW}"))
     };
-    format!(
-        "SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id {below}
-         WHERE ff.field_value_id IN"
-    )
+    let within = storage.map_or("", |_| "a.storage_id = ? AND");
+    let mut args: Vec<Value> = Vec::new();
+    let subs: Vec<String> = sets
+        .iter()
+        .map(|ids| {
+            args.extend(storage.map(Value::Integer));
+            let ids = in_clause(ids, &mut args);
+            format!(
+                "SELECT {id} FROM file_fields ff CROSS JOIN files a {below}
+                 WHERE a.id = ff.file_id AND {within} ff.field_value_id IN ({ids})"
+            )
+        })
+        .collect();
+    let mut sql = format!(
+        "SELECT DISTINCT m.id FROM ({}) AS m WHERE m.id > ? ORDER BY m.id",
+        subs.join(" INTERSECT ")
+    );
+    args.push(Value::Integer(cursor));
+    if let Some(n) = limit {
+        sql.push_str(" LIMIT ?");
+        args.push(Value::Integer(n));
+    }
+    let mut st = c.prepare(&sql)?;
+    let ids = st.query_map(params_from_iter(args), |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The value ids that each filter matches, the most selective one first so
+/// INTERSECT converges early (§5.4 C).
+fn expand_all(c: &Connection, filters: &[SearchFilter]) -> Result<Vec<Vec<i64>>> {
+    let mut sets: Vec<Vec<i64>> = filters
+        .iter()
+        .map(|f| expand(c, f))
+        .collect::<Result<_>>()?;
+    sets.sort_by_key(Vec::len);
+    Ok(sets)
+}
+
+/// The largest page a search gives.
+const LARGEST_PAGE: usize = 500;
+
+/// How many hits in a row that are not `visible` one search skips at most (it
+/// then returns an empty page with a cursor to continue from).
+const MAX_HIDDEN: usize = 10_000;
+
 /// Searches; returns hits plus the keyset cursor for the next page.
+/// `visible(storage_id, path)` decides which items may be found.
 pub fn search(
     c: &Connection,
     storage: Option<i64>,
@@ -94,56 +151,48 @@ pub fn search(
     inherit: bool,
     limit: i64,
     cursor: i64,
+    visible: &mut dyn FnMut(i64, &str) -> bool,
 ) -> Result<(Vec<Hit>, Option<i64>)> {
     if filters.is_empty() {
         return Err(Error::invalid("at least one filter is required"));
     }
-    let limit = if (1..=500).contains(&limit) {
-        limit
-    } else {
-        50
-    };
-    matches(c, storage, filters, inherit, limit, cursor)
+    let limit = usize::try_from(limit).ok();
+    let limit = limit.filter(|n| (1..=LARGEST_PAGE).contains(n));
+    let limit = limit.unwrap_or(50);
+    let sets = expand_all(c, filters)?;
+    let most = (MAX_HIDDEN + LARGEST_PAGE) as i64;
+    let ids = candidates(c, storage, &sets, inherit, Some(most), cursor)?;
+    // A page may consist entirely of items that are not visible (or that an
+    // override excludes); go on until there is something to show.
+    let (mut hits, mut done, mut size) = (Vec::new(), 0, limit);
+    while hits.is_empty() && done < ids.len().min(MAX_HIDDEN) {
+        let page = &ids[done..ids.len().min(done + size)];
+        hits = matches(c, page, &sets, inherit, visible)?;
+        done += page.len();
+        size = LARGEST_PAGE;
+    }
+    let mut next = (done < ids.len()).then(|| ids[done - 1]);
+    if hits.len() > limit {
+        hits.truncate(limit);
+        next = hits.last().map(|h| h.id);
+    }
+    Ok((hits, next))
 }
 
-/// [`search`], with any limit.
+/// Those of the candidates `ids` that are visible and do match.
 fn matches(
     c: &Connection,
-    storage: Option<i64>,
-    filters: &[SearchFilter],
+    ids: &[i64],
+    sets: &[Vec<i64>],
     inherit: bool,
-    limit: i64,
-    cursor: i64,
-) -> Result<(Vec<Hit>, Option<i64>)> {
-    let mut sets = Vec::with_capacity(filters.len());
-    for f in filters {
-        let ids = expand(c, f)?;
-        if ids.is_empty() {
-            return Ok((Vec::new(), None));
-        }
-        sets.push(ids);
-    }
-    // Most selective set first so INTERSECT converges early (§5.4 C).
-    sets.sort_by_key(Vec::len);
-    let mut args: Vec<Value> = Vec::new();
-    let having = if inherit { covered(c) } else { TAGGED.into() };
-    let subs: Vec<String> = sets
-        .iter()
-        .map(|ids| format!("{having} ({})", in_clause(ids, &mut args)))
-        .collect();
-    let mut sql = format!(
+    visible: &mut dyn FnMut(i64, &str) -> bool,
+) -> Result<Vec<Hit>> {
+    let mut args = Vec::new();
+    let sql = format!(
         "SELECT f.id, f.storage_id, f.path, f.is_dir, f.thumbnail_path, f.path_status FROM files f
-         WHERE f.id IN ({})",
-        subs.join(" INTERSECT ")
+         WHERE f.id IN ({}) ORDER BY f.id",
+        in_clause(ids, &mut args)
     );
-    if let Some(s) = storage {
-        sql.push_str(" AND f.storage_id = ?");
-        args.push(Value::Integer(s));
-    }
-    sql.push_str(" AND f.id > ? ORDER BY f.id LIMIT ?");
-    args.push(Value::Integer(cursor));
-    args.push(Value::Integer(limit + 1));
-
     let mut st = c.prepare(&sql)?;
     let rows = st.query_map(params_from_iter(args), |r| {
         Ok(Hit {
@@ -157,17 +206,11 @@ fn matches(
         })
     })?;
     let mut hits: Vec<Hit> = rows.collect::<rusqlite::Result<_>>()?;
-    let next = if hits.len() as i64 > limit {
-        hits.truncate(limit as usize);
-        hits.last().map(|h| h.id)
-    } else {
-        None
-    };
-
+    hits.retain(|h| visible(h.storage_id, &h.path));
     if inherit {
-        hits = apply_overrides(c, hits, &sets)?;
+        hits = apply_overrides(c, hits, sets)?;
     }
-    Ok((hits, next))
+    Ok(hits)
 }
 
 /// Inherit mode: keep a candidate only if its *effective* tags (nearest tagged
@@ -281,16 +324,12 @@ fn facets_inherited(
     per_field: usize,
     visible: &mut dyn FnMut(i64, &str) -> bool,
 ) -> Result<Vec<Facet>> {
+    let sets = expand_all(c, filters)?;
     let mut hits = Vec::new();
-    let mut cursor = 0;
-    loop {
-        // All at once: finding the next ones takes as long as the first.
-        let most = INHERIT_FACET_CAP as i64;
-        let (page, next) = matches(c, storage, filters, true, most, cursor)?;
-        hits.extend(page.into_iter().filter(|h| visible(h.storage_id, &h.path)));
-        match next {
-            Some(n) if hits.len() < INHERIT_FACET_CAP => cursor = n,
-            _ => break,
+    for ids in candidates(c, storage, &sets, true, None, 0)?.chunks(INHERIT_FACET_CAP) {
+        hits.extend(matches(c, ids, &sets, true, visible)?);
+        if hits.len() >= INHERIT_FACET_CAP {
+            break;
         }
     }
     let mut by_storage: BTreeMap<i64, Vec<String>> = BTreeMap::new();

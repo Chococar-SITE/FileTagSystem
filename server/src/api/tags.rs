@@ -6,7 +6,8 @@ use super::error::ApiResult;
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
-use crate::error::Error;
+use crate::db::Connection;
+use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::search;
 use crate::tags;
@@ -342,13 +343,6 @@ pub async fn usage(
 
 // ── search ───────────────────────────────────────────────────────────────────
 
-/// How many hits in a row that the caller may not see one search request skips
-/// at most (it then returns an empty page with a cursor to continue from).
-const MAX_HIDDEN: i64 = 10_000;
-
-/// The largest page `search::search` gives.
-const LARGEST_PAGE: i64 = 500;
-
 fn parse_search(pairs: &[(String, String)]) -> SearchQuery {
     SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
@@ -361,6 +355,27 @@ async fn search_scope(state: &AppState, p: &Principal, q: &SearchQuery) -> ApiRe
         Some(sid) if !state.resolver(p, sid).await?.can_see("") => Err(Error::forbidden().into()),
         _ => Ok(()),
     }
+}
+
+/// Which items may the caller read? Asked for every single one: there may be
+/// denied folders in a readable storage, and numbers must not give them away.
+fn readable(
+    c: &Connection,
+    p: &Principal,
+    storage: Option<i64>,
+) -> Result<impl FnMut(i64, &str) -> bool> {
+    let storages = match storage {
+        Some(sid) => vec![sid],
+        None => crate::catalog::list_storages(c)?
+            .iter()
+            .map(|s| s.id)
+            .collect(),
+    };
+    let mut rules = HashMap::new();
+    for sid in storages {
+        rules.insert(sid, p.rules(c, sid)?);
+    }
+    Ok(move |sid: i64, path: &str| rules.get(&sid).is_some_and(|r| r.check(path, Action::Read)))
 }
 
 pub async fn search(
@@ -376,42 +391,18 @@ pub async fn search(
     let resp = state
         .db
         .read(move |c| {
-            // Per-item read check: a storage-wide grant may still have denied subfolders.
-            let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
-            let mut visible: Vec<search::Hit> = Vec::new();
-            let limit = q.limit.filter(|l| (1..=LARGEST_PAGE).contains(l));
-            let limit = limit.unwrap_or(50);
-            let mut next = q.cursor.or(Some(0));
-            // A page may consist entirely of items the caller cannot read (or
-            // that an override excludes); go on until there is something to
-            // show. Each page is a whole search, so the next ones are large.
-            let (mut size, mut skipped) = (limit, 0);
-            while let Some(cursor) = next.filter(|_| visible.is_empty() && skipped < MAX_HIDDEN) {
-                let hits;
-                (hits, next) =
-                    search::search(c, q.storage_id, &q.filters, q.inherit, size, cursor)?;
-                skipped += size;
-                size = LARGEST_PAGE;
-                for h in hits {
-                    let r = match resolvers.entry(h.storage_id) {
-                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(p.rules(c, h.storage_id)?)
-                        }
-                    };
-                    if !r.check(&h.path, Action::Read) {
-                        continue;
-                    }
-                    if visible.len() as i64 == limit {
-                        next = visible.last().map(|h| h.id);
-                        break;
-                    }
-                    visible.push(h);
-                }
-            }
-            let ids: Vec<i64> = visible.iter().map(|h| h.id).collect();
+            let (hits, next) = search::search(
+                c,
+                q.storage_id,
+                &q.filters,
+                q.inherit,
+                q.limit.unwrap_or(50),
+                q.cursor.unwrap_or(0),
+                &mut readable(c, &p, q.storage_id)?,
+            )?;
+            let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
             let mut chips = tags::direct_chips(c, &ids)?;
-            let results = visible
+            let results = hits
                 .into_iter()
                 .map(|h| SearchResult {
                     tags: chips.remove(&h.id).unwrap_or_default(),
@@ -446,31 +437,13 @@ pub async fn facets(
     let facets = state
         .db
         .read(move |c| {
-            // Count only items the caller may read, so denied subfolders do
-            // not leak through the numbers.
-            let storages = match q.storage_id {
-                Some(sid) => vec![sid],
-                None => crate::catalog::list_storages(c)?
-                    .iter()
-                    .map(|s| s.id)
-                    .collect(),
-            };
-            let mut resolvers = HashMap::new();
-            for sid in storages {
-                resolvers.insert(sid, p.rules(c, sid)?);
-            }
-            let mut visible = |sid: i64, path: &str| -> bool {
-                resolvers
-                    .get(&sid)
-                    .is_some_and(|r| r.check(path, Action::Read))
-            };
             search::facets(
                 c,
                 q.storage_id,
                 &q.filters,
                 q.inherit,
                 per_field,
-                &mut visible,
+                &mut readable(c, &p, q.storage_id)?,
             )
         })
         .await?;
