@@ -91,7 +91,7 @@ fn Current(s: DatabaseStatus) -> impl IntoView {
     let exposed = s.postgres && !s.encrypted && !is_local_database(&s.place);
     view! {
         <div class="card stack">
-            <h3>"目前使用的資料庫"</h3>
+            <h2>"目前使用的資料庫"</h2>
             <div class="row">
                 {if s.postgres { "PostgreSQL" } else { "SQLite 檔案" }}
                 <code class="place">{s.place}</code>
@@ -111,7 +111,7 @@ fn Current(s: DatabaseStatus) -> impl IntoView {
 fn Moving(m: Signal<MoveStatus>) -> impl IntoView {
     view! {
         <div class="card stack">
-            <h3 id="moving">"正在搬移資料庫"</h3>
+            <h2 id="moving">"正在搬移資料庫"</h2>
             // Without a value until it is known how much there is.
             <progress aria-labelledby="moving" max=move || m.get().total.max(1).to_string()
                 value=move || Some(m.get()).filter(|m| m.total > 0).map(|m| m.done.to_string())></progress>
@@ -160,7 +160,7 @@ fn MoveForm(from_postgres: bool, running: Memo<bool>, started: Callback<()>) -> 
     view! {
         <Show when=move || !running.get()>
             <form class="card stack fields" on:submit=submit>
-                <h3>{if from_postgres { "搬到另一個資料庫" } else { "搬到 PostgreSQL" }}</h3>
+                <h2>{if from_postgres { "搬到另一個資料庫" } else { "搬到 PostgreSQL" }}</h2>
                 <ul class="bullets">
                     <li>"所有資料（帳號、權限、標籤、紀錄）都會複製過去，完成後網站自動改用新的資料庫，不必重新啟動或登入。"</li>
                     <li>"搬移期間網站可以瀏覽，但暫時不能修改。"</li>

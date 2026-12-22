@@ -98,7 +98,8 @@ pub fn LoginPage() -> impl IntoView {
                 {
                     let start_over = start_over.clone();
                     move || twofa.get().then(|| view! {
-                        <button class="btn ghost" type="button" on:click=start_over.clone()>"← 改用其他帳號或重新登入"</button>
+                        // Not while an answer is on its way, which would sign in after all.
+                        <button class="btn ghost" type="button" disabled=move || busy.get() on:click=start_over.clone()>"← 改用其他帳號或重新登入"</button>
                     })
                 }
                 {move || {

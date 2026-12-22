@@ -88,11 +88,15 @@ pub fn SearchPage() -> impl IntoView {
     let list = NodeRef::<html::Section>::new();
     let top = StoredValue::new(0);
     let scroll_to = move |y: i32| {
-        if let (Some(page), Some(list)) = (page.get_untracked(), list.get_untracked()) {
+        // The page may be gone by now.
+        if let (Some(Some(page)), Some(Some(list))) =
+            (page.try_get_untracked(), list.try_get_untracked())
+        {
             page.set_scroll_top(y);
             list.set_scroll_top(y);
         }
     };
+    let scrolled = move |ev| top.set_value(event_target::<web_sys::Element>(&ev).scroll_top());
     // What to load again, and where to scroll then.
     let return_to = StoredValue::new(None::<SearchPlace>);
     let places = expect_context::<Places<SearchPlace>>();
@@ -219,11 +223,11 @@ pub fn SearchPage() -> impl IntoView {
 
     view! {
         <div class="search" node_ref=page
-            on:scroll=move |_| if let Some(p) = page.get_untracked() { top.set_value(p.scroll_top()) }>
+            on:scroll=scrolled>
             <aside class="search-side">
                 <section>
-                    <h4>"找標籤"</h4>
-                    <input type="search" placeholder="例如：凱爾希、明日方舟…"
+                    <h2>"找標籤"</h2>
+                    <input type="search" aria-label="找標籤" placeholder="例如：凱爾希、明日方舟…"
                         prop:value=move || keyword.get() on:input=move |ev| keyword.set(event_target_value(&ev))/>
                     <ul class="pick-list">
                         {
@@ -248,7 +252,7 @@ pub fn SearchPage() -> impl IntoView {
                     </ul>
                 </section>
                 <section>
-                    <h4>"條件"<span class="muted small">"（全部符合）"</span></h4>
+                    <h2>"條件"<span class="muted small">"（全部符合）"</span></h2>
                     {
                         let set_q = set_q.clone();
                         move || {
@@ -293,7 +297,7 @@ pub fn SearchPage() -> impl IntoView {
                     </label>
                 </section>
                 <details class="facets" node_ref=facet_box open>
-                    <summary><h4>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h4></summary>
+                    <summary><h2>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h2></summary>
                     {
                         let add_filter = add_filter.clone();
                         move || match facets.get() {
@@ -333,7 +337,7 @@ pub fn SearchPage() -> impl IntoView {
                 </details>
             </aside>
             <section class="results" node_ref=list
-                on:scroll=move |_| if let Some(l) = list.get_untracked() { top.set_value(l.scroll_top()) }>
+                on:scroll=scrolled>
                 <p class="muted small" role="status">
                     {move || if q.get().filters.is_empty() || failed.get().is_some() {
                         String::new()

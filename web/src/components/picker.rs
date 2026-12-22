@@ -41,16 +41,17 @@ pub fn TagPicker(
     let query = RwSignal::new(String::new());
     let action = action_label.unwrap_or_else(|| "套用".into());
 
-    let results = LocalResource::new(move || {
-        let (q, ft) = (query.get(), field.get());
-        async move {
-            if q.trim().is_empty() {
+    let results = latest(
+        move || (query.with(|q| q.trim().to_string()), field.get()),
+        RwSignal::new(0),
+        |(q, ft)| async move {
+            if q.is_empty() {
                 Ok(Vec::new())
             } else {
-                api::search_values(q.trim(), ft).await
+                api::search_values(&q, ft).await
             }
-        }
-    });
+        },
+    );
     let version = RwSignal::new(0u32);
     let tree = latest(
         move || field.get(),
@@ -66,7 +67,7 @@ pub fn TagPicker(
     let picker = NodeRef::<html::Div>::new();
     let input = NodeRef::<html::Input>::new();
     let pick = move |h: ValueHit, keyboard: bool| {
-        on_pick.try_run(h);
+        on_pick.run(h);
         // Even setting it to the same would draw the tree anew.
         if !query.with_untracked(String::is_empty) {
             query.set(String::new());
@@ -96,7 +97,13 @@ pub fn TagPicker(
                         field_type_name: ft_name,
                         aliases: vec![],
                     };
-                    pick(hit, keyboard);
+                    // Otherwise the page is gone, or something else is being
+                    // looked for by now.
+                    if query.try_get_untracked().as_ref() == Some(&q) {
+                        pick(hit, keyboard);
+                    } else {
+                        on_pick.try_run(hit);
+                    }
                 }
                 Err(e) if e.status == 403 => notice.err("新增標籤值需要「分類管理」權限"),
                 Err(e) => notice.err(e),

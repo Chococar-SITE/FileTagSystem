@@ -4,6 +4,7 @@
 use crate::api;
 use crate::app::notice;
 use crate::components::ChipList;
+use crate::latest::latest;
 use crate::util::browse_href;
 use filetag_shared::paths::parent_dir;
 use filetag_shared::MissingItem;
@@ -21,11 +22,11 @@ pub fn MissingPage() -> impl IntoView {
             .unwrap_or_default()
     });
     let version = RwSignal::new(0u32);
-    let list = LocalResource::new(move || {
-        let s = sid.get();
-        version.get();
-        async move { api::missing(s).await }
-    });
+    let list = latest(
+        move || sid.get(),
+        version,
+        |s| async move { api::missing(s).await },
+    );
     let items = Memo::new(move |_| match list.get() {
         Some(Ok(m)) => m.items,
         _ => Vec::new(),
@@ -145,7 +146,7 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
                 {move || if editing.get() {
                     view! {
                         <span class="row">
-                            <input placeholder="新路徑，例如 Projects/GameB/" prop:value=move || target.get() on:input=move |ev| target.set(event_target_value(&ev))/>
+                            <input aria-label="新路徑" placeholder="新路徑，例如 Projects/GameB/" prop:value=move || target.get() on:input=move |ev| target.set(event_target_value(&ev))/>
                             <button class="btn small primary" on:click=relink>"對應"</button>
                         </span>
                     }.into_any()

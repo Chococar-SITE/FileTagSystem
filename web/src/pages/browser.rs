@@ -227,7 +227,8 @@ pub fn BrowserPage() -> impl IntoView {
         if listing.with(|l| matches!(l, Some(Ok(Some(_))))) {
             if let Some(y) = return_to.try_update_value(Option::take).flatten() {
                 request_animation_frame(move || {
-                    if let Some(list) = list.get_untracked() {
+                    // The page may be gone by now.
+                    if let Some(list) = list.try_get_untracked().flatten() {
                         list.set_scroll_top(y);
                     }
                 });
@@ -282,16 +283,16 @@ pub fn BrowserPage() -> impl IntoView {
     });
 
     // Missing items of this storage (shown as a warning badge).
-    let missing_total = LocalResource::new(move || {
-        let s = storage.get();
-        version.get();
-        async move {
+    let missing_total = latest(
+        move || storage.get(),
+        version,
+        |s| async move {
             match s {
                 Some(s) => api::missing_count(s).await.unwrap_or(0),
                 None => 0,
             }
-        }
-    });
+        },
+    );
 
     // Without the button, reloading the page would be the only way on once the
     // server is back.
@@ -378,7 +379,7 @@ pub fn BrowserPage() -> impl IntoView {
 
             <div class="browser-main">
                 <div class="listing" node_ref=list tabindex="-1"
-                    on:scroll=move |_| if let Some(l) = list.get_untracked() { top.set_value(l.scroll_top()) }>
+                    on:scroll=move |ev| top.set_value(event_target::<web_sys::Element>(&ev).scroll_top())>
                     <Show when=move || storage.get().is_some() && listing.with(|l| !matches!(l, Some(Err(_))))>
                         <div class="list-head">
                             <input type="checkbox" title="全選目前顯示的項目" aria-label="全選" prop:checked=all_selected on:change=toggle_all/>
@@ -604,11 +605,11 @@ fn TagPanel(
     view! {
         <aside class="side" tabindex="-1" aria-label="項目的標籤">
             <header class="side-head">
-                <h3 title=path.clone()>{if entry.is_dir { "📁 " } else { "📄 " }}{file_name(&path).to_string()}</h3>
+                <h2 title=path.clone()>{if entry.is_dir { "📁 " } else { "📄 " }}{file_name(&path).to_string()}</h2>
                 <button class="btn ghost" on:click=close aria-label="關閉">"×"</button>
             </header>
             <section>
-                <h4>"標籤"</h4>
+                <h3>"標籤"</h3>
                 {move || match fields.get() {
                     None => view! { <p class="hint">"載入中…"</p> }.into_any(),
                     Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
@@ -642,7 +643,7 @@ fn TagPanel(
             </section>
             {can_edit.then(|| view! {
                 <section>
-                    <h4>"新增標籤"</h4>
+                    <h3>"新增標籤"</h3>
                     <TagPicker on_pick=add/>
                 </section>
             })}
@@ -729,16 +730,16 @@ fn BatchPanel(
     view! {
         <aside class="side" tabindex="-1" aria-label="已選項目的標籤">
             <header class="side-head">
-                <h3>{move || format!("已選 {} 項", selected.with(Vec::len))}</h3>
+                <h2>{move || format!("已選 {} 項", selected.with(Vec::len))}</h2>
                 <button class="btn ghost" on:click=clear>"取消選取"</button>
             </header>
             {move || refused().map(|why| view! { <p class="hint">{why}</p> })}
             <section hidden=move || !can_edit.get()>
-                <h4>"批次套用"</h4>
+                <h3>"批次套用"</h3>
                 <TagPicker on_pick=apply action_label="套用到全部選取項目"/>
             </section>
             <section hidden=move || !can_edit.get()>
-                <h4>"批次移除"</h4>
+                <h3>"批次移除"</h3>
                 {move || {
                     let chips = items.with(|all| union_chips(all.iter().map(|e| &e.tags)));
                     if chips.is_empty() {
@@ -791,7 +792,7 @@ fn AddStorage(on_added: Callback<()>) -> impl IntoView {
     };
     view! {
         <form class="card setup" on:submit=submit>
-            <h3>"新增儲存空間"</h3>
+            <h2>"新增儲存空間"</h2>
             <p class="hint">"指定伺服器上的一個資料夾作為檔案庫的根目錄。"</p>
             <label>"名稱"<input required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
             <label>"根目錄路徑"<input required placeholder="/srv/library" prop:value=move || root.get() on:input=move |ev| root.set(event_target_value(&ev))/></label>
@@ -822,7 +823,7 @@ fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl Into
         let label = format!("設為「{}」的封面", file_name(&parent));
         return view! {
             <section>
-                <h4>"封面"</h4>
+                <h3>"封面"</h3>
                 <button class="btn" on:click=move |_| run(folder.clone(), Some(image.clone()), "已設為資料夾封面")>{label}</button>
             </section>
         }
@@ -833,7 +834,7 @@ fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl Into
         let custom = entry.thumbnail_path.is_some();
         return view! {
             <section>
-                <h4>"封面"</h4>
+                <h3>"封面"</h3>
                 {if custom {
                     view! { <button class="btn" on:click=move |_| run(folder.clone(), None, "已改回自動封面")>"清除指定的封面"</button> }.into_any()
                 } else {
