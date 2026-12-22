@@ -33,9 +33,11 @@ fn present_by_name(
     sizes: &[i64],
 ) -> Result<Present> {
     let mut best: HashMap<Identity, (Option<String>, String)> = HashMap::new();
+    // The inner SELECT has PostgreSQL read the list once, not for every row.
     let mut st = c.prepare(
         "SELECT path, is_dir, size_bytes, last_scanned FROM files WHERE storage_id=? AND path_status='ok'
-           AND (is_dir OR size_bytes IS NULL OR size_bytes IN (SELECT value FROM json_each(?)))",
+           AND (is_dir OR size_bytes IS NULL
+                OR size_bytes IN (SELECT s.* FROM (SELECT value FROM json_each(?)) AS s))",
     )?;
     let mut rows = st.query(params![storage_id, id_list(sizes)])?;
     while let Some(r) = rows.next()? {
