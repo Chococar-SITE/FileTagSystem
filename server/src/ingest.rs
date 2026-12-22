@@ -128,8 +128,8 @@ impl<'a> Ingestor<'a> {
                 ]
             });
             tx.execute_many(
-                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at_fs, last_scanned, path_status)
-                 VALUES (?,?,?,?,?,?,?, 'ok')
+                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at_fs, last_scanned, created_at, path_status)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?7,'ok')
                  ON CONFLICT(storage_id, path) DO UPDATE SET
                    is_dir=excluded.is_dir, size_bytes=excluded.size_bytes,
                    modified_at_fs=excluded.modified_at_fs, created_at_fs=excluded.created_at_fs,

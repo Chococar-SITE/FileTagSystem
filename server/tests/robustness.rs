@@ -721,3 +721,146 @@ async fn overlong_paths_and_circular_links_are_not_found() {
         }
     }
 }
+
+/// Where a missing item went, among present ones of the same name and size: not
+/// to a copy that had been there all along, unless there is nothing else.
+#[test]
+fn a_moved_item_is_told_from_an_older_copy() {
+    let written_by = [
+        "UPDATE files SET path_status='ok'",
+        // earlier versions: whole seconds, when the row was written
+        "UPDATE files SET created_at=replace(substr(created_at, 1, 19), 'T', ' ')",
+        "UPDATE files SET created_at=NULL",
+        "UPDATE files SET created_at='?', last_scanned='2026-01-02 03:04'",
+        "UPDATE files SET last_scanned=NULL",
+    ];
+    for old_rows in written_by {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let new = |dir: &str, files: &[&str]| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for f in files {
+                std::fs::write(root.join(dir).join(f), f).unwrap();
+            }
+        };
+        for dir in ["show/spring", "backup/spring"] {
+            new(dir, &["a", "bb", "ccc"]);
+        }
+        for dir in ["one/pics", "backup/one/pics", "was/here"] {
+            new(dir, &["pic.png"]);
+        }
+        new("two", &[]);
+        let db = open(d.path());
+        scan(&db, &root).unwrap();
+        let candidate = |path: &str| {
+            let list =
+                db.read_sync(|c| filetag_server::relink::missing_items(c, 1, &|_| true, false));
+            let items = list.unwrap().items;
+            let item = items.into_iter().find(|i| i.file.path == path);
+            item.expect(path).candidate
+        };
+        // The copy was scanned while the original was still there.
+        new("now", &["here.txt"]);
+        new("was", &["here.txt"]);
+        scan(&db, &root).unwrap();
+        std::fs::remove_file(root.join("was/here.txt")).unwrap();
+
+        db.write_sync(|c| Ok(c.execute(old_rows, [])?)).unwrap();
+        let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+        mv("show/spring", "show/spring special");
+        mv("one/pics/pic.png", "two/pic.png");
+        scan(&db, &root).unwrap();
+        for _ in 0..2 {
+            for (path, now) in [
+                ("show/spring/", "show/spring special/"),
+                ("show/spring/a", "show/spring special/a"),
+                ("one/pics/pic.png", "two/pic.png"),
+                ("was/here.txt", "now/here.txt"),
+            ] {
+                let found = candidate(path).expect(path);
+                assert!(found == now || old_rows.contains('?'), "{path}: {old_rows}");
+            }
+            scan(&db, &root).unwrap(); // tells nothing new
+        }
+    }
+}
+
+/// What an archive says about itself is not to be relied on: memory reserved
+/// for that much would run out, and with it goes the whole server.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_archive_cannot_claim_more_than_it_has() {
+    use std::io::{Cursor, Write};
+    use std::os::unix::fs::FileExt;
+    use zip::write::SimpleFileOptions;
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let path = |name: &str| Path::new(&env.root).join(name);
+
+    /// The zip64 end of an archive: the record at `at`, then where it is.
+    fn end(at: u64, extra: u64, count: u64, size: u64, start: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut record = b"PK\x06\x06".to_vec();
+        record.extend((44 + extra).to_le_bytes());
+        record.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for n in [count, count, size, start] {
+            record.extend(n.to_le_bytes());
+        }
+        let mut tail = b"PK\x06\x07\0\0\0\0".to_vec();
+        tail.extend(at.to_le_bytes());
+        tail.extend([1, 0, 0, 0]);
+        tail.extend(b"PK\x05\x06\0\0\0\0");
+        tail.extend([0xff; 12]);
+        tail.extend([0, 0]);
+        (record, tail)
+    }
+    // Files with a hole, so they take up next to nothing.
+    let (many, long) = (10_000_000_000, 300_000_000_000);
+    for (name, at, extra, count, start) in [
+        ("entries.zip", 47 * many, 0, many, many),
+        ("record.zip", 1000, long, 1, 0),
+    ] {
+        let (record, tail) = end(at, extra, count, count * 46, start);
+        let f = std::fs::File::create(path(name)).unwrap();
+        f.write_all_at(&record, at).unwrap();
+        f.write_all_at(&tail, at + 56 + extra).unwrap();
+        let url = format!("/api/storages/{sid}/archive?path={name}");
+        let r = a.get(&url).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(r.json()["error"], "archive too large to list", "{name}");
+    }
+
+    // Honest ones, of all kinds.
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["a.txt", "b/c.txt"] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"hello").unwrap();
+    }
+    let plain = zip.finish().unwrap().into_inner();
+    let ends = plain.len() - 22;
+    let u32_at = |i: usize| u32::from_le_bytes(plain[i..i + 4].try_into().unwrap()) as u64;
+    let (size, start) = (u32_at(ends + 12), u32_at(ends + 16));
+    let (record, tail) = end(ends as u64, 0, 2, size, start);
+    let zip64 = [&plain[..ends], &record, &tail].concat();
+    let mut commented = plain.clone();
+    commented[ends + 20] = 5;
+    commented.extend(b"PK\x06\x06!");
+    let mut encrypted = plain.clone();
+    encrypted[start as usize + 8] |= 1;
+    let program = b"#!/bin/sh\nexit\n".repeat(1000);
+    for (name, bytes) in [
+        ("plain.zip", plain.clone()),
+        ("zip64.zip", zip64.clone()),
+        ("commented.zip", commented),
+        ("encrypted.zip", encrypted),
+        ("extracts-itself.zip", [&program, &plain[..]].concat()),
+        ("zip64-extracts-itself.zip", [&program, &zip64[..]].concat()),
+    ] {
+        std::fs::write(path(name), bytes).unwrap();
+        let url = format!("/api/storages/{sid}/archive?path={name}");
+        let list = a.get(&url).await.json();
+        assert_eq!(list["total"], 2, "{name}");
+        assert_eq!(list["entries"][1]["name"], "b/c.txt", "{name}");
+        assert_eq!(list["entries"][1]["size"], 5, "{name}");
+    }
+}

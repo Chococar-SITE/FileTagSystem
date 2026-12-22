@@ -144,10 +144,36 @@ pub fn stat_permitted(
     }
 }
 
+/// [`Provider::open`] for someone who only `may` read certain items. What was
+/// known of the path before may no longer be so: it can have been swapped for a
+/// link since. This decides on the file that is really open.
+pub fn open_permitted(
+    prov: &dyn Provider,
+    rel: &str,
+    may: impl Fn(&FileInfo) -> bool,
+) -> Result<(File, FileInfo)> {
+    let (file, fi) = prov.open(rel)?;
+    if may(&fi) {
+        Ok((file, fi))
+    } else {
+        Err(Error::forbidden())
+    }
+}
+
 /// Serves a local directory subtree.
 pub struct LocalProvider {
     root: PathBuf,
     real_root: PathBuf,
+}
+
+/// An existing item on the disk.
+#[derive(PartialEq)]
+struct Located {
+    abs: PathBuf,
+    /// The same without symlinks.
+    canonical: PathBuf,
+    /// [`FileInfo::real`], in the form of [`clean_rel`].
+    real: Option<String>,
 }
 
 impl LocalProvider {
@@ -172,37 +198,40 @@ impl LocalProvider {
     /// at a time. Each name must be spelled exactly as the folder lists it (see
     /// [`entry_named`]), and a symlink must lead to a place inside the root.
     pub fn resolve(&self, rel: &str) -> Result<PathBuf> {
-        Ok(self.locate(rel)?.0)
+        Ok(self.locate(rel)?.abs)
     }
 
-    /// [`resolve`](Self::resolve), and the item's real path (in the form of
-    /// [`clean_rel`]) if a symlink is on the way.
-    fn locate(&self, rel: &str) -> Result<(PathBuf, Option<String>)> {
+    /// [`resolve`](Self::resolve), and where the item really is.
+    fn locate(&self, rel: &str) -> Result<Located> {
         let clean = clean_rel(rel)?;
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
         let mut abs = self.root.clone();
-        let mut real = self.real_root.clone();
+        let mut canonical = self.real_root.clone();
         let mut linked = false;
         for name in clean.split('/').filter(|s| !s.is_empty()) {
             let entry = entry_named(&abs, name)?;
             abs.push(&entry);
             if std::fs::symlink_metadata(&abs)?.file_type().is_symlink() {
                 linked = true;
-                real = std::fs::canonicalize(&abs)?;
-                if !real.starts_with(&self.real_root) {
+                canonical = std::fs::canonicalize(&abs)?;
+                if !canonical.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
                 }
             } else {
-                real.push(&entry);
+                canonical.push(&entry);
             }
-            if is_private(&real) {
+            if is_private(&canonical) {
                 return Err(Error::NotFound);
             }
         }
-        let real = linked.then(|| self.real_rel(&real)).transpose()?;
-        Ok((abs, real))
+        let real = linked.then(|| self.real_rel(&canonical)).transpose()?;
+        Ok(Located {
+            abs,
+            canonical,
+            real,
+        })
     }
 
     /// The names in a folder, as they are shown.
@@ -332,27 +361,66 @@ fn entry_named(dir: &Path, name: &str) -> Result<OsString> {
 }
 
 impl LocalProvider {
-    /// Closes the check-then-open race in `resolve()`: if a path component
-    /// was swapped for a symlink after the check, the file actually opened
-    /// lies outside the root. On Linux the kernel reports the opened file's
-    /// real path (`/proc/self/fd`), so verify that; where it is unavailable
-    /// (no procfs, other OSes) the `resolve()` checks stand alone.
-    fn verify_opened(&self, f: &File) -> Result<()> {
+    /// Is `f`, just opened, really the item found `at` the path `rel`? Between
+    /// the two, a part of the path may have been swapped for a symlink. Linux
+    /// tells where an opened file is (`/proc/self/fd`). Elsewhere we look again,
+    /// which only somebody who swaps it back in time could get around.
+    fn verify_opened(&self, f: &File, rel: &str, at: &Located) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            if let Ok(real) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
-                if !real.starts_with(&self.real_root) {
+            if let Ok(now) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
+                if now == at.canonical {
+                    return Ok(true);
+                }
+                if !now.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
                 }
-                if is_private(&real) {
+                if is_private(&now) {
                     return Err(Error::NotFound);
                 }
+                if self.real_rel(&now).is_ok() {
+                    return Ok(false);
+                }
+                // No such name: deleted since, or on a drive that ignores
+                // case, where the kernel may remember another spelling.
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (opened, there) = (f.metadata()?, std::fs::metadata(&at.abs)?);
+            if (opened.dev(), opened.ino()) != (there.dev(), there.ino()) {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(unix))]
         let _ = f;
-        Ok(())
+        Ok(self.locate(rel)? == *at)
+    }
+
+    /// [`Provider::open`]; `None` if the path changed meanwhile.
+    fn try_open(&self, rel: &str) -> Result<Option<(File, FileInfo)>> {
+        let at = self.locate(rel)?;
+        // Check first: Windows refuses to open() a directory ("access
+        // denied"), which would otherwise surface as a 500, and opening a
+        // named pipe would block until somebody writes to it.
+        let kind = std::fs::metadata(&at.abs)?.file_type();
+        if kind.is_dir() {
+            return Err(Error::IsDir);
+        }
+        if !kind.is_file() {
+            return Err(Error::invalid("not a regular file"));
+        }
+        let f = File::open(&at.abs)?;
+        if !self.verify_opened(&f, rel, &at)? {
+            return Ok(None);
+        }
+        let meta = f.metadata()?;
+        if meta.is_dir() {
+            return Err(Error::IsDir);
+        }
+        Ok(Some((f, to_info(&clean_rel(rel)?, at.real, &meta))))
     }
 }
 
@@ -447,7 +515,7 @@ impl Provider for LocalProvider {
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
-        let (abs, real) = self.locate(rel)?;
+        let Located { abs, real, .. } = self.locate(rel)?;
         let rd = std::fs::read_dir(&abs)?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
@@ -489,30 +557,20 @@ impl Provider for LocalProvider {
     }
 
     fn stat(&self, rel: &str) -> Result<FileInfo> {
-        let (abs, real) = self.locate(rel)?;
+        let Located { abs, real, .. } = self.locate(rel)?;
         let meta = std::fs::metadata(abs)?;
         Ok(to_info(&clean_rel(rel)?, real, &meta))
     }
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
-        let (abs, real) = self.locate(rel)?;
-        // Check first: Windows refuses to open() a directory ("access
-        // denied"), which would otherwise surface as a 500, and opening a
-        // named pipe would block until somebody writes to it.
-        let kind = std::fs::metadata(&abs)?.file_type();
-        if kind.is_dir() {
-            return Err(Error::IsDir);
+        // A program may just have saved the file anew: that happens once, not
+        // time after time.
+        for _ in 0..5 {
+            if let Some(opened) = self.try_open(rel)? {
+                return Ok(opened);
+            }
         }
-        if !kind.is_file() {
-            return Err(Error::invalid("not a regular file"));
-        }
-        let f = File::open(abs)?;
-        self.verify_opened(&f)?;
-        let meta = f.metadata()?;
-        if meta.is_dir() {
-            return Err(Error::IsDir);
-        }
-        Ok((f, to_info(&clean_rel(rel)?, real, &meta)))
+        Err(Error::NotFound)
     }
 
     fn link(&self, rel: &str) -> Result<Option<String>> {
@@ -596,14 +654,60 @@ mod tests {
         // Simulates the race: whatever `resolve()` saw, the handle that was
         // actually opened is judged by where it really lives.
         let (d, p) = tree();
-        let inside = File::open(p.root().join("top.txt")).unwrap();
-        assert!(p.verify_opened(&inside).is_ok());
-        let outside = File::open(d.path().join("secret.txt")).unwrap();
-        assert!(matches!(p.verify_opened(&outside), Err(Error::PathEscape)));
+        let at = p.locate("top.txt").unwrap();
+        let opened = |path: PathBuf| p.verify_opened(&File::open(path).unwrap(), "top.txt", &at);
+        assert!(opened(p.root().join("top.txt")).unwrap());
+        let outside = opened(d.path().join("secret.txt"));
+        assert!(matches!(outside, Err(Error::PathEscape)));
         // `root-evil` shares the root's name as a string prefix: still outside.
         std::fs::write(d.path().join("root-evil/x"), b"x").unwrap();
-        let sibling = File::open(d.path().join("root-evil/x")).unwrap();
-        assert!(matches!(p.verify_opened(&sibling), Err(Error::PathEscape)));
+        let sibling = opened(d.path().join("root-evil/x"));
+        assert!(matches!(sibling, Err(Error::PathEscape)));
+        // Inside, but not the one whose rules were looked up.
+        assert!(!opened(p.root().join("a/b/f.txt")).unwrap());
+    }
+
+    /// The path is changed after the check, before the file is opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_swapped_for_a_link_is_noticed() {
+        use std::os::unix::fs::symlink;
+        let (_d, p) = tree();
+        let (x, aside) = (p.root().join("x"), p.root().join("aside"));
+        std::fs::create_dir(&x).unwrap();
+        std::fs::write(x.join("f.txt"), b"hello").unwrap();
+        let before = p.locate("x/f.txt").unwrap();
+        std::fs::rename(&x, &aside).unwrap();
+        symlink("a/b", &x).unwrap();
+        let f = File::open(&before.abs).unwrap();
+        assert!(!p.verify_opened(&f, "x/f.txt", &before).unwrap());
+        // Without the help of the kernel, too: the file has been deleted.
+        std::fs::remove_file(p.root().join("a/b/f.txt")).unwrap();
+        std::fs::write(p.root().join("a/b/f.txt"), b"hello").unwrap();
+        assert!(!p.verify_opened(&f, "x/f.txt", &before).unwrap());
+        assert_eq!(p.open("x/f.txt").unwrap().1.real.unwrap(), "a/b/f.txt");
+    }
+
+    /// A program that saves a file puts a new one in its place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_saved_meanwhile_can_be_opened() {
+        let (_d, p) = tree();
+        let path = p.root().join("top.txt");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let new = p.root().join("new");
+                    std::fs::write(&new, b"x").unwrap();
+                    std::fs::rename(&new, &path).unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let failed = (0..500).find_map(|_| p.open("top.txt").err());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(failed.is_none(), "{failed:?}");
+        });
     }
 
     #[test]

@@ -19,8 +19,9 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 /// Plain containers only: nothing that refers to other files.
@@ -36,6 +37,9 @@ const QUEUE: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
 /// Seconds looked ahead for sound, see [`Sound::Silence`].
 const AHEAD: f64 = 10.0;
+/// Bytes of what ffprobe writes about that. Ten seconds of a film with several
+/// sound tracks take 1 or 2 MB; a crafted file can put everything there.
+const PROBE_LIMIT: u64 = 8 << 20;
 
 /// How this machine encodes H.264.
 #[derive(Debug, Clone)]
@@ -229,6 +233,16 @@ fn command(program: &Path) -> Command {
     c
 }
 
+/// Starts `c`; returns what it writes, and what it complains about.
+fn run(mut c: Command) -> Result<(Child, ChildStdout, JoinHandle<String>)> {
+    let mut child = c.spawn()?;
+    let out = child.stdout.take();
+    let out = out.ok_or_else(|| Error::internal("no stdout"))?;
+    let err = child.stderr.take();
+    let err = err.ok_or_else(|| Error::internal("no stderr"))?;
+    Ok((child, out, tokio::spawn(drain(err))))
+}
+
 /// The start of what is written to `r`. Reads on to the end, so that the
 /// writer never has to wait.
 async fn drain(mut r: impl AsyncRead + Unpin) -> String {
@@ -345,16 +359,7 @@ impl Transcoder {
         let mut c = command(&self.ffmpeg);
         c.args(self.arguments(video, sound, start, &input(&path)))
             .stdin(stdin_of(&mut file)?);
-        let mut child = c.spawn()?;
-        let mut out = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::internal("no stdout"))?;
-        let err = child
-            .stderr
-            .take()
-            .ok_or_else(|| Error::internal("no stderr"))?;
-        let complaints = tokio::spawn(drain(err));
+        let (mut child, mut out, complaints) = run(c)?;
 
         // Wait for the first bytes: until then a failure can still be told.
         let first = timeout(PATIENCE, chunk(&mut out)).await;
@@ -403,15 +408,27 @@ impl Transcoder {
             .args(["-read_intervals", &format!("+{start:.3}%+{AHEAD}")])
             .args(["-i", &input(path)])
             .stdin(stdin_of(file)?);
-        let out = timeout(PATIENCE, c.output())
+        let (mut child, out, complaints) = run(c)?;
+        let mut json = Vec::new();
+        let ended = async {
+            out.take(PROBE_LIMIT).read_to_end(&mut json).await?;
+            if json.len() as u64 == PROBE_LIMIT {
+                return Ok(None);
+            }
+            child.wait().await.map(Some)
+        };
+        let ended = timeout(PATIENCE, ended)
             .await
             .map_err(|_| Error::internal("ffprobe does not answer"))??;
-        if !out.status.success() {
-            let e = String::from_utf8_lossy(&out.stderr);
-            tracing::warn!("ffprobe: {}", e.trim());
+        let Some(status) = ended else {
+            tracing::warn!("ffprobe: too many packets at {start:.3} s");
+            return Err(cannot());
+        };
+        if !status.success() {
+            tracing::warn!("ffprobe: {}", complaints.await.unwrap_or_default());
             return Err(cannot());
         }
-        serde_json::from_slice(&out.stdout).map_err(Error::internal)
+        serde_json::from_slice(&json).map_err(Error::internal)
     }
 
     fn arguments(&self, video: &Stream, sound: Sound, start: f64, input: &str) -> Vec<String> {

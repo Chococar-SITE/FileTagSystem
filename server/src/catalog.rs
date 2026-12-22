@@ -212,8 +212,9 @@ pub fn materialize(c: &Connection, storage_id: i64, fi: &FileInfo) -> Result<i64
 
 /// [`materialize`] for many items of one storage, a few hundred at a time.
 pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> Result<Vec<i64>> {
+    let now = crate::clock::rfc3339_micros(crate::clock::now());
     for chunk in items.chunks(500) {
-        let mut args = Vec::with_capacity(chunk.len() * 5);
+        let mut args = Vec::with_capacity(chunk.len() * 6);
         for fi in chunk {
             must_fit(c, &fi.path)?;
             args.extend([
@@ -222,12 +223,13 @@ pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> 
                 fi.is_dir.value(),
                 (!fi.is_dir).then_some(fi.size).value(),
                 fi.modified.map(crate::clock::rfc3339).value(),
+                now.value(),
             ]);
         }
-        let rows = vec!["(?,?,?,?,?)"; chunk.len()].join(",");
+        let rows = vec!["(?,?,?,?,?,?)"; chunk.len()].join(",");
         c.execute(
             &format!(
-                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs)
+                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at)
                  VALUES {rows} ON CONFLICT(storage_id, path) DO NOTHING"
             ),
             params_from_iter(args),

@@ -8,7 +8,7 @@ use super::AppState;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
-use crate::storage::FileInfo;
+use crate::storage::{open_permitted, stat_permitted, FileInfo};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -53,6 +53,46 @@ impl<R: Read> Read for Metered<R> {
 }
 
 impl<R: Seek> Seek for Metered<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Refuses the end record of a zip64 archive if it claims a larger index than
+/// we would read, and sets `left` to 0. The zip crate reserves memory for whatever that
+/// record claims, before it reads on, and a program that cannot get the memory
+/// it asks for ends at once.
+struct Plausible<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Plausible<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+
+    /// The crate reads each record in one go.
+    fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_exact(buf)?;
+        let number = |at: usize| {
+            let bytes = buf.get(at..at + 8)?;
+            Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        };
+        if let (true, Some(length), Some(entries)) =
+            (buf.starts_with(b"PK\x06\x06"), number(4), number(32))
+        {
+            // No entry takes less than 46 bytes.
+            if length.max(entries.saturating_mul(46)) > ARCHIVE_INDEX_LIMIT {
+                self.left.set(0);
+                return Err(std::io::Error::other("archive index too large"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<R: Seek> Seek for Plausible<R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.inner.seek(pos)
     }
@@ -216,13 +256,15 @@ async fn info_at(
     (sid, path): (i64, String),
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let p2 = path.clone();
+    let rules = state.resolver(p, sid).await?;
     let (size, k) = state
         .files(sid, move |prov| {
-            let size = prov.stat(&p2)?.size;
+            let may = |fi: &_| rules.check_item(fi, Action::Read);
             Ok(if is_ts(&p2) {
-                (size, kind_in(&p2, &mut prov.open(&p2)?.0))
+                let (mut file, fi) = open_permitted(prov, &p2, may)?;
+                (fi.size, kind_in(&p2, &mut file))
             } else {
-                (size, kind_for(&p2))
+                (stat_permitted(prov, &p2, may)?.size, kind_for(&p2))
             })
         })
         .await?;
@@ -305,7 +347,7 @@ pub async fn raw(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let t = by_id(&state, &p, id).await?;
-    raw_at(&state, t, &headers).await
+    raw_at(&state, &p, t, &headers).await
 }
 
 pub async fn raw_by_path(
@@ -316,21 +358,24 @@ pub async fn raw_by_path(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let t = target(&state, &p, sid, &q.path).await?;
-    raw_at(&state, t, &headers).await
+    raw_at(&state, &p, t, &headers).await
 }
 
 async fn raw_at(
     state: &AppState,
+    p: &Principal,
     (sid, fpath): (i64, String),
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
     let path = fpath.clone();
+    let rules = state.resolver(p, sid).await?;
     let (link, opened) = state
         .files(sid, move |prov| {
             Ok(match prov.link(&path)? {
                 Some(url) => (Some(url), None),
                 None => {
-                    let (mut file, fi) = prov.open(&path)?;
+                    let may = |fi: &_| rules.check_item(fi, Action::Read);
+                    let (mut file, fi) = open_permitted(prov, &path, may)?;
                     let kind = kind_in(&path, &mut file);
                     (None, Some((file, fi, kind)))
                 }
@@ -446,9 +491,13 @@ pub async fn video_by_path(
     let Some(transcoder) = state.transcoder().await else {
         return Err(Error::conflict("this server cannot convert videos").into());
     };
+    let rules = state.resolver(&p, sid).await?;
     let (file, on_disk) = state
         .files(sid, move |prov| {
-            let (mut file, _) = prov.open(&path)?;
+            let may = |fi: &_| {
+                rules.check_item(fi, Action::Read) && rules.check_item(fi, Action::Transcode)
+            };
+            let (mut file, _) = open_permitted(prov, &path, may)?;
             if kind_in(&path, &mut file).kind != "video" {
                 return Err(cannot());
             }
@@ -494,7 +543,7 @@ pub async fn text(
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     let t = by_id(&state, &p, id).await?;
-    text_at(&state, t).await
+    text_at(&state, &p, t).await
 }
 
 pub async fn text_by_path(
@@ -504,17 +553,19 @@ pub async fn text_by_path(
     Query(q): Query<PathQuery>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     let t = target(&state, &p, sid, &q.path).await?;
-    text_at(&state, t).await
+    text_at(&state, &p, t).await
 }
 
 async fn text_at(
     state: &AppState,
+    p: &Principal,
     (sid, path): (i64, String),
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     let cap = state.cfg.text_preview_cap;
+    let rules = state.resolver(p, sid).await?;
     let (text, truncated) = state
         .files(sid, move |prov| {
-            let (file, fi) = prov.open(&path)?;
+            let (file, fi) = open_permitted(prov, &path, |fi| rules.check_item(fi, Action::Read))?;
             let mut buf = Vec::new();
             file.take(cap).read_to_end(&mut buf)?;
             let cut = fi.size as u64 > cap;
@@ -534,7 +585,7 @@ pub async fn archive(
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<ArchiveListing>> {
     let t = by_id(&state, &p, id).await?;
-    archive_at(&state, t).await
+    archive_at(&state, &p, t).await
 }
 
 pub async fn archive_by_path(
@@ -544,24 +595,29 @@ pub async fn archive_by_path(
     Query(q): Query<PathQuery>,
 ) -> ApiResult<axum::Json<ArchiveListing>> {
     let t = target(&state, &p, sid, &q.path).await?;
-    archive_at(&state, t).await
+    archive_at(&state, &p, t).await
 }
 
 async fn archive_at(
     state: &AppState,
+    p: &Principal,
     (sid, path): (i64, String),
 ) -> ApiResult<axum::Json<ArchiveListing>> {
     if !path.to_ascii_lowercase().ends_with(".zip") {
         return Err(Error::invalid("archive listing supports zip only").into());
     }
+    let rules = state.resolver(p, sid).await?;
     let (entries, total) = state
         .files(sid, move |prov| {
-            let (file, _) = prov.open(&path)?;
+            let (file, _) = open_permitted(prov, &path, |fi| rules.check_item(fi, Action::Read))?;
             let left = Rc::new(Cell::new(ARCHIVE_INDEX_LIMIT));
-            let reader = std::io::BufReader::new(Metered {
-                inner: file,
+            let reader = Plausible {
+                inner: std::io::BufReader::new(Metered {
+                    inner: file,
+                    left: left.clone(),
+                }),
                 left: left.clone(),
-            });
+            };
             let zip = zip::ZipArchive::new(reader).map_err(|_| {
                 Error::invalid(if left.get() == 0 {
                     "archive too large to list"
@@ -668,10 +724,13 @@ async fn thumb_for(
         return Err(ApiError(Error::NotFound));
     }
     // Cache key covers path + mtime + size, so edits invalidate naturally;
-    // and a version, for changes in how thumbnails are made.
+    // and a version, for changes in how thumbnails are made. The path is where
+    // the picture really is: a link may be replaced by something else.
     let key = hex::encode(Sha256::digest(format!(
         "2\0{sid}\0{}\0{:?}\0{}",
-        source.path, source.modified, source.size
+        source.real.as_ref().unwrap_or(&source.path),
+        source.modified,
+        source.size
     )));
     // Also what the browser asks with whether its copy is still good.
     let etag = format!("\"{key}\"");
@@ -694,6 +753,7 @@ async fn thumb_for(
         });
         return Ok(thumb_response(etag, data));
     }
+    let rules = state.resolver(p, sid).await?;
     let slot = state.thumb_slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
     let thumb = state
@@ -704,12 +764,16 @@ async fn thumb_for(
             if let Ok(data) = std::fs::read(&cache) {
                 return Ok(data);
             }
-            let (file, _) = prov.open(&source.path)?;
+            let may = |fi: &_| rules.check_item(fi, Action::Read);
+            let (file, fi) = open_permitted(prov, &source.path, may)?;
             let mut buf = Vec::new();
             file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
             let thumb =
                 crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
-            keep(&cache, &thumb);
+            // Not another picture that has taken its place just now.
+            if fi == source {
+                keep(&cache, &thumb);
+            }
             Ok(thumb)
         })
         .await?;
