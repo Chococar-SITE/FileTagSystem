@@ -18,8 +18,9 @@ use crate::error::{Error, Result};
 use crate::ratelimit::Lockout;
 use filetag_shared::User;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// bcrypt cost. Tests use the minimum to stay fast.
 #[cfg(not(test))]
@@ -38,6 +39,19 @@ pub fn hash_password(pw: &str) -> Result<String> {
 
 pub fn verify_password(hash: &str, pw: &str) -> bool {
     bcrypt::verify(pw, hash).unwrap_or(false)
+}
+
+/// [`verify_password`] on a thread of its own, which keeps `turn` until it is
+/// done, even if the client does not wait for it.
+async fn is_password(turn: OwnedSemaphorePermit, hash: String, pw: &str) -> Result<bool> {
+    let pw = pw.to_string();
+    let check = move || {
+        let _turn = turn;
+        verify_password(&hash, &pw)
+    };
+    tokio::task::spawn_blocking(check)
+        .await
+        .map_err(Error::internal)
 }
 
 /// Outcome of a successful first factor.
@@ -67,6 +81,8 @@ pub struct Auth {
     ip_limiter: Lockout,
     /// Per account, 20× the threshold: a brake on distributed guessing.
     account_limiter: Lockout,
+    /// Passwords compared at the same time (see `password_turn`).
+    password_slots: Arc<Semaphore>,
     issuer: String,
     oauth: BTreeMap<String, OAuthProvider>,
     http: reqwest::Client,
@@ -93,6 +109,9 @@ impl Auth {
             limiter: Lockout::new(max_fails, lockout),
             ip_limiter: Lockout::new(max_fails.saturating_mul(4), lockout),
             account_limiter: Lockout::new(max_fails.saturating_mul(20), lockout),
+            password_slots: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
+            )),
             issuer: "FileTagSystem".into(),
             oauth: BTreeMap::new(),
             http: reqwest::Client::builder()
@@ -123,20 +142,18 @@ impl Auth {
                 || !self.ip_limiter.allowed(ip)
                 || !self.account_limiter.allowed(username)
         };
+        let turn = self.password_turn().await?;
         if locked() {
             return Err(Error::Locked);
         }
         let uname = username.to_string();
         let cred = self.db.read(move |c| users::credentials(c, &uname)).await?;
-        let pw = password.to_string();
         let hash = cred
             .as_ref()
             .map(|c| c.1.clone())
             .unwrap_or_else(|| DUMMY_HASH.clone());
         // Always run bcrypt so timing does not reveal whether the user exists.
-        let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &pw))
-            .await
-            .map_err(Error::internal)?;
+        let ok = is_password(turn, hash, password).await?;
         if locked() {
             return Err(Error::Locked); // as in `throttled`
         }
@@ -152,6 +169,13 @@ impl Auth {
                 Err(Error::InvalidCredentials)
             }
         }
+    }
+
+    /// Comparing a password takes long on purpose. Only a few at once, or many
+    /// attempts would leave the server no time for anybody else.
+    async fn password_turn(&self) -> Result<OwnedSemaphorePermit> {
+        let slots = self.password_slots.clone();
+        slots.acquire_owned().await.map_err(Error::internal)
     }
 
     /// Runs `check` (of a password or code), and counts its failures under
@@ -232,10 +256,7 @@ impl Auth {
                 .db
                 .read(move |c| Ok(c.query_row(sql, [uid], |r| r.get(0))?))
                 .await?;
-            let password = password.to_string();
-            tokio::task::spawn_blocking(move || verify_password(&hash, &password))
-                .await
-                .map_err(Error::internal)
+            is_password(self.password_turn().await?, hash, password).await
         };
         if !self.throttled(&format!("pw:{uid}"), check).await? {
             return Err(Error::invalid("current password is incorrect"));
@@ -345,6 +366,20 @@ mod lockout_tests {
             let answered = answered.filter(|r| matches!(r, Err(Error::InvalidCredentials)));
             assert_eq!(answered.count(), 3);
         }
+    }
+
+    /// However many try, only a few passwords are compared at the same time.
+    #[tokio::test]
+    async fn passwords_wait_their_turn() {
+        let (_d, db) = test_db();
+        let auth = test_auth(&db);
+        let all = auth.password_slots.available_permits() as u32;
+        let taken = auth.password_slots.clone().acquire_many_owned(all).await;
+        let mut login = std::pin::pin!(auth.login("nobody", "x", "6.6.6.6"));
+        let moment = Duration::from_millis(100);
+        assert!(tokio::time::timeout(moment, &mut login).await.is_err());
+        drop(taken);
+        assert!(matches!(login.await, Err(Error::InvalidCredentials)));
     }
 
     #[tokio::test]
