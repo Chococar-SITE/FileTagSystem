@@ -328,7 +328,9 @@ pub async fn missing(
             .db
             .read(move |c| {
                 let visible = |path: &str| rules.check(path, Action::Read);
-                relink::missing_items(c, id, &visible, count_only)
+                let mut list = relink::missing_items(c, id, &visible, count_only)?;
+                list.can_manage = rules.check("", Action::Manage);
+                Ok(list)
             })
             .await?,
     ))

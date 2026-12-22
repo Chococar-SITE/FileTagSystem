@@ -405,6 +405,9 @@ pub struct MissingItem {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MissingList {
     pub total: i64,
+    /// May the caller relink and forget items at all?
+    #[serde(default)]
+    pub can_manage: bool,
     pub items: Vec<MissingItem>,
 }
 

@@ -207,27 +207,32 @@ fn folder_by_contents(present: &Present, dir: &str, below: &[Gone]) -> Option<St
 
 /// Missing items among those `visible` that carry tags, a cover or permission
 /// rules, and the folders above them: to relink the folder relinks all of that.
+/// True for those that have rules themselves.
 fn laden(
     c: &Connection,
     storage_id: i64,
     visible: &dyn Fn(&str) -> bool,
-) -> Result<HashSet<String>> {
+) -> Result<HashMap<String, bool>> {
     let mut st = c.prepare(&format!(
-        "SELECT f.path FROM files f WHERE f.storage_id=? AND f.path_status='missing'
+        "SELECT f.path, {HAS_RULES} FROM files f WHERE f.storage_id=? AND f.path_status='missing'
            AND (f.thumbnail_path IS NOT NULL OR {HAS_RULES}
              OR EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id))"
     ))?;
     let mut rows = st.query([storage_id])?;
-    let mut out = HashSet::new();
+    let mut out = HashMap::new();
     while let Some(r) = rows.next()? {
         let path = r.text(0)?;
         if !visible(path) {
             continue;
         }
         for path in ancestor_paths(path) {
-            if !out.insert(path.to_string()) {
+            if out.contains_key(path) {
                 break;
             }
+            out.insert(path.to_string(), false);
+        }
+        if r.get(1)? {
+            out.insert(path.to_string(), true);
         }
     }
     Ok(out)
@@ -244,8 +249,9 @@ fn rule_counts(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Missing rows among those `visible`, items carrying tags, permissions or a
-/// cover — themselves or somewhere below — first, with candidates for where
+/// Missing rows among those `visible`: first those with permission rules, which
+/// protect nothing until they are relinked, then items carrying tags, rules or
+/// a cover (themselves or somewhere below), then the rest; with candidates for where
 /// they went. `count_only` skips all but the total.
 pub fn missing_items(
     c: &Connection,
@@ -254,11 +260,11 @@ pub fn missing_items(
     count_only: bool,
 ) -> Result<MissingList> {
     let laden = if count_only {
-        HashSet::new()
+        HashMap::new()
     } else {
         laden(c, storage_id, visible)?
     };
-    let (mut total, mut ids, mut others) = (0, Vec::new(), Vec::new());
+    let (mut total, mut ids, mut lists) = (0, Vec::new(), [const { Vec::<i64>::new() }; 3]);
     {
         let order = if count_only { "" } else { "ORDER BY path" };
         let mut st = c.prepare(&format!(
@@ -271,11 +277,11 @@ pub fn missing_items(
                 continue;
             }
             total += 1;
-            let list = if laden.contains(path) {
-                &mut ids
-            } else {
-                &mut others
-            };
+            let list = &mut lists[match laden.get(path) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            }];
             if list.len() < LIST_CAP {
                 list.push(r.get(0)?);
             }
@@ -287,8 +293,7 @@ pub fn missing_items(
             ..Default::default()
         });
     }
-    ids.append(&mut others);
-    ids.truncate(LIST_CAP);
+    ids.extend(lists.into_iter().flatten().take(LIST_CAP));
     let mut files = files_by_ids(c, &ids)?;
     let mut chips = direct_chips(c, &ids)?;
     let mut rules = rule_counts(c, &ids)?;
@@ -330,7 +335,7 @@ pub fn missing_items(
         let tags = chips.remove(&id).unwrap_or_default();
         let permissions = rules.remove(&id).unwrap_or(0);
         items.push(MissingItem {
-            only_below: laden.contains(&file.path)
+            only_below: laden.contains_key(&file.path)
                 && tags.is_empty()
                 && permissions == 0
                 && file.thumbnail_path.is_none(),
@@ -340,7 +345,11 @@ pub fn missing_items(
             file,
         });
     }
-    Ok(MissingList { total, items })
+    Ok(MissingList {
+        total,
+        items,
+        ..Default::default()
+    })
 }
 
 /// Refuses to touch permission rules without the right to. Moving or dropping
@@ -411,7 +420,7 @@ pub fn forgettable(
             if named.contains_key(&id) || !may_manage(path) {
                 continue;
             }
-            if laden.as_ref().is_some_and(|l| !l.contains(path)) {
+            if laden.as_ref().is_some_and(|l| !l.contains_key(path)) {
                 targets.push(id);
             } else if below.is_some_and(|may| in_named(path) && may(path)) {
                 inside.insert(id, path.to_string());
@@ -797,6 +806,29 @@ mod tests {
             assert_eq!(
                 folders.map(candidate),
                 [Some("New/"), None, Some("Else/sub/"), None]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn rules_come_first() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            c.execute_batch(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+                 INSERT INTO files(id,storage_id,path,is_dir,path_status,thumbnail_path) VALUES
+                   (1,1,'a',FALSE,'missing',NULL),(2,1,'b',FALSE,'missing','x.png'),
+                   (3,1,'c/',TRUE,'missing',NULL),(4,1,'c/d/',TRUE,'missing',NULL);
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read,is_deny)
+                   VALUES ('user',1,'file',4,TRUE,TRUE);",
+            )?;
+            let m = missing_items(c, 1, &|_| true, false)?;
+            let items = m.items.iter().map(|i| (i.file.id, i.permissions, i.only_below));
+            assert_eq!(
+                items.collect::<Vec<_>>(),
+                [(4, 1, false), (2, 0, false), (3, 0, true), (1, 0, false)]
             );
             Ok(())
         })

@@ -362,7 +362,7 @@ pub fn BrowserPage() -> impl IntoView {
                         let n = missing_total.get().unwrap_or(0);
                         let s = storage.get().unwrap_or_default();
                         (n > 0).then(|| view! {
-                            <a class="badge warn" href=format!("/missing?s={s}") title="上次掃描找不到這些項目；它們的標籤還在，可以重新對應或清除">
+                            <a class="badge warn" href=format!("/missing?s={s}") title="上次掃描找不到這些項目；它們的標籤還在">
                                 {format!("⚠ {n} 個遺失")}
                             </a>
                         })

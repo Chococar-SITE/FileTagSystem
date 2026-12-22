@@ -1836,6 +1836,84 @@ fn missing_items_keep_input() {
     ui.see("作品B/cover.png");
 }
 
+/// A rule stays behind when its folder is renamed on disk, and the page of the
+/// missing items says so. Who may not mend that is not offered to.
+#[test]
+fn rules_left_behind() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let bob = ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "bob", "password": "bob-pass-1"}),
+    );
+    for (kind, path, deny) in [
+        ("storage", None, false),
+        ("file", Some("作品B/"), true),
+        ("file", Some("作品A/角色甲/"), false),
+    ] {
+        ui.api(
+            "POST",
+            "/api/permissions",
+            serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+                "resource_type": kind, "resource_id": st["id"], "storage_id": st["id"], "path": path,
+                "grant": {"read": true}, "is_deny": deny}),
+        );
+    }
+    let scan = || {
+        ui.go("/admin?tab=storages");
+        ui.card_button("lib", "⟳ 掃描").click().unwrap();
+        ui.see("掃描完成");
+    };
+    scan();
+    for (from, to) in [("作品B", "作品C"), ("作品A/角色甲", "作品A/角色丙")] {
+        std::fs::rename(server.library.join(from), server.library.join(to)).unwrap();
+    }
+    scan();
+    ui.go("/admin?tab=perms");
+    ui.see("檢查有效權限");
+    let path = "input[aria-label=路徑]";
+    ui.wait_count(&format!("{path}:disabled"), 1);
+    ui.run("(s => { s.value = s.options[1].value; s.dispatchEvent(new Event('change', { bubbles: true })) })(document.querySelector('select[aria-label=範圍]'))");
+    ui.wait_count(&format!("{path}:enabled"), 1);
+    let missing = format!("/missing?s={}", st["id"]);
+    ui.go(&missing);
+    ui.see("1 條權限，尚未用在新位置");
+    ui.see("按「對應」把它們接到新位置");
+    assert!(ui.count("td.actions button") > 0);
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+    ui.xpath("//nav//a[contains(., 'bob')]");
+    ui.go(&missing);
+    ui.see("請聯絡管理員");
+    ui.see("作品A/角色甲/");
+    assert_eq!(ui.count("td.actions, .page button"), 0);
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "wrong");
+    for _ in 0..6 {
+        ui.click_text("button", "登入");
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    ui.see("已暫時鎖定");
+}
+
 /// The device list follows a password change, and a tag is not offered for
 /// deletion before it is known what that would remove.
 #[test]

@@ -600,6 +600,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                 <li>"範圍由細到粗：檔案 / 資料夾 → 上層資料夾 → 儲存空間 → 系統。每個動作在「最細、且有提到它」的那一層決定，同一層「拒絕」優先。"</li>
                 <li>"例：對儲存空間允許「讀取」，再對「私人/」資料夾拒絕「讀取」，就能讓大家看到除了私人以外的內容。"</li>
                 <li>"都沒有提到 = 不允許。「管理員」隱含其他所有動作（除非被明確拒絕），且可以授予權限，但不能授予超過自己擁有的權限。"</li>
+                <li>"規則跟著路徑走：在磁碟上把資料夾改名或搬走後，規則不會自動跟過去，原本拒絕「讀取」的資料夾會因此被看見。請掃描後到「遺失的項目」按「對應」，讓規則移到新位置。"</li>
             </ul>
         </details>
         <form class="card stack" on:submit=submit>
@@ -727,8 +728,9 @@ fn EffectiveCard(
                     {move || ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view()}
                 </select>
                 <StorageSelect storages=storages label="範圍" none="系統層級"
-                    value=sid on_pick=Callback::new(move |s| { sid.set(s); asked.set(None); })/>
-                <input class="grow" placeholder="路徑（可留空）" prop:value=move || path.get() on:input=move |ev| { path.set(event_target_value(&ev)); asked.set(None); }/>
+                    value=sid on_pick=Callback::new(move |s| { sid.set(s); if s.is_none() { path.set(String::new()); } asked.set(None); })/>
+                <input class="grow" aria-label="路徑" placeholder=move || if sid.get().is_some() { "路徑（可留空）" } else { "要檢查資料夾或檔案，請先選儲存空間" }
+                    disabled=move || sid.get().is_none() prop:value=move || path.get() on:input=move |ev| { path.set(event_target_value(&ev)); asked.set(None); }/>
                 <button class="btn" type="submit">"檢查"</button>
             </div>
             {move || match result.get()? {

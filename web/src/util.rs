@@ -245,7 +245,7 @@ pub fn zh_error(msg: &str) -> String {
         "the new path must be the same kind (file or folder)" => {
             "新位置必須是同一種項目（檔案對檔案、資料夾對資料夾）"
         }
-        "too many attempts, try again later" => "嘗試次數過多，請稍後再試",
+        "too many attempts, try again later" => "失敗太多次，已暫時鎖定（預設 15 分鐘），請稍後再試",
         "unknown field type" | "unknown field value" | "unknown parent value" => {
             "這個標籤已不存在，請重新整理"
         }

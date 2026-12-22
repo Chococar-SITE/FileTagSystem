@@ -1,5 +1,6 @@
 //! FileTagSystem server entry point.
 
+use axum::serve::ListenerExt;
 use filetag_server::api::Site;
 use filetag_server::config::Config;
 use filetag_server::crypto::{self, KeyRing};
@@ -249,7 +250,12 @@ async fn run() -> Result<()> {
     let app = site.router();
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr)
         .await
-        .map_err(|e| Error::internal(format!("HTTP_ADDR {}: {e}", cfg.http_addr)))?;
+        .map_err(|e| Error::internal(format!("HTTP_ADDR {}: {e}", cfg.http_addr)))?
+        // Otherwise the last part of an answer may wait some 40 ms for the
+        // browser to confirm the part before.
+        .tap_io(|connection| {
+            let _ = connection.set_nodelay(true);
+        });
     tracing::info!(
         "listening on {} (data dir {})",
         cfg.http_addr,
