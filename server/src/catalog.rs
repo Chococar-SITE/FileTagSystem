@@ -232,7 +232,7 @@ pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> 
                 "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at)
                  VALUES {rows} ON CONFLICT(storage_id, path) DO NOTHING"
             ),
-            params_from_iter(args),
+            args,
         )?;
     }
     let paths: Vec<&str> = items.iter().map(|fi| fi.path.as_str()).collect();
@@ -342,12 +342,8 @@ fn files_by_paths(
             placeholders(chunk.len())
         );
         let mut st = c.prepare(&sql)?;
-        let args = std::iter::once(rusqlite::types::Value::Integer(storage_id)).chain(
-            chunk
-                .iter()
-                .map(|p| rusqlite::types::Value::Text((*p).to_string())),
-        );
-        let mut rows = st.query(params_from_iter(args))?;
+        let args = std::iter::once(storage_id.value()).chain(chunk.iter().map(Param::value));
+        let mut rows = st.query(args.collect::<Vec<_>>())?;
         while let Some(r) = rows.next()? {
             out.insert(r.get::<_, String>(1)?, (r.get(0)?, r.get(2)?));
         }

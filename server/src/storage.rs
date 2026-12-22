@@ -473,7 +473,7 @@ impl LocalProvider {
             (meta, self.locate(rel, seen)? == at)
         };
         let rel = clean_rel(rel)?;
-        Ok(same.then(|| to_info(&rel, at.real, &meta)))
+        Ok(same.then(|| to_info(rel, at.real, &meta)))
     }
 
     /// [`Provider::stat`] of the symlink `entry`, just listed in the folder
@@ -550,7 +550,7 @@ impl LocalProvider {
         if meta.is_dir() {
             return Err(Error::IsDir);
         }
-        Ok(Some((f, to_info(&clean_rel(rel)?, at.real, &meta))))
+        Ok(Some((f, to_info(clean_rel(rel)?, at.real, &meta))))
     }
 }
 
@@ -612,18 +612,18 @@ fn lexical_clean(p: &Path) -> PathBuf {
 }
 
 /// `rel` and `real` in the form of [`clean_rel`].
-fn to_info(rel: &str, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
+fn to_info(rel: String, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
     let is_dir = meta.is_dir();
-    let shown = |p: &str| {
+    let shown = |p: String| {
         if is_dir {
-            normalize_dir(p)
+            normalize_dir(&p)
         } else {
-            p.to_string()
+            p
         }
     };
     FileInfo {
         path: shown(rel),
-        real: real.as_deref().map(shown),
+        real: real.map(shown),
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
         modified: meta
@@ -650,28 +650,30 @@ impl Provider for LocalProvider {
         let base = base.as_str();
         let seen = Seen::default();
         let mut out: Vec<FileInfo> = Vec::new();
+        let mut full = at.canonical.clone();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            if is_private(&at.canonical.join(entry.file_name())) {
+            let file = entry.file_name();
+            full.push(&file);
+            let private = is_private(&full);
+            full.pop();
+            if private {
                 continue;
             }
             // Follow symlinks for the type, but skip ones escaping the root.
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = file.to_string_lossy();
             let below = |dir: &str| {
-                if dir.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{dir}/{name}")
-                }
+                let slash = if dir.is_empty() { "" } else { "/" };
+                [dir, slash, &name].concat()
             };
             let child_rel = below(base);
             let info = if meta.file_type().is_symlink() {
-                match self.follow(&at, &entry.file_name(), &child_rel, &seen) {
+                match self.follow(&at, &file, &child_rel, &seen) {
                     Ok(info) => info,
                     Err(_) => continue,
                 }
             } else {
-                to_info(&child_rel, at.real.as_deref().map(below), &meta)
+                to_info(child_rel, at.real.as_deref().map(below), &meta)
             };
             out.push(info);
         }

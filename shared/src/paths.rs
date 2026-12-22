@@ -3,15 +3,11 @@
 
 /// The target path plus each ancestor directory (with trailing slash), nearest
 /// first and the root (`""`) last: `a/b/c.txt` → `["a/b/c.txt", "a/b/", "a/", ""]`.
-pub fn ancestor_paths(path: &str) -> Vec<String> {
-    let mut out = vec![path.to_string()];
-    let mut at = path;
-    while !at.is_empty() {
+pub fn ancestor_paths(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |at| {
         let above = at.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
-        at = &at[..above];
-        out.push(at.to_string());
-    }
-    out
+        (!at.is_empty()).then(|| &at[..above])
+    })
 }
 
 /// `/1/3/5/` → `[1, 3, 5]` (root → leaf). Non-numeric segments are skipped.
@@ -91,13 +87,11 @@ mod tests {
 
     #[test]
     fn ancestors() {
-        assert_eq!(
-            ancestor_paths("a/b/c.txt"),
-            vec!["a/b/c.txt", "a/b/", "a/", ""]
-        );
-        assert_eq!(ancestor_paths("a/b/"), vec!["a/b/", "a/", ""]);
-        assert_eq!(ancestor_paths("x"), vec!["x", ""]);
-        assert_eq!(ancestor_paths(""), vec![""]);
+        let all = |path| ancestor_paths(path).collect::<Vec<_>>();
+        assert_eq!(all("a/b/c.txt"), ["a/b/c.txt", "a/b/", "a/", ""]);
+        assert_eq!(all("a/b/"), ["a/b/", "a/", ""]);
+        assert_eq!(all("x"), ["x", ""]);
+        assert_eq!(all(""), [""]);
     }
 
     #[test]

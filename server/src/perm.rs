@@ -39,38 +39,27 @@ fn specificity(r: &Row) -> (u8, usize) {
     }
 }
 
-fn resolve_action(rows: &[Row], action: Action) -> Decision {
-    let mut sorted: Vec<&Row> = rows.iter().collect();
-    sorted.sort_by_key(|r| std::cmp::Reverse(specificity(r)));
-    let mut i = 0;
-    while i < sorted.len() {
-        let level = specificity(sorted[i]);
-        let (mut grant, mut deny) = (false, false);
-        let mut j = i;
-        while j < sorted.len() && specificity(sorted[j]) == level {
-            if sorted[j].grant.has(action) {
-                if sorted[j].is_deny {
-                    deny = true;
-                } else {
-                    grant = true;
-                }
-            }
-            j += 1;
+/// The rules that apply to one item, gone through once for every action. They
+/// are neither copied nor sorted: a folder may hold 20,000 files.
+trait Rules<'r>: Iterator<Item = &'r Row> + Clone {}
+impl<'r, T: Iterator<Item = &'r Row> + Clone> Rules<'r> for T {}
+
+fn resolve_action<'r>(rows: impl Rules<'r>, action: Action) -> Decision {
+    let mut decided = ((0, 0), Decision::Undecided);
+    for r in rows.filter(|r| r.grant.has(action)) {
+        let level = specificity(r);
+        if r.is_deny && level >= decided.0 {
+            decided = (level, Decision::Deny);
+        } else if level > decided.0 {
+            decided = (level, Decision::Allow);
         }
-        if deny {
-            return Decision::Deny;
-        }
-        if grant {
-            return Decision::Allow;
-        }
-        i = j;
     }
-    Decision::Undecided
+    decided.1
 }
 
 /// Decides one action. Undecided actions fall back to `admin` (except admin).
-pub fn check(rows: &[Row], action: Action) -> bool {
-    match resolve_action(rows, action) {
+fn check<'r>(rows: impl Rules<'r>, action: Action) -> bool {
+    match resolve_action(rows.clone(), action) {
         Decision::Allow => true,
         Decision::Deny => false,
         Decision::Undecided => {
@@ -81,8 +70,8 @@ pub fn check(rows: &[Row], action: Action) -> bool {
 
 /// Do the rules say no, rather than nothing? As in [`check`], what they say
 /// about `admin` counts where they do not mention the action.
-fn refuses(rows: &[Row], action: Action) -> bool {
-    match resolve_action(rows, action) {
+fn refuses<'r>(rows: impl Rules<'r>, action: Action) -> bool {
+    match resolve_action(rows.clone(), action) {
         Decision::Allow => false,
         Decision::Deny => true,
         Decision::Undecided => resolve_action(rows, Action::Admin) == Decision::Deny,
@@ -101,8 +90,8 @@ fn set_of(may: impl Fn(Action) -> bool) -> PermSet {
 }
 
 /// The resolved set across all actions (§8.8).
-pub fn effective(rows: &[Row]) -> PermSet {
-    set_of(|a| check(rows, a))
+fn effective<'r>(rows: impl Rules<'r>) -> PermSet {
+    set_of(|a| check(rows.clone(), a))
 }
 
 /// The condition for the rules `p` of a user and their groups, and its values.
@@ -197,20 +186,18 @@ impl Resolver {
         }
     }
 
-    pub fn rows_for(&self, target: &str) -> Vec<Row> {
-        self.rows
-            .iter()
-            .filter(|r| Self::applies(r, target))
-            .cloned()
-            .collect()
+    /// The few of the subject's rules that apply to `target`.
+    fn rows_for(&self, target: &str) -> Vec<&Row> {
+        let rows = self.rows.iter();
+        rows.filter(|r| Self::applies(r, target)).collect()
     }
 
     pub fn check(&self, target: &str, action: Action) -> bool {
-        check(&self.rows_for(target), action)
+        check(self.rows_for(target).into_iter(), action)
     }
 
     pub fn effective(&self, target: &str) -> PermSet {
-        effective(&self.rows_for(target))
+        effective(self.rows_for(target).into_iter())
     }
 
     /// Would handing `set` on `target` to somebody give them nothing the
@@ -230,11 +217,8 @@ impl Resolver {
     }
 
     fn system_admin(&self) -> bool {
-        let rows = self.rows.iter().cloned();
-        let rows: Vec<Row> = rows
-            .filter(|r| r.resource_type == ResourceType::System)
-            .collect();
-        check(&rows, Action::Admin)
+        let system = |r: &&Row| r.resource_type == ResourceType::System;
+        check(self.rows.iter().filter(system), Action::Admin)
     }
 
     /// May the subject take the rule `p` off the item at `path`? Lifting a deny
@@ -282,14 +266,14 @@ impl Resolver {
     /// that is refused where it leads. If the rules there say nothing, those
     /// for the link decide, so that links can share a selection.
     pub fn check_item(&self, fi: &FileInfo, action: Action) -> bool {
-        let refused = |real: &str| refuses(&self.rows_for(real), action);
+        let refused = |real: &str| refuses(self.rows_for(real).into_iter(), action);
         self.check(&fi.path, action) && !fi.real.as_deref().is_some_and(refused)
     }
 
     /// [`can_see`](Self::can_see) for an item on disk.
     pub fn can_see_item(&self, fi: &FileInfo) -> bool {
         let hidden = |real: &str| {
-            refuses(&self.rows_for(real), Action::Read) && !self.leads_to_readable(real)
+            refuses(self.rows_for(real).into_iter(), Action::Read) && !self.leads_to_readable(real)
         };
         self.can_see(&fi.path) && !fi.real.as_deref().is_some_and(hidden)
     }
@@ -300,22 +284,11 @@ impl Resolver {
         match &fi.real {
             Some(real) => {
                 let there = self.rows_for(real);
-                set.and(&set_of(|a| !refuses(&there, a)))
+                set.and(&set_of(|a| !refuses(there.iter().copied(), a)))
             }
             None => set,
         }
     }
-}
-
-/// The rules that apply to `target` (see [`Resolver`]).
-pub fn fetch_rows(
-    c: &Connection,
-    user: i64,
-    groups: &[i64],
-    storage_id: i64,
-    target: &str,
-) -> Result<Vec<Row>> {
-    Ok(Resolver::load(c, user, groups, storage_id)?.rows_for(target))
 }
 
 pub fn resolve(
@@ -326,10 +299,7 @@ pub fn resolve(
     target: &str,
     action: Action,
 ) -> Result<bool> {
-    Ok(check(
-        &fetch_rows(c, user, groups, storage_id, target)?,
-        action,
-    ))
+    Ok(Resolver::load(c, user, groups, storage_id)?.check(target, action))
 }
 
 // ── administration ───────────────────────────────────────────────────────────
@@ -616,14 +586,14 @@ mod tests {
 
     #[test]
     fn default_deny() {
-        assert!(!check(&[], Action::Read));
+        assert!(!check([].iter(), Action::Read));
     }
 
     #[test]
     fn system_grant_only_that_action() {
         let rows = [g(ResourceType::System, "", READ)];
-        assert!(check(&rows, Action::Read));
-        assert!(!check(&rows, Action::WriteFile));
+        assert!(check(rows.iter(), Action::Read));
+        assert!(!check(rows.iter(), Action::WriteFile));
     }
 
     #[test]
@@ -632,7 +602,7 @@ mod tests {
             g(ResourceType::Storage, "", READ),
             d(ResourceType::File, "a/b/", READ),
         ];
-        assert!(!check(&rows, Action::Read));
+        assert!(!check(rows.iter(), Action::Read));
     }
 
     #[test]
@@ -641,7 +611,7 @@ mod tests {
             g(ResourceType::File, "a/b/", READ),
             d(ResourceType::File, "a/b/", READ),
         ];
-        assert!(!check(&rows, Action::Read));
+        assert!(!check(rows.iter(), Action::Read));
     }
 
     #[test]
@@ -650,14 +620,14 @@ mod tests {
             d(ResourceType::File, "a/", READ),
             g(ResourceType::File, "a/b/", READ),
         ];
-        assert!(check(&rows, Action::Read));
+        assert!(check(rows.iter(), Action::Read));
     }
 
     #[test]
     fn admin_fallback_and_explicit_deny() {
         let rows = [g(ResourceType::System, "", ADMIN)];
         for a in Action::ALL {
-            assert!(check(&rows, a));
+            assert!(check(rows.iter(), a));
         }
         let rows = [
             g(ResourceType::Storage, "", ADMIN),
@@ -670,9 +640,10 @@ mod tests {
                 },
             ),
         ];
-        assert!(!check(&rows, Action::Manage));
-        assert!(check(&rows, Action::Read));
-        assert!(!check(&[g(ResourceType::System, "", READ)], Action::Admin));
+        assert!(!check(rows.iter(), Action::Manage));
+        assert!(check(rows.iter(), Action::Read));
+        let rows = [g(ResourceType::System, "", READ)];
+        assert!(!check(rows.iter(), Action::Admin));
     }
 
     fn seed(c: &Connection) {

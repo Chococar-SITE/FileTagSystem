@@ -55,32 +55,31 @@ pub async fn list(
     if !rules.can_see(&dir) {
         return Err(Error::forbidden().into());
     }
-    let (at, mut found, rules) = state
+    let (at, found, rights, rules) = state
         .files(sid, move |prov| {
             let at = stat_permitted(prov, &dir, |fi| rules.can_see_item(fi))?;
-            Ok((at, prov.list_dir(&dir)?, rules))
+            let mut found = prov.list_dir(&dir)?;
+            // Only what the caller may know about: a denied folder is not even named.
+            found.retain(|e| rules.can_see_item(e));
+            let rights: Vec<_> = found.iter().map(|e| rules.effective_item(e)).collect();
+            Ok((at, found, rights, rules))
         })
         .await?;
-    // Only what the caller may know about: a denied folder is not even named.
-    found.retain(|e| rules.can_see_item(e));
-    let rights: Vec<_> = found.iter().map(|e| rules.effective_item(e)).collect();
     let listing = state
         .db
         .read(move |c| {
             let mut entries = catalog::describe(c, sid, found)?;
             // Folders merely on the way to something readable show their name only.
-            let mut paths = Vec::new();
+            let readable = entries.iter().zip(&rights).filter(|(_, may)| may.read);
+            let paths: Vec<&str> = readable.map(|(e, _)| e.path.as_str()).collect();
+            let mut chips = tags::effective_chips_batch(c, sid, &paths)?.into_iter();
             for (e, may) in entries.iter_mut().zip(rights) {
                 e.can_tag = may.write_meta;
                 if may.read {
-                    paths.push(e.path.clone());
+                    e.tags = chips.next().unwrap_or_default();
                 } else {
                     (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
                 }
-            }
-            let mut chips = tags::effective_chips_batch(c, sid, &paths)?;
-            for e in &mut entries {
-                e.tags = chips.remove(&e.path).unwrap_or_default();
             }
             Ok(FileListing {
                 can: rules.effective_item(&at),

@@ -638,13 +638,15 @@ async fn archive_at(
                     is_dir: e.is_dir(),
                 });
             }
-            for (e, name) in out.iter_mut().zip(crate::text::decode_names(&names)) {
-                e.name = name
-                    .replace('\\', "/")
-                    .split('/')
-                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                    .collect::<Vec<_>>()
-                    .join("/");
+            for (e, name) in out.iter_mut().zip(crate::text::decode_names(names)) {
+                e.name.reserve(name.len());
+                let parts = name.split(['/', '\\']);
+                for part in parts.filter(|s| !matches!(*s, "" | "." | "..")) {
+                    if !e.name.is_empty() {
+                        e.name.push('/');
+                    }
+                    e.name.push_str(part);
+                }
             }
             Ok((out, zip.len()))
         })

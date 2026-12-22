@@ -13,6 +13,7 @@ pub use sql::{
 };
 
 use crate::error::{Error, Result};
+use rusqlite::config::DbConfig;
 use rusqlite::OpenFlags;
 use sql::Backend;
 use std::path::{Path, PathBuf};
@@ -101,6 +102,10 @@ fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> 
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     }
     conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+    // Otherwise SQLite compares every value with the conditions of the partial
+    // indexes, and for that prepares a statement again each time it is used. We
+    // never pass such a condition as a value.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
 }

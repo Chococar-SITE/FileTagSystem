@@ -367,13 +367,19 @@ pub struct EffectiveField {
 
 impl EffectiveField {
     pub fn chip(&self) -> TagChip {
+        self.clone().into()
+    }
+}
+
+impl From<EffectiveField> for TagChip {
+    fn from(f: EffectiveField) -> TagChip {
         TagChip {
-            field_type_id: self.field_type_id,
-            field_type_name: self.field_type_name.clone(),
-            value_id: self.value_id,
-            value: self.value.clone(),
-            breadcrumb: self.breadcrumb.clone(),
-            inherited: self.inherited,
+            field_type_id: f.field_type_id,
+            field_type_name: f.field_type_name,
+            value_id: f.value_id,
+            value: f.value,
+            breadcrumb: f.breadcrumb,
+            inherited: f.inherited,
         }
     }
 }

@@ -225,7 +225,7 @@ fn laden(
             continue;
         }
         for path in ancestor_paths(path) {
-            if !out.insert(path) {
+            if !out.insert(path.to_string()) {
                 break;
             }
         }
