@@ -19,7 +19,7 @@ axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tower-http = { version = "0.7", features = ["fs", "catch-panic", "limit", "compression-br", "compression-gzip"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
@@ -40,6 +40,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 zip = { version = "9", default-features = false }
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

@@ -487,6 +487,80 @@ fn second_step_and_signing_out() {
     assert_eq!(ui.count("nav"), 2, "navigation bar and breadcrumbs");
 }
 
+/// A video the browser cannot play: the server converts it for those who have
+/// the right, and jumping ahead does not wait for everything in between.
+#[test]
+fn video_converted_by_the_server() {
+    let Some(server) = start_server_with(&[("TRANSCODE", "cpu")]) else {
+        return;
+    };
+    let made = Command::new("ffmpeg")
+        .args("-v error -f lavfi -i testsrc2=s=320x240:r=25:d=90 -f lavfi -i sine=d=90".split(' '))
+        .args(["-c:v", "mpeg4", "-c:a", "mp3"])
+        .arg(server.library.join("old.avi"))
+        .status();
+    if !made.is_ok_and(|s| s.success()) && skip("ffmpeg is missing") {
+        return;
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let bob = ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "bob", "password": "bob-pass-1"}),
+    );
+    ui.api(
+        "POST",
+        "/api/permissions",
+        serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+            "resource_type": "storage", "resource_id": st["id"], "grant": {"read": true}}),
+    );
+    let preview = || {
+        ui.go("/browser");
+        ui.xpath("//div[contains(@class,'row-item')][.//button[normalize-space(.)='old.avi']]//button[@title='預覽']")
+            .click()
+            .unwrap();
+        ui.see("瀏覽器無法播放這部影片");
+    };
+    preview();
+    ui.click_text("button", "由伺服器轉檔播放");
+    let playing = |from: f64, to: f64| {
+        let js = format!(
+            "(() => {{ const v = document.querySelector('.drawer video');
+                return String(!!v && v.currentTime > {from} && v.currentTime < {to}
+                    && v.videoWidth === 320 && Math.round(v.duration) === 90); }})()"
+        );
+        ui.wait_text(&js, "true");
+    };
+    playing(0.5, 30.0);
+    let jump = "document.querySelector('.drawer video').currentTime = 80";
+    ui.tab.evaluate(jump, false).unwrap();
+    playing(80.5, 90.1);
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+    ui.xpath("//nav//a[contains(., 'bob')]");
+    preview();
+    ui.see("您沒有「影片轉檔」權限");
+    assert_eq!(
+        ui.count(".drawer-body button"),
+        0,
+        "nothing to convert with"
+    );
+}
+
 /// Pages keep working when left mid-scan, and controls show the real state.
 #[test]
 fn leaving_mid_scan_filters_and_selects() {

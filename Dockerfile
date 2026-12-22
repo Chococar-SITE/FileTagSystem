@@ -7,11 +7,16 @@
 # Build:   docker build -t filetag .
 # Run:     see docker-compose.yml (mount your library read-only).
 #
+# With ffmpeg and GPU drivers, to convert videos browsers cannot play (§9.9):
+#          docker build --build-arg BASE=ffmpeg -t filetag:gpu .
+#
 # The server and the web UI compile in parallel stages, which overlaps the
 # single-threaded fat-LTO link with the WASM build (4 cores: 334 s → 276 s).
 # Base images are pinned by digest; Dependabot (docker ecosystem) bumps them.
 
 ARG TRUNK_VERSION=v0.22.2
+# What the final image is built on: `scratch`, or the `ffmpeg` stage below.
+ARG BASE=scratch
 
 # ── toolchain ─────────────────────────────────────────────────────────────────
 FROM rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS toolchain
@@ -58,8 +63,16 @@ RUN --mount=type=cache,id=cargo-registry-web,target=/usr/local/cargo/registry \
     --mount=type=cache,id=target-web,target=/src/target \
     cd web && trunk build --release && mkdir -p /out/app && cp -r dist /out/app/web
 
+# ── optional base: ffmpeg, VA-API drivers for Intel and AMD ───────────────────
+# NVIDIA's are added by its container toolkit, which this variable speaks to.
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS ffmpeg
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg intel-media-va-driver mesa-va-drivers \
+ && rm -rf /var/lib/apt/lists/*
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+
 # ── runtime ───────────────────────────────────────────────────────────────────
-FROM scratch
+FROM ${BASE}
 COPY --from=server /out/ /
 COPY --from=web /out/ /
 # Writable dirs for the unprivileged user: data, keys, and SQLite's temp files.

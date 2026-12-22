@@ -112,6 +112,25 @@ impl Client {
         body: Option<Value>,
         extra: &[(&str, &str)],
     ) -> Resp {
+        let res = self.open(method, uri, body, extra).await;
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+        Resp {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// The response with its body still to be read.
+    pub async fn open(
+        &mut self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        extra: &[(&str, &str)],
+    ) -> axum::response::Response {
         let mut b = Request::builder().method(method).uri(uri);
         if !self.cookies.is_empty() {
             let c = self
@@ -143,14 +162,7 @@ impl Client {
                 self.cookies.insert(n.to_string(), v.to_string());
             }
         }
-        let status = res.status();
-        let headers = res.headers().clone();
-        let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
-        Resp {
-            status,
-            headers,
-            body,
-        }
+        res
     }
 
     pub async fn get(&mut self, uri: &str) -> Resp {

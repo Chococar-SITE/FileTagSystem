@@ -82,6 +82,7 @@ pub fn effective(rows: &[Row]) -> PermSet {
         read: check(rows, Action::Read),
         write_meta: check(rows, Action::WriteMeta),
         write_file: check(rows, Action::WriteFile),
+        transcode: check(rows, Action::Transcode),
         manage: check(rows, Action::Manage),
         admin: check(rows, Action::Admin),
     }
@@ -109,7 +110,8 @@ impl Resolver {
         args.push(Value::Integer(storage_id));
         let sql = format!(
             "SELECT p.resource_type, COALESCE(f.path, ''),
-                    p.can_read, p.can_write_meta, p.can_write_file, p.can_manage, p.can_admin, p.is_deny
+                    p.can_read, p.can_write_meta, p.can_write_file, p.can_manage, p.can_admin, p.is_deny,
+                    p.can_transcode
              FROM permissions p
              LEFT JOIN files f ON p.resource_type='file' AND f.id=p.resource_id AND f.storage_id=?
              WHERE ({principal})
@@ -129,6 +131,7 @@ impl Resolver {
                     write_file: r.get(4)?,
                     manage: r.get(5)?,
                     admin: r.get(6)?,
+                    transcode: r.get(8)?,
                 },
                 is_deny: r.get(7)?,
             })
@@ -230,8 +233,8 @@ pub fn resolve_effective(
 fn insert(c: &Connection, p: &Permission) -> Result<i64> {
     c.execute(
         "INSERT INTO permissions(principal_type, principal_id, resource_type, resource_id,
-            can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny)
-         VALUES (?,?,?,?,?,?,?,?,?,?)",
+            can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         params![
             p.principal_type.as_str(),
             p.principal_id,
@@ -242,7 +245,8 @@ fn insert(c: &Connection, p: &Permission) -> Result<i64> {
             p.grant.write_file,
             p.grant.manage,
             p.grant.admin,
-            p.is_deny
+            p.is_deny,
+            p.grant.transcode
         ],
     )?;
     Ok(c.last_insert_rowid())
@@ -306,7 +310,7 @@ pub fn grant(c: &Connection, granter: i64, granter_groups: &[i64], p: &Permissio
 pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
     Ok(c.query_row(
         "SELECT id, principal_type, principal_id, resource_type, resource_id,
-                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
          FROM permissions WHERE id=?",
         [id],
         perm_from_row,
@@ -374,6 +378,7 @@ fn perm_from_row(r: &rusqlite::Row) -> rusqlite::Result<Permission> {
             write_file: r.get(7)?,
             manage: r.get(8)?,
             admin: r.get(9)?,
+            transcode: r.get("can_transcode")?,
         },
         is_deny: r.get(10)?,
     })
@@ -387,7 +392,7 @@ pub fn list_resource(
 ) -> Result<Vec<Permission>> {
     let mut st = c.prepare(
         "SELECT id, principal_type, principal_id, resource_type, resource_id,
-                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
          FROM permissions WHERE resource_type=? AND resource_id IS ? ORDER BY id",
     )?;
     let rows = st.query_map(params![rt.as_str(), resource_id], perm_from_row)?;
@@ -407,7 +412,8 @@ pub fn list_views(
                 CASE p.resource_type
                   WHEN 'system' THEN '系統'
                   WHEN 'storage' THEN s.name
-                  ELSE fs.name || ':' || CASE f.path WHEN '' THEN '/' ELSE f.path END END
+                  ELSE fs.name || ':' || CASE f.path WHEN '' THEN '/' ELSE f.path END END,
+                p.can_transcode AS can_transcode
          FROM permissions p
          LEFT JOIN users u ON p.principal_type='user' AND u.id=p.principal_id
          LEFT JOIN groups g ON p.principal_type='group' AND g.id=p.principal_id
@@ -456,6 +462,7 @@ mod tests {
         read: true,
         write_meta: false,
         write_file: false,
+        transcode: false,
         manage: false,
         admin: false,
     };
@@ -463,6 +470,7 @@ mod tests {
         read: false,
         write_meta: false,
         write_file: false,
+        transcode: false,
         manage: false,
         admin: true,
     };

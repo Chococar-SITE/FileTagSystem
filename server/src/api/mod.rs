@@ -24,6 +24,7 @@ use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
 use crate::ratelimit::TokenBucket;
 use crate::storage::{FileInfo, Provider};
+use crate::transcode::Transcoder;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
@@ -46,6 +47,8 @@ pub struct AppState {
     /// Caps concurrent work on storages. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub io_slots: Arc<tokio::sync::Semaphore>,
+    /// See [`AppState::transcoder`].
+    transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
 
 impl AppState {
@@ -106,6 +109,7 @@ impl AppState {
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
             io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            transcoder: Arc::default(),
         })
     }
 
@@ -127,6 +131,15 @@ impl AppState {
         })
         .await
         .map_err(Error::internal)??)
+    }
+
+    /// What converts videos on this machine, if anything can. The first call
+    /// tries the hardware, which takes a few seconds.
+    pub async fn transcoder(&self) -> Option<&Transcoder> {
+        self.transcoder
+            .get_or_init(|| Transcoder::detect(&self.cfg))
+            .await
+            .as_ref()
     }
 
     /// The caller's rules for one storage, for checking many paths.
@@ -276,6 +289,7 @@ pub fn router(state: AppState) -> Router {
         .route("/storages/{id}/thumbnail", get(preview::thumbnail_by_path))
         .route("/storages/{id}/preview", get(preview::info_by_path))
         .route("/storages/{id}/raw", get(preview::raw_by_path))
+        .route("/storages/{id}/video", get(preview::video_by_path))
         .route("/storages/{id}/text", get(preview::text_by_path))
         .route("/storages/{id}/archive", get(preview::archive_by_path))
         .route("/storages/{id}/verify", post(storages::scan))

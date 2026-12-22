@@ -438,7 +438,8 @@ CREATE TABLE permissions (
   can_manage      BOOLEAN DEFAULT FALSE,
   can_admin       BOOLEAN DEFAULT FALSE,
   is_deny         BOOLEAN DEFAULT FALSE,  -- TRUE = 本列所列 action 為「拒絕」
-  created_at     DATETIME DEFAULT CURRENT_TIMESTAMP
+  created_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
+  can_transcode   BOOLEAN DEFAULT FALSE   -- 遷移 0008(§9.9)
 );
 
 CREATE INDEX idx_perm_principal ON permissions(principal_type, principal_id);
@@ -892,6 +893,7 @@ System（全域）
 | `read` | 瀏覽目錄、搜尋、下載 |
 | `write_meta` | 修改標籤、設定縮圖 |
 | `write_file` | 重新命名、移動、刪除實際檔案 |
+| `transcode` | 讓伺服器(GPU)轉檔播放瀏覽器無法播放的影片;另需 `read`(§9.9)|
 | `manage` | 管理該層級設定（觸發掃描、新增來源）|
 | `admin` | 包含以上全部 + 指派權限給其他使用者 |
 
@@ -1355,6 +1357,7 @@ GET /api/files/:id/preview
 GET /api/files/:id/raw                        串流原始位元組（支援 Range；本地代理 / 雲端 302）
 GET /api/files/:id/archive                    列出壓縮檔內目錄結構（不解壓）
 GET /api/files/:id/archive/entry?path=...     串流壓縮檔內單一 entry（進階 / 預留）
+GET /api/storages/:id/video?path=&start=      伺服器轉檔後的影片,從第 start 秒開始(§9.9)
 ```
 
 > 亦可將 `raw` 與既有下載端點合併;by-path 場景比照 §5.9——先 lazy materialize,或直接以即時 `GetFile()` 取得 metadata 而不落庫。
@@ -1364,7 +1367,8 @@ GET /api/files/:id/archive/entry?path=...     串流壓縮檔內單一 entry（�
 | 項目 | 第一版 | 後續 / 預留 |
 |------|:------:|------|
 | 照片、文字、PDF | ✅ | — |
-| 影片、音訊（瀏覽器原生編碼）| ✅ | 非原生編碼之伺服器端轉碼（ffmpeg）|
+| 影片、音訊（瀏覽器原生編碼）| ✅ | — |
+| 其他編碼的影片 | ✅ 伺服器 GPU 轉檔（§9.9）| 字幕、多音軌選擇 |
 | 壓縮檔 | 列目錄（zip）| rar / 7z 列目錄、內含單檔串流 |
 | Office | 僅下載 | 唯讀渲染、外部 viewer 整合、線上編輯 |
 
@@ -1378,6 +1382,18 @@ GET /api/files/:id/archive/entry?path=...     串流壓縮檔內單一 entry（�
 - 統一輸出小尺寸(如 WebP),存於資料目錄內的縮圖快取,路徑寫回 `thumbnail_path`。
 - 自動縮圖的優先序與 §5.7 一致:手動指定 > 影片首格 / PDF 首頁 > 資料夾內第一張圖片。
 - **快取上限**:縮圖快取設容量上限與 LRU 淘汰(比照 §7.5 的保留策略),避免無限成長;解碼前套用 §9.5 的像素 / 尺寸上限。
+
+### 9.9 伺服器端影片轉檔與其權限
+
+**原則:瀏覽器能播的就由瀏覽器播,不需要任何額外權限;播不了的才由伺服器轉檔,而且只給有 `transcode` 權限的人。**
+
+- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
+- **何時用**:前端先讓 `<video>` 直接播放原檔。`error` 事件,或載入後 `videoWidth` 為 0(有聲無畫,例如 HEVC)即視為播不了,顯示「由伺服器轉檔播放」;沒有權限者看到的是原因。音訊編碼不支援(AC-3、DTS)時瀏覽器只會靜音而不報錯,所以有權限的人一律看得到這個按鈕。**要按下才開始轉檔**:瀏覽預覽不應佔用 GPU。
+- **編碼器**(`TRANSCODE`,預設 `auto`):啟動時實際編碼一小段來挑選第一個可用的 NVENC → QSV → VA-API(每個 `/dev/dri/renderD*`)→ AMF → VideoToolbox;光看 ffmpeg 支援清單無法得知硬體與驅動能不能用。全部失敗就是不可用——**不會自動退回 CPU**,那要明確設 `cpu`。
+- **輸出**:H.264 + AAC 的 fragmented MP4,最高 1080p,HDR 轉為 SDR(ffmpeg 需有 `zscale`),最多每秒 60 格,去交錯、依旋轉資訊轉正。邊轉邊送,不落地、不快取。回應帶 `Content-Type`(含 codecs)與 `X-Duration`。
+- **播放**(`web/src/player.rs`):以 Media Source Extensions 餵給 `<video>`,時間軸就是整部影片;跳到還沒載入的位置時,以 `start=` 開新的連線。預先載入 45 秒後停止讀取,靠背壓讓 ffmpeg 停下來等。檔案的聲音比畫面早結束(或中間斷開)時,伺服器在那一段補靜音、每次只送 20 秒,播放器再接著要——瀏覽器只播放聲音與畫面都有的部分,少了一邊就會卡住。
+- **資源**:同時轉檔數以 `TRANSCODE_MAX`(預設 2)為限,滿了等 5 秒後回 409。連線一斷就終止 ffmpeg;60 秒沒有讀取(暫停、失聯)也終止並**中斷連線**(不是正常結束,否則播放器會以為影片播完了),播放器需要時從緩衝的末端接續。反向代理不可緩衝此回應(`X-Accel-Buffering: no`)。
+- **安全**:ffmpeg 處理的是不可信的檔案。交給它的是已通過 `verify_opened` 的檔案(Unix 上經由標準輸入)而非路徑;`-protocol_whitelist file` 與 `-format_whitelist`(只含一般容器格式)擋掉 HLS / concat 之類會引用其他檔案或網址的「影片」;子程序的環境變數移除我們的密鑰(`config::SECRETS`)。ffmpeg 以伺服器的身分執行,請保持更新。
 
 ---
 
