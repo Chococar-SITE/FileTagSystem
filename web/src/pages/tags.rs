@@ -654,10 +654,14 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
         }
         .into_any(),
         Act::Delete => view! {
-            {move || dry.get().and_then(|r| r.ok()).flatten().map(|d| view! {
-                <p>{format!("將刪除 {} 個值（含子值），並從 {} 個項目移除。無法復原。", d.values, d.files)}</p>
-            })}
-            <button class="btn danger" type="submit">"確定刪除"</button>
+            {move || match dry.get() {
+                None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+                Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
+                Some(Ok(d)) => view! {
+                    {d.map(|d| view! { <p>{format!("將刪除 {} 個值（含子值），並從 {} 個項目移除。無法復原。", d.values, d.files)}</p> })}
+                    <button class="btn danger" type="submit">"確定刪除"</button>
+                }.into_any(),
+            }}
         }
         .into_any(),
     };
