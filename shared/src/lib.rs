@@ -323,6 +323,9 @@ pub struct FileEntry {
     /// Effective tags (direct + inherited), resolved in one batch per listing.
     #[serde(default)]
     pub tags: Vec<TagChip>,
+    /// May the caller tag it? Can differ from the folder it is listed in.
+    #[serde(default)]
+    pub can_tag: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

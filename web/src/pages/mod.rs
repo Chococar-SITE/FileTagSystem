@@ -10,7 +10,7 @@ mod tags;
 
 pub use account::AccountPage;
 pub use admin::AdminPage;
-pub use browser::BrowserPage;
+pub use browser::{BrowserPage, Places};
 pub use login::LoginPage;
 pub use missing::MissingPage;
 pub use search::SearchPage;

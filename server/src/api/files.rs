@@ -48,18 +48,16 @@ pub async fn list(
         .await?;
     // Only what the caller may know about: a denied folder is not even named.
     found.retain(|e| rules.can_see_item(e));
-    let readable: Vec<bool> = found
-        .iter()
-        .map(|e| rules.check_item(e, Action::Read))
-        .collect();
+    let rights: Vec<_> = found.iter().map(|e| rules.effective_item(e)).collect();
     let listing = state
         .db
         .read(move |c| {
             let mut entries = catalog::describe(c, sid, found)?;
             // Folders merely on the way to something readable show their name only.
             let mut paths = Vec::new();
-            for (e, readable) in entries.iter_mut().zip(readable) {
-                if readable {
+            for (e, may) in entries.iter_mut().zip(rights) {
+                e.can_tag = may.write_meta;
+                if may.read {
                     paths.push(e.path.clone());
                 } else {
                     (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);

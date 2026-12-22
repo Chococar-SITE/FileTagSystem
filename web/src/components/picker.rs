@@ -63,7 +63,10 @@ pub fn TagPicker(
 
     let pick = move |h: ValueHit| {
         on_pick.try_run(h);
-        query.set(String::new());
+        // Even setting it to the same would draw the tree anew.
+        if !query.with_untracked(String::is_empty) {
+            query.set(String::new());
+        }
     };
 
     let create = move |_| {

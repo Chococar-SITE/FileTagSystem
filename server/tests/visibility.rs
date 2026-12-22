@@ -467,5 +467,31 @@ async fn an_unreadable_cover_is_replaced() {
         assert_eq!(r.status, StatusCode::OK);
         let img = image::load_from_memory(&r.body).unwrap();
         assert_eq!((img.width(), img.height()), want);
+}
+
+/// Each entry says whether the caller may tag it: the rules on the item
+/// count, not those on the folder being listed.
+#[tokio::test]
+async fn entries_say_what_can_be_tagged() {
+    let mut w = world().await;
+    w.rule(None, false).await;
+    for (path, deny) in [("GameA/", false), ("GameA/art/pic.png", true)] {
+        let rule = json!({"principal_type": "user", "principal_id": w.bob_id,
+            "resource_type": "file", "storage_id": w.sid, "path": path,
+            "grant": {"write_meta": true}, "is_deny": deny});
+        let r = w.admin.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    for (dir, folder, entry) in [
+        ("", false, "GameA/"),
+        ("GameA/", true, "GameA/art/"),
+        ("GameA/art/", true, "GameA/art/pic.png"),
+    ] {
+        let url = format!("/api/files?storage_id={}&path={dir}", w.sid);
+        let l = w.bob.get(&url).await.json();
+        assert_eq!(l["can"]["write_meta"], folder, "{dir}");
+        let entries = l["entries"].as_array().unwrap();
+        let e = entries.iter().find(|e| e["path"] == entry).unwrap();
+        assert_eq!(e["can_tag"], !entry.ends_with(".png"), "{entry}");
     }
 }

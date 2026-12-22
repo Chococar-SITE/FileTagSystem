@@ -305,7 +305,7 @@ pub fn set_thumbnail(c: &Connection, file_id: i64, thumb: &str) -> Result<()> {
 }
 
 /// LEFT-JOINs a live directory listing with the remembered `files` rows in one
-/// batch query (§5.9, §6.3.6). Tags are filled in by the caller.
+/// batch query (§5.9, §6.3.6). Tags and rights are filled in by the caller.
 pub fn describe(c: &Connection, storage_id: i64, entries: Vec<FileInfo>) -> Result<Vec<FileEntry>> {
     let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let known = files_by_paths(c, storage_id, &paths)?;
@@ -319,6 +319,7 @@ pub fn describe(c: &Connection, storage_id: i64, entries: Vec<FileInfo>) -> Resu
                 id: row.map(|r| r.0),
                 thumbnail_path: row.and_then(|r| r.1.clone()),
                 tags: Vec::new(),
+                can_tag: false,
                 path: e.path,
                 is_dir: e.is_dir,
             }

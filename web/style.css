@@ -6,6 +6,7 @@
   --danger: #c0245c; --ok: #237032; --warn: #a34f00; --radius: 8px;
   font-family: system-ui, "Segoe UI", "Noto Sans TC", "PingFang TC", sans-serif;
   font-size: 15px; line-height: 1.5; color: var(--text); background: var(--bg);
+  color-scheme: light dark; /* what the browser draws itself, like checkboxes */
 }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #141517; --surface: #1b1c1f; --surface-2: #25262b; --border: #2f3136;
@@ -17,6 +18,7 @@ body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: 
 input, select, button, textarea { font: inherit; color: inherit; }
 input, select { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; min-width: 0; }
 input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+::placeholder { color: var(--muted); opacity: 1; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2, h3, h4 { margin: 0; }
@@ -259,6 +261,8 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .row-item .name { max-width: calc(100% - 90px); }
   .row-item > .muted.small { display: none; } /* size: in the preview */
   .list-filter { flex: 1; width: auto; }
+  /* No room, and the sheet says the same; there for the keyboard. */
+  .list-head .picked:not(:focus) { position: absolute; clip-path: inset(50%); white-space: nowrap; }
 
   /* Side by side becomes one column that scrolls as a whole. */
   .search, .tags-page { flex-direction: column; overflow: auto; }
@@ -269,6 +273,9 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .split { flex-direction: column; align-items: stretch; }
   .split > .card:first-child { width: auto; }
   .table { display: block; overflow-x: auto; }
+  .table:has(code) { word-break: keep-all; }
+  .table td:has(> code) { min-width: 260px; }
+  .table td:has(> .chips) { min-width: 140px; }
   .tree { --step: 12px; }
   .tree-row { flex-wrap: wrap; }
   .drawer { width: 100vw; }
