@@ -176,12 +176,14 @@ impl<'a> Ingestor<'a> {
                 })?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            let gone = unseen
+            let gone: Vec<i64> = unseen
                 .iter()
-                .filter(|(_, path)| !excluded_by(&settings, path) && !unknown(path));
-            tx.execute_many(
-                "UPDATE files SET path_status='missing' WHERE id=?",
-                gone.map(|(id, _)| [*id]),
+                .filter(|(_, path)| !excluded_by(&settings, path) && !unknown(path))
+                .map(|(id, _)| *id)
+                .collect();
+            tx.execute(
+                "UPDATE files SET path_status='missing' WHERE id IN (SELECT value FROM json_each(?))",
+                [catalog::id_list(&gone)],
             )?;
             if prefix.is_empty() {
                 catalog::mark_scanned(tx, sid, &ts())?;

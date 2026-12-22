@@ -240,6 +240,54 @@ fn apply_validates_type_and_single_value() {
     .unwrap();
 }
 
+/// Known and new items, some named twice, in two storages.
+#[test]
+fn a_batch_does_the_same_to_every_item() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let (s1, s2) = (storage(c), storage(c));
+        let (one, many, old) = (ft(c, "one", false), ft(c, "many", true), ft(c, "old", true));
+        let value = |t, name| create_value(c, t, None, name).map(|v| v.id);
+        let (a, b) = (value(one, "a")?, value(one, "b")?);
+        let (x, y, z) = (value(many, "x")?, value(many, "y")?, value(many, "z")?);
+        let o = value(old, "o")?;
+        let known = apply_by_path(c, s1, &dir("known/"), None, a)?;
+        for v in [x, y, o] {
+            apply(c, known, None, v)?;
+        }
+        let ops: Vec<BatchOp> = [(s2, "new"), (s1, "known/"), (s1, "new"), (s1, "known/")]
+            .map(|(storage_id, p)| BatchOp {
+                storage_id,
+                fi: dir(p),
+            })
+            .into();
+        let set = |field_type_id, field_value_id| filetag_shared::FieldRef {
+            field_type_id,
+            field_value_id,
+        };
+        // Of a single-value field, the last one counts.
+        let add = [set(one, a), set(many, z), set(one, b)];
+        let ids = batch(c, &ops, &add, &[old], &[set(many, y)])?;
+        assert_eq!(ids.len(), 4);
+        for (sid, path, want) in [
+            (s1, "known/", vec![b, x, z]),
+            (s1, "new", vec![b, z]),
+            (s2, "new", vec![b, z]),
+        ] {
+            let mut got: Vec<i64> = effective_fields(c, sid, path)?
+                .iter()
+                .map(|f| f.value_id)
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "{path}");
+        }
+        let wrong = batch(c, &ops, &[set(one, x)], &[], &[]);
+        assert!(matches!(wrong, Err(Error::Invalid(_))));
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn inheritance_nearest_wins_and_batch_listing() {
     let (_d, db) = test_db();
