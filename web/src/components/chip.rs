@@ -1,5 +1,6 @@
 use crate::util::{crumb_label, search_href};
 use filetag_shared::TagChip;
+use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 
 /// One tag: `欄位 › 父 / 子`. Clicking opens the search for that value (§5.6);
@@ -7,7 +8,7 @@ use leptos::prelude::*;
 #[component]
 pub fn Chip(
     chip: TagChip,
-    #[prop(optional)] on_remove: Option<Callback<()>>,
+    #[prop(optional)] on_remove: Option<Callback<MouseEvent>>,
     #[prop(optional)] compact: bool,
 ) -> impl IntoView {
     let label = crumb_label(&chip.breadcrumb, &chip.value);
@@ -25,7 +26,7 @@ pub fn Chip(
                 <span class="chip-value">{shown}</span>
             </a>
             {on_remove.map(|cb| view! {
-                <button class="chip-x" title="移除" aria-label=remove on:click=move |ev| { ev.stop_propagation(); cb.run(()) }>"×"</button>
+                <button class="chip-x" title="移除" aria-label=remove on:click=move |ev| { ev.stop_propagation(); cb.run(ev) }>"×"</button>
             })}
         </span>
     }

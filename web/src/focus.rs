@@ -1,0 +1,67 @@
+//! Where the focus goes on when the page takes away what had it. Otherwise the
+//! keyboard would start again at the top, and a screen reader say nothing.
+
+use crate::pages::sleep;
+use leptos::ev::MouseEvent;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement};
+
+pub fn focus_on(css: &str) {
+    if let Some(page) = document().document_element() {
+        focus_in(&page, css);
+    }
+}
+
+/// The first match in this element.
+pub fn focus_in(el: &Element, css: &str) {
+    if let Ok(Some(el)) = el.query_selector(css) {
+        let _ = el.unchecked_into::<HtmlElement>().focus();
+    }
+}
+
+/// Nothing has the focus.
+pub fn focus_lost() -> bool {
+    document()
+        .active_element()
+        .is_none_or(|e| e.tag_name() == "BODY")
+}
+
+/// Calls `then` once the clicked button is gone and has taken the focus along;
+/// not if it stays, as when the server refuses.
+pub fn when_gone(ev: &MouseEvent, then: impl FnOnce() + 'static) {
+    let button: HtmlElement = event_target(ev);
+    spawn_local(async move {
+        for _ in 0..100 {
+            if !button.is_connected() {
+                if focus_lost() {
+                    then();
+                }
+                return;
+            }
+            sleep(50).await;
+        }
+    });
+}
+
+/// For a click on one of the buttons `css` that takes the button away: the
+/// focus goes to the one in its place then, the last one, or else to `or`.
+pub fn pass_focus(ev: &MouseEvent, css: &'static str, or: &'static str) {
+    let all = move || {
+        let found = document().query_selector_all(css).ok();
+        let found = found.into_iter();
+        found.flat_map(|l| (0..l.length()).filter_map(move |i| l.item(i)))
+    };
+    let button: web_sys::Node = event_target(ev);
+    let at = all().position(|b| b == button).unwrap_or_default();
+    when_gone(ev, move || {
+        let now: Vec<_> = all().collect();
+        match now.get(at).or(now.last()) {
+            Some(b) => {
+                let _ = b.unchecked_ref::<HtmlElement>().focus();
+            }
+            None => focus_on(or),
+        }
+    });
+}

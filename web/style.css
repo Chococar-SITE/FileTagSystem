@@ -245,6 +245,11 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
 @media (hover: none) {
   .tree-actions { opacity: 1; }
 }
+/* Beside the open panel the list has no room for date and size: they would leave
+   the tags one character per line. */
+@media (max-width: 1000px) {
+  .browser-main:has(> .side) .row-item > .muted.small { display: none; }
+}
 @media (max-width: 760px) {
   /* One line each, scrolled sideways, instead of a character per line. */
   .nav, .tabs { gap: 12px; padding-inline: 12px; overflow-x: auto; white-space: nowrap; }

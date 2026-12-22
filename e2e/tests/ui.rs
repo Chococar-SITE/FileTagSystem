@@ -496,6 +496,7 @@ fn second_step_and_signing_out() {
     ui.click_text("button", "重新登入");
     ui.wait_count("input[autocomplete=one-time-code]", 0);
     password(&ui);
+    ui.wait_text("document.activeElement.autocomplete", "one-time-code");
     let typed = backup.replace('-', " ").to_uppercase();
     ui.fill("input[autocomplete=one-time-code]", &typed);
     ui.click_text("button", "登入");
@@ -1771,4 +1772,259 @@ fn devices_after_password_change_and_unknown_impact() {
     ui.see("將刪除 1 個值");
     ui.click_text("button", "確定刪除");
     ui.wait_count(".tree-row", 0);
+}
+
+/// The address is that of the page shown, also when a link leads where "back"
+/// had led before: closing a preview there stays there.
+#[test]
+fn address_after_back_and_forward() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let at = |place: &str, title: &str| {
+        ui.wait_text(
+            "decodeURIComponent(location.pathname + location.search)",
+            place,
+        );
+        ui.wait_text("document.title", &format!("{title} · FileTag"));
+    };
+    ui.go("/browser");
+    ui.open("作品A");
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.open("角色甲");
+    at("/browser?s=1&p=作品A/角色甲/", "角色甲");
+    ui.run("history.back()");
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.run("history.forward()");
+    at("/browser?s=1&p=作品A/角色甲/", "角色甲");
+    ui.xpath("//nav[@class='crumbs']//button[.='作品A']")
+        .click()
+        .unwrap();
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.row_button("readme.txt", "預覽").click().unwrap();
+    ui.see("<b>not html</b>");
+    ui.tab.press_key("Escape").unwrap();
+    ui.wait_count(".drawer", 0);
+    ui.wait_text("history.state ?? ''", "");
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.run("history.back()");
+    at("/browser?s=1&p=作品A/角色甲/", "角色甲");
+
+    // Between pages as well.
+    ui.nav("/tags");
+    ui.nav("/account");
+    at("/account", "我的帳號");
+    ui.run("history.back()");
+    at("/tags", "分類管理");
+    ui.run("history.forward()");
+    at("/account", "我的帳號");
+    ui.nav("/tags");
+    at("/tags", "分類管理");
+}
+
+/// The value chosen to merge into stays chosen when others are added, and the
+/// form for a new field opens more than once.
+#[test]
+fn merging_into_the_value_shown() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let ft = ui.field("角色", &["b", "c", "m"]);
+    ui.go(&format!("/tags?ft={ft}"));
+    ui.xpath("//button[@aria-label='合併到…：c']")
+        .click()
+        .unwrap();
+    let tree = ui.api("GET", &format!("/api/field-types/{ft}/tree"), Value::Null);
+    let m = tree.as_array().unwrap().iter().find(|v| v["value"] == "m");
+    ui.wait_count(".node-action option", 3);
+    ui.select(".node-action select", m.unwrap()["id"].as_i64().unwrap());
+    let chosen = "document.querySelector('.node-action select').selectedOptions[0].textContent";
+    ui.wait_text(chosen, "m");
+    for (i, added) in ["a", "d", "z"].into_iter().enumerate() {
+        ui.fill("input[placeholder^='新增最上層']", added);
+        ui.xpath("//button[.='新增']").click().unwrap();
+        ui.wait_count(".node-action option", 4 + i);
+        assert_eq!(ui.text_of(chosen), "m", "after adding {added}");
+    }
+    ui.xpath("//button[.='合併']").click().unwrap();
+    ui.see("已合併");
+    ui.xpath("//div[contains(@class,'tree-row')][.//span[.='m']][.//span[.='別名 1']]");
+
+    for _ in 0..2 {
+        ui.wait_count(".tags-side form", 0);
+        ui.click_text("button", "＋ 新增");
+        ui.wait_text("document.activeElement.placeholder", "欄位名稱（如：角色）");
+        ui.click_text("button", "取消");
+        ui.wait_text("document.activeElement.textContent", "＋ 新增");
+    }
+}
+
+/// "Back" leads to as many results as were loaded and to the place among them;
+/// another search starts at the top.
+#[test]
+fn back_to_the_same_results() {
+    let Some(server) = start_server() else { return };
+    let folders: Vec<String> = (0..150).map(|i| format!("Many/d{i:03}/")).collect();
+    for f in &folders {
+        std::fs::create_dir_all(server.library.join(f)).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.field("角色", &["a", "b"]);
+    let targets: Vec<_> = (folders.iter())
+        .map(|f| serde_json::json!({"storage_id": st["id"], "path": f}))
+        .collect();
+    let apply = [1, 2].map(|v| serde_json::json!({"field_type_id": ft, "field_value_id": v}));
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": targets, "apply": apply}),
+    );
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 390, "height": 844, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    // On a phone the page scrolls as a whole.
+    for scrolls in [".results", ".search"] {
+        if scrolls == ".search" {
+            ui.tab.call_method(phone.clone()).unwrap();
+        }
+        let top = format!("String(document.querySelector('{scrolls}').scrollTop)");
+        let scroll = |y: u32| {
+            ui.run(&format!(
+                "document.querySelector('{scrolls}').scrollTop = {y}"
+            ));
+            ui.wait_text(&top, &y.to_string());
+            // The page hears of it with the next frame.
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        ui.go(&format!(
+            "/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]=1"
+        ));
+        ui.wait_count(".result", 60);
+        ui.click_text("button", "載入更多");
+        ui.wait_count(".result", 120);
+        scroll(4000);
+        ui.run("document.querySelectorAll('.card-name')[100].click()");
+        ui.see("此資料夾是空的");
+        ui.run("history.back()");
+        ui.wait_count(".result", 120);
+        ui.wait_text(&top, "4000");
+        ui.see("120 項以上");
+
+        // From one search to the next.
+        ui.run("document.querySelector('.result .chip-link[href*=\"value_id%5D=2\"]').click()");
+        ui.wait_count(".result", 60);
+        ui.wait_text(&top, "0");
+        ui.run("history.back()");
+        ui.wait_count(".result", 120);
+        ui.wait_text(&top, "4000");
+    }
+}
+
+/// What a click takes away hands the focus to its neighbour, and a file that
+/// is gone from the disk does not stay selected.
+#[test]
+fn the_focus_moves_on() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.field("角色", &["a", "b"]);
+    for name in ["alice", "bob"] {
+        ui.api(
+            "POST",
+            "/api/users",
+            serde_json::json!({"username": name, "password": "some-pass-1"}),
+        );
+    }
+    let press = |button: &str| {
+        ui.xpath(button).focus().unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+
+    // Tags.
+    ui.go("/browser");
+    press("//button[@aria-label='作品A 的標籤']");
+    for (n, tag) in ["a", "b"].into_iter().enumerate() {
+        ui.fill(".side input[type=search]", tag);
+        press(&format!(
+            "//ul[@class='pick-list']//button[contains(., '{tag}')]"
+        ));
+        ui.wait_count(".side .chip-x", n + 1);
+        ui.wait_text("document.activeElement.type", "search");
+    }
+    press("//aside//button[@aria-label='移除 b']");
+    ui.wait_count(".side .chip-x", 1);
+    ui.wait_text("document.activeElement.ariaLabel", "移除 a");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text("document.activeElement.ariaLabel", "項目的標籤");
+
+    // Two are selected, and one of them goes.
+    ui.tick("作品A");
+    ui.tick("作品B");
+    ui.see("已選 2 項");
+    std::fs::remove_dir_all(server.library.join("作品B")).unwrap();
+    for (tag, answer) in [("a", "找不到該路徑"), ("b", "已為 1 個項目套用「b」")] {
+        ui.fill(".side input[type=search]", tag);
+        press(&format!(
+            "//ul[@class='pick-list']//button[contains(., '{tag}')]"
+        ));
+        ui.see(answer);
+        ui.wait_text(
+            "document.querySelector('.side h3').textContent",
+            "已選 1 項",
+        );
+    }
+
+    // Conditions.
+    ui.go("/search");
+    press("//button[contains(@class, 'facet-item')]");
+    ui.wait_count(".filter", 1);
+    ui.wait_text("document.activeElement.textContent", "縮小範圍");
+
+    // Users.
+    ui.go("/admin?tab=users");
+    let row = "document.activeElement.textContent
+        + ' ' + document.activeElement.closest('tr')?.querySelector('b').textContent";
+    let of_bob = |text: &str| format!("//tr[contains(., 'bob')]//button[.='{text}']");
+    press(&of_bob("刪除"));
+    ui.wait_text(row, "取消 bob");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(row, "刪除 bob");
+    press(&of_bob("刪除"));
+    press(&of_bob("確定刪除"));
+    ui.wait_count("tbody tr", 2);
+    ui.wait_text(row, "重設密碼 alice");
 }

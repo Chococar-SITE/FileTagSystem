@@ -7,6 +7,8 @@ use crate::app::{notice, vocab, Session};
 use crate::latest::latest;
 use crate::util::crumb_label;
 use filetag_shared::{FieldValue, TreeNode, ValueHit};
+use leptos::ev::MouseEvent;
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -61,15 +63,25 @@ pub fn TagPicker(
         },
     );
 
-    let pick = move |h: ValueHit| {
+    let picker = NodeRef::<html::Div>::new();
+    let input = NodeRef::<html::Input>::new();
+    let pick = move |h: ValueHit, keyboard: bool| {
         on_pick.try_run(h);
         // Even setting it to the same would draw the tree anew.
         if !query.with_untracked(String::is_empty) {
             query.set(String::new());
+            // The hits go away. Into the field only from the keyboard: on a
+            // phone, that would bring up the one on the screen.
+            let _ = if keyboard {
+                input.get_untracked().map(|e| e.focus())
+            } else {
+                picker.get_untracked().map(|e| e.focus())
+            };
         }
     };
 
-    let create = move |_| {
+    let create = move |ev: MouseEvent| {
+        let keyboard = ev.detail() == 0;
         let (Some(ft), q) = (field.get_untracked(), query.get_untracked()) else {
             return;
         };
@@ -78,12 +90,13 @@ pub fn TagPicker(
             match api::create_value(ft, None, q.trim()).await {
                 Ok(v) => {
                     version.update(|v| *v += 1);
-                    pick(ValueHit {
+                    let hit = ValueHit {
                         breadcrumb: vec![v.value.clone()],
                         value: v,
                         field_type_name: ft_name,
                         aliases: vec![],
-                    });
+                    };
+                    pick(hit, keyboard);
                 }
                 Err(e) if e.status == 403 => notice.err("新增標籤值需要「分類管理」權限"),
                 Err(e) => notice.err(e),
@@ -102,7 +115,7 @@ pub fn TagPicker(
     };
 
     view! {
-        <div class="picker">
+        <div class="picker" tabindex="-1" node_ref=picker>
             <div class="row">
                 <select
                     aria-label="欄位"
@@ -116,6 +129,7 @@ pub fn TagPicker(
                 </select>
                 <input
                     type="search"
+                    node_ref=input
                     aria-label="輸入標籤或別名"
                     placeholder="輸入標籤或別名…"
                     prop:value=move || query.get()
@@ -141,7 +155,7 @@ pub fn TagPicker(
                             <p class="hint">{if session.can_manage.get() { "此欄位還沒有值；輸入名稱即可新增。" } else { "此欄位還沒有值。" }}</p>
                         }.into_any(),
                         Some(Ok(nodes)) => view! {
-                            <PickTree nodes=nodes ft=ft ft_name=ft_name pick=Callback::new(pick) action=action/>
+                            <PickTree nodes=nodes ft=ft ft_name=ft_name pick=Callback::new(move |h| pick(h, false)) action=action/>
                         }.into_any(),
                     };
                 }
@@ -166,7 +180,7 @@ pub fn TagPicker(
                                     let action = action.clone();
                                     view! {
                                         <li>
-                                            <button class="pick-item" on:click=move |_| pick(h.clone()) title=action.clone()>
+                                            <button class="pick-item" on:click=move |ev| pick(h.clone(), ev.detail() == 0) title=action.clone()>
                                                 <span class="chip-field">{field_name}</span>
                                                 <span>{label}</span>
                                                 {(!aliases.is_empty()).then(|| view! { <span class="muted small">" （別名："{aliases}"）"</span> })}

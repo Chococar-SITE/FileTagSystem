@@ -3,10 +3,10 @@
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
+use crate::focus::{focus_in, focus_lost, focus_on};
 use filetag_shared::{FieldType, FieldTypeInput, TreeNode};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos::wasm_bindgen::JsCast;
 use leptos_router::hooks::{use_navigate, use_query_map};
 use std::collections::{HashMap, HashSet};
 use web_sys::HtmlElement;
@@ -29,9 +29,7 @@ fn can_manage() -> impl Fn() -> bool + Copy + Send + Sync + 'static {
 
 /// Puts the keyboard into the first field of a form that has just opened.
 fn focus_first(form: &web_sys::HtmlFormElement) {
-    if let Ok(Some(el)) = form.query_selector("input, select") {
-        let _ = el.unchecked_into::<HtmlElement>().focus();
-    }
+    focus_in(form, "input, select");
 }
 
 /// The button that opened a form gets the focus back when the form is gone.
@@ -105,7 +103,8 @@ fn FieldList(selected: Memo<Option<i64>>, on_select: Callback<i64>) -> impl Into
     let multi = RwSignal::new(false);
     let desc = RwSignal::new(String::new());
     let form = NodeRef::<leptos::html::Form>::new();
-    form.on_load(|f| focus_first(&f));
+    // Each time: `on_load` is for once, and panics at the next form.
+    Effect::new(move |_| form.get().map(|f| focus_first(&f)));
     let opener = NodeRef::<leptos::html::Button>::new();
     let close = move || {
         creating.set(false);
@@ -338,16 +337,13 @@ impl TreeCtx {
 /// A reload that moves or removes the line with the focus drops it at the top
 /// of the page: back to the line, or else to the tree.
 fn keep_focus(opener: HtmlElement) {
-    let lost = document()
-        .active_element()
-        .is_none_or(|e| e.tag_name() == "BODY");
-    if !lost {
+    if !focus_lost() {
         return;
     }
     if opener.is_connected() {
         let _ = opener.focus();
-    } else if let Ok(Some(tree)) = document().query_selector(".tree") {
-        let _ = tree.unchecked_into::<HtmlElement>().focus();
+    } else {
+        focus_on(".tree");
     }
 }
 
@@ -629,7 +625,10 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
             <select required aria-label="目標" on:change=move |ev| target.set(event_target_value(&ev))>
                 <option value="">{if act == Act::Move { "— 選擇新位置 —" } else { "— 合併到 —" }}</option>
                 {(act == Act::Move).then(|| view! { <option value="root">"（最上層）"</option> })}
-                {move || targets().into_iter().map(|(i, l)| view! { <option value=i.to_string()>{l}</option> }).collect_view()}
+                // Keyed: otherwise the chosen option may turn into another value's.
+                <For each=targets key=|t| t.clone() let((i, l))>
+                    <option value=i.to_string()>{l}</option>
+                </For>
             </select>
             <button class="btn primary" type="submit">{if act == Act::Move { "移動" } else { "合併" }}</button>
             {(act == Act::Merge).then(|| view! { <p class="hint small">"所有使用「"{value.clone()}"」的項目會改用目標值，原名稱自動成為別名。只能合併沒有子值的值。"</p> })}

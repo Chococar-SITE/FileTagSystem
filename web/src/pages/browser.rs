@@ -3,18 +3,19 @@
 use crate::api;
 use crate::app::{notice, vocab, Session};
 use crate::components::{Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
+use crate::focus::{focus_on, pass_focus};
 use crate::latest::latest;
+use crate::places::{address, Places};
 use crate::util::{browse_href, group_fields, query_param, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
 use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, FileListing, ValueHit};
-use leptos::ev::{popstate, MouseEvent};
+use leptos::ev::MouseEvent;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_url};
 use leptos_router::NavigateOptions;
-use std::collections::HashMap;
-use wasm_bindgen::JsCast;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort {
@@ -48,52 +49,12 @@ fn is_image(path: &str) -> bool {
         .any(|e| l.ends_with(e))
 }
 
-/// Storage and path.
-type Folder = (Option<i64>, String);
-
-/// The folder in the query string of an address.
-fn folder_in(query: &str) -> Folder {
-    let storage = query_param(query, "s").and_then(|s| s.parse().ok());
-    (storage, query_param(query, "p").unwrap_or_default())
-}
-
 /// How the list of a folder was left.
-struct Place {
+pub struct FolderPlace {
     top: i32,
     shown: usize,
     filter: String,
     sort: Sort,
-}
-
-/// The way back into the folders that were left.
-#[derive(Clone, Copy)]
-pub struct Places {
-    left: StoredValue<HashMap<Folder, Place>>,
-    /// Where the browser's "back" or "forward" has just led.
-    back_to: StoredValue<Option<Folder>>,
-}
-
-impl Places {
-    pub fn new() -> Self {
-        let back_to = StoredValue::new(None);
-        window_event_listener(popstate, move |_| {
-            let at = window().location();
-            let browser = at.pathname().is_ok_and(|p| p == "/browser");
-            back_to.set_value(browser.then(|| folder_in(&at.search().unwrap_or_default())));
-        });
-        Places {
-            left: StoredValue::new(HashMap::new()),
-            back_to,
-        }
-    }
-
-    /// How `folder` was left, if "back" led there.
-    fn on_return(&self, folder: &Folder) -> Option<Place> {
-        let back_to = self.back_to.try_update_value(Option::take)??;
-        (back_to == *folder)
-            .then(|| self.left.try_update_value(|l| l.remove(folder)))
-            .flatten()?
-    }
 }
 
 #[component]
@@ -216,30 +177,30 @@ pub fn BrowserPage() -> impl IntoView {
     let top = StoredValue::new(0);
     // Where to scroll once the rows are there.
     let return_to = StoredValue::new(None::<i32>);
-    let places = expect_context::<Places>();
-    let here = StoredValue::new(None::<Folder>);
+    let places = expect_context::<Places<FolderPlace>>();
+    let here = StoredValue::new(None::<String>);
     let leave = move || {
         let Some(folder) = here.get_value() else {
             return;
         };
-        let place = Place {
+        let place = FolderPlace {
             top: return_to.get_value().unwrap_or(top.get_value()),
             shown: shown.get_untracked(),
             filter: name_filter.get_untracked(),
             sort: sort.get_untracked(),
         };
-        places.left.update_value(|l| {
-            l.insert(folder, place);
-        });
+        places.leave(folder, place);
     };
     on_cleanup(move || {
         leave();
-        places.back_to.set_value(None);
+        places.forget_return();
     });
     // Leaving a directory clears selection, focus and the filter, and starts
     // at the top of the next one, unless "back" leads to where one was.
     Effect::new(move |left: Option<()>| {
-        let folder = (storage.get(), path.get());
+        storage.track();
+        path.track();
+        let folder = url.with_untracked(address);
         leave();
         let place = places.on_return(&folder);
         here.set_value(Some(folder));
@@ -306,6 +267,16 @@ pub fn BrowserPage() -> impl IntoView {
                 .is_some_and(|f| f.thumbnail_path != open.thumbnail_path)
             {
                 focus.set(fresh);
+            }
+        }
+    });
+
+    // What is gone from the folder has no box to untick any more.
+    Effect::new(move |_| {
+        if let Some(Ok(Some(l))) = listing.get() {
+            let there: HashSet<_> = l.entries.iter().map(|e| &e.path).collect();
+            if selected.with_untracked(|s| s.iter().any(|p| !there.contains(p))) {
+                selected.update(|s| s.retain(|p| there.contains(p)));
             }
         }
     });
@@ -481,12 +452,6 @@ pub fn BrowserPage() -> impl IntoView {
     }
 }
 
-fn focus_on(css: &str) {
-    if let Ok(Some(el)) = document().query_selector(css) {
-        let _ = el.unchecked_into::<web_sys::HtmlElement>().focus();
-    }
-}
-
 /// The panel comes after all rows of the list: too far to tab to. A click with
 /// the mouse (`detail` counts those) leaves the focus alone.
 fn follow_to_panel(ev: &MouseEvent) {
@@ -574,6 +539,9 @@ fn Row(
     }
 }
 
+/// The buttons that remove a tag, in either panel.
+const REMOVE: &str = ".side .chip-x";
+
 /// Effective tags of one item, grouped by field; add / remove direct values.
 #[component]
 fn TagPanel(
@@ -656,7 +624,7 @@ fn TagPanel(
                                     {vals.into_iter().map(|v| {
                                         let (ft, vid, inherited) = (v.field_type_id, v.value_id, v.inherited);
                                         let remove = remove.clone();
-                                        let on_remove = (can_edit && !inherited).then(|| Callback::new(move |_| remove(ft, vid)));
+                                        let on_remove = (can_edit && !inherited).then(|| Callback::new(move |ev| { pass_focus(&ev, REMOVE, ".side"); remove(ft, vid) }));
                                         match on_remove {
                                             Some(cb) => view! { <Chip chip=v.chip() on_remove=cb/> }.into_any(),
                                             None => view! { <Chip chip=v.chip()/> }.into_any(),
@@ -731,12 +699,11 @@ fn BatchPanel(
     let run = move |req: BatchTagRequest, msg: String| {
         spawn_local(async move {
             match api::batch(&req).await {
-                Ok(()) => {
-                    notice.ok(msg);
-                    version.update(|v| *v += 1);
-                }
+                Ok(()) => notice.ok(msg),
                 Err(e) => notice.err(e),
             }
+            // After an error too: one of them may be gone from the disk.
+            version.update(|v| *v += 1);
         });
     };
     let apply = Callback::new(move |h: ValueHit| {
@@ -781,7 +748,8 @@ fn BatchPanel(
                         <div class="chips">
                             {chips.into_iter().map(|c| {
                                 let (ft, vid, label) = (c.field_type_id, c.value_id, c.value.clone());
-                                let cb = Callback::new(move |_| {
+                                let cb = Callback::new(move |ev| {
+                                    pass_focus(&ev, REMOVE, ".side");
                                     run(
                                         BatchTagRequest {
                                             targets: targets(),

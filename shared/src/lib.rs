@@ -728,7 +728,6 @@ pub struct PreviewInfo {
     pub mime: String,
     pub size: i64,
     pub streamable: bool,
-    pub truncated: bool,
     #[serde(default)]
     pub archive_supported: bool,
     /// For videos: may the caller have the server convert this one?
