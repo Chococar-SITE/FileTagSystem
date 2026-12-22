@@ -25,7 +25,6 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 bcrypt = "0.19"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 aes-gcm = "0.11"
@@ -35,7 +34,10 @@ rand = "0.10"
 base64 = "0.23"
 hex = "0.4"
 url = "2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider"] }
+# AWS-LC, for the post-quantum key exchange (`tls.rs`); `ring` has none.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 zip = { version = "9", default-features = false }
 encoding_rs = "0.8.44"
@@ -43,6 +45,7 @@ chardetng = "1.0.0"
 futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

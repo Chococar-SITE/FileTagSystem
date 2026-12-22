@@ -35,6 +35,7 @@
 ## 安全(公開 repo,務必小心)
 
 - **密鑰只走環境變數,絕不進 repo / DB / log**:`APP_MASTER_KEY`(32B、base64)。AES-256-GCM 加密欄位:`user_2fa.totp_secret`、`storage_providers.config` 內憑證、OAuth client secret;密文存 `keyid:base64(nonce‖ct)` 以利輪替。密碼走 bcrypt、備用碼走 hash。(§7.2)
+- **抗量子(PQC)**:不使用 P-256 / RSA 等公開金鑰演算法。對外連線的 TLS 一律用 `tls.rs`(X25519MLKEM768、只用 TLS 1.3);自己簽發、自己驗證的東西用 HMAC,不用公開金鑰簽章。`deny.toml` 禁止相關函式庫。(§7.2)
 - **路徑穿越**:Storage Provider 單一收斂點 `resolve()` —— `filepath.Clean`+前置斜線、`EvalSymlinks`、加分隔符的前綴比對;通過後**仍要**跑 §6.3 `read` 權限。**絕不**把使用者 path 直接交給 `os.Open` / 遠端 client。(§7.3)
 - **SSRF**(SMB/FTP/S3):封鎖私網段與 `169.254.169.254`,DNS 解析後驗 IP(防 rebinding),驗 302 / 預簽名 URL 目標。(§7.3)
 - **JWT / Token**:鎖定演算法(拒 `alg=none`、RS256→HS256 降級);token 放 **httpOnly + SameSite cookie**(非 `localStorage`)+ CSRF;OAuth 驗 `state`、PKCE、`redirect_uri` 白名單,帳號連結要 `email_verified`;refresh 每次輪替 + 重放偵測。(§6.4)
@@ -51,7 +52,7 @@
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **檔案 I/O 不可佔用資料庫連線**:`catalog::provider` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
-- **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
+- **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`tls`/`config` → `db` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/api.rs`(tower `oneshot`,不開 port)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
 - 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080)。
 - 部署:`Dockerfile`(`scratch` + 靜態 musl 執行檔、非 root;base image 以 digest 釘選)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像(`v*-rc1` 這類後綴 = 預覽版,不動 `latest`);在 Actions 頁手動執行 Release 是只建置不發佈的演練。CI 另有 Windows 建置/測試與 Docker 建置。

@@ -21,6 +21,8 @@ This project is in early development; only the latest `main` is supported.
   主金鑰由環境變數 `APP_MASTER_KEY` 提供;未設定時自動產生 0600 金鑰檔,放在**資料目錄之外**(`APP_KEYFILE`)。不入庫、不進 repo;金鑰檔請另外備份。
 - Sensitive fields (2FA secrets, storage credentials, OAuth client secrets) are encrypted with **AES-256-GCM**; passwords use bcrypt; backup codes are hashed.
   敏感欄位以 **AES-256-GCM** 加密;密碼用 bcrypt;備用碼以 hash 儲存。
+- **Post-quantum**: data at rest and session tokens (HMAC-SHA256) use 256-bit symmetric keys; outgoing TLS (OAuth) agrees on keys with X25519MLKEM768, TLS 1.3 only. HTTPS to the browser depends on your reverse proxy, see the README. Certificates are still signed with ECDSA/RSA, as public authorities issue no others yet.
+  **抗量子**:儲存的資料與登入憑證(HMAC-SHA256)使用 256 位元對稱金鑰;對外 TLS(OAuth)以 X25519MLKEM768 協商金鑰、只用 TLS 1.3。瀏覽器端的 HTTPS 取決於您的反向代理(見 README)。憑證本身仍以 ECDSA/RSA 簽署,因為公開憑證機構尚未簽發其他種類。
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.
   `.env`、`*.db`、key 檔與本地 `config.toml` 均已被 git 忽略,提交前請再次確認。
 
