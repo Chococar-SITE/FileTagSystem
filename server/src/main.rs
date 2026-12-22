@@ -55,8 +55,12 @@ fn open_beside() -> std::result::Result<Db, String> {
 fn export_database(file: Option<String>) -> i32 {
     let run = || -> std::result::Result<String, String> {
         let file = file.ok_or("which file?")?;
-        if Path::new(&file).exists() {
-            return Err(format!("{file} exists already"));
+        // Nor beside the log of an earlier database: SQLite would take that for
+        // the new one's, and write old pages over it.
+        for end in ["", "-wal", "-shm"] {
+            if Path::new(&format!("{file}{end}")).exists() {
+                return Err(format!("{file}{end} exists already"));
+            }
         }
         open_beside()?
             .read_sync(|c| db::snapshot(c, Path::new(&file)))

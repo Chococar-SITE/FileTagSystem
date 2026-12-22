@@ -101,7 +101,7 @@ pub fn update_field_type(c: &Connection, id: i64, input: &FieldTypeInput) -> Res
     let allow_multi = input.allow_multi.unwrap_or(cur.allow_multi);
     if !allow_multi && cur.allow_multi {
         let dupes: i64 = c.query_row(
-            "SELECT count(*) FROM (SELECT file_id FROM file_fields WHERE field_type_id=? GROUP BY file_id HAVING count(*) > 1)",
+            "SELECT count(*) FROM (SELECT file_id FROM file_fields WHERE field_type_id=? GROUP BY file_id HAVING count(*) > 1) AS several",
             [id],
             |r| r.get(0),
         )?;
