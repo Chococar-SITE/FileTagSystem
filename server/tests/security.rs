@@ -1321,3 +1321,79 @@ async fn names_and_addresses_have_a_limit() {
     // Nor can it look for a NUL character.
     assert_eq!(c.delete("/api/auth/sessions/%00").await.status, 404);
 }
+
+/// Forgetting a folder with what is below it takes along only what one could
+/// forget on its own, and may see.
+#[tokio::test]
+async fn forgetting_a_folder_leaves_what_is_off_limits() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    for d in ["Gone/Carol", "Gone/Fixed", "Gone/Secret", "Ruled"] {
+        std::fs::create_dir_all(lib.join(d)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let rule = |who: i64, path: &str, set: serde_json::Value, deny: bool| {
+        json!({"principal_type": "user", "principal_id": who, "grant": set, "is_deny": deny,
+            "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    for r in [
+        json!({"principal_type": "user", "principal_id": bob_id, "resource_type": "storage",
+            "resource_id": sid, "grant": {"read": true, "manage": true}}),
+        rule(carol_id, "Gone/Carol/", json!({"read": true}), false),
+        rule(bob_id, "Gone/Fixed/", json!({"manage": true}), true),
+        rule(bob_id, "Gone/Secret/", json!({"read": true}), true),
+        rule(carol_id, "Ruled/", json!({"read": true}), false),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    for d in ["Gone", "Ruled"] {
+        std::fs::remove_dir_all(lib.join(d)).unwrap();
+    }
+    env.db
+        .write_sync(move |c| {
+            Ok(c.execute_batch(&format!(
+                "INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},'Gone/',TRUE),
+                   ({sid},'Gone/a.txt',FALSE),({sid},'Gone/Carol/b.txt',FALSE),({sid},'Gone/Fixed/c.txt',FALSE),
+                   ({sid},'Gone/Secret/d.txt',FALSE),({sid},'Gone2/',TRUE),({sid},'Ruled/e.txt',FALSE);
+                 UPDATE files SET path_status='missing';
+                 INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},'Gone/found.txt',FALSE);"
+            ))?)
+        })
+        .unwrap();
+    let rows = || {
+        let rows = env.db.read_sync(|c| {
+            let mut st = c.prepare("SELECT path, id FROM files WHERE path <> ''")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<std::collections::BTreeMap<String, i64>>>()?)
+        });
+        rows.unwrap()
+    };
+    let ids = rows();
+    let forget = format!("/api/storages/{sid}/missing/forget");
+    let below = |path: &str, dry: bool| json!({"ids": [ids[path]], "below": true, "dry_run": dry});
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    // What he names must be his to forget.
+    for path in ["Ruled/", "Gone/Fixed/"] {
+        for dry in [true, false] {
+            let r = bob.post(&forget, below(path, dry)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    assert_eq!(rows(), ids);
+    for dry in [true, false] {
+        assert_eq!(rows(), ids);
+        let r = bob.post(&forget, below("Gone/", dry)).await;
+        assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(3)));
+    }
+    let mut left = ids.clone();
+    left.retain(|path, _| !["Gone/", "Gone/a.txt", "Gone/Carol/b.txt"].contains(&&**path));
+    assert_eq!(rows(), left);
+    let r = a.post(&forget, below("Ruled/", false)).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(2)));
+}

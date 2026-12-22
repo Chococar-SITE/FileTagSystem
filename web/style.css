@@ -282,6 +282,7 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .table:has(code) { word-break: keep-all; }
   .table td:has(> code) { min-width: 260px; }
   .table td:has(> .chips) { min-width: 140px; }
+  .table td.actions .small:not(.btn) { white-space: normal; text-align: left; }
   .tree { --step: 12px; }
   .tree-row { flex-wrap: wrap; }
   .drawer { width: 100vw; }

@@ -7,7 +7,7 @@ use crate::components::ChipList;
 use crate::latest::latest;
 use crate::util::browse_href;
 use filetag_shared::paths::parent_dir;
-use filetag_shared::MissingItem;
+use filetag_shared::{ForgetRequest, MissingItem};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_query_map;
@@ -33,8 +33,12 @@ pub fn MissingPage() -> impl IntoView {
     });
     let bump = move || version.update(|v| *v += 1);
     let forget_unused = move |_| {
+        let unused = ForgetRequest {
+            all_unused: true,
+            ..Default::default()
+        };
         spawn_local(async move {
-            match api::forget(sid.get_untracked(), Vec::new(), true).await {
+            match api::forget(sid.get_untracked(), &unused).await {
                 Ok(r) => {
                     notice.ok(format!("已清除 {} 筆沒有標籤的紀錄", r.count));
                     bump();
@@ -106,17 +110,30 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
             }
         })
     };
-    let asking = RwSignal::new(false);
+    // What to confirm before the item is cleared.
+    let asking = RwSignal::new(None::<String>);
+    // A folder goes with what is missing in it.
+    let is_dir = it.file.is_dir;
+    let request = move |dry_run| ForgetRequest {
+        ids: vec![id],
+        below: is_dir,
+        dry_run,
+        ..Default::default()
+    };
     let forget = move || {
         spawn_local(async move {
-            match api::forget(sid, vec![id], false).await {
-                Ok(_) => {
+            match api::forget(sid, &request(false)).await {
+                Ok(r) => {
+                    if r.count > 1 {
+                        notice.ok(format!("已清除 {} 筆紀錄", r.count));
+                    }
                     on_change.try_run(());
                 }
                 Err(e) => notice.err(e),
             }
         })
     };
+    let own_data = !it.tags.is_empty() || it.permissions > 0 || it.file.thumbnail_path.is_some();
     let kept = {
         let mut parts = Vec::new();
         if it.permissions > 0 {
@@ -130,7 +147,32 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
         }
         parts.join("、")
     };
-    let has_data = !it.tags.is_empty() || !kept.is_empty();
+    let has_data = own_data || it.only_below;
+    let clear = move |_| {
+        let all_of_it = "保留的資料會一併刪除，無法復原。".to_string();
+        if !is_dir {
+            return if has_data {
+                asking.set(Some(all_of_it))
+            } else {
+                forget()
+            };
+        }
+        spawn_local(async move {
+            match api::forget(sid, &request(true)).await {
+                Ok(r) if r.count > 1 => {
+                    let inside = r.count - 1;
+                    asking.try_set(Some(format!(
+                        "裡面的 {inside} 項紀錄會一起清除，標籤、封面與權限也會刪除，無法復原。"
+                    )));
+                }
+                Ok(_) if own_data => {
+                    asking.try_set(Some(all_of_it));
+                }
+                Ok(_) => forget(),
+                Err(e) => notice.err(e),
+            }
+        })
+    };
     view! {
         <tr>
             <td class="path">
@@ -159,18 +201,18 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
                         </span>
                     }.into_any()
                 }}
-                {move || if asking.get() {
+                {move || if let Some(question) = asking.get() {
                     view! {
                         <span class="row">
-                            <span class="small">"保留的資料會一併刪除，無法復原。"</span>
+                            <span class="small">{question}</span>
                             <button class="btn small danger" on:click=move |_| forget()>"確定清除"</button>
-                            <button class="btn small ghost" on:click=move |_| asking.set(false)>"取消"</button>
+                            <button class="btn small ghost" on:click=move |_| asking.set(None)>"取消"</button>
                         </span>
                     }.into_any()
                 } else {
                     view! {
-                        <button class="btn small danger" title="刪除這筆紀錄與它的標籤"
-                            on:click=move |_| if has_data { asking.set(true) } else { forget() }>"清除"</button>
+                        <button class="btn small danger" title=if is_dir { "刪除這個資料夾與裡面項目的紀錄和標籤" } else { "刪除這筆紀錄與它的標籤" }
+                            on:click=clear>"清除"</button>
                     }.into_any()
                 }}
             </td>

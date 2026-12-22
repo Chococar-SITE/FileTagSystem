@@ -1578,3 +1578,72 @@ async fn looking_for_a_very_long_name_takes_no_time() {
     }
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
+
+/// A deleted folder can be forgotten together with what was in it: the missing
+/// items below it and nothing else, and never while it is there again.
+#[tokio::test]
+async fn forgetting_a_folder_with_what_is_below() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    for f in ["A_/1.txt", "A_/Sub/2.txt", "AB/3.txt", "A_2/4.txt"] {
+        std::fs::create_dir_all(lib.join(f).parent().unwrap()).unwrap();
+        std::fs::write(lib.join(f), f).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    let topic = a.post("/api/field-types", json!({"name": "主題"})).await;
+    let topic = topic.json()["id"].clone();
+    let v = json!({"field_type_id": topic, "value": "v"});
+    let v = a.post("/api/field-values", v).await.json()["id"].clone();
+    let body = json!({"targets": [{"storage_id": sid, "path": "A_/Sub/2.txt"}],
+        "apply": [{"field_type_id": topic, "field_value_id": v}]});
+    let r = a.post("/api/tags/batch", body).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for d in ["A_", "AB", "A_2"] {
+        std::fs::remove_dir_all(lib.join(d)).unwrap();
+    }
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    let list = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    assert_eq!(list["total"], 8);
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "A_/").unwrap();
+    let id = folder["file"]["id"].clone();
+    let forget = format!("/api/storages/{sid}/missing/forget");
+    let all = json!({"ids": [id], "below": true});
+
+    let ask = json!({"ids": [id], "below": true, "dry_run": true});
+    let r = a.post(&forget, ask).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(4)));
+    // Back since the last scan: whatever is remembered about it stays.
+    std::fs::create_dir_all(lib.join("A_/Sub")).unwrap();
+    let r = a.post(&forget, all.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    std::fs::remove_dir_all(lib.join("A_")).unwrap();
+    // Nor can one tell without the disk.
+    let away = lib.with_extension("away");
+    std::fs::rename(lib, &away).unwrap();
+    let r = a.post(&forget, all.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    std::fs::rename(&away, lib).unwrap();
+    let count = format!("/api/storages/{sid}/missing?count=1");
+    assert_eq!(a.get(&count).await.json()["total"], 8);
+
+    let r = a.post(&forget, all).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(4)));
+    let list = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    let left = list["items"].as_array().unwrap().iter();
+    let left: Vec<_> = left.map(|i| i["file"]["path"].as_str().unwrap()).collect();
+    assert_eq!(left, ["AB/", "AB/3.txt", "A_2/", "A_2/4.txt"]);
+    // Without the new field only the item itself goes.
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "AB/").unwrap();
+    let r = a
+        .post(&forget, json!({"ids": [folder["file"]["id"]]}))
+        .await;
+    assert_eq!(r.json()["count"], 1);
+    assert_eq!(a.get(&count).await.json()["total"], 3);
+}

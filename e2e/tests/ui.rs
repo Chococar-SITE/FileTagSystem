@@ -1750,6 +1750,40 @@ fn missing_items_keep_input() {
         ui.text_of("document.querySelector('td input').value"),
         "作品A/new.png"
     );
+
+    // A folder goes with what was in it, once it is said how much that is.
+    let topic = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "主題"}),
+    );
+    let value = ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": topic["id"], "value": "舊"}),
+    );
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({
+            "targets": [{"storage_id": st["id"], "path": "作品A/角色乙/01.png"}],
+            "apply": [{"field_type_id": topic["id"], "field_value_id": value["id"]}],
+        }),
+    );
+    std::fs::remove_dir_all(server.library.join("作品A")).unwrap();
+    scan();
+    ui.go(&format!("/missing?s={}", st["id"]));
+    ui.see("共 7 項");
+    let row = "//tr[contains(., '作品A/') and contains(., '裡面的項目有標籤')][1]";
+    ui.xpath(&format!("{row}//button[normalize-space(.)='清除']"))
+        .click()
+        .unwrap();
+    ui.see("裡面的 5 項紀錄會一起清除");
+    ui.see("共 7 項");
+    ui.click_text("button", "確定清除");
+    ui.see("已清除 6 筆紀錄");
+    ui.see("共 1 項");
+    ui.see("作品B/cover.png");
 }
 
 /// The device list follows a password change, and a tag is not offered for

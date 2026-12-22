@@ -284,29 +284,33 @@ fn rules_need_admin(may: bool) -> Result<()> {
 const HAS_RULES: &str =
     "EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id)";
 
-/// Deletes missing rows (their tags cascade; permission rows are removed in
-/// the same step). Only rows that are actually missing are touched, and only
+/// Those of the rows `ids` that are missing: their paths by id.
+pub fn missing_paths(c: &Connection, storage_id: i64, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut st = c.prepare(
+        "SELECT id, path FROM files
+         WHERE id IN (SELECT value FROM json_each(?)) AND storage_id=? AND path_status='missing'",
+    )?;
+    let rows = st.query_map(params![id_list(ids), storage_id], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Which rows [`forget`] deletes. Only rows that are actually missing, and only
 /// where one `may_manage(path)`; each of their permission rules takes
-/// `may_drop(rule, path)`. `all_unused` adds those that carry nothing,
-/// themselves or below. Run inside a transaction.
-pub fn forget(
+/// `may_drop(rule, path)`. `below` adds the missing rows below the named
+/// folders that it accepts itself, leaving out those that lack these rights.
+/// `all_unused` adds those that carry nothing, themselves or below.
+pub fn forgettable(
     c: &Connection,
     storage_id: i64,
     ids: &[i64],
     all_unused: bool,
+    below: Option<&dyn Fn(&str) -> bool>,
     may_manage: &dyn Fn(&str) -> bool,
     may_drop: &dyn Fn(&Permission, &str) -> bool,
-) -> Result<i64> {
-    let named: HashMap<i64, String> = {
-        let mut st = c.prepare(
-            "SELECT id, path FROM files
-             WHERE id IN (SELECT value FROM json_each(?)) AND storage_id=? AND path_status='missing'",
-        )?;
-        let rows = st.query_map(params![id_list(ids), storage_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+) -> Result<Vec<i64>> {
+    let named = missing_paths(c, storage_id, ids)?;
     if !named.values().all(|path| may_manage(path)) {
         return Err(Error::forbidden());
     }
@@ -315,37 +319,64 @@ pub fn forget(
         let path = rule.resource_id.and_then(|id| named.get(&id));
         rules_need_admin(may_drop(&rule, path.ok_or(Error::NotFound)?))?;
     }
-    if all_unused {
-        let laden = laden(c, storage_id, &|_| true)?;
+    let laden = match all_unused {
+        true => Some(laden(c, storage_id, &|_| true)?),
+        false => None,
+    };
+    if laden.is_some() || below.is_some() {
+        let dirs: HashSet<&str> = named.values().map(|p| &**p).collect();
+        let in_named = |path: &str| {
+            let mut above = path.match_indices('/').map(|(i, _)| &path[..=i]);
+            above.any(|dir| dirs.contains(dir))
+        };
+        let mut inside: HashMap<i64, String> = HashMap::new();
         let mut st =
             c.prepare("SELECT id, path FROM files WHERE storage_id=? AND path_status='missing'")?;
         let mut rows = st.query([storage_id])?;
         while let Some(r) = rows.next()? {
-            let path = r.text(1)?;
-            if !laden.contains(path) && may_manage(path) {
-                targets.push(r.get(0)?);
+            let (id, path) = (r.get(0)?, r.text(1)?);
+            if named.contains_key(&id) || !may_manage(path) {
+                continue;
+            }
+            if laden.as_ref().is_some_and(|l| !l.contains(path)) {
+                targets.push(id);
+            } else if below.is_some_and(|may| in_named(path) && may(path)) {
+                inside.insert(id, path.to_string());
             }
         }
+        let ids: Vec<i64> = inside.keys().copied().collect();
+        for rule in list_files(c, &ids)? {
+            let id = rule.resource_id.ok_or(Error::NotFound)?;
+            if inside.get(&id).is_some_and(|path| !may_drop(&rule, path)) {
+                inside.remove(&id);
+            }
+        }
+        targets.extend(inside.into_keys());
     }
-    targets.sort_unstable();
-    targets.dedup();
-    if !targets.is_empty() {
-        let gone = id_list(&targets);
-        c.execute(
-            "DELETE FROM permissions WHERE resource_type='file'
-               AND resource_id IN (SELECT value FROM json_each(?))",
-            [&gone],
-        )?;
-        delete_rows(c, &gone)?;
-        // Covers are stored as `file:<id>`, and SQLite reuses ids: a dangling
-        // one would later show some unrelated new file.
-        c.execute(
-            "UPDATE files SET thumbnail_path=NULL WHERE thumbnail_path IS NOT NULL AND thumbnail_path LIKE 'file:%'
-               AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS BIGINT))",
-            [],
-        )?;
+    Ok(targets)
+}
+
+/// Deletes the rows `targets` (see [`forgettable`]); their tags cascade, their
+/// permission rules are removed in the same step. Run inside a transaction.
+pub fn forget(c: &Connection, targets: &[i64]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
     }
-    Ok(targets.len() as i64)
+    let gone = id_list(targets);
+    c.execute(
+        "DELETE FROM permissions WHERE resource_type='file'
+           AND resource_id IN (SELECT value FROM json_each(?))",
+        [&gone],
+    )?;
+    delete_rows(c, &gone)?;
+    // Covers are stored as `file:<id>`, and SQLite reuses ids: a dangling
+    // one would later show some unrelated new file.
+    c.execute(
+        "UPDATE files SET thumbnail_path=NULL WHERE thumbnail_path IS NOT NULL AND thumbnail_path LIKE 'file:%'
+           AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS BIGINT))",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Deletes the rows `gone` (see [`id_list`]); their tags cascade.
@@ -699,6 +730,12 @@ mod tests {
         .unwrap();
     }
 
+    fn forget_all(c: &Connection, ids: &[i64], all_unused: bool) -> Result<usize> {
+        let gone = forgettable(c, 1, ids, all_unused, None, &|_| true, &|_, _| true)?;
+        forget(c, &gone)?;
+        Ok(gone.len())
+    }
+
     #[test]
     fn forget_only_missing_and_unused() {
         let (_d, db) = test_db();
@@ -711,8 +748,8 @@ mod tests {
                  INSERT INTO file_fields VALUES (2,1,1);
                  INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',TRUE,'file:1'),(9,1,'B/',TRUE,'file:3');",
             )?;
-            assert_eq!(forget(c, 1, &[3], true, &|_| true, &|_, _| true)?, 1); // here.txt untouched; gone.txt removed
-            assert_eq!(forget(c, 1, &[2], false, &|_| true, &|_, _| true)?, 1);
+            assert_eq!(forget_all(c, &[3], true)?, 1); // here.txt untouched; gone.txt removed
+            assert_eq!(forget_all(c, &[2], false)?, 1);
             let n: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             assert_eq!(n, 3);
             // the cover that pointed at gone.txt is dropped, the other kept
@@ -794,7 +831,7 @@ mod tests {
             let shown = m.items.iter().map(|i| (i.file.id, i.only_below));
             assert_eq!(shown.collect::<Vec<_>>(), [(1001, false), (1002, false), (1003, false)]);
 
-            assert_eq!(forget(c, 1, &[], true, &|_| true, &|_, _| true)?, 2);
+            assert_eq!(forget_all(c, &[], true)?, 2);
             assert_eq!(get_file(c, 1002)?.path, "Trip/");
             Ok(())
         })
