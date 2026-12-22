@@ -82,6 +82,8 @@ pub struct Config {
     pub unattended: bool,
     /// APP_MASTER_KEY (base64, 32 bytes); empty → keyfile.
     pub master_key_b64: String,
+    /// APP_JWT_KEY, which signs sessions; empty → a keyfile as well.
+    pub jwt_key: String,
     /// Out-of-tree keyfile fallback.
     pub keyfile_path: PathBuf,
     pub access_ttl: Duration,
@@ -136,6 +138,7 @@ impl Config {
             unattended: db_path_set || !env("ADMIN_PASSWORD").is_empty(),
             data_dir,
             master_key_b64: env("APP_MASTER_KEY"),
+            jwt_key: e.long("APP_JWT_KEY", 32),
             keyfile_path: PathBuf::from(env_or("APP_KEYFILE", "filetag-master.key")),
             access_ttl: e.dur("ACCESS_TTL", Duration::from_secs(15 * 60)),
             refresh_ttl: e.dur("REFRESH_TTL", Duration::from_secs(7 * 24 * 3600)),
@@ -182,6 +185,7 @@ impl Config {
             database_url: String::new(),
             unattended: true,
             master_key_b64: String::new(),
+            jwt_key: String::new(),
             keyfile_path: dir.join("master.key"),
             access_ttl: Duration::from_secs(900),
             refresh_ttl: Duration::from_secs(3600),
@@ -325,6 +329,17 @@ impl Env {
         self.get(k, def, "a duration like 15m or 1h30m", |v| {
             parse_duration(v).filter(|d| !d.is_zero())
         })
+    }
+
+    /// A secret of at least `min` characters, or nothing. It is not repeated in
+    /// the message, which ends up in the log.
+    fn long(&mut self, k: &str, min: usize) -> String {
+        let v = env(k);
+        if !v.is_empty() && v.len() < min {
+            let why = format!("{k} must have at least {min} characters");
+            self.errors.push(why);
+        }
+        v
     }
 
     /// Trusted proxy hops: false = 0, true = 1, or the number of proxies.

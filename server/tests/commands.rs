@@ -201,6 +201,29 @@ fn commands_make_nothing_themselves() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+/// Found out before there is a database: one that exists already keeps the next
+/// start from showing the setup wizard.
+#[test]
+fn a_short_key_for_sessions_is_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |key: &str| {
+        let mut c = program(dir.path(), "nowhere");
+        let c = c.env("ADMIN_PASSWORD", PASSWORD).env("APP_JWT_KEY", key);
+        let out = c.output().unwrap();
+        assert_eq!(code(&out), 1);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let said = run("only-31-characters-0123456789ab");
+    assert!(
+        said.contains("APP_JWT_KEY must have at least 32 characters"),
+        "{said}"
+    );
+    assert!(!said.contains("0123456789ab"), "{said}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let said = run("exactly-32-characters-0123456789");
+    assert!(said.contains("HTTP_ADDR"), "{said}");
+}
+
 /// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
 /// `filetag.db` can be copied by itself.
 #[cfg(unix)]
