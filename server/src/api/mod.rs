@@ -19,10 +19,11 @@ use crate::auth::{Auth, OAuthProvider};
 use crate::config::Config;
 use crate::crypto::KeyRing;
 use crate::db::Db;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
 use crate::ratelimit::TokenBucket;
+use crate::storage::{FileInfo, Provider};
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
@@ -42,6 +43,9 @@ pub struct AppState {
     /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
     /// (pixel-limited), so unbounded parallelism is a memory-exhaustion lever.
     pub thumb_slots: Arc<tokio::sync::Semaphore>,
+    /// Caps concurrent work on storages. File calls may hang (a dead network
+    /// mount); without a cap they would use up the threads the database needs.
+    pub io_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -101,7 +105,61 @@ impl AppState {
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
+            io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
         })
+    }
+
+    /// Runs file work on storage `sid` on a blocking thread, holding no
+    /// database connection (see [`crate::catalog::provider`]).
+    pub async fn files<T, F>(&self, sid: i64, f: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Provider) -> Result<T> + Send + 'static,
+    {
+        let st = self
+            .db
+            .read(move |c| crate::catalog::get_storage(c, sid))
+            .await?;
+        let slot = self.io_slots.clone().acquire_owned().await;
+        Ok(tokio::task::spawn_blocking(move || {
+            let _slot = slot; // held until the call really returns
+            f(crate::catalog::provider(&st)?.as_ref())
+        })
+        .await
+        .map_err(Error::internal)??)
+    }
+
+    /// The caller's rules for one storage, for checking many paths.
+    pub async fn resolver(&self, p: &Principal, sid: i64) -> ApiResult<crate::perm::Resolver> {
+        let (uid, groups) = (p.user_id, p.groups.clone());
+        Ok(self
+            .db
+            .read(move |c| crate::perm::Resolver::load(c, uid, &groups, sid))
+            .await?)
+    }
+
+    /// Looks up a caller-supplied path, requiring `action` on it. The rights
+    /// are checked before the disk is touched, so that someone who may not see
+    /// a folder cannot probe which names exist in it — and again on the
+    /// normalized result (see [`crate::storage::clean_rel`]).
+    pub async fn stat_for(
+        &self,
+        p: &Principal,
+        sid: i64,
+        raw: &str,
+        action: Action,
+    ) -> ApiResult<FileInfo> {
+        let path = crate::storage::clean_rel(raw)?;
+        let rules = self.resolver(p, sid).await?;
+        let as_dir = filetag_shared::paths::normalize_dir(&path);
+        if !rules.check(&path, action) && !rules.check(&as_dir, action) {
+            return Err(Error::forbidden().into());
+        }
+        let fi = self.files(sid, move |prov| prov.stat(&path)).await?;
+        if !rules.check(&fi.path, action) {
+            return Err(Error::forbidden().into());
+        }
+        Ok(fi)
     }
 
     /// May `p` perform `action` on (storage, path)? Errors count as "no".
@@ -145,10 +203,10 @@ impl AppState {
         {
             Ok(())
         } else {
-            Err(crate::error::Error::Forbidden(
-                "enable two-step verification before using admin rights".into(),
+            Err(
+                Error::Forbidden("enable two-step verification before using admin rights".into())
+                    .into(),
             )
-            .into())
         }
     }
 
@@ -304,7 +362,7 @@ pub fn router(state: AppState) -> Router {
             "/health",
             get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
         )
-        .fallback(|| async { ApiError::from(crate::error::Error::NotFound) })
+        .fallback(|| async { ApiError::from(Error::NotFound) })
         .layer(DefaultBodyLimit::max(1 << 20));
 
     let app = Router::new().nest("/api", api);

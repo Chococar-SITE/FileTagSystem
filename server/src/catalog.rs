@@ -183,9 +183,10 @@ pub fn delete_storage(c: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// A live provider for a source.
-pub fn provider(c: &Connection, storage_id: i64) -> Result<Box<dyn Provider>> {
-    let st = get_storage(c, storage_id)?;
+/// A live provider for a source. Everything it does — even creating it —
+/// touches the disk, so never call it while holding a database connection: one
+/// hung network mount would tie up the pool, and with it the whole server.
+pub fn provider(st: &Storage) -> Result<Box<dyn Provider>> {
     build_provider(&st.kind, &st.root_path)
 }
 
@@ -260,10 +261,9 @@ pub fn set_thumbnail(c: &Connection, file_id: i64, thumb: &str) -> Result<()> {
     Ok(())
 }
 
-/// Lists a directory live and LEFT-JOINs existing `files` rows in one batch
-/// query (§5.9, §6.3.6). Tags are filled in by the caller.
-pub fn list_children(c: &Connection, storage_id: i64, rel: &str) -> Result<Vec<FileEntry>> {
-    let entries = provider(c, storage_id)?.list_dir(rel)?;
+/// LEFT-JOINs a live directory listing with the remembered `files` rows in one
+/// batch query (§5.9, §6.3.6). Tags are filled in by the caller.
+pub fn describe(c: &Connection, storage_id: i64, entries: Vec<FileInfo>) -> Result<Vec<FileEntry>> {
     let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let known = files_by_paths(c, storage_id, &paths)?;
     Ok(entries
@@ -322,11 +322,12 @@ mod tests {
         std::fs::write(root.join("b.txt"), b"hi").unwrap();
         db.write_sync(|c| {
             let sid = create_storage(c, "s", "local", root.to_str().unwrap())?;
-            let fi = provider(c, sid)?.stat("A")?;
+            let prov = provider(&get_storage(c, sid)?)?;
+            let fi = prov.stat("A")?;
             let a = materialize(c, sid, &fi)?;
             let b = materialize(c, sid, &fi)?;
             assert_eq!(a, b);
-            let kids = list_children(c, sid, "")?;
+            let kids = describe(c, sid, prov.list_dir("")?)?;
             assert_eq!(kids.len(), 2);
             assert_eq!(kids[0].path, "A/");
             assert_eq!(kids[0].id, Some(a));

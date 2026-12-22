@@ -541,7 +541,7 @@ DELETE FROM permissions WHERE principal_type = 'group' AND principal_id = :group
 Schema 會隨功能演進,需要可重複套用的版本化遷移,而非手動改表:
 
 - 以 `PRAGMA user_version` 記錄目前 schema 版本;啟動時讀取,逐一套用「版本 N → N+1」的有序遷移腳本到最新。
-- 每個遷移在單一交易內執行,失敗即整體 rollback;遷移前先備份 SQLite 檔(單檔複製即可)。
+- 每個遷移在單一交易內執行,失敗即整體 rollback;遷移前先備份 SQLite 檔(`<db>.bak-v<N>`;先寫暫存檔再改名,升級可重試)。資料庫版本比程式新時拒絕啟動。
 - 遷移腳本納入版本控制、隨程式一起散布;**絕不在執行期臨時拼 DDL**。
 - 破壞性變更(改欄位型別 / 拆表)走 SQLite 標準的「建新表 → 搬資料 → 換名」流程。
 
@@ -952,6 +952,7 @@ Server 端把結果按**具體度**排序(file 列依 `path` 長度 desc > stora
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
 - **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,授予 / 撤銷權限也會被拒;啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
+- **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
 - **管理權不會歸零**:撤銷權限、拒絕 `admin`、移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`。
 - **id 重用**:SQLite 會重用已刪除使用者的 id,因此 access token 必須對應到**該使用者**仍有效的 `user_sessions` 列才算數。
@@ -1249,7 +1250,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 ```
 
 - **掃描設定**存於 `storage_providers.config` 的 `"scan"`:`skip_hidden`、`exclude`(名稱,預設含 `.git`、`node_modules`、`@eaDir`、`Thumbs.db` 等)、`max_depth`、`rescan_hours`(背景每 5 分鐘檢查,依 `last_scan_at` 到期即重掃)。
-- **掃描串流化**:掃描器以 visitor 逐筆交出記錄,Server 每 1000 筆提交一次,記憶體不隨檔案數成長;取消會立即生效,**取消或中斷的掃描不做 missing 清掃**。被排除設定涵蓋的既有紀錄也不會被標為 missing。
+- **掃描串流化**:掃描器以 visitor 逐筆交出記錄,Server 每 1000 筆提交一次,記憶體不隨檔案數成長;取消會立即生效,**取消或中斷的掃描不做 missing 清掃**。讀不到的地方(權限、網路磁碟斷線)由掃描器列入 `WalkReport.unread`,其下的既有紀錄維持原狀;整個根目錄是空的(磁碟沒掛載)時掃描以錯誤結束,同樣不標記。失敗或被取消的排程掃描等到下一個間隔才重試。走訪使用明確的堆疊而非遞迴,極深的目錄樹不會讓程序崩潰。被排除設定涵蓋的既有紀錄也不會被標為 missing。
 - **遺失項目的建議位置**:同名(檔案另需同大小)的現存項目;資料夾改名時改以「底下檔案出現在哪裡」投票推斷。
 - **API 限流**:縮圖與原始檔案位元組使用另一個 10 倍大小的桶;一般 API 預設 30/s、突發 150。
 - **TOTP**:每個時間步只接受一次(`user_2fa.last_used_step`,遷移 0004),攔截到的驗證碼無法在有效期內重放。
@@ -1259,7 +1260,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **權限規則比對**:資料夾規則(路徑以 `/` 結尾)涵蓋其下所有項目;**檔案規則只涵蓋該檔案本身**(舊版以字串前綴比對,對 `a.txt` 的規則會誤套到 `a.txt.bak`)。`perm::Resolver` 一次載入使用者在某儲存空間的所有規則後於記憶體判定,搜尋結果與**分面計數**都逐筆過濾不可讀的項目。
 - **登入鎖定**:一般門檻以「帳號 + IP」計(陌生人無法把帳號擁有者鎖在外面),另有每 IP 4 倍、每帳號 20 倍的寬鬆門檻;失敗次數超過鎖定時間窗即遺忘。
 - **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留)的稽核紀錄,並 `PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
-- **資料庫備份**:每日以 `VACUUM INTO` 從唯讀連線寫出一致快照到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。還原:停止伺服器,把快照複製回資料庫檔案位置。
+- **資料庫備份**:每日以 `VACUUM INTO` 從唯讀連線寫出一致快照到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。以最新快照的時間判斷是否該備份,因此反覆重啟不會用幾分鐘內的副本洗掉歷史。還原:停止伺服器,刪除舊的 `-wal` / `-shm`(屬於舊資料庫,留著會損毀還原後的檔案),再把快照複製回資料庫檔案位置。
 - **容器運維**:`filetag-server healthcheck` 對本機 `/api/health` 發請求(映像沒有 shell / curl,Dockerfile 的 `HEALTHCHECK` 用它);收到 SIGTERM(`docker stop`)會優雅關機。
 - **傳輸壓縮**:JSON 與網頁資源以 brotli / gzip 壓縮(WASM 約縮為 1/3);原檔下載(帶 `Content-Disposition`)與 Range 回應一律不壓縮,以維持位元組範圍語意。
 - **含繼承搜尋**:從最具選擇性條件的已貼標項目出發,以 `(storage_id, path)` 索引範圍取其子孫——資料夾 `A/` 涵蓋 `["A/", "A0")`(`'0'` 是 `'/'` 的下一個位元組);成本隨符合數量而非整個檔案庫大小增長。

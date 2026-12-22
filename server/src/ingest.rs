@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BATCH: usize = 1000;
 
@@ -106,8 +106,7 @@ impl<'a> Ingestor<'a> {
         }
         let (sid, prefix, start) = (self.storage_id, &self.prefix, &self.scan_start);
         let batch = &self.buf;
-        self.db.write_sync(|c| {
-            let tx = c.transaction()?;
+        self.db.write_tx_sync(|tx| {
             {
                 let mut st = tx.prepare_cached(
                     "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at_fs, last_scanned, path_status)
@@ -129,7 +128,6 @@ impl<'a> Ingestor<'a> {
                     ])?;
                 }
             }
-            tx.commit()?;
             Ok(())
         })?;
         self.done += self.buf.len() as i64;
@@ -139,10 +137,12 @@ impl<'a> Ingestor<'a> {
 
     /// Flushes, then flags rows under `prefix` that this scan did not see as
     /// `missing`. Only call after a COMPLETE walk — after a cancel the unseen
-    /// rows are merely unvisited. The scanned folder itself is excluded (the
+    /// rows are merely unvisited. `unread` (relative to the scanned folder)
+    /// lists places the walk could not look into: rows at or below them are
+    /// left alone, since a failed read is no evidence that anything is gone. The scanned folder itself is excluded (the
     /// scanner does not emit its root), as are never-scanned rows
     /// (`last_scanned IS NULL`: tag-only rows).
-    pub fn finish(mut self) -> Result<i64> {
+    pub fn finish(mut self, unread: &[String]) -> Result<i64> {
         self.flush()?;
         let (sid, prefix, start) = (
             self.storage_id,
@@ -150,8 +150,13 @@ impl<'a> Ingestor<'a> {
             self.scan_start.clone(),
         );
         let settings = self.settings.clone();
-        self.db.write_sync(|c| {
-            let tx = c.transaction()?;
+        let unread: Vec<String> = unread.iter().map(|p| format!("{prefix}{p}")).collect();
+        let unknown = |path: &str| {
+            unread
+                .iter()
+                .any(|u| path == u || u.is_empty() || (u.ends_with('/') && path.starts_with(u)))
+        };
+        self.db.write_tx_sync(|tx| {
             let unseen: Vec<(i64, String)> = {
                 let mut st = tx.prepare(
                     "SELECT id, path FROM files
@@ -165,18 +170,41 @@ impl<'a> Ingestor<'a> {
                 rows.collect::<rusqlite::Result<_>>()?
             };
             for (id, path) in unseen {
-                if !excluded_by(&settings, &path) {
+                if !excluded_by(&settings, &path) && !unknown(&path) {
                     tx.execute("UPDATE files SET path_status='missing' WHERE id=?", [id])?;
                 }
             }
-            tx.commit()?;
             if prefix.is_empty() {
-                catalog::mark_scanned(c, sid, &ts())?;
+                catalog::mark_scanned(tx, sid, &ts())?;
             }
             Ok(())
         })?;
         Ok(self.done)
     }
+}
+
+/// What a completed scan covered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scanned {
+    pub items: i64,
+    /// Places that could not be read.
+    pub unread: usize,
+}
+
+/// Does the storage remember scanned items the settings would not hide?
+fn has_known_items(db: &Db, storage_id: i64, settings: &ScanSettings) -> Result<bool> {
+    db.read_sync(|c| {
+        let mut st = c.prepare(
+            "SELECT path FROM files WHERE storage_id=? AND last_scanned IS NOT NULL AND path_status <> 'missing'",
+        )?;
+        let mut rows = st.query([storage_id])?;
+        while let Some(r) = rows.next()? {
+            if !excluded_by(settings, &r.get::<_, String>(0)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
 }
 
 /// Walks `root` (the on-disk folder for `prefix`) and ingests as it goes.
@@ -188,8 +216,9 @@ pub fn run_scan(
     settings: &ScanSettings,
     cancel: &AtomicBool,
     progress: &AtomicI64,
-) -> Result<i64> {
+) -> Result<Scanned> {
     let mut opts = ScanOptions::new(root);
+    opts.skip = crate::storage::is_private;
     opts.skip_hidden = settings.skip_hidden;
     opts.exclude = settings.exclude.clone();
     // Depth is relative to the storage root, so shrink it for a subfolder.
@@ -203,7 +232,7 @@ pub fn run_scan(
 
     let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone());
     let mut failure: Option<Error> = None;
-    let completed = walk(&opts, |r| {
+    let report = walk(&opts, |r| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
@@ -218,14 +247,27 @@ pub fn run_scan(
     if let Some(e) = failure {
         return Err(e);
     }
-    if !completed || cancel.load(Ordering::Relaxed) {
+    if !report.completed || cancel.load(Ordering::Relaxed) {
         // Keep what was ingested, but never sweep after a partial walk.
         ing.flush()?;
         return Err(Error::conflict("cancelled"));
     }
-    let n = ing.finish()?;
-    progress.store(n, Ordering::Relaxed);
-    Ok(n)
+    if report.unread.iter().any(String::is_empty) {
+        return Err(Error::invalid("the folder cannot be read"));
+    }
+    // An unmounted disk leaves an empty folder where the library was. Better
+    // to stop than to declare every single item missing.
+    if prefix.is_empty() && ing.processed() == 0 && has_known_items(db, storage_id, settings)? {
+        return Err(Error::invalid(
+            "the storage folder is empty; nothing was marked missing",
+        ));
+    }
+    let items = ing.finish(&report.unread)?;
+    progress.store(items, Ordering::Relaxed);
+    Ok(Scanned {
+        items,
+        unread: report.unread.len(),
+    })
 }
 
 struct Job {
@@ -242,6 +284,14 @@ pub struct Jobs {
 }
 
 impl Jobs {
+    /// The table is only ever changed by single assignments, so it is still
+    /// sound after another thread panicked while holding the lock.
+    fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Job>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Starts a background scan of folder `prefix` (`""` = whole storage),
     /// whose on-disk location is `root`.
     pub fn start(
@@ -255,10 +305,7 @@ impl Jobs {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicI64::new(0));
         {
-            let mut g = self
-                .inner
-                .lock()
-                .map_err(|_| Error::internal("jobs poisoned"))?;
+            let mut g = self.jobs();
             if g.get(&storage_id)
                 .is_some_and(|j| j.status.state == "scanning")
             {
@@ -274,6 +321,7 @@ impl Jobs {
                         error: None,
                         started_at: Some(ts()),
                         path: prefix.clone(),
+                        unread: 0,
                     },
                     cancel: cancel.clone(),
                     progress: progress.clone(),
@@ -283,17 +331,23 @@ impl Jobs {
         }
         let jobs = self.clone();
         tokio::task::spawn_blocking(move || {
-            let result = run_scan(
-                &db, storage_id, root, &prefix, &settings, &cancel, &progress,
-            );
+            // A panic must not leave the storage "scanning" (and so locked
+            // against further scans) until the next restart.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_scan(
+                    &db, storage_id, root, &prefix, &settings, &cancel, &progress,
+                )
+            }))
+            .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
             let _ = db.checkpoint();
             jobs.finish(storage_id, result, cancel.load(Ordering::Relaxed));
         });
         Ok(())
     }
 
-    fn finish(&self, id: i64, result: Result<i64>, cancelled: bool) {
-        if let Ok(mut g) = self.inner.lock() {
+    fn finish(&self, id: i64, result: Result<Scanned>, cancelled: bool) {
+        {
+            let mut g = self.jobs();
             if let Some(j) = g.get_mut(&id) {
                 j.finished = Some(Instant::now());
                 j.status.processed = j.progress.load(Ordering::Relaxed);
@@ -302,8 +356,9 @@ impl Jobs {
                         j.status.state = "cancelled".into();
                         j.status.phase = "cancelled".into();
                     }
-                    Ok(n) => {
-                        j.status.processed = n;
+                    Ok(done) => {
+                        j.status.processed = done.items;
+                        j.status.unread = done.unread;
                         j.status.state = "done".into();
                         j.status.phase = "done".into();
                     }
@@ -322,7 +377,7 @@ impl Jobs {
     }
 
     pub fn status(&self, id: i64) -> ScanStatus {
-        let g = self.inner.lock().expect("jobs poisoned");
+        let g = self.jobs();
         match g.get(&id) {
             Some(j) => {
                 let mut s = j.status.clone();
@@ -339,14 +394,23 @@ impl Jobs {
     }
 
     pub fn is_running(&self, id: i64) -> bool {
-        self.inner
-            .lock()
-            .map(|g| g.get(&id).is_some_and(|j| j.status.state == "scanning"))
-            .unwrap_or(false)
+        self.jobs()
+            .get(&id)
+            .is_some_and(|j| j.status.state == "scanning")
+    }
+
+    /// Did a scan of the whole storage fail, or get cancelled, less than
+    /// `wait` ago? (Completed ones are recorded in the database.)
+    pub fn gave_up_within(&self, id: i64, wait: Duration) -> bool {
+        self.jobs().get(&id).is_some_and(|j| {
+            j.status.path.is_empty()
+                && matches!(j.status.state.as_str(), "error" | "cancelled")
+                && j.finished.is_some_and(|t| t.elapsed() < wait)
+        })
     }
 
     pub fn cancel(&self, id: i64) -> bool {
-        let g = self.inner.lock().expect("jobs poisoned");
+        let g = self.jobs();
         match g.get(&id) {
             Some(j) if j.status.state == "scanning" => {
                 j.cancel.store(true, Ordering::Relaxed);
@@ -403,7 +467,7 @@ mod tests {
         ] {
             ing.push(r).unwrap();
         }
-        assert_eq!(ing.finish().unwrap(), 4);
+        assert_eq!(ing.finish(&[]).unwrap(), 4);
         let last: Option<String> = db
             .read_sync(|c| {
                 Ok(c.query_row(
@@ -417,11 +481,33 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         // Rescan only "a/" with nothing inside: a/x.txt → missing, but neither
         // "a/" itself (not emitted for the scan root) nor anything outside.
-        Ingestor::new(&db, 1, "a/").finish().unwrap();
+        Ingestor::new(&db, 1, "a/").finish(&[]).unwrap();
         assert_eq!(status(&db, "a/x.txt"), "missing");
         assert_eq!(status(&db, "a/"), "ok");
         assert_eq!(status(&db, "b/y.txt"), "ok");
         assert_eq!(status(&db, "tagonly/"), "ok");
+
+        // Places the walk could not read keep their status: a folder with
+        // everything below it, and a single entry — but not lookalikes.
+        db.write_sync(|c| Ok(c.execute("UPDATE files SET path_status='ok'", [])?))
+            .unwrap();
+        let mut ing = Ingestor::new(&db, 1, "");
+        for r in [rec("a/", true), rec("ab.txt", false), rec("c.txt", false)] {
+            ing.push(r).unwrap();
+        }
+        ing.finish(&[]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Ingestor::new(&db, 1, "")
+            .finish(&["a/".into(), "c.txt".into()])
+            .unwrap();
+        for (path, want) in [
+            ("a/", "ok"),
+            ("c.txt", "ok"),
+            ("ab.txt", "missing"),
+            ("b/", "missing"),
+        ] {
+            assert_eq!(status(&db, path), want, "{path}");
+        }
     }
 
     #[test]
@@ -444,7 +530,7 @@ mod tests {
         let settings = ScanSettings::default();
         let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
         let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p).unwrap();
-        assert_eq!(n, 6, "node_modules excluded by default");
+        assert_eq!(n.items, 6, "node_modules excluded by default");
         // A pre-cancelled rescan ingests nothing and sweeps nothing.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let yes = AtomicBool::new(true);
@@ -453,7 +539,7 @@ mod tests {
         // Subfolder scan maps paths back and respects depth relative to root.
         std::fs::remove_file(root.join("A/deep/2.txt")).unwrap();
         let n = run_scan(&db, 1, root.join("A"), "A/", &settings, &no, &p).unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n.items, 2);
         assert_eq!(status(&db, "A/deep/2.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Excluding a folder after it was indexed does not make it "missing".

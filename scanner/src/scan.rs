@@ -16,6 +16,8 @@ pub struct ScanOptions {
     /// `node_modules`, `.git`, `Thumbs.db`. Exact match; ASCII
     /// case-insensitive on Windows.
     pub exclude: Vec<String>,
+    /// Decides by absolute (canonical) path what else to leave out.
+    pub skip: fn(&Path) -> bool,
 }
 
 impl ScanOptions {
@@ -29,6 +31,7 @@ impl ScanOptions {
             max_path_length: 32767,
             follow_symlinks: false,
             exclude: Vec::new(),
+            skip: |_| false,
         }
     }
 
@@ -43,13 +46,38 @@ impl ScanOptions {
     }
 }
 
+/// How a walk ended.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WalkReport {
+    /// `false` when `visit` asked to stop early.
+    pub completed: bool,
+    /// Relative paths that exist but could not be examined: folders that could
+    /// not be listed (`a/b/`; `""` is the root itself) and entries whose
+    /// metadata could not be read. Nothing is known about them or anything
+    /// below, so a caller must not conclude that their contents are gone.
+    pub unread: Vec<String>,
+}
+
+/// One folder being walked: its remaining entries, and the canonical path of
+/// the followed symlink that led here, if any.
+struct Frame {
+    entries: std::vec::IntoIter<std::fs::DirEntry>,
+    depth: u32,
+    link: Option<PathBuf>,
+}
+
 /// Walks `opts.root`, handing each record to `visit` as soon as it is read
 /// (directory before its contents), so callers can stream results instead of
 /// holding a whole disk in memory. `visit` returns `false` to stop early.
-/// Returns `Ok(true)` when the walk completed, `Ok(false)` when stopped, and
-/// `Err` only when the root itself is unusable; unreadable subdirectories are
-/// skipped with a warning on stderr.
-pub fn walk(opts: &ScanOptions, mut visit: impl FnMut(FileRecord) -> bool) -> Result<bool, String> {
+/// `Err` only when the root itself is unusable; anything unreadable below it
+/// is skipped with a warning on stderr and listed in the report.
+///
+/// Uses an explicit stack: a tree may be thousands of folders deep, and
+/// overflowing the thread's stack would abort the whole process.
+pub fn walk(
+    opts: &ScanOptions,
+    mut visit: impl FnMut(FileRecord) -> bool,
+) -> Result<WalkReport, String> {
     let root = opts
         .root
         .canonicalize()
@@ -57,10 +85,75 @@ pub fn walk(opts: &ScanOptions, mut visit: impl FnMut(FileRecord) -> bool) -> Re
     if !root.is_dir() {
         return Err(format!("root {:?} is not a directory", opts.root));
     }
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    // Insert root in visited to detect loops back to root
-    visited.insert(root.clone());
-    Ok(scan_dir(&root, &root, 0, opts, &mut visited, &mut visit))
+    let mut report = WalkReport::default();
+    // Folders reached through followed links (and the root), to detect loops.
+    let mut visited: HashSet<PathBuf> = HashSet::from([root.clone()]);
+    let mut stack = vec![Frame {
+        entries: read_sorted(&root, "", &mut report.unread),
+        depth: 0,
+        link: None,
+    }];
+    while let Some(top) = stack.last_mut() {
+        let depth = top.depth;
+        let Some(entry) = top.entries.next() else {
+            if let Some(canon) = stack.pop().and_then(|f| f.link) {
+                visited.remove(&canon);
+            }
+            continue;
+        };
+        let Some(item) = examine(&root, &entry, opts, &visited, &mut report.unread) else {
+            continue;
+        };
+        let (path, is_dir) = (item.record.path.clone(), item.record.is_dir);
+        if !visit(item.record) {
+            return Ok(report);
+        }
+        if is_dir && opts.max_depth.is_none_or(|max| depth < max) {
+            if let Some(canon) = &item.link {
+                visited.insert(canon.clone());
+            }
+            stack.push(Frame {
+                entries: read_sorted(&item.real_path, &path, &mut report.unread),
+                depth: depth + 1,
+                link: item.link,
+            });
+        }
+    }
+    report.completed = true;
+    Ok(report)
+}
+
+/// The folder's entries sorted by name (deterministic order). A folder that
+/// cannot be listed, even partly, is added to `unread`.
+fn read_sorted(
+    dir: &Path,
+    rel: &str,
+    unread: &mut Vec<String>,
+) -> std::vec::IntoIter<std::fs::DirEntry> {
+    let mut out: Vec<std::fs::DirEntry> = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut partial = false;
+            for e in entries {
+                match e {
+                    Ok(e) => out.push(e),
+                    Err(e) => {
+                        eprintln!("warning: error reading entry in {dir:?}: {e}");
+                        partial = true;
+                    }
+                }
+            }
+            if partial {
+                unread.push(rel.to_string());
+            }
+        }
+        Err(e) => {
+            eprintln!("warning: cannot read directory {dir:?}: {e}");
+            unread.push(rel.to_string());
+        }
+    }
+    out.sort_by_key(|e| e.file_name());
+    out.into_iter()
 }
 
 /// Scan `opts.root` and return every record, sorted by path (directories
@@ -77,196 +170,139 @@ pub fn scan_records(opts: &ScanOptions) -> Result<Vec<FileRecord>, String> {
 
 /// Perform a full scan of `opts.root`, emitting NDJSON lines to `out`.
 /// Entries are collected and sorted before emission for deterministic output.
-pub fn scan_and_emit<W: Write>(opts: &ScanOptions, out: &mut W) {
-    let records = match scan_records(opts) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return;
-        }
-    };
-    for record in &records {
-        let line = record.to_json_line();
-        if let Err(e) = writeln!(out, "{line}") {
-            eprintln!("error: failed to write output: {e}");
-            return;
-        }
+/// `Err` when the root is unusable or the output cannot be written.
+pub fn scan_and_emit<W: Write>(opts: &ScanOptions, out: &mut W) -> Result<(), String> {
+    for record in scan_records(opts)? {
+        writeln!(out, "{}", record.to_json_line())
+            .map_err(|e| format!("failed to write output: {e}"))?;
     }
+    out.flush()
+        .map_err(|e| format!("failed to write output: {e}"))
 }
 
-fn scan_dir(
+/// An entry worth reporting.
+struct Item {
+    record: FileRecord,
+    /// Where to read it from (extended-length form on Windows).
+    real_path: PathBuf,
+    /// Canonical target, when it is a followed symlink.
+    link: Option<PathBuf>,
+}
+
+/// Turns a directory entry into a record; `None` when it is skipped (hidden,
+/// excluded, unfollowed link, unreadable …). Unreadable ones go to `unread`.
+fn examine(
     root: &Path,
-    dir: &Path,
-    depth: u32,
+    entry: &std::fs::DirEntry,
     opts: &ScanOptions,
-    visited: &mut HashSet<PathBuf>,
-    visit: &mut dyn FnMut(FileRecord) -> bool,
-) -> bool {
-    if let Some(max) = opts.max_depth {
-        if depth > max {
-            return true;
-        }
+    visited: &HashSet<PathBuf>,
+    unread: &mut Vec<String>,
+) -> Option<Item> {
+    let entry_path = entry.path();
+
+    // Get file name as string; skip if it can't be represented
+    let Ok(file_name) = entry.file_name().into_string() else {
+        eprintln!("warning: skipping entry with non-UTF-8 name: {entry_path:?}");
+        return None;
+    };
+
+    // A full-width slash (U+FF0F) is an ordinary character in a file
+    // name, not a separator: the name is kept verbatim so the path still
+    // resolves on disk (§3.2).
+
+    // Skip hidden files/dirs when requested
+    if opts.skip_hidden && file_name.starts_with('.') {
+        return None;
     }
 
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
+    // Skip excluded names (and, for directories, everything inside)
+    if opts.excluded(&file_name) || (opts.skip)(&entry_path) {
+        return None;
+    }
+
+    // Reserved device names (CON, NUL, aux.c …) cannot be opened reliably on
+    // Windows; elsewhere they are ordinary names.
+    if cfg!(windows) && is_windows_reserved_name(&file_name) {
+        eprintln!("warning: skipping Windows reserved name {entry_path:?}");
+        return None;
+    }
+
+    // Get metadata — of the link itself, not its target
+    let symlink_meta = match entry.metadata() {
+        Ok(m) => m,
+        // Deleted between listing and now: simply not there any more.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            eprintln!("warning: cannot read directory {:?}: {e}", dir);
-            return true;
+            eprintln!("warning: cannot read metadata for {entry_path:?}: {e}");
+            // File or folder? Unknown, so keep both spellings.
+            if let Some(p) = build_relative_path(root, &entry_path, &file_name, false) {
+                unread.push(format!("{p}/"));
+                unread.push(p);
+            }
+            return None;
         }
     };
 
-    // Collect entries first to sort them
-    let mut dir_entries: Vec<std::fs::DirEntry> = Vec::new();
-    for entry_result in entries {
-        match entry_result {
-            Ok(e) => dir_entries.push(e),
+    // Decide whether to follow this symlink
+    let (meta, link) = if symlink_meta.file_type().is_symlink() {
+        if !opts.follow_symlinks {
+            return None;
+        }
+        match entry_path.canonicalize() {
+            Ok(canon) => {
+                if visited.contains(&canon) {
+                    eprintln!("warning: symlink loop detected at {entry_path:?}, skipping");
+                    return None;
+                }
+                match std::fs::metadata(&entry_path) {
+                    Ok(m) => (m, Some(canon)),
+                    Err(e) => {
+                        eprintln!("warning: cannot follow symlink {entry_path:?}: {e}");
+                        return None;
+                    }
+                }
+            }
             Err(e) => {
-                eprintln!("warning: error reading entry in {:?}: {e}", dir);
+                eprintln!("warning: cannot canonicalize symlink {entry_path:?}: {e}");
+                return None;
             }
         }
+    } else {
+        (symlink_meta, None)
+    };
+
+    let is_dir = meta.is_dir();
+    let Some(relative) = build_relative_path(root, &entry_path, &file_name, is_dir) else {
+        eprintln!("warning: cannot build relative path for {entry_path:?}, skipping");
+        return None;
+    };
+
+    // Enforce max_path_length on the relative path (in bytes)
+    if relative.len() > opts.max_path_length {
+        eprintln!(
+            "warning: path too long ({} bytes), skipping: {relative}",
+            relative.len()
+        );
+        return None;
     }
-    // Sort entries for deterministic order within each directory
-    dir_entries.sort_by_key(|e| e.file_name());
 
-    for entry in dir_entries {
-        let entry_path = entry.path();
+    // Apply Windows long-path prefix when building the real path to open
+    #[cfg(windows)]
+    let real_path = crate::windows::to_extended_path(&entry_path);
+    #[cfg(not(windows))]
+    let real_path = entry_path;
 
-        // Get file name as string; skip if it can't be represented
-        let file_name = match entry.file_name().into_string() {
-            Ok(s) => s,
-            Err(_) => {
-                eprintln!("warning: skipping entry with non-UTF-8 name in {:?}", dir);
-                continue;
-            }
-        };
-
-        // A full-width slash (U+FF0F) is an ordinary character in a file
-        // name, not a separator: the name is kept verbatim so the path still
-        // resolves on disk (§3.2).
-
-        // Skip hidden files/dirs when requested
-        if opts.skip_hidden && file_name.starts_with('.') {
-            continue;
-        }
-
-        // Skip excluded names (and, for directories, everything inside)
-        if opts.excluded(&file_name) {
-            continue;
-        }
-
-        // Skip Windows reserved names (portable check, but only matters on Windows)
-        if is_windows_reserved_name(&file_name) {
-            eprintln!("warning: skipping Windows reserved name {:?}", entry_path);
-            continue;
-        }
-
-        // Get metadata — use symlink_metadata so we can inspect the link itself
-        let symlink_meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("warning: cannot read metadata for {:?}: {e}", entry_path);
-                continue;
-            }
-        };
-
-        let is_symlink = symlink_meta.file_type().is_symlink();
-
-        // Decide whether to follow this symlink
-        let (meta, canonical) = if is_symlink {
-            if !opts.follow_symlinks {
-                // Skip the symlink entirely
-                continue;
-            }
-            match entry_path.canonicalize() {
-                Ok(canon) => {
-                    if visited.contains(&canon) {
-                        eprintln!(
-                            "warning: symlink loop detected at {:?}, skipping",
-                            entry_path
-                        );
-                        continue;
-                    }
-                    match std::fs::metadata(&entry_path) {
-                        Ok(m) => (m, Some(canon)),
-                        Err(e) => {
-                            eprintln!("warning: cannot follow symlink {:?}: {e}", entry_path);
-                            continue;
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("warning: cannot canonicalize symlink {:?}: {e}", entry_path);
-                    continue;
-                }
-            }
-        } else {
-            (symlink_meta, None)
-        };
-
-        let is_dir = meta.is_dir();
-
-        // Build the relative path string
-        let relative = match build_relative_path(root, &entry_path, &file_name, is_dir) {
-            Some(p) => p,
-            None => {
-                eprintln!(
-                    "warning: cannot build relative path for {:?}, skipping",
-                    entry_path
-                );
-                continue;
-            }
-        };
-
-        // Enforce max_path_length on the relative path (in bytes)
-        if relative.len() > opts.max_path_length {
-            eprintln!(
-                "warning: path too long ({} bytes), skipping: {relative}",
-                relative.len()
-            );
-            continue;
-        }
-
-        // Apply Windows long-path prefix when building the real path to open
-        #[cfg(windows)]
-        let real_path = crate::windows::to_extended_path(&entry_path);
-        #[cfg(not(windows))]
-        let real_path = entry_path.clone();
-
-        let modified_at_fs = system_time_to_utc(meta.modified().ok());
-        let created_at_fs = get_created_at(&meta);
-
-        let size_bytes = if is_dir { None } else { Some(meta.len()) };
-
-        if !visit(FileRecord {
+    Some(Item {
+        record: FileRecord {
             path: relative,
             is_dir,
-            size_bytes,
-            modified_at_fs,
-            created_at_fs,
-        }) {
-            return false;
-        }
-
-        // Recurse into directory
-        if is_dir {
-            let recurse_path = if let Some(ref canon) = canonical {
-                // Following a symlink: track canonical path to detect loops
-                visited.insert(canon.clone());
-                real_path.clone()
-            } else {
-                real_path.clone()
-            };
-            let keep_going = scan_dir(root, &recurse_path, depth + 1, opts, visited, visit);
-            if let Some(ref canon) = canonical {
-                visited.remove(canon);
-            }
-            if !keep_going {
-                return false;
-            }
-        }
-    }
-    true
+            size_bytes: if is_dir { None } else { Some(meta.len()) },
+            modified_at_fs: system_time_to_utc(meta.modified().ok()),
+            created_at_fs: get_created_at(&meta),
+        },
+        real_path,
+        link,
+    })
 }
 
 /// Build the relative path string from root to entry, using forward slashes.
@@ -436,7 +472,7 @@ mod tests {
             seen < 2
         })
         .unwrap();
-        assert!(!done);
+        assert!(!done.completed);
         assert_eq!(seen, 2);
         assert!(walk(&ScanOptions::new(tmp.path().join("keep/a.txt")), |_| true).is_err());
     }
@@ -460,10 +496,11 @@ mod tests {
             max_path_length: 32767,
             follow_symlinks,
             exclude: Vec::new(),
+            skip: |_| false,
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        scan_and_emit(&opts, &mut buf);
+        scan_and_emit(&opts, &mut buf).unwrap();
 
         let output = String::from_utf8(buf).unwrap();
         output
@@ -743,28 +780,45 @@ mod tests {
     }
 
     #[test]
-    fn test_permission_denied_dir_continues() {
-        // We can't easily remove permissions in a test without root,
-        // so we test the scanner on a dir that doesn't exist (which also errors
-        // gracefully). We confirm the scan does not panic.
+    fn unreadable_places_are_reported_not_fatal() {
         let tmp = TempDir::new().unwrap();
         fs::write(tmp.path().join("good.txt"), b"ok").unwrap();
+        fs::create_dir(tmp.path().join("later")).unwrap();
+        // Removing a folder right after it was reported makes listing it fail
+        // the way an unreadable one does — also when the tests run as root.
+        let mut seen = Vec::new();
+        let report = walk(&ScanOptions::new(tmp.path()), |r| {
+            if r.path == "later/" {
+                fs::remove_dir(tmp.path().join("later")).unwrap();
+            }
+            seen.push(r.path);
+            true
+        })
+        .unwrap();
+        assert!(report.completed);
+        assert_eq!(seen, ["good.txt", "later/"]);
+        assert_eq!(report.unread, ["later/"]);
+    }
 
-        let opts = ScanOptions {
-            root: tmp.path().to_path_buf(),
-            max_depth: None,
-            skip_hidden: false,
-            max_path_length: 32767,
-            follow_symlinks: false,
-            exclude: Vec::new(),
-        };
-
-        let mut buf: Vec<u8> = Vec::new();
-        // Should not panic
-        scan_and_emit(&opts, &mut buf);
-
-        let output = String::from_utf8(buf).unwrap();
-        assert!(output.contains("good.txt"), "good.txt must still appear");
+    #[test]
+    fn skip_by_path_and_unusable_root() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("data/x")).unwrap();
+        fs::create_dir_all(root.join("lib/data")).unwrap();
+        let mut opts = ScanOptions::new(&root);
+        opts.skip = |p| p.ends_with("data") && !p.ends_with("lib/data");
+        let got: Vec<String> = scan_records(&opts)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(
+            got,
+            ["lib/", "lib/data/"],
+            "only that exact path is skipped"
+        );
+        assert!(scan_and_emit(&ScanOptions::new(root.join("nope")), &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -803,10 +857,11 @@ mod tests {
             max_path_length: 32767,
             follow_symlinks: false,
             exclude: Vec::new(),
+            skip: |_| false,
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        scan_and_emit(&opts, &mut buf);
+        scan_and_emit(&opts, &mut buf).unwrap();
 
         let output = String::from_utf8(buf).unwrap();
         for line in output.lines() {
@@ -852,10 +907,11 @@ mod tests {
             max_path_length: 50,
             follow_symlinks: false,
             exclude: Vec::new(),
+            skip: |_| false,
         };
 
         let mut buf: Vec<u8> = Vec::new();
-        scan_and_emit(&opts, &mut buf);
+        scan_and_emit(&opts, &mut buf).unwrap();
 
         let output = String::from_utf8(buf).unwrap();
         let paths: Vec<String> = output

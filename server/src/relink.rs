@@ -151,6 +151,15 @@ pub fn forget(c: &Connection, storage_id: i64, ids: &[i64], all_unused: bool) ->
         )?;
         c.execute("DELETE FROM files WHERE id=?", [id])?;
     }
+    if !targets.is_empty() {
+        // Covers are stored as `file:<id>`, and SQLite reuses ids: a dangling
+        // one would later show some unrelated new file.
+        c.execute(
+            "UPDATE files SET thumbnail_path=NULL WHERE thumbnail_path LIKE 'file:%'
+               AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS INTEGER))",
+            [],
+        )?;
+    }
     Ok(targets.len() as i64)
 }
 
@@ -327,12 +336,20 @@ mod tests {
                  INSERT INTO field_types(id,name) VALUES (1,'t');
                  INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'v','/1/');
                  INSERT INTO files(id,storage_id,path,path_status) VALUES (1,1,'gone.txt','missing'),(2,1,'tagged.txt','missing'),(3,1,'here.txt','ok');
-                 INSERT INTO file_fields VALUES (2,1,1);",
+                 INSERT INTO file_fields VALUES (2,1,1);
+                 INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',1,'file:1'),(9,1,'B/',1,'file:3');",
             )?;
             assert_eq!(forget(c, 1, &[3], true)?, 1); // here.txt untouched; gone.txt removed
             assert_eq!(forget(c, 1, &[2], false)?, 1);
             let n: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
-            assert_eq!(n, 1);
+            assert_eq!(n, 3);
+            // the cover that pointed at gone.txt is dropped, the other kept
+            let covers: String = c.query_row(
+                "SELECT group_concat(path || coalesce(thumbnail_path, '-')) FROM (SELECT * FROM files WHERE is_dir ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(covers, "A/-,B/file:3");
             Ok(())
         })
         .unwrap();

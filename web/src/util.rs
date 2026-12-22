@@ -183,7 +183,13 @@ pub fn zh_error(msg: &str) -> String {
         "root_path is required" => "請輸入根目錄路徑",
         "root_path must be an absolute path" => "根目錄必須是絕對路徑",
         "run 2FA setup first" => "請先開始設定兩步驟驗證",
-        "the cover must be an image file" | "thumbnail must be a file" => "封面必須是圖片檔",
+        "not a regular file" => "這不是一般檔案，無法開啟",
+        "scan failed" => "伺服器發生錯誤，請查看伺服器紀錄",
+        "the cover must be an image file" => "封面必須是圖片檔",
+        "the folder cannot be read" => "伺服器無法讀取這個資料夾，請檢查權限",
+        "the storage folder is empty; nothing was marked missing" => {
+            "根目錄是空的（磁碟沒有掛載？），因此沒有把任何項目標為遺失"
+        }
         "the new path must be the same kind (file or folder)" => {
             "新位置必須是同一種項目（檔案對檔案、資料夾對資料夾）"
         }

@@ -21,8 +21,9 @@ pub const ADMIN_PASS: &str = "admin-pass-123";
 
 pub struct Env {
     pub _dir: tempfile::TempDir,
-    /// Direct database access, for arranging and inspecting state.
+    /// Direct access, for arranging and inspecting state.
     pub db: Db,
+    pub state: AppState,
     pub app: Router,
     pub root: String,
 }
@@ -59,9 +60,10 @@ pub fn setup_with(f: impl FnOnce(&mut Config)) -> Env {
     let keys = KeyRing::new(&generate_key(), &[]).unwrap();
     let state = AppState::new(cfg, db, keys, b"0123456789abcdef0123456789abcdef").unwrap();
     state.bootstrap("admin", ADMIN_PASS).unwrap();
-    let app = router(state).layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 5555))));
+    let app = router(state.clone()).layer(MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 5555))));
     Env {
         db: handle,
+        state,
         root: root.to_string_lossy().into_owned(),
         app,
         _dir: dir,

@@ -89,7 +89,7 @@ impl Config {
             trust_proxy: e.hops("TRUST_PROXY"),
             api_rate_per_sec: e.parse("API_RATE_PER_SEC", 30.0),
             api_rate_burst: e.parse("API_RATE_BURST", 150.0),
-            web_dist: PathBuf::from(env_or("WEB_DIST", "web/dist")),
+            web_dist: web_dist(),
             audit_retention_days: e.parse("AUDIT_RETENTION_DAYS", 365),
             thumb_cache_mb: e.parse("THUMB_CACHE_MB", 512),
             cookie_secure: e.bool("COOKIE_SECURE", false),
@@ -142,6 +142,58 @@ fn env_or(k: &str, def: &str) -> String {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| def.to_string())
+}
+
+/// Where the built web UI is: `WEB_DIST`, else the first place that has one —
+/// the source tree's `web/dist`, or `web` beside the program, as in the
+/// release archives.
+fn web_dist() -> PathBuf {
+    let set = env("WEB_DIST");
+    if !set.is_empty() {
+        return set.into();
+    }
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("web")));
+    let default = PathBuf::from("web/dist");
+    [Some(default.clone()), beside, Some("web".into())]
+        .into_iter()
+        .flatten()
+        .find(|d| d.join("index.html").is_file())
+        .unwrap_or(default)
+}
+
+/// Loads `.env` from the working directory into the environment, as Docker
+/// Compose does for the container. Variables that are already set win. Call it
+/// first thing in `main`, before other threads exist.
+pub fn load_env_file() {
+    let Ok(text) = std::fs::read_to_string(".env") else {
+        return;
+    };
+    for (k, v) in parse_env_file(&text) {
+        if std::env::var_os(&k).is_none() {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
+/// `KEY=value` lines; blank lines and `#` comments are skipped, and one pair
+/// of matching quotes around the value is removed.
+fn parse_env_file(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .filter(|(k, _)| !k.trim().is_empty())
+        .map(|(k, v)| {
+            let v = v.trim();
+            let v = ['"', '\'']
+                .iter()
+                .find_map(|q| v.strip_prefix(*q)?.strip_suffix(*q))
+                .unwrap_or(v);
+            (k.trim().to_string(), v.to_string())
+        })
+        .collect()
 }
 
 /// The listen address (also what `healthcheck` probes).
@@ -242,6 +294,24 @@ mod tests {
         assert_eq!(parse_duration("abc"), None);
         assert_eq!(parse_duration("10"), None);
         assert_eq!(parse_duration("99999999999999999999h"), None);
+    }
+
+    #[test]
+    fn env_file_lines() {
+        let got = parse_env_file(
+            "# comment\n\nA=1\n B = two words \nC=\"q=u#oted\"\nexport D='x'\nEMPTY=\nnonsense\n",
+        );
+        let want = [
+            ("A", "1"),
+            ("B", "two words"),
+            ("C", "q=u#oted"),
+            ("D", "x"),
+            ("EMPTY", ""),
+        ];
+        assert_eq!(got.len(), want.len());
+        for ((k, v), (wk, wv)) in got.iter().zip(want) {
+            assert_eq!((k.as_str(), v.as_str()), (wk, wv));
+        }
     }
 
     #[test]

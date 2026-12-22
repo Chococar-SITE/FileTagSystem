@@ -14,11 +14,13 @@ use std::time::Duration;
 use std::time::{Instant, SystemTime};
 
 const TICK: Duration = Duration::from_secs(5 * 60);
+const HOUR: Duration = Duration::from_secs(3600);
 
 /// Runs forever; spawn it once.
 pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
     let mut tick = tokio::time::interval(TICK);
-    let (mut last_evict, mut last_purge): (Option<Instant>, Option<Instant>) = (None, None);
+    let (mut last_evict, mut last_purge, mut last_backup) =
+        (None::<Instant>, None::<Instant>, None::<Instant>);
     loop {
         tick.tick().await;
         let (db2, jobs2) = (db.clone(), jobs.clone());
@@ -29,7 +31,7 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
             Err(e) => tracing::warn!("scheduled rescans task: {e}"),
             _ => {}
         }
-        if last_evict.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+        if last_evict.is_none_or(|t| t.elapsed() >= HOUR) {
             last_evict = Some(Instant::now());
             let dir = cfg.data_dir.join("thumbnails");
             let cap = cfg.thumb_cache_mb.saturating_mul(1 << 20);
@@ -38,7 +40,7 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
                 _ => {}
             }
         }
-        if last_purge.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600)) {
+        if last_purge.is_none_or(|t| t.elapsed() >= 24 * HOUR) {
             last_purge = Some(Instant::now());
             let (db2, days) = (db.clone(), cfg.audit_retention_days);
             match tokio::task::spawn_blocking(move || purge(&db2, days, clock::now())).await {
@@ -48,18 +50,44 @@ pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
                 Ok(Err(e)) => tracing::warn!("purge: {e}"),
                 Err(e) => tracing::warn!("purge task: {e}"),
             }
-            if cfg.backup_keep > 0 {
-                let (db2, dir, keep) = (db.clone(), cfg.data_dir.join("backups"), cfg.backup_keep);
-                match tokio::task::spawn_blocking(move || backup(&db2, &dir, keep, clock::now()))
-                    .await
-                {
-                    Ok(Ok(p)) => tracing::info!("backup: wrote {}", p.display()),
-                    Ok(Err(e)) => tracing::warn!("backup: {e}"),
-                    Err(e) => tracing::warn!("backup task: {e}"),
-                }
+        }
+        if cfg.backup_keep > 0 && last_backup.is_none_or(|t| t.elapsed() >= HOUR) {
+            last_backup = Some(Instant::now());
+            let (db2, dir, keep) = (db.clone(), cfg.data_dir.join("backups"), cfg.backup_keep);
+            let run = move || {
+                backup_due(&dir)
+                    .then(|| backup(&db2, &dir, keep, clock::now()))
+                    .transpose()
+            };
+            match tokio::task::spawn_blocking(run).await {
+                Ok(Ok(Some(p))) => tracing::info!("backup: wrote {}", p.display()),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => tracing::warn!("backup: {e}"),
+                Err(e) => tracing::warn!("backup task: {e}"),
             }
         }
     }
+}
+
+fn is_snapshot(p: &Path, ext: &str) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("filetag-") && n.ends_with(ext))
+}
+
+/// Is the newest snapshot a day old (or is there none)? Judged by the files,
+/// not by uptime: a server that keeps restarting would otherwise replace a
+/// week of history with copies from the last few minutes.
+pub fn backup_due(dir: &Path) -> bool {
+    let newest = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| is_snapshot(&e.path(), ".db"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max();
+    // A time in the future (clock set back) counts as old.
+    newest.is_none_or(|t| t.elapsed().map_or(true, |age| age >= 24 * HOUR))
 }
 
 /// Writes a consistent snapshot of the live database to
@@ -78,28 +106,15 @@ pub fn backup(
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let path = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
-    if path.exists() {
-        std::fs::remove_file(&path)?; // VACUUM INTO refuses an existing file
-    }
-    let target = path.to_string_lossy().into_owned();
-    db.read_sync(|c| {
-        c.execute("VACUUM INTO ?", [&target])?;
-        Ok(())
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    let mut snaps: Vec<_> = std::fs::read_dir(dir)?
+    db.read_sync(|c| crate::db::snapshot(c, &path))?;
+    let (mut snaps, rest): (Vec<_>, Vec<_>) = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("filetag-") && n.ends_with(".db"))
-        })
-        .collect();
+        .partition(|p| is_snapshot(p, ".db"));
+    // Left behind if the server was killed while writing one.
+    for tmp in rest.iter().filter(|p| is_snapshot(p, ".db.tmp")) {
+        let _ = std::fs::remove_file(tmp);
+    }
     snaps.sort(); // stamps sort chronologically
     let excess = snaps.len().saturating_sub(keep);
     for old in &snaps[..excess] {
@@ -194,10 +209,13 @@ pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::erro
             Some(last) => now - last >= clock::Duration::hours(i64::from(hours)),
             None => true,
         };
-        if !due || jobs.is_running(st.id) {
+        // A failed or cancelled scan waits for its next turn; without this it
+        // would be started again on every tick.
+        let interval = HOUR * hours;
+        if !due || jobs.is_running(st.id) || jobs.gave_up_within(st.id, interval) {
             continue;
         }
-        let root = db.read_sync(|c| catalog::provider(c, st.id)?.local_path(""));
+        let root = catalog::provider(&st).and_then(|p| p.local_path(""));
         match root {
             Ok(root) => {
                 if jobs
@@ -270,6 +288,19 @@ mod tests {
             let mode = std::fs::metadata(&written[3]).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0);
         }
+        // A restart right after a backup does not write (and rotate) again.
+        assert!(!backup_due(&dir));
+        let day_old = SystemTime::now() - 25 * HOUR;
+        for p in &written[2..] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(day_old)
+                .unwrap();
+        }
+        assert!(backup_due(&dir));
+        assert!(backup_due(&d.path().join("none-yet")));
     }
 
     #[test]
@@ -331,5 +362,17 @@ mod tests {
         assert!(jobs.is_running(2) || jobs.status(2).state == "done");
         assert_eq!(jobs.status(1).state, "idle");
         assert_eq!(jobs.status(3).state, "idle");
+
+        // A failing scan is not retried on every tick.
+        std::fs::remove_dir(&root).unwrap();
+        let jobs = Jobs::default();
+        db.write_sync(|c| Ok(c.execute("UPDATE storage_providers SET last_scan_at=NULL", [])?))
+            .unwrap();
+        assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 2);
+        while jobs.is_running(2) || jobs.is_running(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs.status(2).state, "error");
+        assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 0);
     }
 }

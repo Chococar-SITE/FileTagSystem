@@ -16,6 +16,56 @@ pub struct FileInfo {
     pub modified: Option<time::OffsetDateTime>,
 }
 
+/// The server's own files — database, backups, thumbnails, key files. If a
+/// storage root happens to contain them (`/`, or the folder the server runs
+/// in), they must stay out of reach: whoever may read that storage could
+/// otherwise download the master key and every password hash.
+#[derive(Debug, Default)]
+pub struct PrivatePaths {
+    /// Files and folders, with everything below.
+    paths: Vec<PathBuf>,
+    /// The database: also its `-wal`, `-shm` and `.bak-v*` siblings.
+    db: Option<PathBuf>,
+}
+
+impl PrivatePaths {
+    pub fn new(db: &Path, paths: &[PathBuf]) -> Self {
+        // Resolve the parent, so files that do not exist yet are covered too.
+        let real = |p: &Path| -> Option<PathBuf> {
+            let name = p.file_name()?;
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
+            let dir = std::fs::canonicalize(dir.unwrap_or(Path::new("."))).ok()?;
+            Some(dir.join(name))
+        };
+        PrivatePaths {
+            paths: paths.iter().filter_map(|p| real(p)).collect(),
+            db: real(db),
+        }
+    }
+
+    /// Is the canonical path `p` one of them?
+    pub fn contains(&self, p: &Path) -> bool {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.paths.iter().any(|x| p.starts_with(x))
+            || self.db.as_deref().is_some_and(|db| {
+                p.parent() == db.parent()
+                    && matches!((name(p), name(db)), (Some(p), Some(db)) if p.starts_with(&db))
+            })
+    }
+}
+
+static PRIVATE: std::sync::OnceLock<PrivatePaths> = std::sync::OnceLock::new();
+
+/// Declares the server's own files, once, at startup.
+pub fn set_private(p: PrivatePaths) {
+    let _ = PRIVATE.set(p);
+}
+
+/// Whether the canonical path `p` belongs to the server itself.
+pub fn is_private(p: &Path) -> bool {
+    PRIVATE.get().is_some_and(|x| x.contains(p))
+}
+
 pub trait Provider: Send + Sync {
     fn kind(&self) -> &'static str;
     fn root(&self) -> &Path;
@@ -75,6 +125,9 @@ impl LocalProvider {
             Ok(real) => {
                 if !real.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
+                }
+                if is_private(&real) {
+                    return Err(Error::NotFound);
                 }
             }
             Err(_) => {
@@ -209,9 +262,13 @@ impl Provider for LocalProvider {
         let rd = std::fs::read_dir(&abs)?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
+        let real_dir = std::fs::canonicalize(&abs)?;
         let mut out = Vec::new();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
+            if is_private(&real_dir.join(entry.file_name())) {
+                continue;
+            }
             // Follow symlinks for the type, but skip ones escaping the root.
             let name = entry.file_name().to_string_lossy().into_owned();
             let child_rel = if base.is_empty() {
@@ -245,9 +302,14 @@ impl Provider for LocalProvider {
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
         let abs = self.resolve(rel)?;
         // Check first: Windows refuses to open() a directory ("access
-        // denied"), which would otherwise surface as a 500.
-        if std::fs::metadata(&abs)?.is_dir() {
+        // denied"), which would otherwise surface as a 500, and opening a
+        // named pipe would block until somebody writes to it.
+        let kind = std::fs::metadata(&abs)?.file_type();
+        if kind.is_dir() {
             return Err(Error::IsDir);
+        }
+        if !kind.is_file() {
+            return Err(Error::invalid("not a regular file"));
         }
         let f = File::open(abs)?;
         self.verify_opened(&f)?;
@@ -292,6 +354,33 @@ mod tests {
         std::fs::write(d.path().join("secret.txt"), b"s").unwrap();
         let p = LocalProvider::new(&root).unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn the_servers_own_files_are_private() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::create_dir(root.join("keys")).unwrap();
+        let private = PrivatePaths::new(
+            &d.path().join("filetag.db"),
+            &[
+                d.path().join("thumbnails"),
+                d.path().join("keys/master.key"),
+            ],
+        );
+        for p in [
+            "filetag.db",
+            "filetag.db-wal",
+            "filetag.db.bak-v4",
+            "thumbnails",
+            "thumbnails/ab/x.png",
+            "keys/master.key",
+        ] {
+            assert!(private.contains(&root.join(p)), "{p}");
+        }
+        for p in ["library/a.txt", "sub/filetag.db", "keys", "thumbnails2"] {
+            assert!(!private.contains(&root.join(p)), "{p}");
+        }
     }
 
     #[cfg(target_os = "linux")]
