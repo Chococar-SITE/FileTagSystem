@@ -140,6 +140,10 @@ pub fn zh_error(msg: &str) -> String {
         }
         "at least one filter is required" => "請至少選一個條件",
         "at most 200 excluded names" => "略過的名稱最多 200 個",
+        "at most 20 filters" => "條件最多 20 個，請先移除幾個",
+        "at most 50 changes per batch" => "一次最多套用或移除 50 個標籤",
+        "at most 2000 targets per batch" => "一次最多選取 2000 個項目",
+        "email too long" => "Email 太長（最多 254 字）",
         "cannot deactivate yourself" => "不能停用自己的帳號",
         "cannot delete yourself" => "不能刪除自己的帳號",
         "cannot grant permissions beyond your own" => "不能授予超過自己擁有的權限",

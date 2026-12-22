@@ -16,9 +16,24 @@ use filetag_shared::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
 
 const MAX_BATCH: usize = 2000;
+
+/// Values and fields that one batch may apply and remove, together. Each takes
+/// a statement of its own over all targets, and nobody else can write (or sign
+/// in) meanwhile. The web UI sends one at a time.
+const MAX_CHANGES: usize = 50;
+
+/// `list` without repeats. The last of them stays where it is: of the values
+/// for a single-value field, the last one wins.
+fn distinct<T: Copy + Eq + Hash>(list: &mut Vec<T>) {
+    let mut seen = HashSet::new();
+    list.reverse();
+    list.retain(|x| seen.insert(*x));
+    list.reverse();
+}
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -220,7 +235,7 @@ pub async fn tag_by_path(
 pub async fn batch(
     State(state): State<AppState>,
     p: Principal,
-    Json(req): Json<BatchTagRequest>,
+    Json(mut req): Json<BatchTagRequest>,
 ) -> ApiResult<StatusCode> {
     if req.targets.is_empty() {
         return Err(Error::invalid("no targets").into());
@@ -228,8 +243,15 @@ pub async fn batch(
     if req.targets.len() > MAX_BATCH {
         return Err(Error::invalid(format!("at most {MAX_BATCH} targets per batch")).into());
     }
-    if req.apply.is_empty() && req.remove.is_empty() && req.remove_values.is_empty() {
+    distinct(&mut req.apply);
+    distinct(&mut req.remove);
+    distinct(&mut req.remove_values);
+    let changes = req.apply.len() + req.remove.len() + req.remove_values.len();
+    if changes == 0 {
         return Err(Error::invalid("nothing to do").into());
+    }
+    if changes > MAX_CHANGES {
+        return Err(Error::invalid(format!("at most {MAX_CHANGES} changes per batch")).into());
     }
     // Per storage: load the rules once, check the names, look them up, and
     // check again what they resolved to (as in `AppState::stat_for`).

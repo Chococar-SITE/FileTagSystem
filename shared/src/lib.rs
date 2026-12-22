@@ -542,7 +542,7 @@ pub struct Usage {
 
 // ── tag application (§5.9, §5.11) ────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldRef {
     pub field_type_id: i64,
     pub field_value_id: i64,
@@ -683,8 +683,8 @@ impl SearchQuery {
         out
     }
 
-    /// Inverse of [`to_pairs`](Self::to_pairs); unknown keys are ignored and
-    /// filters stop at the first gap.
+    /// Inverse of [`to_pairs`](Self::to_pairs); unknown keys and repeated
+    /// filters are ignored, and filters stop at the first gap.
     pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         use std::collections::HashMap;
         let map: HashMap<&str, &str> = pairs.into_iter().collect();
@@ -710,11 +710,14 @@ impl SearchQuery {
                 map.get(format!("filters[{i}][strict]").as_str()),
                 Some(&"1") | Some(&"true")
             );
-            q.filters.push(SearchFilter {
+            let filter = SearchFilter {
                 field_type_id: ft,
                 field_value_id: fv,
                 strict,
-            });
+            };
+            if !q.filters.contains(&filter) {
+                q.filters.push(filter);
+            }
         }
         q
     }
@@ -895,6 +898,13 @@ mod tests {
             cursor: None,
         };
         let pairs = q.to_pairs();
+        let back = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        assert_eq!(back, q);
+        let twice = SearchQuery {
+            filters: [&q.filters[..], &q.filters[..]].concat(),
+            ..q.clone()
+        };
+        let pairs = twice.to_pairs();
         let back = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         assert_eq!(back, q);
     }
