@@ -242,7 +242,6 @@ async fn info_at(
         mime: k.mime.into(),
         size,
         streamable: k.streamable,
-        truncated: false,
         archive_supported: path.to_ascii_lowercase().ends_with(".zip"),
         transcode,
     }))
@@ -354,7 +353,7 @@ async fn raw_at(
             header::CONTENT_DISPOSITION,
             content_disposition(file_name(&fpath)),
         )
-        .header(header::CACHE_CONTROL, "private, max-age=300")
+        .header(header::CACHE_CONTROL, "private, no-cache")
         // Frameable only by our own UI (preview drawer); PDFs need the browser
         // viewer, so the sandbox applies to everything else.
         .header("x-frame-options", "SAMEORIGIN")

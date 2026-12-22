@@ -1359,6 +1359,7 @@ async fn copies_are_checked_against_the_version_on_disk() {
     let sid = storage(&mut c, &env.root).await;
     let raw = format!("/api/storages/{sid}/raw?path=GameA/readme.txt");
     let whole = c.get(&raw).await;
+    assert_eq!(whole.headers[header::CACHE_CONTROL], "private, no-cache");
     let etag = whole.headers[header::ETAG].to_str().unwrap().to_string();
 
     let known = format!("\"other\", W/{etag}");

@@ -1440,7 +1440,7 @@ POST   /api/database/move      開始搬移     {password, database}
 影片與音訊**必須支援 HTTP Range**(`206 Partial Content`)以提供 seek 與邊載邊播:
 
 - **本地 Provider**:Server 解析請求的 `Range` 標頭,回應 `Content-Range` 與 `Accept-Ranges: bytes`,並只讀取所需區段,不把整檔載入記憶體。只支援單一區段;格式不對或要求多個區段的 `Range` 予以忽略(RFC 9110)。
-- **快取**:原始檔回應帶強 `ETag`(大小 + 修改時間):`If-None-Match` 相符回 304(並重送安全標頭,因為 304 的標頭會取代瀏覽器保存的);`If-Range` 不相符時忽略 `Range`、送出整個檔案,避免把兩個版本接在一起。
+- **快取**:原始檔回應帶強 `ETag`(大小 + 修改時間)與 `Cache-Control: private, no-cache`,瀏覽器每次都會詢問,換過的檔案立即更新:`If-None-Match` 相符回 304(並重送安全標頭,因為 304 的標頭會取代瀏覽器保存的);`If-Range` 不相符時忽略 `Range`、送出整個檔案,避免把兩個版本接在一起。
 - **雲端 Provider**(未實作):以 302 交由物件儲存自身的 Range 支援處理,或回傳預簽名 URL。
 - **文字預覽**:以位元組上限截斷,`text` 端點回傳 `truncated = true`,讓前端提示「僅顯示開頭部分」。
 
