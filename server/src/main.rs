@@ -4,8 +4,10 @@ use filetag_server::api::{router, AppState};
 use filetag_server::config::Config;
 use filetag_server::crypto::{self, KeyRing};
 use filetag_server::db::Db;
+use filetag_server::error::{Error, Result};
 use filetag_server::storage::PrivatePaths;
 use std::net::SocketAddr;
+use std::path::Path;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -29,7 +31,7 @@ fn recover_admin(username: Option<String>) -> i32 {
         .or_else(|| std::env::var("ADMIN_USERNAME").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin".into());
-    let run = || -> Result<String, String> {
+    let run = || -> std::result::Result<String, String> {
         let cfg = Config::from_env()?;
         if !cfg.db_path.exists() {
             return Err(format!("no database at {}", cfg.db_path.display()));
@@ -49,7 +51,7 @@ fn recover_admin(username: Option<String>) -> i32 {
             )
         })
         .map_err(|e| match e {
-            filetag_server::error::Error::NotFound => format!("no user named {username:?}"),
+            Error::NotFound => format!("no user named {username:?}"),
             e => e.to_string(),
         })?;
         Ok(password)
@@ -118,16 +120,20 @@ async fn serve() {
     }
 }
 
-async fn run() -> filetag_server::error::Result<()> {
-    let cfg = Config::from_env()
-        .map_err(|e| filetag_server::error::Error::internal(format!("configuration: {e}")))?;
-    std::fs::create_dir_all(&cfg.data_dir)?;
+async fn run() -> Result<()> {
+    let cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
+    let made = std::fs::create_dir_all(&cfg.data_dir).map_err(Into::into);
+    at("DATA_DIR", &cfg.data_dir, made)?;
 
     // Master key: env or an out-of-tree keyfile (§7.2).
-    let master = crypto::load_or_create_master_key(&cfg.master_key_b64, &cfg.keyfile_path)?;
+    let master = crypto::load_or_create_master_key(&cfg.master_key_b64, &cfg.keyfile_path);
+    let master = match cfg.master_key_b64.trim() {
+        "" => at("APP_KEYFILE", &cfg.keyfile_path, master)?,
+        _ => master?,
+    };
     let keys = KeyRing::new(&master, &[])?;
-    let jwt_key = load_jwt_key(&cfg)?;
-    let db = Db::open(&cfg.db_path)?;
+    let jwt_key = at("JWT keyfile", &jwt_keyfile(&cfg), load_jwt_key(&cfg))?;
+    let db = at("database", &cfg.db_path, Db::open(&cfg.db_path))?;
     filetag_server::storage::set_private(PrivatePaths::new(
         &cfg.db_path,
         &[
@@ -135,6 +141,7 @@ async fn run() -> filetag_server::error::Result<()> {
             cfg.data_dir.join("thumbnails"),
             cfg.keyfile_path.clone(),
             jwt_keyfile(&cfg),
+            ".env".into(),
         ],
     ));
 
@@ -171,7 +178,9 @@ async fn run() -> filetag_server::error::Result<()> {
         );
     }
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
+    let listener = tokio::net::TcpListener::bind(&cfg.http_addr)
+        .await
+        .map_err(|e| Error::internal(format!("HTTP_ADDR {}: {e}", cfg.http_addr)))?;
     tracing::info!(
         "listening on {} (data dir {})",
         cfg.http_addr,
@@ -210,23 +219,47 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
+/// Names the file a start-up error is about. "Permission denied" alone sends
+/// people searching — most often for a mounted folder that belongs to root.
+fn at<T>(what: &str, path: &Path, r: Result<T>) -> Result<T> {
+    r.map_err(|e| {
+        use rusqlite::ErrorCode::{CannotOpen, ReadOnly};
+        let denied = match &e {
+            Error::Io(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+            Error::Db(e) => matches!(e.sqlite_error_code(), Some(CannotOpen | ReadOnly)),
+            _ => false,
+        };
+        let hint = if denied {
+            " (it must be writable for the user the server runs as; in Docker that is 65532)"
+        } else {
+            ""
+        };
+        Error::internal(format!("{what} {}: {e}{hint}", path.display()))
+    })
+}
+
 fn jwt_keyfile(cfg: &Config) -> std::path::PathBuf {
     cfg.keyfile_path
         .parent()
-        .unwrap_or(std::path::Path::new("."))
+        .unwrap_or(Path::new("."))
         .join("filetag-jwt.key")
 }
 
 /// JWT signing key: `APP_JWT_KEY`, else a keyfile beside the master keyfile.
-fn load_jwt_key(cfg: &Config) -> filetag_server::error::Result<Vec<u8>> {
+fn load_jwt_key(cfg: &Config) -> Result<Vec<u8>> {
     if let Ok(v) = std::env::var("APP_JWT_KEY") {
         if !v.is_empty() {
             return Ok(v.into_bytes());
         }
     }
     let path = jwt_keyfile(cfg);
-    if let Ok(data) = std::fs::read(&path) {
-        return Ok(data);
+    match std::fs::read(&path) {
+        Ok(data) if data.len() >= 32 => return Ok(data),
+        // Cut short, as by a disk that was full. A new one signs everybody
+        // out, no more.
+        Ok(_) => tracing::warn!("{} is damaged; creating a new key", path.display()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
+        Err(_) => {}
     }
     let key = crypto::random_hex(64).into_bytes();
     crypto::write_secret_file(&path, &key)?;

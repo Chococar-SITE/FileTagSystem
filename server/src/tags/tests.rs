@@ -37,6 +37,43 @@ fn storage(c: &Connection) -> i64 {
     c.last_insert_rowid()
 }
 
+/// 32 levels at most, whether by adding or by moving a branch below another;
+/// a deeper tree from an earlier version can still be made flatter.
+#[test]
+fn trees_have_a_depth_limit() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "地點", false);
+        let mut chain = vec![create_value(c, t, None, "1")?.id];
+        for i in 2..=32 {
+            chain.push(create_value(c, t, chain.last().copied(), &i.to_string())?.id);
+        }
+        let deepest = chain.last().copied();
+        assert!(matches!(
+            create_value(c, t, deepest, "33"),
+            Err(Error::Invalid(_))
+        ));
+        // A branch of two levels fits below level 30, not below level 31.
+        let top = create_value(c, t, None, "x")?.id;
+        create_value(c, t, Some(top), "y")?;
+        assert!(matches!(
+            move_value(c, top, Some(chain[30])),
+            Err(Error::Invalid(_))
+        ));
+        move_value(c, top, Some(chain[29]))?;
+
+        c.execute(
+            "INSERT INTO field_values(id,field_type_id,parent_id,value,path)
+             SELECT 9000,field_type_id,id,'old',path||'9000/' FROM field_values WHERE id=?",
+            [deepest],
+        )?;
+        move_value(c, chain[1], None)?;
+        assert_eq!(get_value(c, 9000)?.path.matches('/').count() - 1, 32);
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[test]
 fn tree_paths_move_and_cycle() {
     let (_d, db) = test_db();

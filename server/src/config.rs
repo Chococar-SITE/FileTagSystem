@@ -87,8 +87,8 @@ impl Config {
             login_lockout: e.dur("LOGIN_LOCKOUT", Duration::from_secs(15 * 60)),
             text_preview_cap: e.parse("TEXT_PREVIEW_CAP", 256 * 1024),
             trust_proxy: e.hops("TRUST_PROXY"),
-            api_rate_per_sec: e.parse("API_RATE_PER_SEC", 30.0),
-            api_rate_burst: e.parse("API_RATE_BURST", 150.0),
+            api_rate_per_sec: e.above_zero("API_RATE_PER_SEC", 30.0),
+            api_rate_burst: e.above_zero("API_RATE_BURST", 150.0),
             web_dist: web_dist(),
             audit_retention_days: e.parse("AUDIT_RETENTION_DAYS", 365),
             thumb_cache_mb: e.parse("THUMB_CACHE_MB", 512),
@@ -177,8 +177,9 @@ pub fn load_env_file() {
     }
 }
 
-/// `KEY=value` lines; blank lines and `#` comments are skipped, and one pair
-/// of matching quotes around the value is removed.
+/// `KEY=value` lines, read as Docker Compose does: blank lines and `#`
+/// comments are skipped, also after a value; quotes around it are removed, and
+/// protect a `#` inside.
 fn parse_env_file(text: &str) -> Vec<(String, String)> {
     text.lines()
         .map(str::trim)
@@ -187,10 +188,17 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
         .filter(|(k, _)| !k.trim().is_empty())
         .map(|(k, v)| {
             let v = v.trim();
-            let v = ['"', '\'']
-                .iter()
-                .find_map(|q| v.strip_prefix(*q)?.strip_suffix(*q))
-                .unwrap_or(v);
+            let quoted = ['"', '\''].iter().find_map(|q| {
+                let (inside, rest) = v.strip_prefix(*q)?.rsplit_once(*q)?;
+                let rest = rest.trim_start();
+                (rest.is_empty() || rest.starts_with('#')).then_some(inside)
+            });
+            let v = quoted.unwrap_or_else(|| {
+                let comment =
+                    |(i, _): &(usize, _)| v[..*i].chars().last().is_none_or(char::is_whitespace);
+                let end = v.match_indices('#').find(comment);
+                v[..end.map_or(v.len(), |(i, _)| i)].trim_end()
+            });
             (k.trim().to_string(), v.to_string())
         })
         .collect()
@@ -223,6 +231,12 @@ impl Env {
 
     fn parse<T: std::str::FromStr>(&mut self, k: &str, def: T) -> T {
         self.get(k, def, "a valid number", |v| v.parse().ok())
+    }
+
+    fn above_zero(&mut self, k: &str, def: f64) -> f64 {
+        self.get(k, def, "a number above 0", |v| {
+            v.parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0)
+        })
     }
 
     fn bool(&mut self, k: &str, def: bool) -> bool {
@@ -299,7 +313,8 @@ mod tests {
     #[test]
     fn env_file_lines() {
         let got = parse_env_file(
-            "# comment\n\nA=1\n B = two words \nC=\"q=u#oted\"\nexport D='x'\nEMPTY=\nnonsense\n",
+            "# comment\n\nA=1\n B = two words \nC=\"q=u#oted\"\nexport D='x'\nEMPTY=\nnonsense\n\
+             E=false # why\nF=a#b\nG= # only a comment\nH=\"a # b\" # c\nI=it's\tok\t#x\n",
         );
         let want = [
             ("A", "1"),
@@ -307,6 +322,11 @@ mod tests {
             ("C", "q=u#oted"),
             ("D", "x"),
             ("EMPTY", ""),
+            ("E", "false"),
+            ("F", "a#b"),
+            ("G", ""),
+            ("H", "a # b"),
+            ("I", "it's\tok"),
         ];
         assert_eq!(got.len(), want.len());
         for ((k, v), (wk, wv)) in got.iter().zip(want) {
@@ -329,5 +349,11 @@ mod tests {
         assert_eq!(e.parse("FT_TEST_NUM", 7), 7);
         assert_eq!(e.parse("FT_TEST_UNSET", 9), 9);
         assert_eq!(e.errors.len(), 2, "{:?}", e.errors);
+        for (k, v) in [("NAN", "NaN"), ("ZERO", "0"), ("NEG", "-1"), ("INF", "inf")] {
+            let k = format!("FT_TEST_{k}");
+            std::env::set_var(&k, v);
+            assert_eq!(e.above_zero(&k, 5.0), 5.0, "{v}");
+        }
+        assert_eq!(e.errors.len(), 6, "{:?}", e.errors);
     }
 }

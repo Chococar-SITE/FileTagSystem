@@ -3,8 +3,14 @@
 //! (or stronger) permission on top (§6.3).
 
 use crate::error::{Error, Result};
+use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// A directory entry. `path` is root-relative, forward-slash, and directories
 /// end with `/` (§4.0).
@@ -61,15 +67,19 @@ pub fn set_private(p: PrivatePaths) {
     let _ = PRIVATE.set(p);
 }
 
-/// Whether the canonical path `p` belongs to the server itself.
+/// Whether the canonical path `p` belongs to the server itself, or to the
+/// system's view of running programs: `/proc/self/environ` holds the keys and
+/// passwords the server was started with.
 pub fn is_private(p: &Path) -> bool {
-    PRIVATE.get().is_some_and(|x| x.contains(p))
+    let system = cfg!(unix) && ["/proc", "/sys", "/dev"].iter().any(|d| p.starts_with(d));
+    system || PRIVATE.get().is_some_and(|x| x.contains(p))
 }
 
 pub trait Provider: Send + Sync {
     fn kind(&self) -> &'static str;
     fn root(&self) -> &Path;
-    /// Immediate children of a directory, directories first then by path.
+    /// Immediate children of a directory, directories first, then by name
+    /// with numbers in numeric order.
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>>;
     fn stat(&self, rel: &str) -> Result<FileInfo>;
     /// Opens a regular file for reading (seekable, so HTTP Range works).
@@ -106,48 +116,139 @@ impl LocalProvider {
         })
     }
 
-    /// Validates a relative path and returns the absolute on-disk path.
-    /// Layers: reject NUL/control chars and drive prefixes; normalize `..`
-    /// lexically against a virtual `/`; require lexical containment; require
-    /// symlink-resolved containment (of the path, or its deepest existing
-    /// ancestor) so an in-root symlink cannot point outside.
+    /// Validates a relative path and returns the absolute on-disk path of an
+    /// existing item. Layers: reject NUL/control chars and drive prefixes;
+    /// normalize `..` lexically against a virtual `/`; then walk down one name
+    /// at a time. Each name must be spelled exactly as the folder lists it (see
+    /// [`entry_named`]), and a symlink must lead to a place inside the root.
     pub fn resolve(&self, rel: &str) -> Result<PathBuf> {
         let clean = clean_rel(rel)?;
-        let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+        if !self.root.is_dir() {
+            return Err(Error::conflict("the storage's folder is not available"));
+        }
         let mut abs = self.root.clone();
-        for p in &parts {
-            abs.push(p);
-        }
-        if !abs.starts_with(&self.root) {
-            return Err(Error::PathEscape);
-        }
-        match std::fs::canonicalize(&abs) {
-            Ok(real) => {
+        let mut real = self.real_root.clone();
+        for name in clean.split('/').filter(|s| !s.is_empty()) {
+            let entry = entry_named(&abs, name)?;
+            abs.push(&entry);
+            if std::fs::symlink_metadata(&abs)?.file_type().is_symlink() {
+                real = std::fs::canonicalize(&abs)?;
                 if !real.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
                 }
-                if is_private(&real) {
-                    return Err(Error::NotFound);
-                }
+            } else {
+                real.push(&entry);
             }
-            Err(_) => {
-                let mut anc = abs.parent();
-                while let Some(a) = anc {
-                    if !a.starts_with(&self.root) {
-                        break;
-                    }
-                    if let Ok(real) = std::fs::canonicalize(a) {
-                        if !real.starts_with(&self.real_root) {
-                            return Err(Error::PathEscape);
-                        }
-                        break;
-                    }
-                    anc = a.parent();
-                }
+            if is_private(&real) {
+                return Err(Error::NotFound);
             }
         }
         Ok(abs)
     }
+}
+
+/// What a folder really contains, for [`entry_named`].
+struct Names {
+    /// Hashes of the names that are valid Unicode.
+    plain: HashSet<u64>,
+    /// The others, with the form they are shown in.
+    odd: Vec<(String, OsString)>,
+}
+
+impl Names {
+    fn read(dir: &Path, hasher: &RandomState) -> Result<Names> {
+        let (mut plain, mut odd) = (HashSet::new(), Vec::new());
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            match entry.file_name().into_string() {
+                Ok(name) => {
+                    plain.insert(hasher.hash_one(name.as_str()));
+                }
+                Err(name) => odd.push((name.to_string_lossy().into_owned(), name)),
+            }
+        }
+        Ok(Names { plain, odd })
+    }
+
+    fn find(&self, name: &str, hasher: &RandomState) -> Option<Result<OsString>> {
+        if self.plain.contains(&hasher.hash_one(name)) {
+            return Some(Ok(name.into()));
+        }
+        let mut same = self.odd.iter().filter(|(shown, _)| shown == name);
+        let (_, real) = same.next()?;
+        Some(if same.next().is_some() {
+            Err(Error::invalid(
+                "several names in this folder are not valid Unicode and look the same; rename them on the server",
+            ))
+        } else {
+            Ok(real.clone())
+        })
+    }
+}
+
+/// Recently read folders: their modification time then, and their names.
+#[derive(Default)]
+struct NameCache {
+    dirs: HashMap<PathBuf, (SystemTime, u64, Arc<Names>)>,
+    tick: u64,
+}
+
+/// Folders kept, and names kept in all of them together.
+const CACHED_DIRS: usize = 256;
+const CACHED_NAMES: usize = 500_000;
+
+impl NameCache {
+    fn get(&mut self, dir: &Path, modified: SystemTime) -> Option<Arc<Names>> {
+        self.tick += 1;
+        let (at, used, names) = self.dirs.get_mut(dir)?;
+        *used = self.tick;
+        (*at == modified).then(|| names.clone())
+    }
+
+    fn put(&mut self, dir: &Path, modified: SystemTime, names: Arc<Names>) {
+        self.tick += 1;
+        self.dirs
+            .insert(dir.to_path_buf(), (modified, self.tick, names));
+        let total = |c: &Self| c.dirs.values().map(|d| d.2.plain.len()).sum::<usize>();
+        while self.dirs.len() > CACHED_DIRS || total(self) > CACHED_NAMES {
+            let oldest = self.dirs.iter().min_by_key(|(_, d)| d.1);
+            let Some(dir) = oldest.map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.dirs.remove(&dir);
+        }
+    }
+}
+
+/// The entry of `dir` that is shown as `name`: `name` itself if the folder
+/// lists exactly that, or the one entry whose name is not valid Unicode and
+/// reads so.
+///
+/// Asking the disk for `name` would not do. Windows, macOS and many mounted
+/// drives (exFAT, NTFS, SMB) also answer to other spellings of it — `secret`
+/// for `Secret`, `SECRET~1`, `Secret.`, another Unicode normalization — while
+/// permissions and tags belong to the real one: a rule that denies `Secret/`
+/// would not stop someone who asks for `secret/`.
+fn entry_named(dir: &Path, name: &str) -> Result<OsString> {
+    static CACHE: LazyLock<(RandomState, Mutex<NameCache>)> = LazyLock::new(Default::default);
+    let (hasher, cache) = &*CACHE;
+    let cache = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let modified = std::fs::metadata(dir)?.modified().ok();
+    if let Some(found) = modified
+        .and_then(|m| cache().get(dir, m))
+        .and_then(|names| names.find(name, hasher))
+    {
+        return found;
+    }
+    // Not remembered, changed since, or new to it: look.
+    let names = Arc::new(Names::read(dir, hasher)?);
+    if let Some(m) = modified {
+        // A folder changed just now may change again within the same tick of
+        // its clock (2 s on FAT), which nobody could tell from its time.
+        if m.elapsed().is_ok_and(|age| age > Duration::from_secs(3)) {
+            cache().put(dir, m, names.clone());
+        }
+    }
+    names.find(name, hasher).unwrap_or(Err(Error::NotFound))
 }
 
 impl LocalProvider {
@@ -163,6 +264,9 @@ impl LocalProvider {
             if let Ok(real) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
                 if !real.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
+                }
+                if is_private(&real) {
+                    return Err(Error::NotFound);
                 }
             }
         }
@@ -221,22 +325,15 @@ fn lexical_clean(p: &Path) -> PathBuf {
     out
 }
 
-/// Normalizes a relative path for output: forward slashes, no leading slash,
-/// directories with a trailing slash.
-fn normalize_rel(rel: &str, is_dir: bool) -> String {
-    let s = rel.replace('\\', "/");
-    let s = s.trim_matches('/');
-    if is_dir && !s.is_empty() {
-        format!("{s}/")
-    } else {
-        s.to_string()
-    }
-}
-
+/// `rel` in the form of [`clean_rel`].
 fn to_info(rel: &str, meta: &std::fs::Metadata) -> FileInfo {
     let is_dir = meta.is_dir();
     FileInfo {
-        path: normalize_rel(rel, is_dir),
+        path: if is_dir {
+            normalize_dir(rel)
+        } else {
+            rel.to_string()
+        },
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
         modified: meta
@@ -263,7 +360,7 @@ impl Provider for LocalProvider {
         let base = clean_rel(rel)?;
         let base = base.as_str();
         let real_dir = std::fs::canonicalize(&abs)?;
-        let mut out = Vec::new();
+        let mut out: Vec<FileInfo> = Vec::new();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
             if is_private(&real_dir.join(entry.file_name())) {
@@ -289,7 +386,13 @@ impl Provider for LocalProvider {
             };
             out.push(to_info(&child_rel, &meta));
         }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.path.cmp(&b.path)));
+        out.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| natural_cmp(file_name(&a.path), file_name(&b.path)))
+        });
+        // Names that are not valid Unicode may look the same.
+        out.dedup_by(|a, b| a.path == b.path);
         Ok(out)
     }
 
@@ -404,10 +507,10 @@ mod tests {
         let (_d, p) = tree();
         // `..` collapses against the virtual root, so it stays inside.
         assert_eq!(
-            p.resolve("../../secret.txt").unwrap(),
-            p.root().join("secret.txt")
+            p.resolve("../../top.txt").unwrap(),
+            p.root().join("top.txt")
         );
-        assert!(p.stat("../secret.txt").is_err());
+        assert!(matches!(p.stat("../secret.txt"), Err(Error::NotFound)));
         assert!(matches!(p.resolve("a/\0b"), Err(Error::PathEscape)));
         assert!(matches!(p.resolve("a/\nb"), Err(Error::PathEscape)));
     }
@@ -451,5 +554,101 @@ mod tests {
         assert_eq!(clean_rel("/../x/../../y/").unwrap(), "y");
         assert!(matches!(p.open("a/"), Err(Error::IsDir)));
         assert!(matches!(p.stat("nope"), Err(Error::NotFound)));
+    }
+
+    /// Windows runs this on a file system that ignores case, trailing dots and
+    /// so on; everywhere, only the name as listed may work.
+    #[test]
+    fn only_the_listed_spelling_of_a_name_works() {
+        let (_d, p) = tree();
+        std::fs::create_dir(p.root().join("Secret Folder")).unwrap();
+        std::fs::write(p.root().join("Secret Folder/x.txt"), b"x").unwrap();
+        assert_eq!(
+            p.stat("Secret Folder/x.txt").unwrap().path,
+            "Secret Folder/x.txt"
+        );
+        for alias in [
+            "secret folder/x.txt",
+            "Secret Folder./x.txt",
+            "Secret Folder /x.txt",
+            "SECRET~1/x.txt",
+            "Secret Folder/X.TXT",
+            "Secret Folder/x.txt.",
+            "Secret Folder/x.txt::$DATA",
+        ] {
+            assert!(p.stat(alias).is_err(), "{alias}");
+            assert!(p.open(alias).is_err(), "{alias}");
+        }
+        assert!(p.list_dir("secret folder").is_err());
+    }
+
+    #[test]
+    fn remembered_folders_follow_changes() {
+        let (_d, p) = tree();
+        let old = |rel: &str| {
+            let dir = File::open(p.root().join(rel)).unwrap();
+            // Old enough to be remembered. (Windows cannot set a folder's time
+            // this way; there it is simply never remembered in this test.)
+            let _ = dir.set_modified(SystemTime::now() - Duration::from_secs(60));
+        };
+        if cfg!(unix) {
+            old("a/b");
+        }
+        assert!(p.stat("a/b/f.txt").is_ok());
+        std::fs::write(p.root().join("a/b/new.txt"), b"n").unwrap();
+        if cfg!(unix) {
+            old("a/b"); // the time gives nothing away
+        }
+        assert!(p.stat("a/b/new.txt").is_ok());
+        std::fs::remove_file(p.root().join("a/b/f.txt")).unwrap();
+        assert!(matches!(p.stat("a/b/f.txt"), Err(Error::NotFound)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unusual_names_can_be_opened() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_d, p) = tree();
+        std::fs::write(p.root().join("back\\slash.txt"), b"1").unwrap();
+        // "中文" in Big5, as unpacked from an old zip.
+        let big5 = std::ffi::OsStr::from_bytes(b"\xa4\xa4\xa4\xe5.txt");
+        std::fs::write(p.root().join(big5), b"22").unwrap();
+        for f in p.list_dir("").unwrap().iter().filter(|f| !f.is_dir) {
+            assert_eq!(&p.stat(&f.path).unwrap(), f);
+            assert!(p.open(&f.path).is_ok());
+        }
+        assert_eq!(p.stat("back\\slash.txt").unwrap().size, 1);
+        // Two that look the same: shown once, and neither is picked at random.
+        let shown = big5.to_string_lossy();
+        let before = p.list_dir("").unwrap().len();
+        std::fs::write(
+            p.root()
+                .join(std::ffi::OsStr::from_bytes(b"\xa4\xa5\xa4\xe5.txt")),
+            b"333",
+        )
+        .unwrap();
+        assert_eq!(p.list_dir("").unwrap().len(), before);
+        assert!(matches!(p.stat(&shown), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn a_missing_root_is_reported_as_such() {
+        let (d, p) = tree();
+        std::fs::rename(p.root(), d.path().join("unplugged")).unwrap();
+        assert!(matches!(p.list_dir(""), Err(Error::Conflict(_))));
+        assert!(matches!(p.stat("a"), Err(Error::Conflict(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_programs_are_private() {
+        let p = LocalProvider::new("/").unwrap();
+        for path in ["proc/self/environ", "sys/kernel", "dev/null"] {
+            assert!(matches!(p.stat(path), Err(Error::NotFound)), "{path}");
+            assert!(p.open(path).is_err(), "{path}");
+        }
+        let names = p.list_dir("").unwrap();
+        assert!(names.iter().any(|f| f.path == "etc/"));
+        assert!(!names.iter().any(|f| f.path == "proc/"));
     }
 }

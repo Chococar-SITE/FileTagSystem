@@ -41,6 +41,11 @@ impl IntoResponse for ApiError {
             }
             Error::PathEscape => error_response(S::BAD_REQUEST, "invalid path"),
             Error::IsDir => error_response(S::BAD_REQUEST, "is a directory"),
+            // Common with a container user that does not own the library.
+            Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                tracing::warn!("the server may not access a file: {e}");
+                error_response(S::FORBIDDEN, "the server has no permission to read this")
+            }
             e @ (Error::Db(_) | Error::Io(_) | Error::Internal(_)) => {
                 // Real cause stays in the server log (§7.2).
                 tracing::error!("internal error: {e}");

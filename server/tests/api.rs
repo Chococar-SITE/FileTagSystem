@@ -342,7 +342,7 @@ async fn preview_raw_range_text_thumbnail_archive() {
 
     let t = c.get(&format!("/api/files/{pic}/thumbnail")).await;
     assert_eq!(t.status, StatusCode::OK);
-    assert_eq!(t.headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(t.headers[header::CONTENT_TYPE], "image/jpeg");
     // folder cover falls back to its first image; by-path works for unindexed items
     let cover = c
         .get(&format!("/api/storages/{sid}/thumbnail?path=GameA/art/"))
@@ -601,6 +601,60 @@ async fn refresh_rotation_and_replay() {
         c.post("/api/auth/refresh", json!({})).await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Assets of this version may be kept for good; whatever is answered in place
+/// of one that does not exist (any more) may not.
+#[tokio::test]
+async fn only_real_assets_are_cached() {
+    let env = setup_with(|c| {
+        c.web_dist = c.data_dir.join("dist");
+        std::fs::create_dir_all(&c.web_dist).unwrap();
+        std::fs::write(c.web_dist.join("index.html"), "<!doctype html><p>app").unwrap();
+        std::fs::write(c.web_dist.join("app-1234.js"), "x()").unwrap();
+    });
+    let mut c = Client::new(&env);
+    for (path, lasting) in [
+        ("/app-1234.js", true),
+        ("/app-0000.js", false),
+        ("/", false),
+        ("/browse?p=a.b", false),
+        ("/index.html", false),
+    ] {
+        let r = c.get(path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        let cache = r.headers[header::CACHE_CONTROL].to_str().unwrap();
+        assert_eq!(cache.contains("immutable"), lasting, "{path}: {cache}");
+    }
+}
+
+/// Paths no file can have are "not found", not a server error.
+#[tokio::test]
+async fn impossible_paths_are_not_found() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    for path in [
+        "GameA/readme.txt/".to_string(),
+        "GameA/readme.txt/x".to_string(),
+        "x".repeat(5000),
+    ] {
+        for what in ["preview", "raw", "tags"] {
+            let r = c
+                .get(&format!("/api/storages/{sid}/{what}?path={path}"))
+                .await;
+            // A trailing slash is only spelling.
+            let want = match path.as_str() {
+                "GameA/readme.txt/" => StatusCode::OK,
+                _ => StatusCode::NOT_FOUND,
+            };
+            assert_eq!(r.status, want, "{what} {path}");
+        }
+        let r = c
+            .get(&format!("/api/files?storage_id={sid}&path={path}"))
+            .await;
+        assert!(r.status.is_client_error(), "{path}: {}", r.status);
+    }
 }
 
 #[tokio::test]

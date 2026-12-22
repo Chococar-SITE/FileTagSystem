@@ -7,6 +7,19 @@ use crate::error::{Error, Result};
 use rusqlite::{params, OptionalExtension};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
+/// What people type for a code, reduced to its characters: apps show
+/// `123 456`, backup codes have a dash, and some keyboards add full-width
+/// digits or capitals.
+fn plain_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
 impl Auth {
     fn totp(&self, secret_b32: &str, account: &str) -> Result<Totp> {
         let secret =
@@ -33,11 +46,16 @@ impl Auth {
         let enc = self.keys.encrypt_str(&secret)?;
         self.db
             .write(move |c| {
-                c.execute(
+                // Never replaces a secret that is in use.
+                let n = c.execute(
                     "INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (?,?,0)
-                     ON CONFLICT(user_id) DO UPDATE SET totp_secret=excluded.totp_secret, is_enabled=0",
+                     ON CONFLICT(user_id) DO UPDATE SET totp_secret=excluded.totp_secret
+                     WHERE is_enabled=0",
                     params![uid, enc],
                 )?;
+                if n == 0 {
+                    return Err(Error::conflict("2FA is already enabled; disable it first"));
+                }
                 Ok(())
             })
             .await?;
@@ -77,13 +95,13 @@ impl Auth {
 
     /// The time step a valid current code belongs to.
     fn code_step(&self, secret: &str, code: &str) -> Option<u64> {
-        let code = code.trim();
+        let code = plain_code(code);
         if code.len() != 6 {
             return None;
         }
         self.totp(secret, "x")
             .ok()
-            .and_then(|t| t.check_current(code))
+            .and_then(|t| t.check_current(&code))
     }
 
     /// Accepts each TOTP step at most once (RFC 6238 §5.2): an intercepted
@@ -180,7 +198,11 @@ impl Auth {
             // A valid but already-used code is rejected, not retried as a backup code.
             return self.accept_step(uid, step).await;
         }
-        let h = hash_token(code.trim());
+        let code = plain_code(code);
+        let Some((a, b)) = code.split_at_checked(5) else {
+            return Ok(false);
+        };
+        let h = hash_token(&format!("{a}-{b}")); // as in `random_backup_code`
         let n = self
             .db
             .write(move |c| {
@@ -250,5 +272,36 @@ mod tests {
         assert!(matches!(done, LoginOutcome::Tokens { .. }));
         // backup codes are single-use
         assert!(!auth.verify_twofa(uid, &backups[0]).await.unwrap());
+        // and may be typed without the dash, in capitals, with blanks
+        let typed = format!(" {} ", backups[1].replace('-', " ").to_uppercase());
+        assert!(auth.verify_twofa(uid, &typed).await.unwrap());
+        assert!(!auth.verify_twofa(uid, &backups[1]).await.unwrap());
+        for junk in ["", "-", "中文字碼", "é"] {
+            assert!(!auth.verify_twofa(uid, junk).await.unwrap(), "{junk}");
+        }
+
+        // Setting up again cannot switch off what is in use.
+        db.write_sync(|c| Ok(c.execute("UPDATE user_2fa SET is_enabled=1", [])?))
+            .unwrap();
+        assert!(auth.setup_twofa(uid, "alice").await.is_err());
+        assert!(auth.twofa_enabled(uid).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn codes_may_be_typed_the_way_apps_show_them() {
+        let (_d, db) = test_db();
+        let auth = test_auth(&db);
+        let uid = db
+            .write_sync(|c| create_user(c, "alice", "a@x", "password123"))
+            .unwrap();
+        let (secret, _) = auth.setup_twofa(uid, "alice").await.unwrap();
+        let code = auth
+            .totp(&secret, "alice")
+            .unwrap()
+            .generate_current()
+            .to_string();
+        let shown = format!(" {} {}", &code[..3], &code[3..]);
+        assert!(auth.enable_twofa(uid, &shown).await.is_ok());
+        assert_eq!(super::plain_code("１２３ 456"), "123456");
     }
 }

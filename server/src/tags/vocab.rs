@@ -211,6 +211,20 @@ fn sibling_taken(
 
 /// Inserts a value under `parent` (None = root); path = parent path + id + `/`.
 /// Sibling names are unique (case-insensitive) so the tree stays unambiguous.
+/// Levels a value tree may have. Far more than anyone can find their way
+/// around in; without a limit, the nested JSON of a deep tree is refused by
+/// every reader (serde_json stops at 128) and the page is gone.
+const MAX_DEPTH: usize = 32;
+
+fn too_deep() -> Error {
+    Error::invalid("too many levels (at most 32)")
+}
+
+/// The level of the value with materialized path `path`, from 1.
+fn depth(path: &str) -> usize {
+    path.matches('/').count().saturating_sub(1)
+}
+
 pub fn create_value(
     c: &Connection,
     ft: i64,
@@ -235,6 +249,9 @@ pub fn create_value(
             p.path
         }
     };
+    if depth(&parent_path) >= MAX_DEPTH {
+        return Err(too_deep());
+    }
     if sibling_taken(c, ft, parent, &value, None)? {
         return Err(Error::conflict(
             "a value with this name already exists here",
@@ -295,6 +312,17 @@ pub fn move_value(c: &Connection, id: i64, new_parent: Option<i64>) -> Result<()
     // The new parent must not be the node itself or one of its descendants.
     if new_parent_path.starts_with(&cur.path) {
         return Err(Error::invalid("cannot move a value into its own subtree"));
+    }
+    // Trees from before the limit may still be made flatter.
+    let below: i64 = c.query_row(
+        "SELECT max(length(path) - length(replace(path, '/', ''))) - 1
+         FROM field_values WHERE path LIKE ? || '%'",
+        [&cur.path],
+        |r| r.get(0),
+    )?;
+    let shift = depth(&new_path) as i64 - depth(&cur.path) as i64;
+    if shift > 0 && below + shift > MAX_DEPTH as i64 {
+        return Err(too_deep());
     }
     if sibling_taken(c, cur.field_type_id, new_parent, &cur.value, Some(id))? {
         return Err(Error::conflict(

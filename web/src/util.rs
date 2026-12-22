@@ -1,20 +1,7 @@
 //! Pure helpers (no browser APIs), unit-tested on the host.
 
+pub use filetag_shared::enc;
 use filetag_shared::{EffectiveField, SearchFilter, SearchQuery, TagChip};
-
-/// Percent-encodes a query component (RFC 3986 unreserved chars kept).
-pub fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
 
 /// Decodes `%XX` and `+` in a query component.
 pub fn dec(s: &str) -> String {
@@ -185,8 +172,20 @@ pub fn zh_error(msg: &str) -> String {
         "run 2FA setup first" => "請先開始設定兩步驟驗證",
         "not a regular file" => "這不是一般檔案，無法開啟",
         "scan failed" => "伺服器發生錯誤，請查看伺服器紀錄",
+        "this item has permission rules; only an administrator can move or forget it" => {
+            "這個項目（或它裡面）設有權限規則，需要管理員才能對應或清除"
+        }
         "the cover must be an image file" => "封面必須是圖片檔",
+        "several names in this folder are not valid Unicode and look the same; rename them on the server" => {
+            "這個資料夾裡有多個檔名無法辨識且看起來相同，請先在伺服器上重新命名"
+        }
         "the folder cannot be read" => "伺服器無法讀取這個資料夾，請檢查權限",
+        "the server has no permission to read this" => {
+            "伺服器程式沒有權限讀取這個項目，請檢查檔案系統的權限"
+        }
+        "the storage's folder is not available" => {
+            "找不到這個儲存空間的根目錄（磁碟沒有掛載，或資料夾已被移走？）"
+        }
         "the storage folder is empty; nothing was marked missing" => {
             "根目錄是空的（磁碟沒有掛載？），因此沒有把任何項目標為遺失"
         }
@@ -200,6 +199,7 @@ pub fn zh_error(msg: &str) -> String {
         "unknown user or group" => "找不到這個使用者或群組",
         "username contains control characters" => "帳號含有不允許的字元",
         "username or email already exists" => "帳號或 Email 已經有人使用",
+        "too many levels (at most 32)" => "層數太多（最多 32 層）",
         "username required" => "請輸入帳號",
         "username too long" => "帳號太長（最多 64 字）",
         "value required" | "alias required" => "請輸入名稱",

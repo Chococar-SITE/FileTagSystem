@@ -200,15 +200,10 @@ fn examine(
 ) -> Option<Item> {
     let entry_path = entry.path();
 
-    // Get file name as string; skip if it can't be represented
-    let Ok(file_name) = entry.file_name().into_string() else {
-        eprintln!("warning: skipping entry with non-UTF-8 name: {entry_path:?}");
-        return None;
-    };
-
-    // A full-width slash (U+FF0F) is an ordinary character in a file
-    // name, not a separator: the name is kept verbatim so the path still
-    // resolves on disk (§3.2).
+    // Names are kept verbatim so that paths still resolve on disk (§3.2): a
+    // full-width slash (U+FF0F) or, except on Windows, a backslash is an
+    // ordinary character. Bytes that are not valid Unicode show as U+FFFD.
+    let file_name = entry.file_name().to_string_lossy().into_owned();
 
     // Skip hidden files/dirs when requested
     if opts.skip_hidden && file_name.starts_with('.') {
@@ -235,7 +230,7 @@ fn examine(
         Err(e) => {
             eprintln!("warning: cannot read metadata for {entry_path:?}: {e}");
             // File or folder? Unknown, so keep both spellings.
-            if let Some(p) = build_relative_path(root, &entry_path, &file_name, false) {
+            if let Some(p) = build_relative_path(root, &entry_path, false) {
                 unread.push(format!("{p}/"));
                 unread.push(p);
             }
@@ -272,7 +267,7 @@ fn examine(
     };
 
     let is_dir = meta.is_dir();
-    let Some(relative) = build_relative_path(root, &entry_path, &file_name, is_dir) else {
+    let Some(relative) = build_relative_path(root, &entry_path, is_dir) else {
         eprintln!("warning: cannot build relative path for {entry_path:?}, skipping");
         return None;
     };
@@ -308,37 +303,18 @@ fn examine(
 /// Build the relative path string from root to entry, using forward slashes.
 /// Directories get a trailing `/`. Files do not.
 /// The root itself is never emitted.
-fn build_relative_path(
-    root: &Path,
-    entry_path: &Path,
-    file_name: &str,
-    is_dir: bool,
-) -> Option<String> {
-    // Strip the root prefix from the entry path
-    let rel = entry_path.strip_prefix(root).ok()?;
-
-    // Build the relative path with forward slashes
-    let mut parts: Vec<String> = rel
+fn build_relative_path(root: &Path, entry_path: &Path, is_dir: bool) -> Option<String> {
+    let parts: Vec<_> = entry_path
+        .strip_prefix(root)
+        .ok()?
         .components()
-        .map(|c| {
-            let s = c.as_os_str().to_string_lossy().into_owned();
-            // Replace backslashes (Windows) with forward slashes
-            s.replace('\\', "/")
-        })
+        .map(|c| c.as_os_str().to_string_lossy())
         .collect();
-
-    // Replace the last component with the (normalized) file_name
-    if let Some(last) = parts.last_mut() {
-        *last = file_name.to_string();
+    let mut path = parts.join("/");
+    if is_dir {
+        path.push('/');
     }
-
-    let mut path_str = parts.join("/");
-
-    if is_dir && !path_str.ends_with('/') {
-        path_str.push('/');
-    }
-
-    Some(path_str)
+    Some(path)
 }
 
 /// Convert `SystemTime` to a UTC timestamp, returning `None` when it cannot

@@ -4,6 +4,7 @@
 
 use crate::catalog::{files_by_ids, get_file};
 use crate::error::{Error, Result};
+use crate::models::Action;
 use crate::storage::FileInfo;
 use crate::tags::direct_chips;
 use filetag_shared::{MissingItem, MissingList};
@@ -179,30 +180,66 @@ pub fn missing_items(
     Ok(MissingList { total, items })
 }
 
+/// Refuses to touch permission rules without `admin`. Moving or dropping a
+/// rule changes who may do what, as much as granting or revoking one does.
+fn rules_need_admin(admin: bool) -> Result<()> {
+    if admin {
+        return Ok(());
+    }
+    Err(Error::Forbidden(
+        "this item has permission rules; only an administrator can move or forget it".into(),
+    ))
+}
+
+const HAS_RULES: &str =
+    "EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id)";
+
 /// Deletes missing rows (their tags cascade; permission rows are removed in
-/// same step). Only rows that are actually missing are touched. Run inside a
-/// transaction.
-pub fn forget(c: &Connection, storage_id: i64, ids: &[i64], all_unused: bool) -> Result<i64> {
+/// the same step). Only rows that are actually missing are touched, and only
+/// where `may(path, action)` allows it: `manage`, plus `admin` for rows with
+/// permission rules. Run inside a transaction.
+pub fn forget(
+    c: &Connection,
+    storage_id: i64,
+    ids: &[i64],
+    all_unused: bool,
+    may: &dyn Fn(&str, Action) -> bool,
+) -> Result<i64> {
     let mut targets: Vec<i64> = Vec::new();
     for id in ids {
-        let ok: Option<i64> = c
+        let row: Option<(String, bool)> = c
             .query_row(
-                "SELECT id FROM files WHERE id=? AND storage_id=? AND path_status='missing'",
+                &format!(
+                    "SELECT f.path, {HAS_RULES} FROM files f
+                     WHERE f.id=? AND f.storage_id=? AND f.path_status='missing'"
+                ),
                 params![id, storage_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        targets.extend(ok);
+        let Some((path, has_rules)) = row else {
+            continue;
+        };
+        if !may(&path, Action::Manage) {
+            return Err(Error::forbidden());
+        }
+        rules_need_admin(!has_rules || may(&path, Action::Admin))?;
+        targets.push(*id);
     }
     if all_unused {
-        let mut st = c.prepare(
-            "SELECT f.id FROM files f WHERE f.storage_id=? AND f.path_status='missing' AND f.thumbnail_path IS NULL
+        let mut st = c.prepare(&format!(
+            "SELECT f.id, f.path FROM files f WHERE f.storage_id=? AND f.path_status='missing' AND f.thumbnail_path IS NULL
                AND NOT EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id)
-               AND NOT EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id)",
-        )?;
-        let rows = st.query_map([storage_id], |r| r.get::<_, i64>(0))?;
-        for r in rows {
-            targets.push(r?);
+               AND NOT {HAS_RULES}",
+        ))?;
+        let mut rows = st.query([storage_id])?;
+        while let Some(r) = rows.next()? {
+            if may(
+                r.get_ref(1)?.as_str().map_err(Error::internal)?,
+                Action::Manage,
+            ) {
+                targets.push(r.get(0)?);
+            }
         }
     }
     targets.sort_unstable();
@@ -232,8 +269,9 @@ pub fn forget(c: &Connection, storage_id: i64, ids: &[i64], all_unused: bool) ->
 /// remembered below it) to `target`, an existing path of the same kind. Where
 /// the new path already has a row, tags are merged without overriding the
 /// row's own single-value fields, and permissions and covers are repointed.
-/// Returns the number of rows moved or merged. Run inside a transaction.
-pub fn relink(c: &Connection, file_id: i64, target: &FileInfo) -> Result<usize> {
+/// Returns the number of rows moved or merged. Permission rules move only if
+/// the caller is `admin` (of both places). Run inside a transaction.
+pub fn relink(c: &Connection, file_id: i64, target: &FileInfo, admin: bool) -> Result<usize> {
     let old = get_file(c, file_id)?;
     if old.is_dir != target.is_dir {
         return Err(Error::invalid(
@@ -257,6 +295,12 @@ pub fn relink(c: &Connection, file_id: i64, target: &FileInfo) -> Result<usize> 
     } else {
         vec![(old.id, old.path.clone())]
     };
+    if !admin {
+        let mut st = c.prepare("SELECT EXISTS (SELECT 1 FROM permissions WHERE resource_type='file' AND resource_id=?)")?;
+        for (id, _) in &rows {
+            rules_need_admin(!st.query_row([id], |r| r.get::<_, bool>(0))?)?;
+        }
+    }
     let mut n = 0;
     for (id, path) in rows {
         let new_path = format!("{}{}", target.path, &path[old.path.len()..]);
@@ -292,9 +336,9 @@ pub fn relink(c: &Connection, file_id: i64, target: &FileInfo) -> Result<usize> 
                 )?;
                 c.execute(
                     "UPDATE files SET thumbnail_path=COALESCE(thumbnail_path, (SELECT thumbnail_path FROM files WHERE id=?2)),
-                                      path_status='ok'
+                                      path_status=CASE WHEN ?3 THEN 'ok' ELSE path_status END
                      WHERE id=?1",
-                    params![tid, id],
+                    params![tid, id, id == old.id],
                 )?;
                 c.execute(
                     "UPDATE files SET thumbnail_path=? WHERE thumbnail_path=?",
@@ -369,10 +413,10 @@ mod tests {
             assert_eq!(m.items[0].permissions, 1);
             assert_eq!(m.items[1].candidate.as_deref(), Some("New/a.png"));
             // kind mismatch and self-nesting refused
-            assert!(relink(c, 10, &info("New/a.png")).is_err());
-            assert!(relink(c, 10, &info("Old/sub/x/")).is_err());
+            assert!(relink(c, 10, &info("New/a.png"), true).is_err());
+            assert!(relink(c, 10, &info("Old/sub/x/"), true).is_err());
 
-            assert_eq!(relink(c, 10, &info("New/"))?, 3);
+            assert_eq!(relink(c, 10, &info("New/"), true)?, 3);
             // single-value 作品 on New/ kept (B), multi 角色 merged in (x)
             let vals: Vec<i64> = c
                 .prepare("SELECT field_value_id FROM file_fields WHERE file_id=20 ORDER BY 1")?
@@ -404,8 +448,9 @@ mod tests {
                  INSERT INTO file_fields VALUES (2,1,1);
                  INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',1,'file:1'),(9,1,'B/',1,'file:3');",
             )?;
-            assert_eq!(forget(c, 1, &[3], true)?, 1); // here.txt untouched; gone.txt removed
-            assert_eq!(forget(c, 1, &[2], false)?, 1);
+            let any = |_: &str, _: Action| true;
+            assert_eq!(forget(c, 1, &[3], true, &any)?, 1); // here.txt untouched; gone.txt removed
+            assert_eq!(forget(c, 1, &[2], false, &any)?, 1);
             let n: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             assert_eq!(n, 3);
             // the cover that pointed at gone.txt is dropped, the other kept

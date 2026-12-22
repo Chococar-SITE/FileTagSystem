@@ -138,6 +138,8 @@ pub fn load_or_create_master_key(env_val: &str, keyfile: &Path) -> Result<Vec<u8
         return parse_key(env_val);
     }
     match std::fs::read_to_string(keyfile) {
+        // Never replaced, even if damaged: a new key could not read what the
+        // old one encrypted.
         Ok(data) => return parse_key(&data),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
         Err(_) => {}
@@ -152,20 +154,25 @@ pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    #[cfg(unix)]
-    {
+    // Written aside and moved into place, so that a full disk or a crash
+    // cannot leave half a key behind.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = Path::new(&tmp);
+    let write = || {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(tmp)?;
         f.write_all(data)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(path, data)?;
+        f.sync_all()?;
+        std::fs::rename(tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp);
+    })?;
     Ok(())
 }
 
@@ -223,6 +230,26 @@ mod tests {
         let other = KeyRing::new(&generate_key(), &[]).unwrap();
         assert!(other.decrypt(&blob).is_err());
         assert!(ring.decrypt("no-colon").is_err());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_key() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("k/x.key");
+        write_secret_file(&f, b"one").unwrap();
+        write_secret_file(&f, b"two").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(d.path().join("k")).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&f).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Writing aside fails (a folder is in the way): the key is untouched.
+        std::fs::create_dir(d.path().join("k/x.key.tmp")).unwrap();
+        assert!(write_secret_file(&f, b"three").is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
     }
 
     #[test]

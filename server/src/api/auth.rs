@@ -102,6 +102,21 @@ async fn describe(state: &AppState, refresh: &str, headers: &HeaderMap, peer: So
     }
 }
 
+/// Audits a sign-in attempt and where it came from.
+async fn record(
+    state: &AppState,
+    user: Option<i64>,
+    action: &'static str,
+    mut detail: serde_json::Value,
+    (headers, peer): (&HeaderMap, SocketAddr),
+) -> ApiResult<()> {
+    detail["ip"] = client_ip(state, headers, Some(peer)).into();
+    Ok(state
+        .db
+        .write(move |c| audit::log(c, user, action, None, None, Some(detail)))
+        .await?)
+}
+
 fn clear_all(jar: CookieJar) -> CookieJar {
     jar.add(removal(COOKIE_ACCESS, "/"))
         .add(removal(COOKIE_REFRESH, "/api/auth"))
@@ -119,23 +134,11 @@ pub async fn login(
     let sec = secure(&state, &headers);
     match state.auth.login(&req.username, &req.password, &ip).await {
         Ok(out) => {
-            let (uid, twofa) = match &out {
-                LoginOutcome::Tokens { user, .. } => (user.id, false),
-                LoginOutcome::TwoFaRequired { user, .. } => (user.id, true),
+            let (uid, action) = match &out {
+                LoginOutcome::Tokens { user, .. } => (user.id, audit::LOGIN),
+                LoginOutcome::TwoFaRequired { user, .. } => (user.id, audit::LOGIN_PENDING),
             };
-            state
-                .db
-                .write(move |c| {
-                    audit::log(
-                        c,
-                        Some(uid),
-                        audit::LOGIN,
-                        None,
-                        None,
-                        Some(json!({"ip": ip, "twofa": twofa})),
-                    )
-                })
-                .await?;
+            record(&state, Some(uid), action, json!({}), (&headers, peer)).await?;
             if let LoginOutcome::Tokens { refresh, .. } = &out {
                 describe(&state, refresh, &headers, peer).await;
             }
@@ -170,19 +173,14 @@ pub async fn login(
         }
         Err(Error::InvalidCredentials) => {
             let uname: String = req.username.chars().take(64).collect();
-            state
-                .db
-                .write(move |c| {
-                    audit::log(
-                        c,
-                        None,
-                        audit::LOGIN_FAIL,
-                        None,
-                        None,
-                        Some(json!({"username": uname, "ip": ip})),
-                    )
-                })
-                .await?;
+            record(
+                &state,
+                None,
+                audit::LOGIN_FAIL,
+                json!({ "username": uname }),
+                (&headers, peer),
+            )
+            .await?;
             Err(Error::InvalidCredentials.into())
         }
         Err(e) => Err(e.into()),
@@ -201,12 +199,21 @@ pub async fn twofa_login(
         .ok_or(Error::Unauthorized)?
         .value()
         .to_string();
-    match state.auth.complete_twofa(&pending, &req.code).await? {
+    let outcome = state.auth.complete_twofa(&pending, &req.code).await;
+    if let (Err(Error::InvalidCredentials), Ok(claims)) =
+        (&outcome, state.auth.jwt().verify_pending(&pending))
+    {
+        let (uid, detail) = (Some(claims.uid), json!({"twofa": true}));
+        record(&state, uid, audit::LOGIN_FAIL, detail, (&headers, peer)).await?;
+    }
+    match outcome? {
         LoginOutcome::Tokens {
             user,
             access,
             refresh,
         } => {
+            let (uid, detail) = (Some(user.id), json!({"twofa": true}));
+            record(&state, uid, audit::LOGIN, detail, (&headers, peer)).await?;
             describe(&state, &refresh, &headers, peer).await;
             let sec = secure(&state, &headers);
             let jar = with_tokens(
@@ -427,7 +434,16 @@ pub async fn oauth_callback(
         }
     };
     let sec = secure(&state, &headers);
-    match state.auth.login_with_oauth(&provider, ou).await {
+    let outcome = state.auth.login_with_oauth(&provider, ou).await;
+    if let Ok(o) = &outcome {
+        let (uid, action) = match o {
+            LoginOutcome::Tokens { user, .. } => (user.id, audit::LOGIN),
+            LoginOutcome::TwoFaRequired { user, .. } => (user.id, audit::LOGIN_PENDING),
+        };
+        let detail = json!({ "provider": provider });
+        record(&state, Some(uid), action, detail, (&headers, peer)).await?;
+    }
+    match outcome {
         Ok(LoginOutcome::Tokens {
             access, refresh, ..
         }) => {
@@ -455,7 +471,12 @@ pub async fn oauth_callback(
         Err(Error::Forbidden(_)) => {
             Ok((jar, Redirect::to("/login?error=email_unverified")).into_response())
         }
-        Err(e) => Err(e.into()),
+        // A deactivated account, or trouble here: this is a page the browser
+        // is on, so say it there rather than in JSON.
+        Err(e) => {
+            tracing::warn!("oauth sign-in failed: {e}");
+            Ok((jar, Redirect::to("/login?error=oauth")).into_response())
+        }
     }
 }
 

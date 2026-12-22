@@ -7,6 +7,8 @@ use rusqlite::{params, Connection};
 
 pub const LOGIN: &str = "login";
 pub const LOGIN_FAIL: &str = "login.fail";
+/// The password was right; the second factor is still missing.
+pub const LOGIN_PENDING: &str = "login.pending";
 pub const TAG_APPLY: &str = "tag.apply";
 pub const TAG_REMOVE: &str = "tag.remove";
 pub const TAG_BATCH: &str = "tag.batch";
