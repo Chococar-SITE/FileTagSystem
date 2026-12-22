@@ -646,6 +646,30 @@ pub async fn audit(limit: usize, before: Option<i64>) -> ApiResult<Vec<AuditEntr
     json(M::Get, &format!("/api/audit?limit={limit}{before}"), None).await
 }
 
+// ── database ─────────────────────────────────────────────────────────────────
+
+/// For a server that has not been set up yet, like [`set_up`].
+pub async fn check_for_setup(req: &SetupRequest) -> ApiResult<DatabaseCheck> {
+    json(M::Post, "/api/setup/check", to_value(req)).await
+}
+
+pub async fn set_up(req: &SetupRequest) -> ApiResult<()> {
+    empty(M::Post, "/api/setup", to_value(req)).await
+}
+
+pub async fn database() -> ApiResult<DatabaseStatus> {
+    json(M::Get, "/api/database", None).await
+}
+
+pub async fn check_database(choice: &DatabaseChoice) -> ApiResult<DatabaseCheck> {
+    json(M::Post, "/api/database/check", to_value(choice)).await
+}
+
+/// Only starts it; [`database`] tells how it goes.
+pub async fn move_database(req: &MoveRequest) -> ApiResult<()> {
+    empty(M::Post, "/api/database/move", to_value(req)).await
+}
+
 // ── search ───────────────────────────────────────────────────────────────────
 
 pub async fn search(q: &SearchQuery) -> ApiResult<SearchResponse> {

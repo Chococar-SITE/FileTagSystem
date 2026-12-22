@@ -1,9 +1,11 @@
 mod account;
 mod admin;
 mod browser;
+mod database;
 mod login;
 mod missing;
 mod search;
+mod setup;
 mod tags;
 
 pub use account::AccountPage;
@@ -12,6 +14,7 @@ pub use browser::BrowserPage;
 pub use login::LoginPage;
 pub use missing::MissingPage;
 pub use search::SearchPage;
+pub use setup::SetupPage;
 pub use tags::TagsPage;
 
 /// Resolves after `ms` milliseconds (browser timer).

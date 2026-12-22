@@ -150,6 +150,40 @@ pub fn zh_error(msg: &str) -> String {
         "cannot move a value into its own subtree" => "不能移到自己的子分類底下",
         "covers are set on folders" => "只有資料夾能設定封面",
         "current password is incorrect" => "目前的密碼不正確",
+        "that is the database in use" => "目前使用的就是這個資料庫",
+        "the CA certificate cannot be read; it must be in PEM format" => {
+            "無法讀取憑證機構的憑證，格式必須是 PEM（以 -----BEGIN CERTIFICATE----- 開頭）"
+        }
+        "the account exists already" => {
+            "資料庫伺服器上已經有同名的帳號，請換一個名稱，或改選「使用已經建好的資料庫」"
+        }
+        "the account's name is missing or invalid" => "請檢查資料庫的帳號（最多 63 字）",
+        "the administrator account may not make databases and accounts" => {
+            "這個管理員帳號沒有建立資料庫與帳號的權限"
+        }
+        "the database exists already" => {
+            "資料庫伺服器上已經有同名的資料庫，請換一個名稱，或改選「使用已經建好的資料庫」"
+        }
+        "the database is being moved already" => "資料庫正在搬移中",
+        "the database is set with DATABASE_URL" => {
+            "資料庫由環境變數 DATABASE_URL 指定，只能在那裡修改"
+        }
+        "the database's name is missing or invalid" => "請檢查資料庫名稱（最多 63 字）",
+        "the first account is missing" => {
+            "這個資料庫裡還沒有任何帳號，請填寫第一位管理員的帳號與密碼"
+        }
+        "the new database already has data in it" => {
+            "新的資料庫裡已經有網站的資料，請改用空的資料庫"
+        }
+        "the path is too long to be remembered" => "路徑太長，資料庫無法記錄這個項目",
+        "the server's address is missing or invalid" => "請檢查主機名稱或位址",
+        "this account may not make tables in the database" => {
+            "這個帳號沒有在資料庫裡建立資料表的權限（需要 public schema 的 CREATE 權限）"
+        }
+        "this server has been set up already" => "這台伺服器已經設定好了",
+        "wrong setup code" => {
+            "設定碼不正確。伺服器每次啟動都會換一組，請使用紀錄裡最新的那一組"
+        }
         "enable two-step verification before using admin rights" => {
             "請先啟用兩步驟驗證，才能使用管理權限"
         }
@@ -177,7 +211,7 @@ pub fn zh_error(msg: &str) -> String {
         "root_path must be an absolute path" => "根目錄必須是絕對路徑",
         "run 2FA setup first" => "請先開始設定兩步驟驗證",
         "not a regular file" => "這不是一般檔案，無法開啟",
-        "scan failed" => "伺服器發生錯誤，請查看伺服器紀錄",
+        "scan failed" | "internal error" => "伺服器發生錯誤，請查看伺服器紀錄",
         "this item has permission rules; only an administrator can move or forget it" => {
             "這個項目（或它裡面）設有權限規則，需要管理員才能對應或清除"
         }
@@ -220,7 +254,95 @@ pub fn zh_error(msg: &str) -> String {
     {
         return format!("還有 {n} 個項目在這個欄位有多個值，請先移除多餘的");
     }
+    if let Some(m) = msg.strip_prefix("database: ") {
+        return zh_database(m);
+    }
+    let between = |start: &str, end: &str| msg.strip_prefix(start)?.strip_suffix(end);
+    if let Some(table) = between("the database is not empty: it has a table \"", "\"") {
+        return format!("這個資料庫裡已經有別的程式的資料（資料表 {table}），請改用空的資料庫");
+    }
+    if let Some(path) = between("the path \"", "\" is too long for PostgreSQL") {
+        return format!("路徑「{path}」太長，PostgreSQL 無法記錄；請先縮短，或清除它的紀錄");
+    }
+    if let Some(name) = between("the database's encoding is ", ", but must be UTF8") {
+        return format!("這個資料庫的編碼是 {name}，必須是 UTF8");
+    }
+    if let Some((old, needed)) =
+        between("PostgreSQL ", " or later is needed").and_then(|m| m.split_once(" is too old: "))
+    {
+        return format!("PostgreSQL {old} 太舊，需要 {needed} 以上的版本");
+    }
     msg.to_string()
+}
+
+/// What the usual answers of PostgreSQL, and failed connections to it, mean.
+/// The original words follow: they say more, and can be searched for.
+fn zh_database(msg: &str) -> String {
+    const KNOWN: [(&str, &str); 19] = [
+        ("another server is using", "另一台 FileTag 伺服器正在使用這個資料庫"),
+        ("SQLSTATE 28P01", "資料庫的帳號或密碼不正確"),
+        (
+            "SQLSTATE 28",
+            "資料庫伺服器不讓這個帳號登入：帳號不存在，或伺服器（pg_hba.conf）不允許這樣的連線",
+        ),
+        ("SQLSTATE 3D000", "資料庫伺服器上沒有這個資料庫"),
+        ("SQLSTATE 42501", "資料庫的帳號權限不足"),
+        ("SQLSTATE 53300", "資料庫伺服器的連線數已滿"),
+        ("SQLSTATE 57P", "資料庫伺服器正在啟動或關閉，請稍後再試"),
+        (
+            "Connection refused",
+            "連不上資料庫伺服器，請檢查主機與連接埠，並確認它已經啟動",
+        ),
+        ("failed to lookup address", "找不到這個主機，請檢查名稱"),
+        (
+            "timed out",
+            "資料庫伺服器沒有回應，請檢查主機與連接埠，以及防火牆",
+        ),
+        (
+            "error connecting",
+            "連不上資料庫伺服器，請檢查主機與連接埠",
+        ),
+        (
+            "server does not support TLS",
+            "資料庫伺服器沒有啟用加密（TLS）；如果它就在同一台機器或私人網路，可以選擇不加密",
+        ),
+        (
+            "not valid for name",
+            "憑證上的名稱和填寫的主機不同，請填寫憑證上的名稱",
+        ),
+        ("certificate expired", "資料庫伺服器的憑證已經過期"),
+        (
+            "invalid peer certificate",
+            "無法信任資料庫伺服器的憑證；如果它是由自己的憑證機構簽發，請選擇「自己的憑證機構」並貼上該機構的憑證",
+        ),
+        (
+            "HandshakeFailure",
+            "無法建立加密連線：PostgreSQL 17 和更早的版本加密時只提供 P-256 曲線，本系統基於安全考量不使用；請改用 PostgreSQL 18 以上的版本",
+        ),
+        (
+            "ProtocolVersion",
+            "無法建立加密連線：資料庫伺服器必須支援 TLS 1.3",
+        ),
+        ("TLS handshake", "無法建立加密連線"),
+        ("connection was lost", "和資料庫伺服器的連線中斷了"),
+    ];
+    let known = KNOWN.iter().find(|(part, _)| msg.contains(part));
+    let means = known.map_or("資料庫伺服器回報錯誤", |(_, means)| means);
+    format!("{means}（{msg}）")
+}
+
+/// Does `user@host:5432/database` name a server on this very machine, so that
+/// nothing passes over a network?
+pub fn is_local_database(place: &str) -> bool {
+    let server = place.split('/').next().unwrap_or_default();
+    let address = server.rsplit_once('@').map_or(server, |(_, a)| a);
+    let host = address.rsplit_once(':').map_or(address, |(h, _)| h);
+    // Nothing before the first slash: the path of a socket.
+    host.is_empty()
+        || host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -278,5 +400,53 @@ mod tests {
             "還有 3 個項目在這個欄位有多個值，請先移除多餘的"
         );
         assert_eq!(zh_error("something new"), "something new");
+        assert_eq!(
+            zh_error("PostgreSQL 12 is too old: 14 or later is needed"),
+            "PostgreSQL 12 太舊，需要 14 以上的版本"
+        );
+        let table = "the database is not empty: it has a table \"users\"";
+        assert!(zh_error(table).contains("（資料表 users）"));
+    }
+
+    #[test]
+    fn database_messages_are_explained() {
+        for (msg, part) in [
+            (
+                "password authentication failed for user \"x\" (SQLSTATE 28P01)",
+                "帳號或密碼不正確",
+            ),
+            (
+                "no pg_hba.conf entry for host \"::1\" (SQLSTATE 28000)",
+                "pg_hba.conf",
+            ),
+            (
+                "error connecting to server: Connection refused (os error 111)",
+                "已經啟動",
+            ),
+            (
+                "error performing TLS handshake: received fatal alert: HandshakeFailure",
+                "PostgreSQL 18",
+            ),
+            ("something new (SQLSTATE XX000)", "回報錯誤"),
+        ] {
+            let zh = zh_error(&format!("database: {msg}"));
+            assert!(zh.contains(part), "{zh}");
+            assert!(zh.ends_with(&format!("（{msg}）")), "{zh}");
+        }
+    }
+
+    #[test]
+    fn databases_on_this_machine() {
+        for place in [
+            "me@localhost:5432/x",
+            "me@127.0.0.1:5432/x",
+            "me@::1:5432/x",
+            "me@/run/postgresql:5432/x",
+        ] {
+            assert!(is_local_database(place), "{place}");
+        }
+        for place in ["me@db:5432/localhost", "localhost@10.0.0.2:5432/a@b"] {
+            assert!(!is_local_database(place), "{place}");
+        }
     }
 }

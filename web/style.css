@@ -56,6 +56,18 @@ ul { margin: 0; padding: 0; list-style: none; }
 .login .oauth { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 
+.wizard-wrap { flex: 1; overflow: auto; padding: 24px 12px; }
+.wizard { width: min(480px, 100%); margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+.wizard > p { margin: 0; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { padding: 4px 0; font-weight: 600; }
+fieldset fieldset legend { font-size: .9rem; }
+.port { width: 7em; }
+.pem { font-family: ui-monospace, monospace; font-size: .8rem; }
+.warning { margin: 0; padding: 6px 10px; border-radius: 6px; background: rgba(230, 119, 0, .15); font-size: .9rem; }
+.found { margin: 0; }
+progress { width: 100%; accent-color: var(--accent); }
+
 /* ── chips ──────────────────────────────────────────────────────────────── */
 .chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .chip { display: inline-flex; align-items: center; border-radius: 999px; background: var(--accent-soft); font-size: .8rem; max-width: 100%; }
@@ -161,6 +173,8 @@ label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 .page h2 { font-size: 1.3rem; }
 .narrow label { display: flex; flex-direction: column; gap: 4px; font-size: .9rem; max-width: 360px; }
 .card h3 { font-size: 1rem; }
+.page .fields { max-width: 560px; }
+.place { word-break: break-all; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
 .tabs .tab { padding: 6px 14px; color: var(--muted); border-bottom: 2px solid transparent; }
 .tabs .tab.active { color: var(--text); border-color: var(--accent); }
@@ -179,6 +193,8 @@ label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 .split { display: flex; gap: 14px; align-items: flex-start; }
 .split > .card:first-child { width: 280px; flex-shrink: 0; }
 .card label { display: inline-flex; flex-direction: column; gap: 4px; font-size: .9rem; }
+.fields label { display: flex; }
+.fields label:not(.check) input { width: 100%; }
 .bullets { margin: 8px 0 0; padding-left: 20px; list-style: disc; display: flex; flex-direction: column; gap: 4px; }
 .steps { padding-left: 20px; margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .secret { font-size: 1rem; letter-spacing: .05em; background: var(--surface-2); padding: 2px 6px; border-radius: 4px; user-select: all; }
