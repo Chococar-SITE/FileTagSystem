@@ -1028,6 +1028,92 @@ fn first_start_and_database() {
     );
 }
 
+/// The forms of the classification page can be worked with from the keyboard:
+/// each opens with the focus in it, and where it was opened gets it back.
+#[test]
+fn classification_forms_keep_the_focus() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    for v in ["b", "c", "d"] {
+        ui.api(
+            "POST",
+            "/api/field-values",
+            serde_json::json!({"field_type_id": ft["id"], "value": v}),
+        );
+    }
+    ui.go(&format!("/tags?ft={}", ft["id"]));
+    ui.wait_count(".tree-row", 3);
+    let press = |line: &str, what: &str| {
+        ui.xpath(&format!("//button[@aria-label='{what}：{line}']"))
+            .focus()
+            .unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    let enter = |text: &str| {
+        ui.tab.type_str(text).unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    let field = "document.activeElement.placeholder + '=' + document.activeElement.value";
+
+    // Several children in a row.
+    press("b", "新增子值");
+    for (i, child) in ["b1", "b2"].into_iter().enumerate() {
+        ui.wait_text(field, "子值名稱=");
+        enter(child);
+        ui.wait_count(".tree-row", 4 + i);
+        ui.wait_text(field, "子值名稱=");
+    }
+    ui.click_text("button", "關閉");
+    ui.wait_text(FOCUS, "新增子值");
+
+    // Several aliases.
+    press("b", "別名");
+    for n in 1..=2 {
+        ui.wait_text(field, "新增別名（同義詞、外文名…）=");
+        enter(&format!("alias{n}"));
+        ui.see(&format!("別名 {n}"));
+        ui.wait_text(field, "新增別名（同義詞、外文名…）=");
+    }
+    ui.click_text("button", "取消");
+    ui.wait_text(FOCUS, "別名");
+
+    // A new name moves the line, here past the others.
+    press("b", "重新命名");
+    ui.wait_text(field, "新名稱=b");
+    enter("x");
+    ui.see("bx");
+    let first = "document.querySelector('.tree-label').textContent";
+    press("bx", "重新命名");
+    ui.wait_text(field, "新名稱=bx");
+    ui.fill(".node-action input", "z");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(first, "c");
+    let focus = "document.activeElement.ariaLabel";
+    std::thread::sleep(Duration::from_millis(300));
+    ui.wait_text(focus, "重新命名：z");
+
+    press("d", "移動到…");
+    ui.wait_text("document.activeElement.ariaLabel", "目標");
+    ui.click_text("button", "取消");
+    ui.wait_text(focus, "移動到…：d");
+
+    // What is gone cannot have the focus.
+    press("d", "刪除");
+    ui.click_text("button", "確定刪除");
+    ui.wait_count(".tree-row", 4);
+    ui.wait_text("document.activeElement.className", "tree");
+}
+
 /// On a phone a search shows its results at once, with a hint at what is gone
 /// from the disk; lists that end early and words that lead nowhere say so.
 #[test]
