@@ -597,41 +597,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The root folder's path is `""`, without the slash other folders end in;
-    /// a rule on it covers the whole storage all the same.
-    #[test]
-    fn a_rule_on_the_root_folder_covers_everything() {
-        let (_d, db) = test_db();
-        db.write_sync(|c| {
-            seed(c);
-            c.execute(
-                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (13,1,'',TRUE)",
-                [],
-            )?;
-            let rule = |rt, id, grant, is_deny| Permission {
-                id: 0,
-                principal_type: PrincipalType::User,
-                principal_id: 7,
-                resource_type: rt,
-                resource_id: Some(id),
-                grant,
-                is_deny,
-            };
-            grant_raw(c, &rule(ResourceType::Storage, 1, READ, false))?;
-            assert!(resolve(c, 7, &[], 1, "a/b/c.txt", Action::Read)?);
-            grant_raw(c, &rule(ResourceType::File, 13, READ, true))?;
-            for path in ["", "a/", "a/b/c.txt", "z.txt"] {
-                assert!(!resolve(c, 7, &[], 1, path, Action::Read)?, "{path:?}");
-            }
-            // and what is nearer still wins
-            grant_raw(c, &rule(ResourceType::File, 11, READ, false))?;
-            assert!(resolve(c, 7, &[], 1, "a/b/c.txt", Action::Read)?);
-            assert!(!resolve(c, 7, &[], 1, "a/", Action::Read)?);
-            Ok(())
-        })
-        .unwrap();
-    }
-
     #[test]
     fn group_membership_counts() {
         let (_d, db) = test_db();
@@ -748,6 +713,54 @@ mod tests {
                 ),
                 Err(Error::Invalid(_))
             ));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The root folder's path is `""`, without the slash other folders end in;
+    /// a rule on it covers the whole storage all the same.
+    #[test]
+    fn a_rule_on_the_root_folder_covers_everything() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            let root = "INSERT INTO files(id,storage_id,path,is_dir) VALUES (13,1,'',TRUE)";
+            c.execute(root, [])?;
+            let read = |path: &str| resolve(c, 7, &[], 1, path, Action::Read);
+            grant_raw(c, &p(7, ResourceType::Storage, Some(1), READ, false))?;
+            assert!(read("a/b/c.txt")?);
+            grant_raw(c, &p(7, ResourceType::File, Some(13), READ, true))?;
+            for path in ["", "a/", "a/b/c.txt", "z.txt"] {
+                assert!(!read(path)?, "{path:?}");
+            }
+            // and what is nearer still wins
+            grant_raw(c, &p(7, ResourceType::File, Some(11), READ, false))?;
+            assert!(read("a/b/c.txt")?);
+            assert!(!read("a/")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn revoking_requires_admin_and_no_lifting_beyond_ones_own() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            let storage = |who, grant, deny| p(who, ResourceType::Storage, Some(1), grant, deny);
+            grant_raw(c, &p(1, ResourceType::System, None, ADMIN, false))?;
+            let root = "INSERT INTO users(id,username,email,password_hash) VALUES (1,'root','','')";
+            c.execute(root, [])?;
+            grant_raw(c, &storage(10, ADMIN, false))?;
+            grant_raw(c, &storage(11, READ, false))?;
+            let given = grant_raw(c, &storage(20, READ, false))?;
+            let denied = grant_raw(c, &p(10, ResourceType::File, Some(10), READ, true))?;
+            let forbidden = |r| matches!(r, Err(Error::Forbidden(_)));
+            assert!(forbidden(revoke(c, 11, &[], given)), "a reader");
+            assert!(forbidden(revoke(c, 10, &[], denied)), "their own deny");
+            assert_eq!(revoke(c, 10, &[], given)?.principal_id, 20);
+            assert_eq!(revoke(c, 1, &[], denied)?.principal_id, 10);
             Ok(())
         })
         .unwrap();

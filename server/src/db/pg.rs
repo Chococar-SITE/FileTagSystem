@@ -448,11 +448,18 @@ async fn connect(target: Arc<Target>, role: Role, patience: Duration) -> Result<
         Ok(client)
     })
     .await?;
+    if role == Role::SoleWriter {
+        lock(&client, patience).await?;
+    }
+    Ok(client)
+}
+
+async fn lock(client: &Client, patience: Duration) -> Result<()> {
     let start = tokio::time::Instant::now();
-    while role == Role::SoleWriter {
-        let lock = "SELECT pg_try_advisory_lock(7311584027363911)";
-        if timely(client.query_one(lock, &[])).await?.get(0) {
-            break;
+    loop {
+        let sql = "SELECT pg_try_advisory_lock(7311584027363911)";
+        if timely(client.query_one(sql, &[])).await?.get(0) {
+            return Ok(());
         }
         if start.elapsed() > patience {
             return Err(failure(
@@ -462,7 +469,6 @@ async fn connect(target: Arc<Target>, role: Role, patience: Duration) -> Result<
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    Ok(client)
 }
 
 async fn timely<T>(
