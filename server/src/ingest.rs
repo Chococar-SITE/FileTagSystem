@@ -6,13 +6,14 @@
 //! misflags rows outside it.
 
 use crate::catalog;
-use crate::db::{params, params_from_iter, Db, Param};
+use crate::db::{params, params_from_iter, Connection, Db, Param};
 use crate::error::{Error, Result};
+use crate::storage::{LocalProvider, Provider};
 use filetag_scanner::ndjson::FileRecord;
 use filetag_scanner::scan::{walk, ScanOptions};
 use filetag_shared::{ScanSettings, ScanStatus};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -143,13 +144,18 @@ impl<'a> Ingestor<'a> {
     }
 
     /// Flushes, then flags rows under `prefix` that this scan did not see as
-    /// `missing`. Only call after a COMPLETE walk — after a cancel the unseen
-    /// rows are merely unvisited. `unread` (relative to the scanned folder)
-    /// lists places the walk could not look into: rows at or below them are
-    /// left alone, since a failed read is no evidence that anything is gone.
-    /// The scanned folder itself is excluded (the scanner does not emit its
-    /// root), as are never-scanned rows (`last_scanned IS NULL`: tag-only rows).
-    pub fn finish(mut self, unread: &[String]) -> Result<Scanned> {
+    /// `missing`, as far as `gone` confirms it: the walk passes over links, and
+    /// rows made for a tag meanwhile were never scanned. Only call after a
+    /// COMPLETE walk — after a cancel the unseen rows are merely unvisited.
+    /// `unread` (relative to the scanned folder) lists places the walk could
+    /// not look into: rows at or below them are left alone, since a failed read
+    /// is no evidence that anything is gone. The scanned folder itself, which
+    /// the scanner does not emit, is there, and so are those above it.
+    pub fn finish(
+        mut self,
+        unread: &[String],
+        gone: impl FnOnce(Vec<Known>) -> Result<Vec<Known>>,
+    ) -> Result<Scanned> {
         self.flush()?;
         let (sid, prefix, start) = (
             self.storage_id,
@@ -163,30 +169,40 @@ impl<'a> Ingestor<'a> {
                 .iter()
                 .any(|u| path == u || u.is_empty() || (u.ends_with('/') && path.starts_with(u)))
         };
-        self.db.write_tx_sync(|tx| {
-            let unseen: Vec<(i64, String)> = {
-                let mut st = tx.prepare(
-                    "SELECT id, path FROM files
-                     WHERE storage_id=? AND last_scanned IS NOT NULL AND last_scanned < ?
-                       AND path_status <> 'missing'
-                       AND substr(path, 1, length(?)) = ? AND path <> ?",
-                )?;
-                let rows = st.query_map(params![sid, start, prefix, prefix, prefix], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            let gone: Vec<i64> = unseen
-                .iter()
-                .filter(|(_, path)| !excluded_by(&settings, path) && !unknown(path))
-                .map(|(id, _)| *id)
-                .collect();
-            tx.execute(
-                "UPDATE files SET path_status='missing' WHERE id IN (SELECT value FROM json_each(?))",
-                [catalog::id_list(&gone)],
+        let unseen = |c: &Connection| -> Result<Vec<Known>> {
+            let mut st = c.prepare(
+                "SELECT id, path FROM files
+                 WHERE storage_id=? AND (last_scanned IS NULL OR last_scanned < ?)
+                   AND path_status <> 'missing'
+                   AND substr(path, 1, length(?)) = ? AND path <> ?",
             )?;
+            let rows = st.query_map(params![sid, start, prefix, prefix, prefix], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let mut candidates = self.db.read_sync(unseen)?;
+        candidates.retain(|(_, path)| !excluded_by(&settings, path) && !unknown(path));
+        // This touches the disk, so not while holding a connection.
+        let gone: HashSet<Known> = gone(candidates)?.into_iter().collect();
+        self.db.write_tx_sync(|tx| {
+            if !gone.is_empty() {
+                // Some may have been moved to where they are now since then.
+                let still = unseen(tx)?.into_iter().filter(|row| gone.contains(row));
+                let ids: Vec<i64> = still.map(|(id, _)| id).collect();
+                tx.execute(
+                    "UPDATE files SET path_status='missing' WHERE id IN (SELECT value FROM json_each(?))",
+                    [catalog::id_list(&ids)],
+                )?;
+            }
             if prefix.is_empty() {
                 catalog::mark_scanned(tx, sid, &ts())?;
+            } else {
+                tx.execute(
+                    "UPDATE files SET path_status='ok' WHERE storage_id=? AND path_status='missing'
+                       AND is_dir AND substr(CAST(? AS TEXT), 1, length(path)) = path",
+                    params![sid, prefix],
+                )?;
             }
             Ok(())
         })?;
@@ -194,6 +210,48 @@ impl<'a> Ingestor<'a> {
             items: self.done - self.left_out as i64,
             unread: unread.len() + self.left_out,
         })
+    }
+}
+
+/// Id and path of a remembered item.
+pub type Known = (i64, String);
+
+/// Which of `rows` are no longer there, in the storage whose folder is `root`.
+fn gone(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<Known>> {
+    let prov = LocalProvider::new(root)?;
+    rows.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    let mut out: Vec<Known> = Vec::new();
+    let mut gone_dir: Option<String> = None;
+    for (id, path) in rows {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict("cancelled"));
+        }
+        let below = gone_dir.as_deref().is_some_and(|dir| path.starts_with(dir));
+        if below || !exists(&prov, &path) {
+            if !below && path.ends_with('/') {
+                gone_dir = Some(path.clone());
+            }
+            out.push((id, path));
+        }
+    }
+    if !root.is_dir() {
+        return Err(Error::conflict("the storage's folder is not available"));
+    }
+    Ok(out)
+}
+
+/// Whether `path` can still be opened, or may be there for all one can tell.
+fn exists(prov: &LocalProvider, path: &str) -> bool {
+    // Usually this settles it, without reading the folder for its names. Only
+    // names that are not valid Unicode are not found this way.
+    let on_disk = prov.root().join(path);
+    let quick = std::fs::symlink_metadata(on_disk).map_err(Error::from);
+    if matches!(quick, Err(Error::NotFound)) && !path.contains(char::REPLACEMENT_CHARACTER) {
+        return false;
+    }
+    match prov.stat(path) {
+        Ok(fi) => fi.path == path, // else a file is now a folder, or the reverse
+        Err(e) => !matches!(e, Error::NotFound | Error::PathEscape),
     }
 }
 
@@ -205,11 +263,11 @@ pub struct Scanned {
     pub unread: usize,
 }
 
-/// Does the storage remember scanned items the settings would not hide?
+/// Does the storage remember items the settings would not hide?
 fn has_known_items(db: &Db, storage_id: i64, settings: &ScanSettings) -> Result<bool> {
     db.read_sync(|c| {
         let mut st = c.prepare(
-            "SELECT path FROM files WHERE storage_id=? AND last_scanned IS NOT NULL AND path_status <> 'missing'",
+            "SELECT path FROM files WHERE storage_id=? AND path <> '' AND path_status <> 'missing'",
         )?;
         let mut rows = st.query([storage_id])?;
         while let Some(r) = rows.next()? {
@@ -231,14 +289,17 @@ pub fn run_scan(
     cancel: &AtomicBool,
     progress: &AtomicI64,
 ) -> Result<Scanned> {
+    let depth = prefix.matches('/').count();
+    // The storage's own folder, `depth` levels up.
+    let top = root.ancestors().nth(depth).unwrap_or(&root).to_path_buf();
     let mut opts = ScanOptions::new(root);
     opts.skip = crate::storage::is_private;
     opts.skip_hidden = settings.skip_hidden;
     opts.exclude = settings.exclude.clone();
     // Depth is relative to the storage root, so shrink it for a subfolder.
-    let depth_below = prefix.matches('/').count() as u32;
-    opts.max_depth = settings.max_depth.map(|d| d.saturating_sub(depth_below));
-    if settings.max_depth.is_some_and(|d| d < depth_below) {
+    let depth = depth as u32;
+    opts.max_depth = settings.max_depth.map(|d| d.saturating_sub(depth));
+    if settings.max_depth.is_some_and(|d| d < depth) {
         return Err(Error::invalid(
             "folder is deeper than the storage's max depth",
         ));
@@ -284,7 +345,7 @@ pub fn run_scan(
             "the storage folder is empty; nothing was marked missing",
         ));
     }
-    let scanned = ing.finish(&report.unread)?;
+    let scanned = ing.finish(&report.unread, |rows| gone(&top, rows, cancel))?;
     progress.store(scanned.items, Ordering::Relaxed);
     Ok(scanned)
 }
@@ -495,7 +556,12 @@ mod tests {
         ] {
             ing.push(r).unwrap();
         }
-        assert_eq!(ing.finish(&[]).unwrap().items, 4);
+        // Of the rows this scan did not see, only what is really gone counts.
+        let there = |rows: Vec<Known>| {
+            assert_eq!(rows.iter().map(|r| &r.1).collect::<Vec<_>>(), ["tagonly/"]);
+            Ok(Vec::new())
+        };
+        assert_eq!(ing.finish(&[], there).unwrap().items, 4);
         let last: Option<String> = db
             .read_sync(|c| {
                 Ok(c.query_row(
@@ -509,7 +575,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         // Rescan only "a/" with nothing inside: a/x.txt → missing, but neither
         // "a/" itself (not emitted for the scan root) nor anything outside.
-        Ingestor::new(&db, 1, "a/").finish(&[]).unwrap();
+        Ingestor::new(&db, 1, "a/").finish(&[], Ok).unwrap();
         assert_eq!(status(&db, "a/x.txt"), "missing");
         assert_eq!(status(&db, "a/"), "ok");
         assert_eq!(status(&db, "b/y.txt"), "ok");
@@ -523,16 +589,17 @@ mod tests {
         for r in [rec("a/", true), rec("ab.txt", false), rec("c.txt", false)] {
             ing.push(r).unwrap();
         }
-        ing.finish(&[]).unwrap();
+        ing.finish(&[], Ok).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
         Ingestor::new(&db, 1, "")
-            .finish(&["a/".into(), "c.txt".into()])
+            .finish(&["a/".into(), "c.txt".into()], Ok)
             .unwrap();
         for (path, want) in [
             ("a/", "ok"),
             ("c.txt", "ok"),
             ("ab.txt", "missing"),
             ("b/", "missing"),
+            ("tagonly/", "missing"),
         ] {
             assert_eq!(status(&db, path), want, "{path}");
         }

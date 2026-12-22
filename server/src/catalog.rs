@@ -204,8 +204,8 @@ pub fn id_list(ids: &[i64]) -> String {
     serde_json::json!(ids).to_string()
 }
 
-/// Ensures a `files` row exists for the item, returning its id (§5.9). Call it
-/// inside the same transaction as the write that needs the id.
+/// Ensures a `files` row exists for an item just seen on disk, returning its
+/// id (§5.9). Call it inside the same transaction as the write that needs the id.
 pub fn materialize(c: &Connection, storage_id: i64, fi: &FileInfo) -> Result<i64> {
     Ok(materialize_all(c, storage_id, &[fi])?[0])
 }
@@ -236,7 +236,14 @@ pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> 
     let paths: Vec<&str> = items.iter().map(|fi| fi.path.as_str()).collect();
     let known = files_by_paths(c, storage_id, &paths)?;
     let id = |p| known.get(p).map(|(id, _)| *id).ok_or(Error::NotFound);
-    paths.into_iter().map(id).collect()
+    let ids: Vec<i64> = paths.into_iter().map(id).collect::<Result<_>>()?;
+    // Not `DO UPDATE` above: PostgreSQL refuses that if an item occurs twice.
+    c.execute(
+        "UPDATE files SET path_status='ok' WHERE path_status='missing'
+           AND id IN (SELECT value FROM json_each(?))",
+        [id_list(&ids)],
+    )?;
+    Ok(ids)
 }
 
 const FILES_SELECT: &str = "SELECT id, storage_id, path, is_dir, thumbnail_path, path_status,

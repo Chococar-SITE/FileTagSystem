@@ -125,7 +125,7 @@ async fn large_changes_take_few_statements() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     few("tagging");
 
-    let scan = Ingestor::new(&counted(&env.db, &url, &n), sid, "Old/").finish(&[]);
+    let scan = Ingestor::new(&counted(&env.db, &url, &n), sid, "Old/").finish(&[], Ok);
     assert!(scan.is_ok());
     few("marking as missing");
 
