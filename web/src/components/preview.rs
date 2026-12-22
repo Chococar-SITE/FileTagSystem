@@ -16,6 +16,12 @@ pub fn PreviewDrawer(target: RwSignal<Option<(i64, String)>>) -> impl IntoView {
             }
         }
     });
+    let on_key = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "Escape" {
+            target.set(None);
+        }
+    });
+    on_cleanup(move || on_key.remove());
     let body = move || {
         let (sid, path) = target.get()?;
         let raw = api::raw_url(sid, &path);

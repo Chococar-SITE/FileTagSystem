@@ -2,8 +2,10 @@
 
 use super::vocab::{get_value, query_values, FV_SELECT};
 use crate::error::{Error, Result};
+use filetag_shared::paths::parse_path_ids;
 use filetag_shared::{FieldValue, Usage};
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
 
 /// Folds value `id` into `target`: applications are repointed (deduped, and
 /// single-value fields keep one value), `id`'s aliases plus its own label
@@ -73,14 +75,23 @@ pub fn value_usage(c: &Connection, id: i64) -> Result<Usage> {
 
 /// Values of a field that nothing uses, in their subtree either — safe to prune.
 pub fn unused_values(c: &Connection, ft: i64) -> Result<Vec<FieldValue>> {
-    query_values(
+    let mut in_use: HashSet<i64> = HashSet::new();
+    {
+        let mut st = c.prepare(
+            "SELECT DISTINCT fv.path FROM file_fields ff JOIN field_values fv ON fv.id = ff.field_value_id
+             WHERE fv.field_type_id=?",
+        )?;
+        let mut rows = st.query([ft])?;
+        while let Some(r) = rows.next()? {
+            // the value itself and all its ancestors
+            in_use.extend(parse_path_ids(&r.get::<_, String>(0)?));
+        }
+    }
+    let mut all = query_values(
         c,
-        &format!(
-            "{FV_SELECT} fv WHERE field_type_id=?
-               AND NOT EXISTS (SELECT 1 FROM file_fields ff JOIN field_values d ON d.id = ff.field_value_id
-                               WHERE d.path LIKE fv.path || '%')
-             ORDER BY value"
-        ),
+        &format!("{FV_SELECT} WHERE field_type_id=? ORDER BY value"),
         [ft],
-    )
+    )?;
+    all.retain(|v| !in_use.contains(&v.id));
+    Ok(all)
 }

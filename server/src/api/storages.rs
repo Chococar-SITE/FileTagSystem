@@ -5,6 +5,7 @@ use crate::audit;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
+use crate::perm::Resolver;
 use crate::relink;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -24,7 +25,7 @@ pub async fn list(
     let all = state.db.read(catalog::list_storages).await?;
     let mut visible = Vec::with_capacity(all.len());
     for mut st in all {
-        if state.can(&p, st.id, "", Action::Read).await {
+        if state.resolver(&p, st.id).await?.can_see("") {
             // Where it lives on the server concerns only those who manage it.
             if !state.can(&p, st.id, "", Action::Manage).await {
                 st.root_path.clear();
@@ -33,6 +34,16 @@ pub async fn list(
         }
     }
     Ok(axum::Json(visible))
+}
+
+/// The caller's rules for a storage in which they can see anything at all.
+async fn require_visible(state: &AppState, p: &Principal, id: i64) -> ApiResult<Resolver> {
+    let rules = state.resolver(p, id).await?;
+    if rules.can_see("") {
+        Ok(rules)
+    } else {
+        Err(Error::forbidden().into())
+    }
 }
 
 /// The root must be an existing directory on the server.
@@ -266,7 +277,7 @@ pub async fn status(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<ScanStatus>> {
-    p.require(&state, id, "", Action::Read).await?;
+    require_visible(&state, &p, id).await?;
     Ok(axum::Json(state.jobs.status(id)))
 }
 
@@ -282,15 +293,29 @@ pub async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Items the last scans could not find, most important first (§5.8).
+#[derive(Deserialize)]
+pub struct MissingQuery {
+    count: Option<String>,
+}
+
+/// Items the last scans could not find, most important first (§5.8), as far
+/// as the caller may read them. `?count=1` returns just the total.
 pub async fn missing(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
+    Query(q): Query<MissingQuery>,
 ) -> ApiResult<axum::Json<MissingList>> {
-    p.require(&state, id, "", Action::Read).await?;
+    let rules = require_visible(&state, &p, id).await?;
+    let count_only = matches!(q.count.as_deref(), Some("1" | "true"));
     Ok(axum::Json(
-        state.db.read(move |c| relink::missing_items(c, id)).await?,
+        state
+            .db
+            .read(move |c| {
+                let visible = |path: &str| rules.check(path, Action::Read);
+                relink::missing_items(c, id, &visible, count_only)
+            })
+            .await?,
     ))
 }
 

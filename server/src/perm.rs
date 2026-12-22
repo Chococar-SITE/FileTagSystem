@@ -165,6 +165,29 @@ impl Resolver {
     pub fn effective(&self, target: &str) -> PermSet {
         effective(&self.rows_for(target))
     }
+
+    /// Does the way to something readable lead through folder `dir` (`""` =
+    /// the storage root)? A right on `A/B/` alone would be useless if its
+    /// owner could not find `A/` in the first place.
+    pub fn leads_to_readable(&self, dir: &str) -> bool {
+        if !(dir.is_empty() || dir.ends_with('/')) {
+            return false;
+        }
+        self.rows.iter().any(|r| {
+            r.resource_type == ResourceType::File
+                && !r.is_deny
+                && (r.grant.read || r.grant.admin)
+                && r.path.len() > dir.len()
+                && r.path.starts_with(dir)
+                && self.check(&r.path, Action::Read)
+        })
+    }
+
+    /// May the subject know that `target` exists? True for what they can read
+    /// and for the folders on the way there.
+    pub fn can_see(&self, target: &str) -> bool {
+        self.check(target, Action::Read) || self.leads_to_readable(target)
+    }
 }
 
 /// The rules that apply to `target` (see [`Resolver`]).

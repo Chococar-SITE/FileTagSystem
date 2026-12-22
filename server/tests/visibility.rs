@@ -1,0 +1,278 @@
+//! Who sees what: listings, searches and counts must agree with the rules,
+//! and a right on one folder must be usable on its own.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{json, Value};
+
+struct World {
+    env: Env,
+    admin: Client,
+    bob: Client,
+    bob_id: i64,
+    sid: i64,
+}
+
+/// A library with `GameA/art/`, `GameB/` and a user "bob" without any rights.
+async fn world() -> World {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = a
+        .post(
+            "/api/users",
+            json!({"username": "bob", "password": "password-1"}),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    World {
+        env,
+        admin: a,
+        bob,
+        bob_id,
+        sid,
+    }
+}
+
+impl World {
+    async fn rule(&mut self, path: Option<&str>, deny: bool) {
+        let mut v = json!({"principal_type": "user", "principal_id": self.bob_id,
+            "grant": {"read": true}, "is_deny": deny});
+        let extra = match path {
+            Some(p) => json!({"resource_type": "file", "storage_id": self.sid, "path": p}),
+            None => json!({"resource_type": "storage", "resource_id": self.sid}),
+        };
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let r = self.admin.post("/api/permissions", v).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+
+    /// Tags `path` with a value of a fresh field; returns (field, value).
+    async fn tag(&mut self, path: &str) -> (i64, i64) {
+        let n = path.replace('/', "_");
+        let ft = self
+            .admin
+            .post("/api/field-types", json!({ "name": format!("f{n}") }))
+            .await
+            .json()["id"]
+            .as_i64()
+            .unwrap();
+        let v = self
+            .admin
+            .post(
+                "/api/field-values",
+                json!({"field_type_id": ft, "value": format!("v{n}")}),
+            )
+            .await
+            .json()["id"]
+            .as_i64()
+            .unwrap();
+        let r = self
+            .admin
+            .post(
+                &format!("/api/storages/{}/tags", self.sid),
+                json!({"path": path, "field_type_id": ft, "field_value_id": v}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+        (ft, v)
+    }
+
+    async fn bob_lists(&mut self, dir: &str) -> Vec<String> {
+        let r = self
+            .bob
+            .get(&format!("/api/files?storage_id={}&path={dir}", self.sid))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{dir}");
+        names(&r.json()["entries"])
+    }
+}
+
+fn filter(ft: i64, v: i64) -> String {
+    format!("filters%5B0%5D%5Bfield_type_id%5D={ft}&filters%5B0%5D%5Bfield_value_id%5D={v}")
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A denied folder is not even named in its parent's listing.
+#[tokio::test]
+async fn denied_children_are_left_out_of_listings() {
+    let mut w = world().await;
+    w.tag("GameA/").await;
+    w.rule(None, false).await;
+    assert_eq!(w.bob_lists("").await, ["GameA/", "GameB/"]);
+    w.rule(Some("GameA/"), true).await;
+    assert_eq!(w.bob_lists("").await, ["GameB/"]);
+}
+
+/// "Let Bob read this one folder" works without any right on the storage: he
+/// can walk to it, and sees nothing else on the way.
+#[tokio::test]
+async fn a_right_on_one_folder_is_reachable() {
+    let mut w = world().await;
+    assert_eq!(w.bob.get("/api/storages").await.json(), json!([]));
+    w.tag("GameA/").await;
+    let (ft, v) = w.tag("GameA/art/").await;
+    w.rule(Some("GameA/art/"), false).await;
+
+    let st = w.bob.get("/api/storages").await.json();
+    assert_eq!(st[0]["id"], w.sid);
+    assert_eq!(w.bob_lists("").await, ["GameA/"]);
+    let r = w
+        .bob
+        .get(&format!("/api/files?storage_id={}&path=", w.sid))
+        .await
+        .json();
+    assert_eq!(r["entries"][0]["tags"], json!([]), "on the way: name only");
+    assert_eq!(w.bob_lists("GameA/").await, ["GameA/art/"]);
+    assert_eq!(w.bob_lists("GameA/art/").await, ["GameA/art/pic.png"]);
+    for denied in ["GameB/", "GameB"] {
+        let r = w
+            .bob
+            .get(&format!("/api/files?storage_id={}&path={denied}", w.sid))
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    // search finds it, with and without naming the storage
+    for scope in [String::new(), format!("&storage_id={}", w.sid)] {
+        let r = w
+            .bob
+            .get(&format!("/api/search?{}{scope}", filter(ft, v)))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{scope}");
+        assert_eq!(names(&r.json()["results"]), ["GameA/art/"]);
+        let facets = w
+            .bob
+            .get(&format!("/api/search/facets?x=1{scope}"))
+            .await
+            .json();
+        assert_eq!(
+            facets.as_array().unwrap().len(),
+            1,
+            "only his folder counts"
+        );
+    }
+    // a denied folder inside does not open the way
+    let mut w = world().await;
+    w.rule(Some("GameA/art/"), true).await;
+    assert_eq!(w.bob.get("/api/storages").await.json(), json!([]));
+}
+
+/// The listing tells the UI what the caller may do there.
+#[tokio::test]
+async fn listings_carry_the_callers_rights() {
+    let mut w = world().await;
+    w.rule(None, false).await;
+    let url = format!("/api/files?storage_id={}&path=", w.sid);
+    let can = w.bob.get(&url).await.json()["can"].clone();
+    assert_eq!(
+        (&can["read"], &can["write_meta"]),
+        (&json!(true), &json!(false))
+    );
+    let can = w.admin.get(&url).await.json()["can"].clone();
+    assert_eq!(
+        (&can["manage"], &can["write_meta"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(w.bob.get("/api/auth/me").await.json()["can_manage"], false);
+    assert_eq!(w.admin.get("/api/auth/me").await.json()["can_manage"], true);
+}
+
+/// Missing items of a folder that is off limits are neither listed nor counted.
+#[tokio::test]
+async fn missing_items_respect_the_rules() {
+    let mut w = world().await;
+    let sid = w.sid;
+    w.env
+        .db
+        .write_sync(|c| {
+            for p in ["GameA/lost.txt", "GameB/lost.txt"] {
+                c.execute(
+                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?,?,0,'missing')",
+                    rusqlite::params![sid, p],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.rule(None, false).await;
+    w.rule(Some("GameA/"), true).await;
+    let m = w
+        .bob
+        .get(&format!("/api/storages/{sid}/missing"))
+        .await
+        .json();
+    assert_eq!(m["total"], 1);
+    assert_eq!(m["items"][0]["file"]["path"], "GameB/lost.txt");
+    let n = w
+        .bob
+        .get(&format!("/api/storages/{sid}/missing?count=1"))
+        .await
+        .json();
+    assert_eq!((&n["total"], &n["items"]), (&json!(1), &json!([])));
+}
+
+/// When everything on a page of hits is off limits, the search goes on to the
+/// next page instead of reporting "nothing found".
+#[tokio::test]
+async fn searches_skip_past_unreadable_pages() {
+    let mut w = world().await;
+    let (ft, v) = w.tag("GameB/").await;
+    let sid = w.sid;
+    w.env
+        .db
+        .write_sync(|c| {
+            for i in 0..30 {
+                let p = if i < 25 {
+                    format!("GameA/{i}.txt")
+                } else {
+                    format!("GameB/{i}.txt")
+                };
+                c.execute(
+                    "INSERT INTO files(storage_id,path,is_dir) VALUES (?,?,0)",
+                    rusqlite::params![sid, p],
+                )?;
+                c.execute(
+                    "INSERT INTO file_fields VALUES (?,?,?)",
+                    [c.last_insert_rowid(), ft, v],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.rule(Some("GameB/"), false).await;
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let r = w
+            .bob
+            .get(&format!(
+                "/api/search?{}&limit=5&cursor={cursor}",
+                filter(ft, v)
+            ))
+            .await
+            .json();
+        let page = names(&r["results"]);
+        assert!(!page.is_empty(), "no empty page while more may follow");
+        found.extend(page);
+        match r["next_cursor"].as_i64() {
+            Some(c) => cursor = c,
+            None => break,
+        }
+    }
+    assert_eq!(found.len(), 6);
+}

@@ -272,6 +272,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         .await?;
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
+    let can_manage = state.can_system(&p, crate::models::Action::Manage).await;
     let admin_needs_2fa = state.cfg.require_admin_2fa && !twofa_enabled && {
         let groups = p.groups.clone();
         state
@@ -287,6 +288,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         twofa_enabled,
         is_admin,
         admin_needs_2fa,
+        can_manage,
         access_ttl_secs: state.cfg.access_ttl.as_secs(),
     }))
 }

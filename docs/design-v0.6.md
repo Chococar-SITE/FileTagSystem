@@ -929,16 +929,14 @@ Server 端把結果按**具體度**排序(file 列依 `path` 長度 desc > stora
 
 #### 6.3.6 列目錄的權限效能
 
-列一個上千筆的資料夾時,**不對每個子項目重跑上爬**:
+列一個上千筆的資料夾時,**不對每個子項目重跑上爬**:用一條查詢載入使用者在該儲存空間的全部規則(`perm::Resolver`),之後每個子項目都在記憶體判定,查詢數與子項目數無關。
 
-```
-1. 用 §6.3.5 解出「父資料夾」的有效權限一次。
-2. 一句撈出「這批子項目各自擁有的 permissions 列」：
-   resource_type='file' AND resource_id IN (子項目 ids)
-3. 對有自訂權限的子項目覆寫；未 materialize / 無自訂者直接沿用父資料夾結果。
-```
+列表只包含使用者**可以知道**的項目(`Resolver::can_see`):
 
-成本固定為 2 次查詢,與子項目數量無關。
+- 有 `read` 的項目:完整顯示(標籤、縮圖)。被拒絕的子資料夾連名稱都不出現。
+- **通往可讀項目的資料夾**:只顯示名稱,不帶標籤。例如只授權 `A/B/` 給某人時,他能從儲存空間清單 → 根目錄 → `A/` 一路走到 `A/B/`,但沿途看不到其他東西;否則單一資料夾的授權等於無法使用。
+
+同樣的規則適用於儲存空間清單、搜尋(可跨全部儲存空間,逐筆驗 `read`;整頁都不可讀時會繼續往後找)、分面計數與遺失清單。列表另附 `can`(呼叫者在該資料夾的有效權限),介面只提供做得到的操作。
 
 ### 6.4 驗證與授權強化
 
@@ -1216,11 +1214,12 @@ GET    /api/search?...&inherit=1          含繼承搜尋
 GET    /api/storages/:id/tags?path=       依路徑取有效標籤
 GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
                                           依路徑預覽(不需 files 列;資料夾縮圖取封面或第一張圖)
-GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON)
+GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON;自動判斷 UTF-8 / UTF-16 / Big5 / GBK / Shift_JIS 等編碼)
+GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章用)
 PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
-GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)
+GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
 GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=

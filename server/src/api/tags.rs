@@ -337,15 +337,21 @@ pub async fn usage(
 
 // ── search ───────────────────────────────────────────────────────────────────
 
+/// How many fully hidden pages one search request may skip (it then returns an
+/// empty page with a cursor to continue from).
+const MAX_EMPTY_PAGES: usize = 200;
+
 fn parse_search(pairs: &[(String, String)]) -> SearchQuery {
     SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 /// A search must be bounded by something readable: one storage, or system-wide.
+/// Every hit is checked on its own, so a search may cover all storages; only a
+/// storage in which the caller can see nothing is refused outright.
 async fn search_scope(state: &AppState, p: &Principal, q: &SearchQuery) -> ApiResult<()> {
     match q.storage_id {
-        Some(sid) => p.require(state, sid, "", Action::Read).await,
-        None => p.require_system(state, Action::Read).await,
+        Some(sid) if !state.resolver(p, sid).await?.can_see("") => Err(Error::forbidden().into()),
+        _ => Ok(()),
     }
 }
 
@@ -363,26 +369,35 @@ pub async fn search(
     let resp = state
         .db
         .read(move |c| {
-            let (hits, next) = search::search(
-                c,
-                q.storage_id,
-                &q.filters,
-                q.inherit,
-                q.limit.unwrap_or(50),
-                q.cursor.unwrap_or(0),
-            )?;
             // Per-item read check: a storage-wide grant may still have denied subfolders.
             let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
-            let mut visible = Vec::with_capacity(hits.len());
-            for h in hits {
-                let r = match resolvers.entry(h.storage_id) {
-                    std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?)
-                    }
+            let mut visible = Vec::new();
+            let mut next = q.cursor.or(Some(0));
+            // A page may consist entirely of items the caller cannot read (or
+            // that an override excludes); go on until there is something to show.
+            for _ in 0..MAX_EMPTY_PAGES {
+                let Some(cursor) = next.filter(|_| visible.is_empty()) else {
+                    break;
                 };
-                if r.check(&h.path, Action::Read) {
-                    visible.push(h);
+                let hits;
+                (hits, next) = search::search(
+                    c,
+                    q.storage_id,
+                    &q.filters,
+                    q.inherit,
+                    q.limit.unwrap_or(50),
+                    cursor,
+                )?;
+                for h in hits {
+                    let r = match resolvers.entry(h.storage_id) {
+                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?)
+                        }
+                    };
+                    if r.check(&h.path, Action::Read) {
+                        visible.push(h);
+                    }
                 }
             }
             let ids: Vec<i64> = visible.iter().map(|h| h.id).collect();

@@ -2,12 +2,13 @@
 //! lost and a likely new location, forget them, or relink everything
 //! remembered about them (tags, cover, permissions) to their new path.
 
-use crate::catalog::{get_file, list_missing};
+use crate::catalog::{files_by_ids, get_file};
 use crate::error::{Error, Result};
 use crate::storage::FileInfo;
 use crate::tags::direct_chips;
 use filetag_shared::{MissingItem, MissingList};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
 
 const LIST_CAP: usize = 500;
 
@@ -15,103 +16,167 @@ fn file_name(path: &str) -> &str {
     filetag_shared::paths::file_name(path)
 }
 
-/// Same name (and size, for files) among the storage's present items.
-fn candidate(
-    c: &Connection,
-    storage_id: i64,
+/// Where present items are, by what identifies a moved one: kind, name and —
+/// for files — size. Of several, the most recently scanned.
+type Present = HashMap<Identity, String>;
+/// Folder?, name, size (files only).
+type Identity = (bool, String, Option<i64>);
+
+/// Collects candidates for every name in `wanted` in ONE pass over the
+/// storage: looking each missing item up on its own would read the whole
+/// table hundreds of times.
+fn present_by_name(c: &Connection, storage_id: i64, wanted: &HashSet<String>) -> Result<Present> {
+    let mut best: HashMap<Identity, (Option<String>, String)> = HashMap::new();
+    let mut st = c.prepare(
+        "SELECT path, is_dir, size_bytes, last_scanned FROM files WHERE storage_id=? AND path_status='ok'",
+    )?;
+    let mut rows = st.query([storage_id])?;
+    while let Some(r) = rows.next()? {
+        let path = r.get_ref(0)?.as_str().map_err(Error::internal)?;
+        let name = file_name(path);
+        if !wanted.contains(name) {
+            continue;
+        }
+        let is_dir = r.get::<_, Option<bool>>(1)?.unwrap_or(false);
+        let size = if is_dir { None } else { r.get(2)? };
+        let seen: Option<String> = r.get(3)?;
+        let slot = best
+            .entry((is_dir, name.to_string(), size))
+            .or_insert_with(|| (seen.clone(), path.to_string()));
+        if seen > slot.0 {
+            *slot = (seen, path.to_string());
+        }
+    }
+    Ok(best.into_iter().map(|(k, (_, p))| (k, p)).collect())
+}
+
+fn twin<'a>(
+    present: &'a Present,
     path: &str,
     is_dir: bool,
     size: Option<i64>,
-) -> Result<Option<String>> {
-    let name = file_name(path);
-    let (whole, suffix) = if is_dir {
-        (format!("{name}/"), format!("/{name}/"))
-    } else {
-        (name.to_string(), format!("/{name}"))
-    };
-    Ok(c.query_row(
-        "SELECT path FROM files
-             WHERE storage_id=?1 AND path_status='ok' AND is_dir=?2 AND path<>?3
-               AND (path=?4 OR substr(path, -length(?5))=?5)
-               AND (?2 OR size_bytes IS ?6)
-             ORDER BY last_scanned DESC LIMIT 1",
-        params![storage_id, is_dir, path, whole, suffix, size],
-        |r| r.get(0),
-    )
-    .optional()?)
+) -> Option<&'a String> {
+    let size = if is_dir { None } else { size };
+    present.get(&(is_dir, file_name(path).to_string(), size))
+}
+
+/// Up to 20 missing files below the missing folder `dir`.
+fn missing_below(c: &Connection, storage_id: i64, dir: &str) -> Result<Vec<(String, Option<i64>)>> {
+    // `A/` covers exactly the paths in ["A/", "A0"): '0' is the byte after '/'.
+    let end = format!("{}0", dir.trim_end_matches('/'));
+    let mut st = c.prepare_cached(
+        "SELECT path, size_bytes FROM files
+         WHERE storage_id=? AND path_status='missing' AND path > ? AND path < ? AND NOT is_dir
+         LIMIT 20",
+    )?;
+    let rows = st.query_map(params![storage_id, dir, end], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A renamed folder has no same-named twin, so infer it from its contents:
 /// each missing file below it that reappears elsewhere (same name and size)
 /// implies where the folder went; the most common answer wins.
-fn folder_candidate_by_contents(
-    c: &Connection,
-    storage_id: i64,
+fn folder_by_contents(
+    present: &Present,
     dir: &str,
-) -> Result<Option<String>> {
-    let mut st = c.prepare(
-        "SELECT path, size_bytes FROM files
-         WHERE storage_id=?1 AND path_status='missing' AND is_dir=0
-           AND substr(path, 1, length(?2))=?2
-         LIMIT 20",
-    )?;
-    let children: Vec<(String, Option<i64>)> = st
-        .query_map(params![storage_id, dir], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut votes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (path, size) in children {
-        let rel = &path[dir.len()..];
-        if let Some(found) = candidate(c, storage_id, &path, false, size)? {
-            if let Some(base) = found.strip_suffix(rel) {
-                if base.ends_with('/') && base != dir {
-                    *votes.entry(base.to_string()).or_default() += 1;
-                }
-            }
+    below: &[(String, Option<i64>)],
+) -> Option<String> {
+    let mut votes: HashMap<&str, usize> = HashMap::new();
+    for (path, size) in below {
+        let base = twin(present, path, false, *size)
+            .and_then(|found| found.strip_suffix(&path[dir.len()..]))
+            .filter(|b| b.ends_with('/') && *b != dir);
+        if let Some(base) = base {
+            *votes.entry(base).or_default() += 1;
         }
     }
-    Ok(votes
+    votes
         .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        .map(|(k, _)| k))
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(k, _)| k.to_string())
 }
 
-/// Missing rows, items carrying tags/permissions first, with candidates.
-pub fn missing_items(c: &Connection, storage_id: i64) -> Result<MissingList> {
-    let rows = list_missing(c, storage_id)?;
-    let total = rows.len() as i64;
-    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let mut chips = direct_chips(c, &ids)?;
-    let mut items = Vec::new();
-    for f in rows {
-        let permissions: i64 = c.query_row(
-            "SELECT count(*) FROM permissions WHERE resource_type='file' AND resource_id=?",
-            [f.id],
-            |r| r.get(0),
-        )?;
-        items.push((chips.remove(&f.id).unwrap_or_default(), permissions, f));
-    }
-    // What matters most first: tagged / permissioned / with a cover.
-    items.sort_by_key(|(t, p, f)| {
-        (
-            t.is_empty() && *p == 0 && f.thumbnail_path.is_none(),
-            f.path.clone(),
-        )
-    });
-    items.truncate(LIST_CAP);
-    let mut out = Vec::with_capacity(items.len());
-    for (tags, permissions, file) in items {
-        let mut candidate = candidate(c, storage_id, &file.path, file.is_dir, file.size_bytes)?;
-        if candidate.is_none() && file.is_dir {
-            candidate = folder_candidate_by_contents(c, storage_id, &file.path)?;
+/// Missing rows among those `visible`, items carrying tags, permissions or a
+/// cover first, with candidates for where they went. `count_only` skips all
+/// but the total.
+pub fn missing_items(
+    c: &Connection,
+    storage_id: i64,
+    visible: &dyn Fn(&str) -> bool,
+    count_only: bool,
+) -> Result<MissingList> {
+    let mut ids: Vec<i64> = {
+        let order = if count_only {
+            ""
+        } else {
+            "ORDER BY f.thumbnail_path IS NULL
+               AND NOT EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id)
+               AND NOT EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id),
+             f.path"
+        };
+        let mut st = c.prepare(&format!(
+            "SELECT f.id, f.path FROM files f WHERE f.storage_id=? AND f.path_status='missing' {order}"
+        ))?;
+        let mut rows = st.query([storage_id])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            if visible(r.get_ref(1)?.as_str().map_err(Error::internal)?) {
+                out.push(r.get(0)?);
+            }
         }
-        out.push(MissingItem {
-            file,
-            tags,
-            permissions,
-            candidate,
+        out
+    };
+    let total = ids.len() as i64;
+    if count_only {
+        return Ok(MissingList {
+            total,
+            ..Default::default()
         });
     }
-    Ok(MissingList { total, items: out })
+    ids.truncate(LIST_CAP);
+    let mut files = files_by_ids(c, &ids)?;
+    let mut chips = direct_chips(c, &ids)?;
+
+    let mut below: HashMap<i64, Vec<(String, Option<i64>)>> = HashMap::new();
+    for f in files.values().filter(|f| f.is_dir) {
+        below.insert(f.id, missing_below(c, storage_id, &f.path)?);
+    }
+    let wanted: HashSet<String> = files
+        .values()
+        .map(|f| f.path.as_str())
+        .chain(below.values().flatten().map(|(p, _)| p.as_str()))
+        .map(|p| file_name(p).to_string())
+        .collect();
+    let present = if wanted.is_empty() {
+        Present::new()
+    } else {
+        present_by_name(c, storage_id, &wanted)?
+    };
+
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(file) = files.remove(&id) else {
+            continue;
+        };
+        let permissions = c
+            .prepare_cached(
+                "SELECT count(*) FROM permissions WHERE resource_type='file' AND resource_id=?",
+            )?
+            .query_row([id], |r| r.get(0))?;
+        let candidate = twin(&present, &file.path, file.is_dir, file.size_bytes)
+            .cloned()
+            .or_else(|| folder_by_contents(&present, &file.path, below.get(&id)?))
+            .filter(|p| visible(p));
+        items.push(MissingItem {
+            tags: chips.remove(&id).unwrap_or_default(),
+            permissions,
+            candidate,
+            file,
+        });
+    }
+    Ok(MissingList { total, items })
 }
 
 /// Deletes missing rows (their tags cascade; permission rows are removed in
@@ -298,7 +363,7 @@ mod tests {
                  UPDATE files SET thumbnail_path='file:11' WHERE id=30;",
             )?;
             // missing list: tagged first, with a same-name candidate
-            let m = missing_items(c, 1)?;
+            let m = missing_items(c, 1, &|_| true, false)?;
             assert_eq!(m.total, 3);
             assert_eq!(m.items[0].file.path, "Old/");
             assert_eq!(m.items[0].permissions, 1);
@@ -321,7 +386,7 @@ mod tests {
             assert_eq!(cover, "file:21");
             let sub: String = c.query_row("SELECT path FROM files WHERE id=12", [], |r| r.get(0))?;
             assert_eq!(sub, "New/sub/");
-            assert_eq!(missing_items(c, 1)?.total, 1); // New/sub/ awaits a rescan
+            assert_eq!(missing_items(c, 1, &|_| true, false)?.total, 1); // New/sub/ awaits a rescan
             Ok(())
         })
         .unwrap();

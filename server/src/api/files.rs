@@ -35,20 +35,34 @@ pub async fn list(
 ) -> ApiResult<axum::Json<FileListing>> {
     // Normalize BEFORE the permission check (see storage::clean_rel).
     let dir = normalize_dir(&clean_rel(&q.path)?);
-    p.require(&state, q.storage_id, &dir, Action::Read).await?;
     let sid = q.storage_id;
+    let rules = state.resolver(&p, sid).await?;
+    if !rules.can_see(&dir) {
+        return Err(Error::forbidden().into());
+    }
     let d2 = dir.clone();
-    let found = state.files(sid, move |prov| prov.list_dir(&d2)).await?;
+    let mut found = state.files(sid, move |prov| prov.list_dir(&d2)).await?;
+    // Only what the caller may know about: a denied folder is not even named.
+    found.retain(|e| rules.can_see(&e.path));
     let listing = state
         .db
         .read(move |c| {
             let mut entries = catalog::describe(c, sid, found)?;
-            let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+            // Folders merely on the way to something readable show their name only.
+            let paths: Vec<String> = entries
+                .iter()
+                .filter(|e| rules.check(&e.path, Action::Read))
+                .map(|e| e.path.clone())
+                .collect();
             let mut chips = tags::effective_chips_batch(c, sid, &paths)?;
             for e in &mut entries {
                 e.tags = chips.remove(&e.path).unwrap_or_default();
             }
-            Ok(FileListing { path: dir, entries })
+            Ok(FileListing {
+                can: rules.effective(&dir),
+                path: dir,
+                entries,
+            })
         })
         .await?;
     Ok(axum::Json(listing))

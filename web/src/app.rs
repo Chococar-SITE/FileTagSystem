@@ -20,6 +20,8 @@ pub struct Session {
     pub twofa: RwSignal<bool>,
     /// Admin rights locked until 2FA is enabled (server policy).
     pub admin_needs_2fa: RwSignal<bool>,
+    /// May edit the vocabulary and add storages.
+    pub can_manage: RwSignal<bool>,
     /// Access-token lifetime in seconds.
     pub access_ttl: RwSignal<u64>,
 }
@@ -39,6 +41,7 @@ impl Session {
         self.is_admin.set(m.is_admin);
         self.twofa.set(m.twofa_enabled);
         self.admin_needs_2fa.set(m.admin_needs_2fa);
+        self.can_manage.set(m.can_manage);
         self.access_ttl.set(m.access_ttl_secs);
     }
 
@@ -139,6 +142,7 @@ pub fn App() -> impl IntoView {
         is_admin: RwSignal::new(false),
         twofa: RwSignal::new(false),
         admin_needs_2fa: RwSignal::new(false),
+        can_manage: RwSignal::new(false),
         access_ttl: RwSignal::new(0),
     };
     let vocab = Vocab {
@@ -170,6 +174,7 @@ pub fn App() -> impl IntoView {
         }
         if !logged_in {
             session.is_admin.set(false);
+            session.can_manage.set(false);
         }
         logged_in
     });

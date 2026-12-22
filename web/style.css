@@ -12,7 +12,7 @@
     --danger: #ff6b8b; --inherited: #7a7f87; }
 }
 * { box-sizing: border-box; }
-body { margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 input, select, button, textarea { font: inherit; color: inherit; }
 input, select { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; min-width: 0; }
 input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
@@ -24,6 +24,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .muted { color: var(--muted); } .small { font-size: .82rem; } .hint { color: var(--muted); font-size: .85rem; margin: 4px 0; }
 .error { color: var(--danger); margin: 4px 0; } .center { text-align: center; } .pad { padding: 16px; }
 .spacer, .grow { flex: 1; } .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[hidden] { display: none !important; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .stack { display: flex; flex-direction: column; gap: 8px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
@@ -198,3 +199,38 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
 
 .policy-banner { border-color: #e67700; background: rgba(230, 119, 0, .08); margin-bottom: 12px; }
 .policy-banner a { margin-left: 8px; }
+
+/* ── touch and small screens ────────────────────────────────────────────── */
+@media (hover: none) {
+  .tree-actions { visibility: visible; }
+}
+@media (max-width: 760px) {
+  /* One line each, scrolled sideways, instead of a character per line. */
+  .nav, .tabs { gap: 12px; padding-inline: 12px; overflow-x: auto; white-space: nowrap; }
+  .nav > *, .tabs > * { flex-shrink: 0; }
+  .toolbar { flex-wrap: wrap; padding: 8px 12px; }
+  .page { padding: 12px; }
+
+  /* The panel becomes a sheet over the lower part, the list stays usable. */
+  .browser-main { position: relative; }
+  .side { position: absolute; inset: auto 0 0 0; width: auto; max-height: 65%; z-index: 20;
+    border-left: 0; border-top: 1px solid var(--border); border-radius: 12px 12px 0 0; box-shadow: 0 -4px 24px rgba(0,0,0,.18); }
+  .browser-main:has(> .side) .listing { padding-bottom: 60vh; }
+  .row-item { flex-wrap: wrap; row-gap: 2px; }
+  .row-item .name { max-width: calc(100% - 90px); }
+  .row-item > .muted.small { display: none; } /* size: in the preview */
+  .list-filter { flex: 1; width: auto; }
+
+  /* Side by side becomes one column that scrolls as a whole. */
+  .search, .tags-page { flex-direction: column; overflow: auto; }
+  .search-side, .tags-side { width: auto; overflow: visible; border-right: 0; border-bottom: 1px solid var(--border); }
+  .results, .tags-main { flex: none; overflow: visible; padding: 12px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .empty { margin-top: 24px; }
+  .split { flex-direction: column; align-items: stretch; }
+  .split > .card:first-child { width: auto; }
+  .table { display: block; overflow-x: auto; }
+  .tree ul { padding-left: 10px; margin-left: 6px; }
+  .tree-row { flex-wrap: wrap; }
+  .drawer { width: 100vw; }
+}

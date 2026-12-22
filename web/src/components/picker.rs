@@ -3,7 +3,7 @@
 //! choose a field to browse its tree; can create a missing value in place.
 
 use crate::api;
-use crate::app::{notice, vocab};
+use crate::app::{notice, vocab, Session};
 use crate::util::crumb_label;
 use filetag_shared::{FieldValue, TreeNode, ValueHit};
 use leptos::prelude::*;
@@ -31,6 +31,7 @@ pub fn TagPicker(
     on_pick: Callback<ValueHit>,
     #[prop(optional, into)] action_label: Option<String>,
 ) -> impl IntoView {
+    let session = expect_context::<Session>();
     let vocab = vocab();
     let notice = notice();
     let field = RwSignal::new(None::<i64>);
@@ -129,7 +130,9 @@ pub fn TagPicker(
                     return match tree.get() {
                         None => view! { <p class="hint">"載入中…"</p> }.into_any(),
                         Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                        Some(Ok(nodes)) if nodes.is_empty() => view! { <p class="hint">"此欄位還沒有值；輸入名稱即可新增。"</p> }.into_any(),
+                        Some(Ok(nodes)) if nodes.is_empty() => view! {
+                            <p class="hint">{if session.can_manage.get() { "此欄位還沒有值；輸入名稱即可新增。" } else { "此欄位還沒有值。" }}</p>
+                        }.into_any(),
                         Some(Ok(nodes)) => view! {
                             <ul class="pick-tree">{render_nodes(nodes, ft, ft_name, vec![], Callback::new(pick), action)}</ul>
                         }.into_any(),
@@ -138,7 +141,7 @@ pub fn TagPicker(
                 let exact_exists = results.get().and_then(|r| r.ok()).map(|hits| {
                     hits.iter().any(|h| h.value.value.eq_ignore_ascii_case(q.trim()) && Some(h.value.field_type_id) == field.get())
                 });
-                let creatable = field.get().is_some() && exact_exists == Some(false);
+                let creatable = session.can_manage.get() && field.get().is_some() && exact_exists == Some(false);
                 let create_label = move || format!("＋ 在「{}」新增「{}」", field.get().map(|f| vocab.name_of(f)).unwrap_or_default(), query.get().trim());
                 let action = action.clone();
                 view! {

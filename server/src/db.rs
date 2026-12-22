@@ -40,6 +40,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0006_user_sessions.sql",
         include_str!("db/migrations/0006_user_sessions.sql"),
     ),
+    (
+        7,
+        "0007_missing_index.sql",
+        include_str!("db/migrations/0007_missing_index.sql"),
+    ),
 ];
 
 const READERS: usize = 4;

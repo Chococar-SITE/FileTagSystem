@@ -17,13 +17,46 @@ use filetag_shared::paths::file_name;
 use filetag_shared::{ArchiveEntry, ArchiveListing, PreviewInfo};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom};
+use std::rc::Rc;
 use tokio_util::io::ReaderStream;
 
 const THUMB_MAX_DIM: u32 = 256;
 const THUMB_INPUT_LIMIT: u64 = 50 << 20;
 const ARCHIVE_MAX_ENTRIES: usize = 10_000;
 const ARCHIVE_MAX_SIZE: i64 = 2 << 30;
+/// Bytes of a zip's index read before giving up. Every entry is kept in
+/// memory, so a crafted archive that is nothing but index would exhaust it.
+const ARCHIVE_INDEX_LIMIT: u64 = 16 << 20;
+
+/// Fails reads once `left` bytes have been handed out.
+struct Metered<R> {
+    inner: R,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        match self.left.get().checked_sub(n as u64) {
+            Some(rest) if rest > 0 => {
+                self.left.set(rest);
+                Ok(n)
+            }
+            _ => {
+                self.left.set(0);
+                Err(std::io::Error::other("archive index too large"))
+            }
+        }
+    }
+}
+
+impl<R: Seek> Seek for Metered<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
 
 pub struct Kind {
     pub kind: &'static str,
@@ -163,25 +196,34 @@ pub async fn info_by_path(
     info_at(&state, t).await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Range {
+    /// No usable range: send everything. A header that is malformed, or asks
+    /// for several ranges, is to be ignored (RFC 9110 §14.2), not refused.
+    Whole,
+    Part(u64, u64),
+    /// Well-formed, but beyond the end.
+    Unsatisfiable,
+}
+
 /// Parses a single `bytes=a-b` range against `len`.
-fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
-    let spec = h.strip_prefix("bytes=")?;
-    if spec.contains(',') || len == 0 {
-        return None;
-    }
-    let (a, b) = spec.split_once('-')?;
-    let (start, end) = match (a.trim(), b.trim()) {
-        ("", suffix) => {
-            let n: u64 = suffix.parse().ok()?;
-            if n == 0 {
-                return None;
-            }
-            (len.saturating_sub(n), len - 1)
-        }
-        (s, "") => (s.parse().ok()?, len - 1),
-        (s, e) => (s.parse().ok()?, e.parse::<u64>().ok()?.min(len - 1)),
+fn parse_range(h: &str, len: u64) -> Range {
+    let parse = || -> Option<(Option<u64>, Option<u64>)> {
+        let (a, b) = h.trim().strip_prefix("bytes=")?.split_once('-')?;
+        let num = |s: &str| match s.trim() {
+            "" => Some(None),
+            s => s.parse::<u64>().ok().map(Some),
+        };
+        Some((num(a)?, num(b)?))
     };
-    (start <= end && start < len).then_some((start, end))
+    match parse() {
+        Some((Some(s), Some(e))) if s > e => Range::Whole,
+        Some((Some(s), _)) if s >= len => Range::Unsatisfiable,
+        Some((Some(s), e)) => Range::Part(s, e.unwrap_or(u64::MAX).min(len - 1)),
+        Some((None, Some(n))) if n == 0 || len == 0 => Range::Unsatisfiable,
+        Some((None, Some(n))) => Range::Part(len.saturating_sub(n), len - 1),
+        _ => Range::Whole,
+    }
 }
 
 /// Streams the bytes with single-range support (§9.4) and untrusted-content
@@ -228,19 +270,17 @@ async fn raw_at(
     let len = fi.size.max(0) as u64;
     let k = kind_for(&fpath);
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let (status, start, end) = match range {
-        None => (StatusCode::OK, 0, len.saturating_sub(1)),
-        Some(r) => match parse_range(r, len) {
-            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
-            None => {
-                let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                res.headers_mut().insert(
-                    header::CONTENT_RANGE,
-                    HeaderValue::from_str(&format!("bytes */{len}")).map_err(Error::internal)?,
-                );
-                return Ok(res);
-            }
-        },
+    let (status, start, end) = match range.map_or(Range::Whole, |r| parse_range(r, len)) {
+        Range::Whole => (StatusCode::OK, 0, len.saturating_sub(1)),
+        Range::Part(s, e) => (StatusCode::PARTIAL_CONTENT, s, e),
+        Range::Unsatisfiable => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            res.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{len}")).map_err(Error::internal)?,
+            );
+            return Ok(res);
+        }
     };
     let count = if len == 0 { 0 } else { end - start + 1 };
     file.seek(SeekFrom::Start(start))?;
@@ -321,10 +361,8 @@ async fn text_at(
             let (file, fi) = prov.open(&path)?;
             let mut buf = Vec::new();
             file.take(cap).read_to_end(&mut buf)?;
-            Ok((
-                String::from_utf8_lossy(&buf).into_owned(),
-                fi.size as u64 > cap,
-            ))
+            let cut = fi.size as u64 > cap;
+            Ok((crate::text::decode(&buf, cut), cut))
         })
         .await?;
     Ok(axum::Json(
@@ -366,23 +404,37 @@ async fn archive_at(
             if fi.size > ARCHIVE_MAX_SIZE {
                 return Err(Error::invalid("archive too large to list"));
             }
-            let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
-                .map_err(|_| Error::invalid("invalid zip"))?;
-            let mut out = Vec::new();
+            let left = Rc::new(Cell::new(ARCHIVE_INDEX_LIMIT));
+            let reader = std::io::BufReader::new(Metered {
+                inner: file,
+                left: left.clone(),
+            });
+            let mut zip = zip::ZipArchive::new(reader).map_err(|_| {
+                Error::invalid(if left.get() == 0 {
+                    "archive too large to list"
+                } else {
+                    "invalid zip"
+                })
+            })?;
+            left.set(u64::MAX); // the index is in; what follows is bounded
+            let (mut out, mut names) = (Vec::new(), Vec::new());
             for i in 0..zip.len().min(ARCHIVE_MAX_ENTRIES) {
                 let Ok(e) = zip.by_index_raw(i) else { continue };
-                let raw = String::from_utf8_lossy(e.name_raw()).replace('\\', "/");
-                let name = raw
-                    .split('/')
-                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-                    .collect::<Vec<_>>()
-                    .join("/");
+                names.push(e.name_raw().to_vec());
                 out.push(ArchiveEntry {
-                    name,
+                    name: String::new(),
                     size: e.size(),
                     compressed: e.compressed_size(),
                     is_dir: e.is_dir(),
                 });
+            }
+            for (e, name) in out.iter_mut().zip(crate::text::decode_names(&names)) {
+                e.name = name
+                    .replace('\\', "/")
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                    .collect::<Vec<_>>()
+                    .join("/");
             }
             Ok(out)
         })
@@ -516,14 +568,37 @@ mod tests {
 
     #[test]
     fn ranges() {
-        assert_eq!(parse_range("bytes=0-9", 100), Some((0, 9)));
-        assert_eq!(parse_range("bytes=90-", 100), Some((90, 99)));
-        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
-        assert_eq!(parse_range("bytes=50-500", 100), Some((50, 99)));
-        assert_eq!(parse_range("bytes=100-", 100), None);
-        assert_eq!(parse_range("bytes=5-1", 100), None);
-        assert_eq!(parse_range("bytes=0-1,4-5", 100), None);
-        assert_eq!(parse_range("items=0-1", 100), None);
+        use Range::{Part, Unsatisfiable, Whole};
+        for (h, want) in [
+            ("bytes=0-9", Part(0, 9)),
+            ("bytes=90-", Part(90, 99)),
+            ("bytes=-10", Part(90, 99)),
+            ("bytes=-500", Part(0, 99)),
+            ("bytes=50-500", Part(50, 99)),
+            ("bytes=100-", Unsatisfiable),
+            ("bytes=-0", Unsatisfiable),
+            // ignored, not refused
+            ("bytes=5-1", Whole),
+            ("bytes=0-1,4-5", Whole),
+            ("bytes=-", Whole),
+            ("items=0-1", Whole),
+        ] {
+            assert_eq!(parse_range(h, 100), want, "{h}");
+        }
+        assert_eq!(parse_range("bytes=0-", 0), Unsatisfiable);
+    }
+
+    #[test]
+    fn metered_reads_stop_at_the_limit() {
+        let left = Rc::new(Cell::new(10));
+        let mut m = Metered {
+            inner: std::io::repeat(1),
+            left: left.clone(),
+        };
+        let mut buf = [0u8; 6];
+        assert_eq!(m.read(&mut buf).unwrap(), 6);
+        assert!(m.read(&mut buf).is_err());
+        assert_eq!(left.get(), 0);
     }
 
     #[test]
