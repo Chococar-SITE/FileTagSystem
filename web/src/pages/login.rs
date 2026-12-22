@@ -79,7 +79,7 @@ pub fn LoginPage() -> impl IntoView {
                 <Show
                     when=move || twofa.get()
                     fallback=move || view! {
-                        <label>"帳號"<input autocomplete="username" required
+                        <label>"帳號"<input autocomplete="username" autocapitalize="none" spellcheck="false" required
                             prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/></label>
                         <label>"密碼"<input type="password" autocomplete="current-password" required
                             prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
