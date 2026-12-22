@@ -83,6 +83,70 @@ jobs:
         env:
           FFMPEG_REQUIRED: "1"
 
+  # The server's tests once more, with the data in PostgreSQL (§2.4): in the
+  # oldest version that works, and in 18, the first that TLS works with.
+  postgres:
+    name: PostgreSQL ${{ matrix.version }} (server tests)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Dependabot does not look at the images of services: bump these by hand.
+        include:
+          - version: 14
+            image: postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
+          - version: 18
+            image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    services:
+      postgres:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # PRs restore main's cache but never save their own (no cache thrash).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Give the database a certificate (TLS test)
+        env:
+          DB: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          # RSA: PostgreSQL's channel binding does not work with Ed25519.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Test CA" \
+            -keyout ca.key -out ca.pem
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=localhost" \
+            -CA ca.pem -CAkey ca.key -addext "basicConstraints=critical,CA:FALSE" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout server.key -out server.crt
+          docker cp server.crt "$DB:/tmp/"
+          docker cp server.key "$DB:/tmp/"
+          docker exec "$DB" install -o postgres -m 600 \
+            /tmp/server.crt /tmp/server.key /var/lib/postgresql/
+          docker exec -u postgres "$DB" psql -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET ssl_cert_file = '/var/lib/postgresql/server.crt'" \
+            -c "ALTER SYSTEM SET ssl_key_file = '/var/lib/postgresql/server.key'" \
+            -c "ALTER SYSTEM SET ssl = on" \
+            -c "SELECT pg_reload_conf()"
+          echo "TEST_DATABASE_CA=$RUNNER_TEMP/ca.pem" >> "$GITHUB_ENV"
+      - run: cargo test -p filetag-server
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
   web:
     name: Web UI (trunk build, browser e2e)
     needs: changes
@@ -177,7 +241,7 @@ jobs:
   # Single stable status check for branch protection.
   # Skipped build jobs are fine only for a docs-only change.
   ci:
-    needs: [changes, rust, web, windows, docker]
+    needs: [changes, rust, postgres, web, windows, docker]
     # Not `always()`: a run superseded by a newer push is cancelled, not failed.
     # A single job that ends up cancelled (e.g. a timeout) still fails below.
     if: ${{ !cancelled() }}
