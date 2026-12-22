@@ -495,3 +495,27 @@ async fn entries_say_what_can_be_tagged() {
         assert_eq!(e["can_tag"], !entry.ends_with(".png"), "{entry}");
     }
 }
+
+/// The same for a chosen cover that is a link into a folder that is off limits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cover_behind_a_link_is_replaced() {
+    let mut w = world().await;
+    let dir = std::path::PathBuf::from(&w.env.root);
+    std::fs::write(dir.join("GameA/art/secret.png"), png(300, 300)).unwrap();
+    std::os::unix::fs::symlink("../GameA/art/secret.png", dir.join("GameB/a.png")).unwrap();
+    std::fs::write(dir.join("GameB/z.png"), png(20, 10)).unwrap();
+    w.rule(None, false).await;
+    w.rule(Some("GameA/"), true).await;
+    let cover = format!("/api/storages/{}/cover", w.sid);
+    let chosen = json!({"folder": "GameB", "image": "GameB/a.png"});
+    let r = w.admin.put(&cover, chosen).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let url = format!("/api/storages/{}/thumbnail?path=GameB/", w.sid);
+    for (c, want) in [(&mut w.admin, (256, 256)), (&mut w.bob, (20, 10))] {
+        let r = c.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let img = image::load_from_memory(&r.body).unwrap();
+        assert_eq!((img.width(), img.height()), want);
+    }
+}

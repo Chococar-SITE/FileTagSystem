@@ -145,9 +145,8 @@ impl AppState {
 
     /// Looks up a caller-supplied path, requiring `action` on it. The rights
     /// are checked before the disk is touched, so that someone who may not see
-    /// a folder cannot probe which names exist in it — and again on the
-    /// normalized result (see [`crate::storage::clean_rel`]) and, if a symlink
-    /// leads there, on the real place.
+    /// a folder cannot probe which names exist in it — and again on the item
+    /// found (see [`crate::perm::Resolver::check_item`]).
     pub async fn stat_for(
         &self,
         p: &Principal,
@@ -162,7 +161,7 @@ impl AppState {
             return Err(Error::forbidden().into());
         }
         self.files(sid, move |prov| {
-            stat_permitted(prov, &path, |p| rules.check(p, action))
+            stat_permitted(prov, &path, |fi| rules.check_item(fi, action))
         })
         .await
     }

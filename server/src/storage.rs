@@ -21,8 +21,8 @@ pub struct FileInfo {
     pub size: i64,
     pub modified: Option<time::OffsetDateTime>,
     /// Where it really is, in the form of `path`, if a symlink leads there.
-    /// The rules of both places apply (see [`crate::perm::Resolver::check_item`]):
-    /// a deny on a folder must hold whichever way one gets into it.
+    /// A deny on a folder must hold whichever way one gets into it: see
+    /// [`crate::perm::Resolver::check_item`].
     pub real: Option<String>,
 }
 
@@ -98,21 +98,27 @@ pub trait Provider: Send + Sync {
     }
 }
 
-/// [`Provider::stat`] for someone who only `may` know about certain paths:
-/// wherever `rel` leads by way of a symlink, they must know about, too. Where
-/// they may not, they do not learn either that there is no such item.
+/// [`Provider::stat`] for someone who only `may` know about certain items. If
+/// there is none at `rel`, but a symlink on the way, they learn that only if
+/// they might know about an item there.
 pub fn stat_permitted(
     prov: &dyn Provider,
     rel: &str,
-    may: impl Fn(&str) -> bool,
+    may: impl Fn(&FileInfo) -> bool,
 ) -> Result<FileInfo> {
     let found = prov.stat(rel);
     let ok = match &found {
-        Ok(fi) => may(&fi.path) && fi.real.as_deref().is_none_or(may),
+        Ok(fi) => may(fi),
         Err(_) => {
             let mut above = ancestor_paths(rel).into_iter().skip(1);
             match above.find_map(|dir| Some((prov.stat(&dir).ok()?.real, dir))) {
-                Some((Some(real), dir)) => may(&format!("{real}{}", &rel[dir.len()..])),
+                Some((Some(real), dir)) => may(&FileInfo {
+                    path: rel.to_string(),
+                    is_dir: false,
+                    size: 0,
+                    modified: None,
+                    real: Some(format!("{real}{}", &rel[dir.len()..])),
+                }),
                 _ => true,
             }
         }

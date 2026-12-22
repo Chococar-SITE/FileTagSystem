@@ -6,6 +6,7 @@ use super::AppState;
 use crate::audit;
 use crate::auth;
 use crate::catalog;
+use crate::db::Connection;
 use crate::error::Error;
 use crate::models::{Action, Group, PermSet, Permission, PrincipalType, ResourceType};
 use crate::perm;
@@ -269,14 +270,22 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What the audit log says about a rule, besides the place it is for.
-fn rule_detail(p: &Permission) -> serde_json::Value {
-    json!({"principal_type": p.principal_type, "principal_id": p.principal_id,
-           "grant": p.grant, "is_deny": p.is_deny})
+/// What the audit log says about a rule. An item's id alone would tell nobody
+/// which one it is.
+fn rule_detail(c: &Connection, p: &Permission) -> serde_json::Value {
+    let mut detail = json!({"principal_type": p.principal_type, "principal_id": p.principal_id,
+           "grant": p.grant, "is_deny": p.is_deny});
+    if p.resource_type == ResourceType::File {
+        if let Ok((sid, path)) = perm::resource_context(c, p) {
+            detail["storage_id"] = sid.into();
+            detail["path"] = path.into();
+        }
+    }
+    detail
 }
 
 /// Grants (or denies) on behalf of the caller with anti-escalation (§6.3.1).
-/// Granting on a file materializes nothing: the target must already exist.
+/// An item given by its path must exist, and is remembered from then on.
 pub async fn grant(
     State(state): State<AppState>,
     p: Principal,
@@ -332,7 +341,7 @@ pub async fn grant(
                 audit::PERM_GRANT,
                 Some(req.resource_type.as_str()),
                 req.resource_id,
-                Some(rule_detail(&req)),
+                Some(rule_detail(c, &req)),
             )?;
             Ok(id)
         })
@@ -358,7 +367,7 @@ pub async fn revoke(
                 audit::PERM_REVOKE,
                 Some(removed.resource_type.as_str()),
                 removed.resource_id,
-                Some(rule_detail(&removed)),
+                Some(rule_detail(c, &removed)),
             )?;
             Ok(())
         })

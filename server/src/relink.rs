@@ -5,7 +5,7 @@
 use crate::catalog::{files_by_ids, get_file, id_list};
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
-use crate::models::{Action, Permission};
+use crate::models::Permission;
 use crate::perm::list_files;
 use crate::storage::FileInfo;
 use crate::tags::direct_chips;
@@ -286,36 +286,34 @@ const HAS_RULES: &str =
 
 /// Deletes missing rows (their tags cascade; permission rows are removed in
 /// the same step). Only rows that are actually missing are touched, and only
-/// where `may(path, action)` allows it: `manage`, plus `admin` for rows with
-/// permission rules. `all_unused` adds those that carry nothing, themselves or
-/// below. Run inside a transaction.
+/// where one `may_manage(path)`; each of their permission rules takes
+/// `may_drop(rule, path)`. `all_unused` adds those that carry nothing,
+/// themselves or below. Run inside a transaction.
 pub fn forget(
     c: &Connection,
     storage_id: i64,
     ids: &[i64],
     all_unused: bool,
-    may: &dyn Fn(&str, Action) -> bool,
+    may_manage: &dyn Fn(&str) -> bool,
+    may_drop: &dyn Fn(&Permission, &str) -> bool,
 ) -> Result<i64> {
-    let named: HashMap<i64, (String, bool)> = {
-        let mut st = c.prepare(&format!(
-            "SELECT f.id, f.path, {HAS_RULES} FROM files f
-             WHERE f.id IN (SELECT value FROM json_each(?)) AND f.storage_id=? AND f.path_status='missing'"
-        ))?;
+    let named: HashMap<i64, String> = {
+        let mut st = c.prepare(
+            "SELECT id, path FROM files
+             WHERE id IN (SELECT value FROM json_each(?)) AND storage_id=? AND path_status='missing'",
+        )?;
         let rows = st.query_map(params![id_list(ids), storage_id], |r| {
-            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+            Ok((r.get(0)?, r.get(1)?))
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let mut targets: Vec<i64> = Vec::new();
-    for id in ids {
-        let Some((path, has_rules)) = named.get(id) else {
-            continue;
-        };
-        if !may(path, Action::Manage) {
-            return Err(Error::forbidden());
-        }
-        rules_need_admin(!has_rules || may(path, Action::Admin))?;
-        targets.push(*id);
+    if !named.values().all(|path| may_manage(path)) {
+        return Err(Error::forbidden());
+    }
+    let mut targets: Vec<i64> = named.keys().copied().collect();
+    for rule in list_files(c, &targets)? {
+        let path = rule.resource_id.and_then(|id| named.get(&id));
+        rules_need_admin(may_drop(&rule, path.ok_or(Error::NotFound)?))?;
     }
     if all_unused {
         let laden = laden(c, storage_id, &|_| true)?;
@@ -324,7 +322,7 @@ pub fn forget(
         let mut rows = st.query([storage_id])?;
         while let Some(r) = rows.next()? {
             let path = r.text(1)?;
-            if !laden.contains(path) && may(path, Action::Manage) {
+            if !laden.contains(path) && may_manage(path) {
                 targets.push(r.get(0)?);
             }
         }
@@ -713,9 +711,8 @@ mod tests {
                  INSERT INTO file_fields VALUES (2,1,1);
                  INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',TRUE,'file:1'),(9,1,'B/',TRUE,'file:3');",
             )?;
-            let any = |_: &str, _: Action| true;
-            assert_eq!(forget(c, 1, &[3], true, &any)?, 1); // here.txt untouched; gone.txt removed
-            assert_eq!(forget(c, 1, &[2], false, &any)?, 1);
+            assert_eq!(forget(c, 1, &[3], true, &|_| true, &|_, _| true)?, 1); // here.txt untouched; gone.txt removed
+            assert_eq!(forget(c, 1, &[2], false, &|_| true, &|_, _| true)?, 1);
             let n: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             assert_eq!(n, 3);
             // the cover that pointed at gone.txt is dropped, the other kept
@@ -797,7 +794,7 @@ mod tests {
             let shown = m.items.iter().map(|i| (i.file.id, i.only_below));
             assert_eq!(shown.collect::<Vec<_>>(), [(1001, false), (1002, false), (1003, false)]);
 
-            assert_eq!(forget(c, 1, &[], true, &|_, _| true)?, 2);
+            assert_eq!(forget(c, 1, &[], true, &|_| true, &|_, _| true)?, 2);
             assert_eq!(get_file(c, 1002)?.path, "Trip/");
             Ok(())
         })

@@ -284,9 +284,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         let groups = p.groups.clone();
         state
             .db
-            .read(move |c| {
-                crate::perm::resolve(c, uid, &groups, 0, "", crate::models::Action::Admin)
-            })
+            .read(move |c| crate::perm::admin_somewhere(c, uid, &groups))
             .await
             .unwrap_or(false)
     };
@@ -404,6 +402,8 @@ pub struct CallbackQuery {
     code: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    error: String,
 }
 
 pub async fn oauth_callback(
@@ -421,12 +421,19 @@ pub async fn oauth_callback(
     let jar = jar
         .add(removal(COOKIE_OAUTH_STATE, "/api/auth"))
         .add(removal(COOKIE_OAUTH_VERIFIER, "/api/auth"));
-    let (Some(st), Some(verifier)) = (st, verifier) else {
+    let ours = !q.state.is_empty() && st.is_some_and(|st| constant_eq(&st, &q.state));
+    let (true, false, Some(verifier)) = (ours, q.code.is_empty(), verifier) else {
+        if q.error.is_empty() {
+            tracing::warn!(
+                "oauth sign-in failed: no recent sign-in was started from this browser and address; \
+                 is the site opened under the host in *_OAUTH_REDIRECT_URL?"
+            );
+        } else {
+            let said: String = q.error.chars().take(100).collect();
+            tracing::warn!("oauth sign-in failed: the provider says {said:?}");
+        }
         return Ok((jar, Redirect::to("/login?error=oauth")).into_response());
     };
-    if q.code.is_empty() || q.state.is_empty() || !constant_eq(&st, &q.state) {
-        return Ok((jar, Redirect::to("/login?error=oauth")).into_response());
-    }
     let ou = match state
         .auth
         .exchange_and_fetch(&provider, &q.code, &verifier)

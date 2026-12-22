@@ -650,8 +650,8 @@ async fn thumb_for(
         let cover = state
             .files(sid, move |prov| {
                 if let Some(fi) = chosen
-                    .filter(|p| rules.check(p, Action::Read))
                     .and_then(|p| prov.stat(&p).ok())
+                    .filter(|fi| rules.check_item(fi, Action::Read))
                 {
                     return Ok(Some(fi));
                 }
