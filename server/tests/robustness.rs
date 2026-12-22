@@ -387,7 +387,7 @@ fn large_vocabularies_can_be_searched() {
             assert_eq!(found.len(), 1);
         }
         let facets = search::facets(c, None, &[], false, 5, &mut |_, _| true)?;
-        assert_eq!(facets[0].values[0].count, 1);
+        assert_eq!(facets.fields[0].values[0].count, 1);
         assert_eq!(tags::unused_values(c, 1)?.len() as i64, (n - 2) / 2);
         Ok(())
     })

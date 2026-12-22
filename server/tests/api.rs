@@ -197,7 +197,7 @@ async fn end_to_end_tagging_flow() {
     assert_eq!(hits[0]["breadcrumb"], json!(["手機遊戲", "明日方舟"]));
     // facets with no filters
     let fac = c.get("/api/search/facets").await.json();
-    assert!(fac
+    assert!(fac["fields"]
         .as_array()
         .unwrap()
         .iter()
@@ -534,7 +534,7 @@ async fn permissions_and_vocab_admin() {
         .await
         .json();
     assert_eq!(
-        fac[0]["values"][0]["count"], 1,
+        fac["fields"][0]["values"][0]["count"], 1,
         "denied items must not be counted: {fac}"
     );
     // bob cannot tag (read only) and cannot grant
@@ -1304,7 +1304,10 @@ async fn admin_rights_need_2fa_when_required() {
         assert_eq!(a.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
     }
     assert_eq!(a.get("/api/storages").await.json(), json!([]));
-    assert_eq!(a.get("/api/search/facets").await.json(), json!([]));
+    assert_eq!(
+        a.get("/api/search/facets").await.json()["fields"],
+        json!([])
+    );
     let search =
         format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
     assert_eq!(a.get(&search).await.json()["results"], json!([]));

@@ -910,7 +910,7 @@ ON CONFLICT DO NOTHING;
 |---|---|---|
 | 標籤樹 + 使用次數 | 一次取回整棵樹與別名;具系統層 `manage` 者另附每個值的「直接套用數 / 含子分類的不重複項目數」,未使用的值以灰色標示供清理 | `GET /api/field-types/:id/tree` |
 | 跨欄位找值 | 關鍵字比對值與別名(FTS5 trigram;少於 3 字退回逸出後的 LIKE),結果附欄位名與麵包屑,同名值可分辨;名稱完全相符者排最前,其次是別名完全相符者 | `GET /api/field-values/search?q=` |
-| 分面(drill-down) | 依目前條件統計各欄位的值,樹狀上卷計數(父值涵蓋子孫);無條件時為「依分類瀏覽」入口;含繼承模式時依每個項目的有效標籤計數(上限 5000 項)。每個欄位最多列出 `limit` 個值(預設 30),`more` 為未列出的個數 | `GET /api/search/facets` |
+| 分面(drill-down) | 依目前條件統計各欄位的值,樹狀上卷計數(父值涵蓋子孫);無條件時為「依分類瀏覽」入口;含繼承模式時依每個項目的有效標籤計數(上限 5000 項,超過時 `only_first` 為 5000,介面會說明)。每個欄位最多列出 `limit` 個值(預設 30),`more` 為未列出的個數 | `GET /api/search/facets` |
 | 含繼承搜尋 | 回傳符合資料夾底下**已索引**的內容,並以「最近覆蓋」判定:子層覆蓋了單選欄位就不再符合;結果附 `via` 指出繼承來源 | `GET /api/search?inherit=1` |
 | 列目錄帶標籤 | 每個項目附有效標籤(直接 + 繼承),整批一次查詢(§5.6) | `GET /api/files` |
 | 依路徑查有效標籤 | 尚未 materialize 的項目也能看到繼承來的標籤 | `GET /api/storages/:id/tags?path=` |
@@ -1318,7 +1318,7 @@ GET    /api/audit                               稽核紀錄（系統管理員;�
 GET    /api/field-types/:id/tree          整棵值樹 + 別名;具系統層 `manage` 者另附使用次數(`direct`、`subtree`,否則省略)
 DELETE /api/field-types/:id?dry_run=1     刪除欄位的影響數(不刪)
 GET    /api/field-values/:id              單一值(含欄位名、麵包屑、別名)
-GET    /api/search/facets                 分面計數(參數同 /api/search,可無條件;`limit` 為每個欄位最多列出的值,預設 30、最多 200,`more` 為未列出的個數)
+GET    /api/search/facets                 分面計數 {fields, only_first}(參數同 /api/search,可無條件;`limit` 為每個欄位最多列出的值,預設 30、最多 200,`more` 為未列出的個數;`only_first` 不為 null 時只統計了前這麼多項)
 GET    /api/search?...&inherit=1          含繼承搜尋
 GET    /api/storages/:id/tags?path=       依路徑取有效標籤
 GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=

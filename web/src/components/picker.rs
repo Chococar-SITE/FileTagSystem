@@ -29,6 +29,11 @@ fn hit_from_node(n: &TreeNode, ft: i64, ft_name: &str, crumb: &[String]) -> Valu
     }
 }
 
+/// Below the hits of [`api::search_values`], when there are more.
+pub fn more_hits() -> impl IntoView {
+    view! { <li class="hint">"還有更多，請輸入更完整的關鍵字"</li> }
+}
+
 /// What is to be done with the value that is picked.
 pub type Apply = Box<dyn FnOnce(ValueHit)>;
 
@@ -51,7 +56,7 @@ pub fn TagPicker(
         RwSignal::new(0),
         |(q, ft)| async move {
             if q.is_empty() {
-                Ok(Vec::new())
+                Ok((Vec::new(), false))
             } else {
                 api::search_values(&q, ft).await
             }
@@ -173,7 +178,7 @@ pub fn TagPicker(
                         }.into_any(),
                     };
                 }
-                let exact_exists = results.get().and_then(|r| r.ok()).map(|hits| {
+                let exact_exists = results.get().and_then(|r| r.ok()).map(|(hits, _)| {
                     hits.iter().any(|h| h.value.value.eq_ignore_ascii_case(q.trim()) && Some(h.value.field_type_id) == field.get())
                 });
                 let creatable = session.can_manage.get() && field.get().is_some() && exact_exists == Some(false);
@@ -184,10 +189,10 @@ pub fn TagPicker(
                         {move || match results.get() {
                             None => view! { <li class="hint">"搜尋中…"</li> }.into_any(),
                             Some(Err(e)) => view! { <li class="error">{e.to_string()}</li> }.into_any(),
-                            Some(Ok(hits)) if hits.is_empty() => view! { <li class="hint">"沒有符合的標籤"</li> }.into_any(),
-                            Some(Ok(hits)) => {
+                            Some(Ok((hits, _))) if hits.is_empty() => view! { <li class="hint">"沒有符合的標籤"</li> }.into_any(),
+                            Some(Ok((hits, more))) => {
                                 let action = action.clone();
-                                hits.into_iter().map(|h| {
+                                let hits = hits.into_iter().map(|h| {
                                     let label = crumb_label(&h.breadcrumb, &h.value.value);
                                     let aliases = h.aliases.join("、");
                                     let field_name = h.field_type_name.clone();
@@ -201,7 +206,8 @@ pub fn TagPicker(
                                             </button>
                                         </li>
                                     }
-                                }).collect_view().into_any()
+                                }).collect_view();
+                                view! { {hits}{more.then(more_hits)} }.into_any()
                             }
                         }}
                         {creatable.then(|| view! { <li><button class="pick-item create" on:click=create>{create_label}</button></li> })}

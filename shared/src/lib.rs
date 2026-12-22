@@ -648,6 +648,14 @@ pub struct Facet {
     pub more: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facets {
+    pub fields: Vec<Facet>,
+    /// Set if more items match than are looked at: only the first so many
+    /// were counted.
+    pub only_first: Option<usize>,
+}
+
 /// Parameters shared by `/api/search` and `/api/search/facets`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchQuery {

@@ -492,7 +492,7 @@ fn search_modes_and_facets() {
 
         // facets: everything tagged; 動畫 rolls up 進擊的巨人 (AoT/ + Ark/other/)
         let fs = search::facets(c, None, &[], false, 50, &mut |_, _| true)?;
-        let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
+        let works = fs.fields.iter().find(|x| x.field_type_id == work).unwrap();
         let count = |label: &str| {
             works
                 .values
@@ -511,7 +511,7 @@ fn search_modes_and_facets() {
             50,
             &mut |_, _| true,
         )?;
-        let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
+        let works = fs.fields.iter().find(|x| x.field_type_id == work).unwrap();
         assert_eq!(works.values.len(), 2); // 手機遊戲 + 明日方舟
 
         // Inherit-mode facets count EFFECTIVE tags. Tag Ark/fan/ with 艾連: it
@@ -527,12 +527,20 @@ fn search_modes_and_facets() {
             50,
             &mut |_, _| true,
         )?;
-        let direct_chars = direct.iter().find(|x| x.field_type_id == chara).unwrap();
+        let direct_chars = direct
+            .fields
+            .iter()
+            .find(|x| x.field_type_id == chara)
+            .unwrap();
         assert!(direct_chars.values.iter().all(|v| v.value != "艾連"));
         let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50, &mut |_, _| {
             true
         })?;
-        let chars = inh.iter().find(|x| x.field_type_id == chara).unwrap();
+        let chars = inh
+            .fields
+            .iter()
+            .find(|x| x.field_type_id == chara)
+            .unwrap();
         let n = |label: &str| {
             chars
                 .values
@@ -737,8 +745,45 @@ fn facets_say_how_many_values_they_leave_out() {
         for (filters, inherit) in [(&f[..0], false), (&f, false), (&f, true)] {
             for (most, want) in [(4, (4, 2)), (6, (6, 0))] {
                 let fs = search::facets(c, None, filters, inherit, most, &mut |_, _| true)?;
-                assert_eq!((fs[0].values.len(), fs[0].more), want);
+                let f = &fs.fields[0];
+                assert_eq!(
+                    (f.values.len(), f.more, fs.only_first),
+                    (want.0, want.1, None)
+                );
             }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// With *inherit* they are counted for the first 5000 items, and say so if
+/// there are more — of those that one may see.
+#[test]
+fn facets_say_that_they_looked_at_some_only() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "類型", false);
+        let v = create_value(c, t, None, "a")?;
+        apply_by_path(c, sid, &dir("G/"), None, v.id)?;
+        c.execute_many(
+            &format!("INSERT INTO files(storage_id, path, is_dir) VALUES ({sid}, ?, FALSE)"),
+            (1..=5001).map(|i| [format!("G/{i}")]),
+        )?;
+        let f = [SearchFilter {
+            field_type_id: t,
+            field_value_id: v.id,
+            strict: false,
+        }];
+        for (hidden, want) in [
+            (0, (5000, Some(5000))),
+            (1, (5000, Some(5000))),
+            (2, (5000, None)),
+        ] {
+            let mut see = |_, p: &str| !(1..=hidden).any(|i| p == format!("G/{i}"));
+            let fs = search::facets(c, None, &f, true, 30, &mut see)?;
+            assert_eq!((fs.fields[0].values[0].count, fs.only_first), want);
         }
         Ok(())
     })
@@ -916,7 +961,7 @@ fn random_searches_agree_with_a_simple_model() {
 
                 let mut may = |s: i64, p: &str| visible(s, p);
                 let facets = search::facets(c, scope, &filters, inherit, 99, &mut may)?;
-                let got = facets.iter().flat_map(|f| &f.values);
+                let got = facets.fields.iter().flat_map(|f| &f.values);
                 let got: BTreeMap<i64, i64> = got.map(|v| (v.value_id, v.count)).collect();
                 assert_eq!(got, counts, "{what}");
             }

@@ -15,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use filetag_shared::{
-    Alias, AliasRequest, CreateValueRequest, DryRun, Facet, FieldType, FieldTypeInput, FieldValue,
+    Alias, AliasRequest, CreateValueRequest, DryRun, Facets, FieldType, FieldTypeInput, FieldValue,
     MergeRequest, SearchQuery, SearchResponse, SearchResult, TreeNode, UpdateValueRequest, Usage,
     ValueHit,
 };
@@ -441,7 +441,7 @@ pub async fn facets(
     State(state): State<AppState>,
     p: Principal,
     Query(pairs): Query<Vec<(String, String)>>,
-) -> ApiResult<axum::Json<Vec<Facet>>> {
+) -> ApiResult<axum::Json<Facets>> {
     let q = parse_search(&pairs)?;
     search_scope(&state, &p, &q).await?;
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;

@@ -3,7 +3,7 @@
 
 use crate::api;
 use crate::app::{notice, Session};
-use crate::components::ScanControl;
+use crate::components::{ScanControl, StorageSelect};
 use crate::focus::{focus_in, when_gone};
 use crate::latest::latest;
 use crate::pages::database::DatabaseTab;
@@ -516,12 +516,12 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
         ctx.version.get();
         async move { api::permissions().await }
     });
-    let storages = LocalResource::new(|| async { api::storages().await.unwrap_or_default() });
+    let storages = LocalResource::new(|| async { api::storages().await });
 
     let ptype = RwSignal::new(PrincipalType::User);
     let pid = RwSignal::new(String::new());
     let scope = RwSignal::new(Scope::Storage);
-    let sid = RwSignal::new(String::new());
+    let sid = RwSignal::new(None::<i64>);
     let path = RwSignal::new(String::new());
     let grant = RwSignal::new(PermSet {
         read: true,
@@ -535,7 +535,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
             notice.err("請選擇對象");
             return;
         };
-        let storage = sid.get_untracked().parse::<i64>().ok();
+        let storage = sid.get_untracked();
         let req = match scope.get_untracked() {
             Scope::System => GrantRequest {
                 principal_type: ptype.get_untracked(),
@@ -629,10 +629,8 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                 </label>
                 <Show when=move || scope.get() != Scope::System>
                     <label>"儲存空間"
-                        <select required on:change=move |ev| sid.set(event_target_value(&ev)) prop:value=move || sid.get()>
-                            <option value="">"— 選擇 —"</option>
-                            {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
-                        </select>
+                        <StorageSelect storages=storages label="儲存空間" none="— 選擇 —" required=true
+                            value=sid on_pick=Callback::new(move |s| sid.set(s))/>
                     </label>
                 </Show>
                 <Show when=move || scope.get() == Scope::Path>
@@ -691,10 +689,10 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
 #[component]
 fn EffectiveCard(
     ctx: AdminCtx,
-    storages: LocalResource<Vec<filetag_shared::Storage>>,
+    storages: LocalResource<api::ApiResult<Vec<Storage>>>,
 ) -> impl IntoView {
     let user = RwSignal::new(String::new());
-    let sid = RwSignal::new(String::new());
+    let sid = RwSignal::new(None::<i64>);
     let path = RwSignal::new(String::new());
     // What was asked; any change takes that back, along with the answer.
     let asked = RwSignal::new(None::<(i64, Option<i64>, String)>);
@@ -718,8 +716,7 @@ fn EffectiveCard(
         let Ok(uid) = user.get_untracked().parse::<i64>() else {
             return;
         };
-        let storage = sid.get_untracked().parse::<i64>().ok();
-        asked.set(Some((uid, storage, path.get_untracked())));
+        asked.set(Some((uid, sid.get_untracked(), path.get_untracked())));
     };
     view! {
         <form class="card stack" on:submit=check>
@@ -729,10 +726,8 @@ fn EffectiveCard(
                     <option value="">"— 使用者 —"</option>
                     {move || ctx.users().into_iter().map(|u| view! { <option value=u.id.to_string()>{u.username}</option> }).collect_view()}
                 </select>
-                <select aria-label="範圍" on:change=move |ev| { sid.set(event_target_value(&ev)); asked.set(None); }>
-                    <option value="">"系統層級"</option>
-                    {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string()>{s.name}</option> }).collect_view()}
-                </select>
+                <StorageSelect storages=storages label="範圍" none="系統層級"
+                    value=sid on_pick=Callback::new(move |s| { sid.set(s); asked.set(None); })/>
                 <input class="grow" placeholder="路徑（可留空）" prop:value=move || path.get() on:input=move |ev| { path.set(event_target_value(&ev)); asked.set(None); }/>
                 <button class="btn" type="submit">"檢查"</button>
             </div>
@@ -781,6 +776,11 @@ fn action_label(a: &str) -> &str {
         "file.relink" => "重新對應路徑",
         "cover.set" => "設定封面",
         "2fa.change" => "兩步驟驗證異動",
+        "database.move" => "搬移資料庫",
+        other => other,
+    }
+}
+
 /// What an entry says beyond that, in words; `None` where it is shown as it is
 /// written.
 fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
@@ -831,11 +831,6 @@ fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
         _ => return None,
     };
     Some(vec![line])
-}
-
-        "database.move" => "搬移資料庫",
-        other => other,
-    }
 }
 
 #[component]
@@ -1180,6 +1175,11 @@ fn StorageSettings(st: Storage, editing: RwSignal<bool>, on_change: Callback<()>
         <form class="stack" on:submit=save>
             <StorageFields f=form/>
             <p class="hint">"變更根目錄時，資料夾結構必須相同；所有標籤會保留，儲存後會自動重新掃描找出對不上的項目。"</p>
+            <div class="row"><button class="btn primary" type="submit">"儲存"</button>
+                <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
+        </form>
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1221,10 +1221,5 @@ mod tests {
             assert_eq!(lines(action, detail), None, "{action}");
         }
         assert_eq!(detail_lines("file.forget", "?"), None);
-    }
-}
-            <div class="row"><button class="btn primary" type="submit">"儲存"</button>
-                <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>
-        </form>
     }
 }

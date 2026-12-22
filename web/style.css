@@ -130,6 +130,7 @@ progress { width: 100%; accent-color: var(--accent); }
 .picker .row select { flex: 0 0 auto; max-width: 40%; } .picker .row input { flex: 1; }
 .pick-list, .pick-tree { max-height: 320px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
 .pick-list:empty { display: none; }
+.pick-list > li.hint { padding: 0 8px; }
 .pick-tree { padding: 4px; } .pick-tree > li { padding-left: calc(var(--depth) * 14px); }
 .pick-item { display: flex; gap: 6px; align-items: baseline; width: 100%; text-align: left; background: none; border: 0; padding: 4px 8px; cursor: pointer; border-radius: 4px; }
 .pick-item:hover { background: var(--accent-soft); }
@@ -211,8 +212,8 @@ progress { width: 100%; accent-color: var(--accent); }
 .table tr.inactive td { color: var(--muted); }
 .table tr.warn td { background: rgba(214, 51, 108, .06); }
 .table code { word-break: break-all; }
-.nowrap { white-space: nowrap; }
 .table .detail { margin: 0; max-height: 8em; overflow: auto; }
+.nowrap { white-space: nowrap; }
 .badge.on { background: rgba(43, 138, 62, .14); color: var(--ok); }
 .badge.deny { background: rgba(214, 51, 108, .12); color: var(--danger); }
 .split { display: flex; gap: 14px; align-items: flex-start; }
