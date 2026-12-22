@@ -385,8 +385,11 @@ pub struct MissingItem {
     pub tags: Vec<TagChip>,
     /// Permission rules attached to it.
     pub permissions: i64,
-    /// An existing item with the same name (and size, for files) — likely
-    /// where it was moved or renamed to.
+    /// It carries nothing itself, but something missing below it does.
+    #[serde(default)]
+    pub only_below: bool,
+    /// An existing item with the same name and size, or a folder with the same
+    /// contents or name — likely where it was moved or renamed to.
     pub candidate: Option<String>,
 }
 

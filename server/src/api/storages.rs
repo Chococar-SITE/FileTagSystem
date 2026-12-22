@@ -4,7 +4,7 @@ use super::AppState;
 use crate::audit;
 use crate::catalog;
 use crate::error::Error;
-use crate::models::Action;
+use crate::models::{Action, Permission};
 use crate::perm::Resolver;
 use crate::relink;
 use axum::body::Bytes;
@@ -279,16 +279,27 @@ pub async fn status(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<ScanStatus>> {
-    require_visible(&state, &p, id).await?;
-    Ok(axum::Json(state.jobs.status(id)))
+    let rules = require_visible(&state, &p, id).await?;
+    let mut st = state.jobs.status(id);
+    if !rules.can_see(&st.path) {
+        // Somewhere they do not know of: just that a scan is, or was, running.
+        st = ScanStatus {
+            state: st.state,
+            phase: st.phase,
+            ..Default::default()
+        };
+    }
+    Ok(axum::Json(st))
 }
 
+/// Takes `manage` on the folder being scanned, as starting the scan did.
 pub async fn cancel(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    p.require(&state, id, "", Action::Manage).await?;
+    let path = state.jobs.status(id).path;
+    p.require(&state, id, &path, Action::Manage).await?;
     if !state.jobs.cancel(id) {
         return Err(Error::invalid("no scan running").into());
     }
@@ -353,9 +364,9 @@ pub async fn forget_missing(
 }
 
 /// Relinks a remembered item to its new path; a relinked folder is rescanned.
-/// Takes `manage` on both places, and `admin` if permission rules move along:
-/// otherwise a manager could take a deny off one folder or put a grant on
-/// another.
+/// Takes `manage` on both places, and for each permission rule that moves along
+/// the right to revoke it in the one and grant it in the other: otherwise a
+/// manager could take a deny off one folder or put a grant on another.
 pub async fn relink_file(
     State(state): State<AppState>,
     p: Principal,
@@ -367,14 +378,16 @@ pub async fn relink_file(
     p.require(&state, sid, "", Action::Manage).await?;
     p.require(&state, sid, &f.path, Action::Manage).await?;
     let target = state.stat_for(&p, sid, &req.path, Action::Manage).await?;
-    let admin = state.can(&p, sid, &f.path, Action::Admin).await
-        && state.can(&p, sid, &target.path, Action::Admin).await;
+    let rules = state.resolver(&p, sid).await?;
+    let admin = state.admin_2fa_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
     let count = state
         .db
         .write_tx(move |c| {
-            let n = relink::relink(c, fid, &target, admin)? as i64;
+            let may =
+                |rule: &Permission, from: &str, to: &str| admin && rules.may_move(rule, from, to);
+            let n = relink::relink(c, fid, &target, &may)? as i64;
             audit::log(
                 c,
                 Some(uid),

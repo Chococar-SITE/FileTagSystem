@@ -52,7 +52,7 @@ pub fn MissingPage() -> impl IntoView {
                 Some(Ok(m)) if m.total == 0 => view! { <div class="empty"><p>"✓ 沒有遺失的項目"</p></div> }.into_any(),
                 Some(Ok(m)) => {
                     let truncated = m.total as usize > m.items.len();
-                    let unused = m.items.iter().filter(|i| i.tags.is_empty() && i.permissions == 0 && i.file.thumbnail_path.is_none()).count();
+                    let unused = m.items.iter().filter(|i| i.tags.is_empty() && i.permissions == 0 && i.file.thumbnail_path.is_none() && !i.only_below).count();
                     view! {
                         <div class="row">
                             <span class="muted">{format!("共 {} 項{}", m.total, if truncated { format!("（顯示前 {} 項）", m.items.len()) } else { String::new() })}</span>
@@ -114,6 +114,9 @@ fn MissingRow(it: MissingItem, sid: i64, on_change: Callback<()>) -> impl IntoVi
         }
         if it.file.thumbnail_path.is_some() {
             parts.push("封面".to_string());
+        }
+        if it.only_below {
+            parts.push("裡面的項目有標籤、封面或權限".to_string());
         }
         parts.join("、")
     };

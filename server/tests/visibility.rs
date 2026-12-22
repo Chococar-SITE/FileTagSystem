@@ -297,3 +297,49 @@ async fn searches_skip_past_unreadable_pages() {
     }
     assert_eq!(found.len(), 6);
 }
+
+/// A scan elsewhere is no news to someone who may not see that place; a scan
+/// of their own folder they can also stop.
+#[tokio::test]
+async fn scans_are_shown_and_stopped_by_who_may_see_and_manage_the_folder() {
+    let mut w = world().await;
+    let sid = w.sid;
+    let rule = json!({"principal_type": "user", "principal_id": w.bob_id,
+        "grant": {"read": true, "manage": true}, "resource_type": "file",
+        "storage_id": sid, "path": "GameB/"});
+    let r = w.admin.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let scan = format!("/api/storages/{sid}/scan");
+    let cancel = format!("{scan}/cancel");
+    let status = format!("/api/storages/{sid}/status");
+    let jobs = w.env.state.jobs.clone();
+    let finished = async || {
+        while jobs.is_running(sid) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+
+    let r = w.admin.post(&scan, json!({"path": "GameA/art"})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    finished().await;
+    assert_eq!(w.admin.get(&status).await.json()["path"], "GameA/art/");
+    let st = w.bob.get(&status).await.json();
+    assert_eq!((&st["state"], &st["path"]), (&json!("done"), &json!("")));
+    assert_eq!(st["processed"], 0);
+    assert_eq!(
+        w.bob.post(&cancel, json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Something to do for the scan, so that it is still running.
+    for i in 0..3000 {
+        std::fs::write(format!("{}/GameB/{i}", w.env.root), b"").unwrap();
+    }
+    let r = w.bob.post(&scan, json!({"path": "GameB"})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(w.bob.get(&status).await.json()["path"], "GameB/");
+    let r = w.bob.post(&cancel, json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    finished().await;
+    assert_eq!(w.bob.get(&status).await.json()["state"], "cancelled");
+}

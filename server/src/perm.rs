@@ -173,6 +173,24 @@ impl Resolver {
         effective(&self.rows_for(target))
     }
 
+    /// May the subject take the rule `p` from one item to another? As if they
+    /// revoked it there and granted it here (see [`revoke`] and [`grant`]).
+    pub fn may_move(&self, p: &Permission, from: &str, to: &str) -> bool {
+        let (old, new) = (self.effective(from), self.effective(to));
+        let covered = if p.is_deny {
+            let system: Vec<Row> = self
+                .rows
+                .iter()
+                .filter(|r| r.resource_type == ResourceType::System)
+                .cloned()
+                .collect();
+            old.covers(&p.grant) || check(&system, Action::Admin)
+        } else {
+            new.covers(&p.grant)
+        };
+        old.admin && new.admin && covered
+    }
+
     /// Does the way to something readable lead through folder `dir` (`""` =
     /// the storage root)? A right on `A/B/` alone would be useless if its
     /// owner could not find `A/` in the first place.
@@ -195,24 +213,6 @@ impl Resolver {
     pub fn can_see(&self, target: &str) -> bool {
         self.check(target, Action::Read) || self.leads_to_readable(target)
     }
-}
-
-/// The rules that apply to `target` (see [`Resolver`]).
-pub fn fetch_rows(
-    c: &Connection,
-    user: i64,
-    groups: &[i64],
-    storage_id: i64,
-    target: &str,
-) -> Result<Vec<Row>> {
-    Ok(Resolver::load(c, user, groups, storage_id)?.rows_for(target))
-}
-
-pub fn resolve(
-    c: &Connection,
-    user: i64,
-    groups: &[i64],
-    storage_id: i64,
 
     /// [`check`](Self::check) for an item on disk: a symlink opens nothing
     /// that is off limits where it leads.
@@ -234,6 +234,24 @@ pub fn resolve(
             None => set,
         }
     }
+}
+
+/// The rules that apply to `target` (see [`Resolver`]).
+pub fn fetch_rows(
+    c: &Connection,
+    user: i64,
+    groups: &[i64],
+    storage_id: i64,
+    target: &str,
+) -> Result<Vec<Row>> {
+    Ok(Resolver::load(c, user, groups, storage_id)?.rows_for(target))
+}
+
+pub fn resolve(
+    c: &Connection,
+    user: i64,
+    groups: &[i64],
+    storage_id: i64,
     target: &str,
     action: Action,
 ) -> Result<bool> {
@@ -406,6 +424,17 @@ fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {
         },
         is_deny: r.get(10)?,
     })
+}
+
+/// The rules on any of the files `ids`, with whom and what they are for.
+pub fn list_files(c: &Connection, ids: &[i64]) -> Result<Vec<Permission>> {
+    let mut st = c.prepare(
+        "SELECT id, principal_type, principal_id, resource_type, resource_id,
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
+         FROM permissions WHERE resource_type='file' AND resource_id IN (SELECT value FROM json_each(?))",
+    )?;
+    let rows = st.query_map([crate::catalog::id_list(ids)], perm_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Permission rows on one resource.

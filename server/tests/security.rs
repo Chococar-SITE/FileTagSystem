@@ -634,6 +634,84 @@ async fn changes_and_their_audit_record_are_atomic() {
     assert_eq!((tags, values, storages), (0, 2, 1));
 }
 
+/// Whoever administers a storage, but is denied one folder in it, cannot move
+/// that deny out of the way together with the folder above it.
+#[tokio::test]
+async fn relinking_a_parent_lifts_no_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Dir/Priv", "Dir/Noread", "Other", "Third", "Dst/Priv"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+        std::fs::write(root.join(d).join("s.txt"), b"topsecret").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let all = json!({"read": true, "write_meta": true, "write_file": true,
+        "transcode": true, "manage": true, "admin": true});
+    let rule = |who: i64, path: Option<&str>, set: &serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    let read = json!({"read": true});
+    for r in [
+        rule(bob_id, None, &all, false),
+        rule(bob_id, Some("Dir/Priv/"), &all, true),
+        rule(bob_id, Some("Dir/Noread/"), &read, true),
+        rule(bob_id, Some("Dst/Priv/"), &all, true),
+        // For carol a grant below a folder bob may move, to a place he may not.
+        rule(carol_id, Some("Other/Priv/"), &read, false),
+        rule(carol_id, Some("Third/s.txt"), &read, false),
+    ] {
+        let path = r["path"].as_str().unwrap_or_default();
+        std::fs::create_dir_all(root.join(path.trim_end_matches("s.txt"))).unwrap();
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let id_of = |path: &str| {
+        let path = path.to_string();
+        env.db
+            .write_sync(move |c| {
+                let sql = "INSERT INTO files(storage_id,path,is_dir) VALUES (?1,?2,TRUE)
+                           ON CONFLICT DO NOTHING";
+                c.execute(sql, filetag_server::db::params![sid, path])?;
+                let sql = "SELECT id FROM files WHERE path=?";
+                Ok(c.query_row(sql, [&path], |r| r.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let relink = |from: &str, to: &str| {
+        let url = format!("/api/files/{}/relink", id_of(from));
+        (url, json!({ "path": to }))
+    };
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let secret = format!("/api/storages/{sid}/text?path=Dir/Priv/s.txt");
+    for (from, to) in [
+        ("Dir/", "Third"),
+        ("Dir/Noread/", "Third"),
+        ("Other/", "Dst"),
+    ] {
+        let (url, body) = relink(from, to);
+        let r = bob.post(&url, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{from}");
+        assert_eq!(bob.get(&secret).await.status, StatusCode::FORBIDDEN);
+    }
+    // A rule he could just as well revoke and grant himself, he may move; a
+    // system administrator may move all of them.
+    let (url, body) = relink("Third/", "GameB");
+    assert_eq!(bob.post(&url, body).await.status, StatusCode::OK);
+    let (url, body) = relink("Dir/", "Other");
+    assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+}
+
 /// A symlink in the library leads nowhere the rules do not.
 #[cfg(unix)]
 #[tokio::test]
