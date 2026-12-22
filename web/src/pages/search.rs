@@ -4,15 +4,26 @@
 use crate::api;
 use crate::app::{notice, vocab, Session};
 use crate::components::{ChipList, PreviewDrawer};
+use crate::focus::{focus_on, pass_focus};
 use crate::latest::latest;
+use crate::places::{address, Places};
 use crate::util::{browse_href, build_qs, crumb_label, search_query_from};
 use filetag_shared::paths::{file_name, parent_dir};
 use filetag_shared::{SearchFilter, SearchQuery, SearchResult, ValueHit};
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_url};
 
-const PAGE: i64 = 60;
+const PAGE: usize = 60;
+/// The most that the server gives at once.
+const MOST: usize = 500;
+
+/// How the results of a search were left.
+pub struct SearchPlace {
+    top: i32,
+    shown: usize,
+}
 
 #[component]
 pub fn SearchPage() -> impl IntoView {
@@ -44,6 +55,8 @@ pub fn SearchPage() -> impl IntoView {
                 });
             }
             set_q(nq);
+            // The button goes away; the next one is found there.
+            focus_on(".facets > summary");
         }
     };
 
@@ -69,6 +82,37 @@ pub fn SearchPage() -> impl IntoView {
     let next = RwSignal::new(None::<i64>);
     let loading = RwSignal::new(false);
     let failed = RwSignal::new(None::<String>);
+
+    // The results scroll by themselves, on a phone together with the page.
+    let page = NodeRef::<html::Div>::new();
+    let list = NodeRef::<html::Section>::new();
+    let top = StoredValue::new(0);
+    let scroll_to = move |y: i32| {
+        if let (Some(page), Some(list)) = (page.get_untracked(), list.get_untracked()) {
+            page.set_scroll_top(y);
+            list.set_scroll_top(y);
+        }
+    };
+    // What to load again, and where to scroll then.
+    let return_to = StoredValue::new(None::<SearchPlace>);
+    let places = expect_context::<Places<SearchPlace>>();
+    let here = StoredValue::new(None::<String>);
+    let leave = move || {
+        let Some(search) = here.get_value() else {
+            return;
+        };
+        let place = return_to.try_update_value(Option::take).flatten();
+        let place = place.unwrap_or_else(|| SearchPlace {
+            top: top.get_value(),
+            shown: results.with_untracked(Vec::len),
+        });
+        places.leave(search, place);
+    };
+    on_cleanup(move || {
+        leave();
+        places.forget_return();
+    });
+
     // Answers may overtake each other when conditions change quickly; only the
     // one to the latest question counts.
     let newest = StoredValue::new(0u32);
@@ -83,22 +127,41 @@ pub fn SearchPage() -> impl IntoView {
             loading.set(false);
             return;
         }
-        query.limit = Some(PAGE);
         query.cursor = cursor;
+        let before = return_to.with_value(|p| p.as_ref().map_or(0, |p| p.shown));
         loading.set(true);
         spawn_local(async move {
-            let answer = api::search(&query).await;
-            if newest.try_get_value() != Some(turn) {
-                return; // outdated, or the page is gone
-            }
-            match answer {
-                Ok(r) => {
-                    if cursor.is_some() {
-                        results.update(|v| v.extend(r.results));
-                    } else {
-                        results.set(r.results);
+            let mut found = Vec::new();
+            let answer = loop {
+                let missing = before.max(PAGE) - found.len();
+                query.limit = Some(missing.min(MOST) as i64);
+                let answer = api::search(&query).await;
+                if newest.try_get_value() != Some(turn) {
+                    return; // outdated, or the page is gone
+                }
+                match answer {
+                    Ok(r) => {
+                        found.extend(r.results);
+                        query.cursor = r.next_cursor;
                     }
-                    next.set(r.next_cursor);
+                    Err(e) => break Err(e),
+                }
+                if query.cursor.is_none() || found.len() >= before.max(PAGE) {
+                    break Ok(found);
+                }
+            };
+            match answer {
+                Ok(found) => {
+                    if cursor.is_some() {
+                        results.update(|v| v.extend(found));
+                    } else {
+                        results.set(found);
+                    }
+                    next.set(query.cursor);
+                    if let Some(p) = return_to.try_update_value(Option::take).flatten() {
+                        // Once they are there.
+                        request_animation_frame(move || scroll_to(p.top));
+                    }
                 }
                 Err(e) if cursor.is_some() => notice.err(e),
                 // What is there answers the question before.
@@ -111,8 +174,15 @@ pub fn SearchPage() -> impl IntoView {
             loading.set(false);
         });
     };
+    // Another search starts at the top, unless "back" leads to where one was.
     Effect::new(move |_| {
         q.track();
+        leave();
+        let search = url.with_untracked(address);
+        return_to.set_value(places.on_return(&search));
+        here.set_value(Some(search));
+        top.set_value(0);
+        scroll_to(0);
         load(None);
     });
 
@@ -137,7 +207,7 @@ pub fn SearchPage() -> impl IntoView {
         let width = window().inner_width().ok().and_then(|w| w.as_f64());
         width.is_some_and(|w| w <= 760.)
     };
-    let facet_box = NodeRef::<leptos::html::Details>::new();
+    let facet_box = NodeRef::<html::Details>::new();
     Effect::new(move |_| {
         let browsing = q.with(|q| q.filters.is_empty());
         if let Some(d) = facet_box.get() {
@@ -148,7 +218,8 @@ pub fn SearchPage() -> impl IntoView {
     });
 
     view! {
-        <div class="search">
+        <div class="search" node_ref=page
+            on:scroll=move |_| if let Some(p) = page.get_untracked() { top.set_value(p.scroll_top()) }>
             <aside class="search-side">
                 <section>
                     <h4>"找標籤"</h4>
@@ -202,7 +273,7 @@ pub fn SearchPage() -> impl IntoView {
                                             {if strict { "僅此值" } else { "含子分類" }}
                                         </button>
                                         <button class="chip-x" title="移除條件" aria-label=format!("移除條件 {label}")
-                                            on:click=move |_| { let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
+                                            on:click=move |ev| { pass_focus(&ev, ".filter .chip-x", ".facets > summary"); let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
                                     </div>
                                 }
                             }).collect_view().into_any()
@@ -261,7 +332,8 @@ pub fn SearchPage() -> impl IntoView {
                     }
                 </details>
             </aside>
-            <section class="results">
+            <section class="results" node_ref=list
+                on:scroll=move |_| if let Some(l) = list.get_untracked() { top.set_value(l.scroll_top()) }>
                 <p class="muted small" role="status">
                     {move || if q.get().filters.is_empty() || failed.get().is_some() {
                         String::new()

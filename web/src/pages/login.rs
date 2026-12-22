@@ -16,9 +16,9 @@ pub fn LoginPage() -> impl IntoView {
     let code = RwSignal::new(String::new());
     let twofa = RwSignal::new(query.with_untracked(|q| q.get("twofa").is_some()));
     let code_input = NodeRef::<leptos::html::Input>::new();
-    code_input.on_load(|el| {
-        let _ = el.focus();
-    });
+    // Not `on_load`, which is for once and panics when, after starting over, the
+    // code is asked for again.
+    Effect::new(move |_| code_input.get().map(|el| el.focus()));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(query.with_untracked(|q| match q.get("error").as_deref() {
         Some("email_unverified") => Some("此第三方帳號的 Email 尚未驗證，無法登入。".to_string()),

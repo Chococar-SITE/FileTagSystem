@@ -4,13 +4,14 @@
 use crate::api;
 use crate::app::{notice, Session};
 use crate::components::ScanControl;
+use crate::focus::{focus_in, when_gone};
 use crate::pages::database::DatabaseTab;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
     AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact,
     StorageInput, UpdateUserRequest, User,
 };
-use leptos::ev::SubmitEvent;
+use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_query_map;
@@ -206,14 +207,40 @@ fn UsersTab(ctx: AdminCtx) -> impl IntoView {
     }
 }
 
+/// What is being asked in a user's row, in place of its buttons.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    Password,
+    Reset2fa,
+    Delete,
+}
+
 #[component]
 fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
     let notice = notice();
-    let resetting = RwSignal::new(false);
-    let confirm_delete = RwSignal::new(false);
-    let confirm_2fa = RwSignal::new(false);
+    let asking = RwSignal::new(None::<Ask>);
     let pw = RwSignal::new(String::new());
     let id = u.id;
+    // Each question takes the button pressed away, and so does its end. Of the
+    // answers "no" gets the focus: a key held down must not delete anyone.
+    let cell = NodeRef::<leptos::html::Td>::new();
+    Effect::new(move |before: Option<Option<Ask>>| {
+        let now = asking.get();
+        let css = match (now, before.flatten()) {
+            (Some(Ask::Password), _) => "input",
+            (Some(_), _) => ".ghost",
+            (None, Some(Ask::Password)) => "button",
+            (None, Some(Ask::Reset2fa)) => "button:nth-of-type(2)",
+            (None, Some(Ask::Delete)) => ".danger",
+            (None, None) => return now,
+        };
+        request_animation_frame(move || {
+            if let Some(cell) = cell.try_get_untracked().flatten() {
+                focus_in(&cell, css);
+            }
+        });
+        now
+    });
     let active = u.is_active;
     let toggle = move |_| {
         spawn_local(async move {
@@ -246,7 +273,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             {
                 Ok(()) => {
                     notice.ok("已重設密碼，該使用者的登入已全部登出");
-                    resetting.set(false);
+                    asking.set(None);
                     pw.set(String::new());
                 }
                 Err(e) => notice.err(e),
@@ -262,13 +289,20 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             match api::update_user(id, &req).await {
                 Ok(()) => {
                     notice.ok("已移除該使用者的兩步驟驗證，並登出所有裝置");
-                    confirm_2fa.set(false);
+                    asking.set(None);
                 }
                 Err(e) => notice.err(e),
             }
         })
     };
-    let delete = move |_| {
+    let delete = move |ev: MouseEvent| {
+        // On to the user below, or above.
+        if let Some(row) = cell.get_untracked().and_then(|c| c.parent_element()) {
+            let next = row.next_element_sibling();
+            if let Some(next) = next.or_else(|| row.previous_element_sibling()) {
+                when_gone(&ev, move || focus_in(&next, ".actions :is(input, button)"));
+            }
+        }
         spawn_local(async move {
             match api::delete_user(id).await {
                 Ok(()) => ctx.bump(),
@@ -281,35 +315,32 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             <td><b>{u.username.clone()}</b>{is_me.then_some(" （你）")}</td>
             <td class="muted">{u.email.clone()}</td>
             <td>{if active { view! { <span class="badge on">"啟用"</span> } } else { view! { <span class="badge deny">"停用"</span> } }}</td>
-            <td class="actions">
-                {move || if resetting.get() {
-                    view! {
+            <td class="actions" node_ref=cell>
+                {move || match asking.get() {
+                    Some(Ask::Password) => view! {
                         <form class="row" on:submit=reset>
                             <input type="password" placeholder="新密碼" autocomplete="new-password" required minlength="8"
                                 prop:value=move || pw.get() on:input=move |ev| pw.set(event_target_value(&ev))/>
                             <button class="btn small primary" type="submit">"確定"</button>
-                            <button class="btn small ghost" type="button" on:click=move |_| resetting.set(false)>"取消"</button>
+                            <button class="btn small ghost" type="button" on:click=move |_| asking.set(None)>"取消"</button>
                         </form>
-                    }.into_any()
-                } else if confirm_2fa.get() {
-                    view! {
+                    }.into_any(),
+                    Some(Ask::Reset2fa) => view! {
                         <span class="row">"用於對方遺失手機與備用碼時；之後只需密碼即可登入。"
                             <button class="btn small danger" on:click=reset_2fa>"確定移除"</button>
-                            <button class="btn small ghost" on:click=move |_| confirm_2fa.set(false)>"取消"</button></span>
-                    }.into_any()
-                } else if confirm_delete.get() {
-                    view! {
+                            <button class="btn small ghost" on:click=move |_| asking.set(None)>"取消"</button></span>
+                    }.into_any(),
+                    Some(Ask::Delete) => view! {
                         <span class="row">"刪除後無法復原，其權限也一併移除。"
                             <button class="btn small danger" on:click=delete>"確定刪除"</button>
-                            <button class="btn small ghost" on:click=move |_| confirm_delete.set(false)>"取消"</button></span>
-                    }.into_any()
-                } else {
-                    view! {
-                        <button class="btn small" on:click=move |_| resetting.set(true)>"重設密碼"</button>
-                        <button class="btn small" disabled=is_me on:click=move |_| confirm_2fa.set(true)>"重設兩步驟驗證"</button>
+                            <button class="btn small ghost" on:click=move |_| asking.set(None)>"取消"</button></span>
+                    }.into_any(),
+                    None => view! {
+                        <button class="btn small" on:click=move |_| asking.set(Some(Ask::Password))>"重設密碼"</button>
+                        <button class="btn small" disabled=is_me on:click=move |_| asking.set(Some(Ask::Reset2fa))>"重設兩步驟驗證"</button>
                         <button class="btn small" disabled=is_me on:click=toggle>{if active { "停用" } else { "啟用" }}</button>
-                        <button class="btn small danger" disabled=is_me on:click=move |_| confirm_delete.set(true)>"刪除"</button>
-                    }.into_any()
+                        <button class="btn small danger" disabled=is_me on:click=move |_| asking.set(Some(Ask::Delete))>"刪除"</button>
+                    }.into_any(),
                 }}
             </td>
         </tr>
