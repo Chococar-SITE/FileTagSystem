@@ -436,10 +436,7 @@ pub async fn effective(
     let on_disk = match (ResourceType::parse(&q.resource_type), q.storage_id) {
         (Some(ResourceType::File), Some(sid)) => {
             let raw = q.path.clone().unwrap_or_default();
-            Some((
-                sid,
-                state.files(sid, move |prov| prov.stat(&raw)).await?.path,
-            ))
+            Some((sid, state.files(sid, move |prov| prov.stat(&raw)).await?))
         }
         _ => None,
     };
@@ -447,10 +444,13 @@ pub async fn effective(
     let set: PermSet = state
         .db
         .read(move |c| {
+            let who = Principal::load(c, q.user_id, require_2fa)?;
+            if let Some((sid, fi)) = on_disk {
+                return Ok(who.rules(c, sid)?.effective_item(&fi));
+            }
             let (sid, path) = match ResourceType::parse(&q.resource_type) {
                 Some(ResourceType::System) => (0, String::new()),
                 Some(ResourceType::Storage) => (q.resource_id.unwrap_or(0), String::new()),
-                Some(ResourceType::File) if on_disk.is_some() => on_disk.unwrap_or_default(),
                 Some(ResourceType::File) => {
                     let f = catalog::get_file(
                         c,
@@ -461,7 +461,6 @@ pub async fn effective(
                 }
                 None => return Err(Error::invalid("bad resource_type")),
             };
-            let who = Principal::load(c, q.user_id, require_2fa)?;
             Ok(who.rules(c, sid)?.effective(&path))
         })
         .await?;

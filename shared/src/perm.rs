@@ -109,6 +109,18 @@ impl PermSet {
         Action::ALL.iter().all(|a| !other.has(*a) || self.has(*a))
     }
 
+    /// What both allow.
+    pub fn and(&self, other: &PermSet) -> PermSet {
+        PermSet {
+            read: self.read && other.read,
+            write_meta: self.write_meta && other.write_meta,
+            write_file: self.write_file && other.write_file,
+            transcode: self.transcode && other.transcode,
+            manage: self.manage && other.manage,
+            admin: self.admin && other.admin,
+        }
+    }
+
     pub fn any(&self) -> bool {
         Action::ALL.iter().any(|a| self.has(*a))
     }

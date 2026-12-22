@@ -125,7 +125,7 @@ async fn large_changes_take_few_statements() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     few("tagging");
 
-    let scan = Ingestor::new(&counted(&env.db, &url, &n), sid, "Old/").finish(&[]);
+    let scan = Ingestor::new(&counted(&env.db, &url, &n), sid, "Old/").finish(&[], Ok);
     assert!(scan.is_ok());
     few("marking as missing");
 
@@ -167,10 +167,11 @@ async fn large_changes_take_few_statements() {
         is_dir: true,
         size: 0,
         modified: None,
+        real: None,
     };
     // Not the request: that starts a scan, too.
     let db = counted(&env.db, &url, &n);
-    let moved = db.write_tx_sync(|c| relink(c, 1_000_000, &to, true));
+    let moved = db.write_tx_sync(|c| relink(c, 1_000_000, &to, &|_, _, _| true));
     assert_eq!(moved.unwrap(), ITEMS + 1);
     few("relinking");
 }

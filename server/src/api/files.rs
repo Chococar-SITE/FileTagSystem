@@ -1,11 +1,11 @@
-use super::error::ApiResult;
+use super::error::{ApiError, ApiResult};
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
-use crate::storage::clean_rel;
+use crate::storage::{clean_rel, stat_permitted};
 use crate::tags;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -40,18 +40,26 @@ pub async fn list(
     if !rules.can_see(&dir) {
         return Err(Error::forbidden().into());
     }
-    let d2 = dir.clone();
-    let mut found = state.files(sid, move |prov| prov.list_dir(&d2)).await?;
+    let (at, mut found, rules) = state
+        .files(sid, move |prov| {
+            let at = stat_permitted(prov, &dir, |p| rules.can_see(p))?;
+            Ok((at, prov.list_dir(&dir)?, rules))
+        })
+        .await?;
     // Only what the caller may know about: a denied folder is not even named.
-    found.retain(|e| rules.can_see(&e.path));
+    found.retain(|e| rules.can_see_item(e));
+    let readable: Vec<bool> = found
+        .iter()
+        .map(|e| rules.check_item(e, Action::Read))
+        .collect();
     let listing = state
         .db
         .read(move |c| {
             let mut entries = catalog::describe(c, sid, found)?;
             // Folders merely on the way to something readable show their name only.
             let mut paths = Vec::new();
-            for e in &mut entries {
-                if rules.check(&e.path, Action::Read) {
+            for (e, readable) in entries.iter_mut().zip(readable) {
+                if readable {
                     paths.push(e.path.clone());
                 } else {
                     (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
@@ -62,8 +70,8 @@ pub async fn list(
                 e.tags = chips.remove(&e.path).unwrap_or_default();
             }
             Ok(FileListing {
-                can: rules.effective(&dir),
-                path: dir,
+                can: rules.effective_item(&at),
+                path: at.path,
                 entries,
             })
         })
@@ -80,7 +88,11 @@ pub async fn file_for(
 ) -> ApiResult<FileRow> {
     let f = state.db.read(move |c| catalog::get_file(c, id)).await?;
     p.require(state, f.storage_id, &f.path, action).await?;
-    Ok(f)
+    match state.stat_for(p, f.storage_id, &f.path, action).await {
+        // What is gone, or offline, is still remembered.
+        Err(ApiError(Error::NotFound | Error::Conflict(_) | Error::PathEscape)) => Ok(f),
+        found => found.map(|_| f),
+    }
 }
 
 pub async fn get_file(
@@ -233,7 +245,7 @@ pub async fn batch(
     let mut infos = Vec::with_capacity(req.targets.len());
     for (sid, paths) in by_storage {
         let rules = state.resolver(&p, sid).await?;
-        let may = |path: &str| rules.check(path, Action::WriteMeta);
+        let may = move |path: &str| rules.check(path, Action::WriteMeta);
         if !paths.iter().all(|p| may(p) || may(&normalize_dir(p))) {
             return Err(Error::forbidden().into());
         }
@@ -242,7 +254,7 @@ pub async fn batch(
                 paths
                     .iter()
                     .map(|p| {
-                        prov.stat(p).map_err(|e| match e {
+                        stat_permitted(prov, p, &may).map_err(|e| match e {
                             Error::NotFound => Error::invalid("path not found"),
                             e => e,
                         })
@@ -250,9 +262,6 @@ pub async fn batch(
                     .collect::<crate::error::Result<Vec<_>>>()
             })
             .await?;
-        if !found.iter().all(|fi| may(&fi.path)) {
-            return Err(Error::forbidden().into());
-        }
         infos.extend(found.into_iter().map(|fi| tags::BatchOp {
             storage_id: sid,
             fi,

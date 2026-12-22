@@ -8,6 +8,7 @@ use crate::db::placeholders;
 use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
+use crate::storage::FileInfo;
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
 
@@ -196,6 +197,25 @@ impl Resolver {
         covers(target) && self.rows.iter().filter(inside).all(|r| covers(&r.path))
     }
 
+    /// May the subject take the rule `p` from one item to another? As if they
+    /// revoked it there and granted it here (see [`revoke`] and [`grant`]).
+    pub fn may_move(&self, p: &Permission, from: &str, to: &str) -> bool {
+        let (old, new) = (self.effective(from), self.effective(to));
+        let system = || {
+            let rows = self.rows.iter().cloned();
+            let rows: Vec<Row> = rows
+                .filter(|r| r.resource_type == ResourceType::System)
+                .collect();
+            check(&rows, Action::Admin)
+        };
+        let covered = if p.is_deny {
+            self.may_hand_out(from, &p.grant) || system()
+        } else {
+            new.covers(&p.grant) && (self.may_hand_out(to, &p.grant) || system())
+        };
+        old.admin && new.admin && covered
+    }
+
     /// Does the way to something readable lead through folder `dir` (`""` =
     /// the storage root)? A right on `A/B/` alone would be useless if its
     /// owner could not find `A/` in the first place.
@@ -217,6 +237,27 @@ impl Resolver {
     /// and for the folders on the way there.
     pub fn can_see(&self, target: &str) -> bool {
         self.check(target, Action::Read) || self.leads_to_readable(target)
+    }
+
+    /// [`check`](Self::check) for an item on disk: a symlink opens nothing
+    /// that is off limits where it leads.
+    pub fn check_item(&self, fi: &FileInfo, action: Action) -> bool {
+        let at = |path: &str| self.check(path, action);
+        at(&fi.path) && fi.real.as_deref().is_none_or(at)
+    }
+
+    /// [`can_see`](Self::can_see) for an item on disk.
+    pub fn can_see_item(&self, fi: &FileInfo) -> bool {
+        self.can_see(&fi.path) && fi.real.as_deref().is_none_or(|r| self.can_see(r))
+    }
+
+    /// [`effective`](Self::effective) for an item on disk.
+    pub fn effective_item(&self, fi: &FileInfo) -> PermSet {
+        let set = self.effective(&fi.path);
+        match &fi.real {
+            Some(real) => set.and(&self.effective(real)),
+            None => set,
+        }
     }
 }
 
@@ -406,6 +447,17 @@ fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {
         },
         is_deny: r.get(10)?,
     })
+}
+
+/// The rules on any of the files `ids`, with whom and what they are for.
+pub fn list_files(c: &Connection, ids: &[i64]) -> Result<Vec<Permission>> {
+    let mut st = c.prepare(
+        "SELECT id, principal_type, principal_id, resource_type, resource_id,
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
+         FROM permissions WHERE resource_type='file' AND resource_id IN (SELECT value FROM json_each(?))",
+    )?;
+    let rows = st.query_map([crate::catalog::id_list(ids)], perm_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Permission rows on one resource.

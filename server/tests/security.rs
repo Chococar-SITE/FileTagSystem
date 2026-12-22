@@ -876,3 +876,191 @@ async fn cookies_are_secure_over_https() {
     let env = setup_with(google);
     assert_eq!(cookies(&env, &https).await.0, [false; 6]);
 }
+
+/// Whoever administers a storage, but is denied one folder in it, cannot move
+/// that deny out of the way together with the folder above it.
+#[tokio::test]
+async fn relinking_a_parent_lifts_no_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Dir/Priv", "Dir/Noread", "Other", "Third", "Dst/Priv"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+        std::fs::write(root.join(d).join("s.txt"), b"topsecret").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let all = json!({"read": true, "write_meta": true, "write_file": true,
+        "transcode": true, "manage": true, "admin": true});
+    let rule = |who: i64, path: Option<&str>, set: &serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    let read = json!({"read": true});
+    for r in [
+        rule(bob_id, None, &all, false),
+        rule(bob_id, Some("Dir/Priv/"), &all, true),
+        rule(bob_id, Some("Dir/Noread/"), &read, true),
+        rule(bob_id, Some("Dst/Priv/"), &all, true),
+        // For carol a grant below a folder bob may move, to a place he may not.
+        rule(carol_id, Some("Other/Priv/"), &read, false),
+        rule(carol_id, Some("Third/s.txt"), &read, false),
+    ] {
+        let path = r["path"].as_str().unwrap_or_default();
+        std::fs::create_dir_all(root.join(path.trim_end_matches("s.txt"))).unwrap();
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let id_of = |path: &str| {
+        let path = path.to_string();
+        env.db
+            .write_sync(move |c| {
+                let sql = "INSERT INTO files(storage_id,path,is_dir) VALUES (?1,?2,TRUE)
+                           ON CONFLICT DO NOTHING";
+                c.execute(sql, filetag_server::db::params![sid, path])?;
+                let sql = "SELECT id FROM files WHERE path=?";
+                Ok(c.query_row(sql, [&path], |r| r.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let relink = |from: &str, to: &str| {
+        let url = format!("/api/files/{}/relink", id_of(from));
+        (url, json!({ "path": to }))
+    };
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let secret = format!("/api/storages/{sid}/text?path=Dir/Priv/s.txt");
+    for (from, to) in [
+        ("Dir/", "Third"),
+        ("Dir/Noread/", "Third"),
+        ("Other/", "Dst"),
+    ] {
+        let (url, body) = relink(from, to);
+        let r = bob.post(&url, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{from}");
+        assert_eq!(bob.get(&secret).await.status, StatusCode::FORBIDDEN);
+    }
+    // A rule he could just as well revoke and grant himself, he may move; a
+    // system administrator may move all of them.
+    let (url, body) = relink("Third/", "GameB");
+    assert_eq!(bob.post(&url, body).await.status, StatusCode::OK);
+    let (url, body) = relink("Dir/", "Other");
+    assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+}
+
+/// A symlink in the library leads nowhere the rules do not.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_do_not_lead_around_a_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Secret/Plans")).unwrap();
+    std::fs::create_dir_all(root.join("Public")).unwrap();
+    std::fs::write(root.join("Secret/Plans/budget.txt"), b"secret").unwrap();
+    std::fs::write(root.join("Secret/film.mp4"), b"secret").unwrap();
+    std::fs::write(root.join("Secret/p.png"), png(9, 9)).unwrap();
+    for (to, name) in [
+        ("../Secret", "link"),
+        ("../Secret/p.png", "top.png"),
+        ("../Secret/film.mp4", "film.mp4"),
+        ("../GameA", "game"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join("Public").join(name)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let mut rule = json!({"principal_type": "user", "principal_id": bob_id,
+        "grant": {"read": true, "write_meta": true, "manage": true, "transcode": true},
+        "resource_type": "storage", "resource_id": sid});
+    let r = a.post("/api/permissions", rule.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tag = |path: &str| json!({"path": path, "field_type_id": ft, "field_value_id": v});
+    let tags = format!("/api/storages/{sid}/tags");
+    let mut ids = Vec::new();
+    for path in ["Public/top.png", "Public/link/Plans/budget.txt"] {
+        let r = a.post(&tags, tag(path)).await;
+        ids.push(r.json()["file_id"].as_i64().unwrap());
+    }
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let public = format!("/api/files?storage_id={sid}&path=Public");
+    let names = |list: serde_json::Value| -> Vec<String> {
+        let entries = list["entries"].as_array().unwrap().iter();
+        entries
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut gets = vec![format!("{public}/link"), format!("{public}/link/Plans")];
+    for path in ["Public/top.png", "Public/link/Plans/budget.txt"] {
+        for what in ["raw", "preview", "text", "tags"] {
+            gets.push(format!("/api/storages/{sid}/{what}?path={path}"));
+        }
+    }
+    gets.push(format!("/api/storages/{sid}/thumbnail?path=Public/top.png"));
+    for id in &ids {
+        for what in ["", "/raw", "/preview", "/text", "/fields"] {
+            gets.push(format!("/api/files/{id}{what}"));
+        }
+    }
+    gets.push(format!("/api/files/{}/thumbnail", ids[0]));
+    // Who may read both sees no difference.
+    for url in &gets {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    assert_eq!(names(bob.get(&public).await.json()).len(), 4);
+
+    rule["is_deny"] = true.into();
+    rule["resource_type"] = "file".into();
+    rule["storage_id"] = sid.into();
+    rule["path"] = "Secret/".into();
+    let r = a.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    // Nor does he learn what is not there.
+    gets.push(format!("{public}/link/nothing"));
+    gets.push(format!("/api/storages/{sid}/raw?path=Public/link/nothing"));
+    gets.push(format!("/api/storages/{sid}/video?path=Public/film.mp4"));
+    for url in &gets {
+        assert_eq!(bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    let r = bob.get(&format!("{public}/nothing")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    for path in ["Public/top.png", "Public/link", "Public/link/nothing"] {
+        let r = bob.post(&tags, tag(path)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        let body = json!({"targets": [{"storage_id": sid, "path": path}],
+            "apply": [{"field_type_id": ft, "field_value_id": v}]});
+        let r = bob.post("/api/tags/batch", body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let field = json!({"field_type_id": ft, "field_value_id": v});
+    let url = format!("/api/files/{}/fields", ids[0]);
+    assert_eq!(bob.post(&url, field).await.status, StatusCode::FORBIDDEN);
+    let scan = format!("/api/storages/{sid}/scan");
+    let r = bob.post(&scan, json!({"path": "Public/link"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The other link still works, and has the rights of both places.
+    assert_eq!(names(bob.get(&public).await.json()), ["Public/game/"]);
+    let game = bob.get(&format!("{public}/game")).await.json();
+    assert_eq!(names(game.clone()).len(), 3);
+    assert_eq!(game["can"]["write_meta"], true);
+    let explain = "/api/permissions/effective?resource_type=file";
+    let url = format!("{explain}&user_id={bob_id}&storage_id={sid}&path=Public/link");
+    assert_eq!(a.get(&url).await.json()["effective"]["read"], false);
+
+    // What is gone can still be looked up by its number.
+    std::fs::remove_file(root.join("Public/top.png")).unwrap();
+    let url = format!("/api/files/{}", ids[0]);
+    assert_eq!(bob.get(&url).await.status, StatusCode::OK);
+}

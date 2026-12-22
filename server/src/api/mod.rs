@@ -24,7 +24,7 @@ use crate::db::Db;
 use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
-use crate::storage::{FileInfo, Provider};
+use crate::storage::{stat_permitted, FileInfo, Provider};
 use crate::transcode::Transcoder;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
@@ -146,7 +146,8 @@ impl AppState {
     /// Looks up a caller-supplied path, requiring `action` on it. The rights
     /// are checked before the disk is touched, so that someone who may not see
     /// a folder cannot probe which names exist in it — and again on the
-    /// normalized result (see [`crate::storage::clean_rel`]).
+    /// normalized result (see [`crate::storage::clean_rel`]) and, if a symlink
+    /// leads there, on the real place.
     pub async fn stat_for(
         &self,
         p: &Principal,
@@ -160,11 +161,10 @@ impl AppState {
         if !rules.check(&path, action) && !rules.check(&as_dir, action) {
             return Err(Error::forbidden().into());
         }
-        let fi = self.files(sid, move |prov| prov.stat(&path)).await?;
-        if !rules.check(&fi.path, action) {
-            return Err(Error::forbidden().into());
-        }
-        Ok(fi)
+        self.files(sid, move |prov| {
+            stat_permitted(prov, &path, |p| rules.check(p, action))
+        })
+        .await
     }
 
     /// May `p` perform `action` on (storage, path)? Errors count as "no".
