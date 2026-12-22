@@ -37,7 +37,7 @@
 
 - **密鑰只走環境變數,絕不進 repo / DB / log**:`APP_MASTER_KEY`(32B、base64)、OAuth client secret(不儲存)。AES-256-GCM 加密:`user_2fa.totp_secret`、`database.json` 的資料庫密碼(M9 起另含 `storage_providers.config` 內憑證);密文存 `keyid:base64(nonce‖ct)`,金鑰輪替未實作。密碼走 bcrypt、備用碼走 hash。(§7.2)
 - **抗量子(PQC)**:不使用 P-256 / RSA 等公開金鑰演算法。對外連線的 TLS 一律用 `tls.rs`(X25519MLKEM768、只用 TLS 1.3);自己簽發、自己驗證的東西用 HMAC,不用公開金鑰簽章。`deny.toml` 禁止相關函式庫。(§7.2)
-- **路徑穿越**:Storage Provider 單一收斂點 `LocalProvider::resolve()` —— `storage::clean_rel`、逐層比對名稱、符號連結的實際位置須在 root 內,開檔後再 `verify_opened`;另外**仍要**檢查 §6.3 `read` 權限。**絕不**把使用者 path 直接拿去開檔 / 交給遠端 client。(§7.3)
+- **路徑穿越**:Storage Provider 單一收斂點 `LocalProvider::resolve()` —— `storage::clean_rel`、逐層比對名稱、符號連結的實際位置須在 root 內,開檔後再 `verify_opened`;另外**仍要**檢查 §6.3 `read` 權限,要送出內容時用 `storage::open_permitted` 對開啟的檔案檢查。**絕不**把使用者 path 直接拿去開檔 / 交給遠端 client。(§7.3)
 - **SSRF**(M9 的 SMB/FTP/S3 才需要,未實作):封鎖私網段與 `169.254.169.254`,DNS 解析後驗 IP(防 rebinding),驗 302 / 預簽名 URL 目標。(§7.3)
 - **JWT / Token**:鎖定演算法(拒 `alg=none`、RS256→HS256 降級);token 放 **httpOnly + SameSite cookie**(非 `localStorage`)+ `Origin` 檢查防 CSRF;OAuth 驗 `state`、PKCE、`redirect_uri` 白名單,帳號連結要 `email_verified`;refresh 每次輪替 + 重放偵測。(§6.4)
 - **預覽內容一律當不可信**:`X-Content-Type-Options: nosniff`、嚴格 CSP(raw 端點帶 `sandbox`;HTML/SVG 以 `text/plain` 送出);前端文字只以**文字節點**呈現,**絕不**用 `inner_html`;防 zip-slip、解壓 / 解碼炸彈(尺寸 / 像素上限)、文字與列目錄大小上限;`Content-Disposition` 過濾 CRLF。(§9.5)

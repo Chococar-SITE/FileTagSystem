@@ -1321,3 +1321,81 @@ async fn names_and_addresses_have_a_limit() {
     // Nor can it look for a NUL character.
     assert_eq!(c.delete("/api/auth/sessions/%00").await.status, 404);
 }
+
+/// What counts is the file that is sent, not what was at its path when the
+/// rules were looked up.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn swapping_a_file_for_a_link_does_not_get_around_a_deny() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    let same = |dir: &str, text: &str| {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("t.txt"), text).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(text, options).unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        std::fs::write(root.join(dir).join("z.zip"), zip).unwrap();
+        let side = if text == "secret" { 9 } else { 5 };
+        std::fs::write(root.join(dir).join("p.png"), png(side, side)).unwrap();
+    };
+    same("Secret", "secret");
+    same("plain", "public");
+    std::fs::create_dir(root.join("Mine")).unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let mut rule = json!({"principal_type": "user", "principal_id": bob_id,
+        "grant": {"read": true}, "resource_type": "storage", "resource_id": sid});
+    let r = a.post("/api/permissions", rule.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    rule["is_deny"] = true.into();
+    rule["resource_type"] = "file".into();
+    rule["storage_id"] = sid.into();
+    rule["path"] = "Secret/".into();
+    let r = a.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let swapping = std::thread::spawn({
+        let (stop, mine) = (stop.clone(), root.join("Mine"));
+        move || {
+            let put = |to: &str, name: &str| {
+                std::os::unix::fs::symlink(to, mine.join("new")).unwrap();
+                std::fs::rename(mine.join("new"), mine.join(name)).unwrap();
+            };
+            while !stop.load(Ordering::Relaxed) {
+                for from in ["../plain", "../Secret"] {
+                    put(from, "dir");
+                }
+            }
+        }
+    });
+    let mut sent = 0;
+    for i in 0..400 {
+        let (what, file) = [
+            ("raw", "t.txt"),
+            ("text", "t.txt"),
+            ("archive", "z.zip"),
+            ("thumbnail", "p.png"),
+        ][i % 4];
+        let url = format!("/api/storages/{sid}/{what}?path=Mine/dir/{file}");
+        let r = bob.get(&url).await;
+        if r.status != StatusCode::OK {
+            continue;
+        }
+        sent += 1;
+        let secret = match what {
+            "thumbnail" => image::load_from_memory(&r.body).unwrap().height() == 9,
+            _ => String::from_utf8_lossy(&r.body).contains("secret"),
+        };
+        assert!(!secret, "request {i}: {what}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapping.join().unwrap();
+    assert!(sent > 0);
+}
