@@ -403,7 +403,8 @@ pub fn search_values(
     limit: i64,
 ) -> Result<Vec<ValueHit>> {
     let keyword = keyword.trim();
-    if keyword.is_empty() {
+    // No value has a NUL in it, and the database would call it an error.
+    if keyword.is_empty() || keyword.contains('\0') {
         return Ok(Vec::new());
     }
     let limit = if (1..=200).contains(&limit) {

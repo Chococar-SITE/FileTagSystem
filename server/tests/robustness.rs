@@ -411,3 +411,36 @@ async fn thumbnails_are_never_half_written() {
         }
     }
 }
+
+/// A database in trouble is an error of ours: answering "not signed in" would
+/// send everybody to the login page, which cannot work either.
+#[tokio::test]
+async fn a_broken_database_signs_nobody_out() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let rename = |sql: &'static str| env.db.write_sync(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    rename("ALTER TABLE user_sessions RENAME TO out_of_order");
+    let r = c.get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    rename("ALTER TABLE out_of_order RENAME TO user_sessions");
+    assert_eq!(c.get("/api/auth/me").await.status, StatusCode::OK);
+}
+
+/// PostgreSQL cannot store the character NUL, and SQLite's search ends at it:
+/// it is refused at the door.
+#[tokio::test]
+async fn nul_characters_are_refused() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    for body in [
+        json!({"name": "a\0b"}),
+        json!({"name": "a", "description": "\0"}),
+    ] {
+        let r = c.post("/api/field-types", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    let r = c.login("a\0b", "x").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c.get("/api/field-values/search?q=abc%00def").await;
+    assert_eq!((r.status, r.json()), (StatusCode::OK, json!([])));
+}
