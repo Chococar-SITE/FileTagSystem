@@ -262,6 +262,11 @@ async fn special_files_are_not_opened() {
             .expect("answers at once");
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
     }
+    let url = format!("/api/files?storage_id={sid}&path=pipe.txt");
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), a.get(&url))
+        .await
+        .expect("answers at once");
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 /// Without rights on a folder, existing and invented names look the same.

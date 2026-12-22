@@ -411,8 +411,16 @@ impl LocalProvider {
     }
 
     /// The folder `rel`, to be read; `None` if the path changed meanwhile.
-    fn try_read_dir(&self, rel: &str) -> Result<Option<(std::fs::ReadDir, Located)>> {
+    ///
+    /// The [`File`] has to be kept while reading: the entries are looked up
+    /// through it, by the static (musl) build at least.
+    fn try_read_dir(&self, rel: &str) -> Result<Option<(std::fs::ReadDir, Located, Option<File>)>> {
         let at = self.locate(rel)?;
+        // Check first: opening a named pipe would block until somebody writes
+        // to it.
+        if !std::fs::metadata(&at.abs)?.is_dir() {
+            return Err(Error::NotFound);
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -422,11 +430,11 @@ impl LocalProvider {
             }
             // The one that is open, whatever is at its path by now.
             if let Ok(rd) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) {
-                return Ok(Some((rd, at)));
+                return Ok(Some((rd, at, Some(dir))));
             }
         }
         let rd = std::fs::read_dir(&at.abs)?;
-        Ok((self.locate(rel)? == at).then_some((rd, at)))
+        Ok((self.locate(rel)? == at).then_some((rd, at, None)))
     }
 
     /// [`Provider::open`]; `None` if the path changed meanwhile.
@@ -545,18 +553,13 @@ impl Provider for LocalProvider {
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
-        let (
-            rd,
-            Located {
-                real, canonical, ..
-            },
-        ) = Self::retry(|| self.try_read_dir(rel))?;
+        let (rd, at, _open) = Self::retry(|| self.try_read_dir(rel))?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
         let mut out: Vec<FileInfo> = Vec::new();
         for entry in rd.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
-            if is_private(&canonical.join(entry.file_name())) {
+            if is_private(&at.canonical.join(entry.file_name())) {
                 continue;
             }
             // Follow symlinks for the type, but skip ones escaping the root.
@@ -575,7 +578,7 @@ impl Provider for LocalProvider {
                     Err(_) => continue,
                 }
             } else {
-                to_info(&child_rel, real.as_deref().map(below), &meta)
+                to_info(&child_rel, at.real.as_deref().map(below), &meta)
             };
             out.push(info);
         }
