@@ -152,6 +152,7 @@ pub struct Db {
     /// Everything has moved to another database: nothing may be written here
     /// any more, as nobody would see it.
     replaced: Arc<AtomicBool>,
+    postgres: bool,
 }
 
 impl Db {
@@ -172,8 +173,8 @@ impl Db {
         Ok(Db::new(writer, readers))
     }
 
-    /// Connects to and migrates a PostgreSQL database. With `sole`, refuses if
-    /// a server is using it already.
+    /// Connects to a PostgreSQL database: as the server, which migrates it and
+    /// refuses if another one is using it, or just beside one (`sole` = false).
     pub fn connect(target: Target, sole: bool) -> Result<Db> {
         let target = Arc::new(target);
         let role = if sole {
@@ -183,7 +184,16 @@ impl Db {
         };
         let writer = pg::Session::new(target.clone(), role);
         let mut writer = Connection(Backend::Pg(writer));
-        migrate(&mut writer)?;
+        if sole {
+            migrate(&mut writer)?;
+        } else {
+            let (is, wanted) = (schema_version(&writer)?, latest_version());
+            if is != wanted {
+                return Err(Error::internal(format!(
+                    "the database has schema v{is}, not v{wanted}; start the server of this version with it first"
+                )));
+            }
+        }
         let readers = (0..READERS)
             .map(|_| pg::Session::new(target.clone(), pg::Role::Reader))
             .map(|s| Connection(Backend::Pg(s)))
@@ -192,6 +202,7 @@ impl Db {
     }
 
     fn new(writer: Connection, readers: Vec<Connection>) -> Db {
+        let postgres = writer.is_postgres();
         Db {
             write: Arc::new(Mutex::new(writer)),
             read: Arc::new(ReadPool {
@@ -199,6 +210,7 @@ impl Db {
                 available: Condvar::new(),
             }),
             replaced: Arc::default(),
+            postgres,
         }
     }
 
@@ -230,7 +242,7 @@ impl Db {
     }
 
     pub fn is_postgres(&self) -> bool {
-        self.read.with(|c| c.is_postgres())
+        self.postgres
     }
 
     pub fn is_replaced(&self) -> bool {

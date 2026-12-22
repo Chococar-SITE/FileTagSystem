@@ -10,7 +10,7 @@ use filetag_server::config::Config;
 use filetag_server::crypto::{generate_key, random_hex, KeyRing};
 use filetag_server::database::{self, Place};
 use filetag_server::db::{self, Connection, Db, Target};
-use filetag_server::error::Error;
+use filetag_server::error::{Error, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -201,7 +201,7 @@ async fn databases_and_accounts_are_made() {
     };
     let password = String::from_utf8(t.config.get_password().unwrap().to_vec()).unwrap();
     assert!(password.len() > 30 && !saved.contains(&password));
-    let users = Db::connect(t, false)
+    let users = Db::connect(*t, false)
         .unwrap()
         .read_sync(filetag_server::auth::count_users)
         .unwrap();
@@ -317,7 +317,8 @@ async fn a_site_can_move_there_and_back() {
         .await;
     assert!(r.status.is_success(), "{}", text(&r));
     let look = async |c: &mut Client| {
-        let q = format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
+        let q =
+            format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
         let found = c.get(&q).await;
         assert_eq!(found.status, StatusCode::OK, "{}", text(&found));
         let users = c.get("/api/users").await.json();
@@ -426,6 +427,36 @@ fn a_database_address_brings_the_file_along() {
     }
 }
 
+/// With `TEST_DATABASE_CA`: a file with the authority of the server's
+/// certificate, which must be for the host in `TEST_DATABASE_URL`.
+#[test]
+fn connections_can_be_encrypted() {
+    let Ok(ca) = std::env::var("TEST_DATABASE_CA") else {
+        return;
+    };
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let encrypted = |options: &str| -> Result<bool> {
+        let c = db::connection(Target::parse(&format!("{url}?{options}"))?);
+        let sql = "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+        Ok(c.query_row(sql, [], |r| r.get(0))?)
+    };
+    assert!(!encrypted("sslmode=disable").unwrap());
+    let version = "SELECT CAST(current_setting('server_version_num') AS BIGINT)";
+    let version: i64 = db::connection(Target::parse(&url).unwrap())
+        .query_row(version, [], |r| r.get(0))
+        .unwrap();
+    let private = encrypted(&format!("sslrootcert={ca}"));
+    if version < 180_000 {
+        let e = private.unwrap_err().to_string();
+        assert!(e.contains("P-256"), "{e}");
+        return;
+    }
+    assert!(private.unwrap());
+    // Not with a certificate that no public authority vouches for.
+    let e = encrypted("sslmode=require").unwrap_err().to_string();
+    assert!(e.contains("UnknownIssuer"), "{e}");
+}
+
 /// The database server restarts: requests fail in between, not afterwards.
 #[test]
 fn lost_connections_are_made_again() {
@@ -442,26 +473,22 @@ fn lost_connections_are_made_again() {
     };
     add("one").unwrap();
     assert_eq!(count().unwrap(), 1);
-    let cut = |c: &Connection| {
+    let cut = |c: &Connection| -> Result<()> {
         c.query_row(
             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
              WHERE datname = current_database() AND pid <> pg_backend_pid()",
             [],
             |_| Ok(()),
-        )
-        .unwrap();
+        )?;
         std::thread::sleep(Duration::from_millis(200));
+        Ok(())
     };
-    db.write_sync(|c| Ok(cut(c))).unwrap(); // the readers'
+    db.write_sync(|c| cut(c)).unwrap(); // the readers'
     assert_eq!(count().unwrap(), 1);
     // The writer's, in the middle of a change: that is undone as a whole.
     let r = db.write_tx_sync(|c| {
         filetag_server::auth::create_group(c, "two")?;
-        db.read_sync(|r| {
-            // Readers may do this to connections of the same account.
-            cut(r);
-            Ok(())
-        })?;
+        db.read_sync(cut)?; // Readers may do this to their own account.
         filetag_server::auth::create_group(c, "three")
     });
     assert!(r.is_err());

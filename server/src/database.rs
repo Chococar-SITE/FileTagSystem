@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub enum Place {
     File(PathBuf),
-    Postgres(Target),
+    Postgres(Box<Target>),
 }
 
 fn settings_file(cfg: &Config) -> PathBuf {
@@ -26,13 +26,13 @@ pub fn configured(cfg: &Config, keys: &KeyRing) -> Result<Option<Place>> {
     if !cfg.database_url.is_empty() {
         let target = Target::parse(&cfg.database_url)
             .map_err(|e| Error::internal(format!("DATABASE_URL: {e}")))?;
-        return Ok(Some(Place::Postgres(target)));
+        return Ok(Some(Place::Postgres(Box::new(target))));
     }
     let file = settings_file(cfg);
     if let Some(server) = load(&file, keys)
         .map_err(|e| Error::internal(format!("database settings {}: {e}", file.display())))?
     {
-        return Ok(Some(Place::Postgres(target(&server)?)));
+        return Ok(Some(Place::Postgres(Box::new(target(&server)?))));
     }
     let known = cfg.unattended || cfg.db_path.exists();
     Ok(known.then(|| Place::File(cfg.db_path.clone())))
@@ -70,7 +70,7 @@ pub fn open(place: &Place, cfg: &Config) -> Result<Db> {
     };
     let start = Instant::now();
     let db = loop {
-        match Db::connect(target.clone(), true) {
+        match Db::connect((**target).clone(), true) {
             Err(e) if unreachable(&e) && start.elapsed() < Duration::from_secs(60) => {
                 tracing::warn!("waiting for the database: {e}");
                 std::thread::sleep(Duration::from_secs(3));
@@ -258,7 +258,7 @@ impl Prepared {
     pub fn place(&self, cfg: &Config) -> Result<Place> {
         Ok(match &self.choice {
             DatabaseChoice::Sqlite => Place::File(cfg.db_path.clone()),
-            DatabaseChoice::Postgres(server) => Place::Postgres(target(server)?),
+            DatabaseChoice::Postgres(server) => Place::Postgres(Box::new(target(server)?)),
         })
     }
 
@@ -272,7 +272,7 @@ impl Prepared {
         let place = self.place(cfg)?;
         match (&place, from) {
             (Place::Postgres(target), from) => {
-                let db = Db::connect(target.clone(), true).map_err(explained)?;
+                let db = Db::connect((**target).clone(), true).map_err(explained)?;
                 if let Some(from) = from {
                     db.write_sync(|to| transfer::copy(from, to, step))?;
                 }

@@ -414,7 +414,13 @@ pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
     };
     let message = match (e.as_db_error(), e.source()) {
         (Some(d), _) => format!("{} (SQLSTATE {})", d.message(), d.code().code()),
-        (None, Some(cause)) => format!("{e}: {cause}"),
+        (None, Some(cause)) => {
+            let mut m = format!("{e}: {cause}");
+            if m.contains("HandshakeFailure") {
+                m += " (PostgreSQL 17 and earlier only offer the curve P-256, which is not used here)";
+            }
+            m
+        }
         (None, None) => e.to_string(),
     };
     failure(code, message)
