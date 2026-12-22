@@ -22,7 +22,7 @@ fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
 fn dir(p: &str) -> FileInfo {
     FileInfo {
         path: p.into(),
-        is_dir: p.ends_with('/'),
+        is_dir: p.is_empty() || p.ends_with('/'),
         size: 0,
         modified: None,
     }
@@ -274,6 +274,39 @@ fn inheritance_nearest_wins_and_batch_listing() {
         assert_eq!(batch["P/sub/"][0].value, "其他");
         assert!(!batch["P/sub/"][0].inherited);
         assert!(batch["Q/"].is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A tag on the storage's root (`""`) is one on a folder like any other.
+#[test]
+fn the_root_folder_hands_down_its_tags() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let work = ft(c, "作品", false);
+        let ark = create_value(c, work, None, "明日方舟")?;
+        let other = create_value(c, work, None, "其他")?;
+        let root = apply_by_path(c, sid, &dir(""), None, ark.id)?;
+        let below = apply_by_path(c, sid, &dir("作品/"), None, other.id)?;
+        let file = catalog_row(c, sid, "\u{10fffd}.txt");
+        let from = |path: &str| {
+            let e = effective_fields(c, sid, path).unwrap().remove(0);
+            (e.value_id, e.source_path)
+        };
+        assert_eq!(from(""), (ark.id, "".into()));
+        assert_eq!(from("a/b.txt"), (ark.id, "".into()));
+        assert_eq!(from("作品/b.txt"), (other.id, "作品/".into()));
+        for (value, want) in [(ark.id, vec![root, file]), (other.id, vec![below])] {
+            let f = filetag_shared::SearchFilter {
+                field_type_id: work,
+                field_value_id: value,
+                strict: false,
+            };
+            let (hits, _) = search::search(c, None, &[f], true, 10, 0)?;
+            assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), want);
+        }
         Ok(())
     })
     .unwrap();

@@ -103,10 +103,11 @@ pub fn search(
         // EVERY filter. Driven from the most selective filter's tagged items;
         // "below a folder" is an index range on (storage_id, path): a folder
         // `A/` covers exactly the paths in ["A/", "A0") since '0' is the byte
-        // after '/'. A tagged file covers only itself. Nearest-wins overrides
-        // are checked afterwards (apply_overrides).
+        // after '/', and the root (`''`) covers all. A tagged file covers only
+        // itself. Nearest-wins overrides are checked afterwards
+        // (apply_overrides).
         sets.sort_by_key(Vec::len);
-        const COVER: &str = "CASE WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || '\u{1}' END";
+        const COVER: &str = "CASE WHEN a.path = '' THEN '\u{10ffff}' WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0' ELSE a.path || '\u{1}' END";
         let first = &sets[0];
         let mut parts = vec![format!(
             "f.id IN (SELECT t.id FROM file_fields ff JOIN files a ON a.id = ff.file_id
