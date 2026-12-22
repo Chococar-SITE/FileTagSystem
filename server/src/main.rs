@@ -10,7 +10,15 @@ use filetag_server::storage::PrivatePaths;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+
+const USAGE: &str = "\
+filetag-server                         start the server (settings: see .env.example)
+filetag-server healthcheck             does the server on this machine answer?
+filetag-server recover-admin [user]    new password and admin rights, no two-step verification
+filetag-server export-database <file>  write everything to a new SQLite file
+filetag-server --version";
 
 fn main() {
     filetag_server::config::load_env_file();
@@ -22,7 +30,15 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("recover-admin") => std::process::exit(recover_admin(std::env::args().nth(2))),
         Some("export-database") => std::process::exit(export_database(std::env::args().nth(2))),
-        _ => serve(),
+        Some("--help" | "-h") => println!("{USAGE}"),
+        Some("--version") => println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
+        // Not a server: a second one on the same database would be the worst
+        // answer to a mistyped command.
+        Some(other) => {
+            eprintln!("unknown command {other:?}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+        None => serve(),
     }
 }
 
@@ -125,7 +141,6 @@ fn recover_admin(username: Option<String>) -> i32 {
 fn healthcheck(addr: &str) -> i32 {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
-    use std::time::Duration;
     let Some(mut sa) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
         eprintln!("healthcheck: bad HTTP_ADDR {addr:?}");
         return 1;
@@ -157,8 +172,7 @@ fn healthcheck(addr: &str) -> i32 {
     }
 }
 
-#[tokio::main]
-async fn serve() {
+fn serve() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -166,7 +180,13 @@ async fn serve() {
         // Colour only on a terminal: container / journald logs stay plain text.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
-    if let Err(e) = run().await {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let result = runtime.block_on(run());
+    // Ends the tasks, and ffmpeg with them, but does not wait for a scan or a
+    // database move: that can take minutes. Whatever they were writing is
+    // undone by the database.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    if let Err(e) = result {
         tracing::error!("fatal: {e}");
         std::process::exit(1);
     }
@@ -235,20 +255,26 @@ async fn run() -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        shutdown_signal().await;
-        let _ = stop.send(());
+    .with_graceful_shutdown({
+        let site = site.clone();
+        async move {
+            shutdown_signal().await;
+            site.wind_down();
+            let _ = stop.send(());
+        }
     });
     // A download or a video may go on for hours. `docker stop` kills after 10
-    // seconds, so end by ourselves before that.
+    // seconds, so end by ourselves before that, with some time to close the
+    // database.
     let too_long = async {
         let _ = stopping.await;
-        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        tokio::time::sleep(Duration::from_secs(7)).await;
     };
     tokio::select! {
         r = server => r?,
         _ = too_long => tracing::info!("open downloads were cut off"),
     }
+    site.close().await;
     Ok(())
 }
 
