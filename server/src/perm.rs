@@ -142,13 +142,15 @@ impl Resolver {
         })
     }
 
-    /// Does a rule apply to `target`? A rule on a folder (path ending in `/`)
-    /// covers everything below it; a rule on a file covers only that file —
-    /// a rule on `a.txt` must not leak onto `a.txt.bak`.
+    /// Does a rule apply to `target`? A rule on a folder (path ending in `/`,
+    /// or `""` for the storage's root) covers everything below it; a rule on a
+    /// file covers only that file — a rule on `a.txt` must not leak onto
+    /// `a.txt.bak`.
     fn applies(row: &Row, target: &str) -> bool {
         match row.resource_type {
             ResourceType::File => {
-                row.path == target || (row.path.ends_with('/') && target.starts_with(&row.path))
+                let folder = row.path.is_empty() || row.path.ends_with('/');
+                row.path == target || (folder && target.starts_with(&row.path))
             }
             _ => true,
         }
@@ -590,6 +592,41 @@ mod tests {
             assert!(r.check("a/b/c.txt", Action::Read) && !r.check("ab/x", Action::Read));
             // other storage
             assert!(!resolve(c, 7, &[], 2, "a/b/", Action::Read)?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The root folder's path is `""`, without the slash other folders end in;
+    /// a rule on it covers the whole storage all the same.
+    #[test]
+    fn a_rule_on_the_root_folder_covers_everything() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            c.execute(
+                "INSERT INTO files(id,storage_id,path,is_dir) VALUES (13,1,'',TRUE)",
+                [],
+            )?;
+            let rule = |rt, id, grant, is_deny| Permission {
+                id: 0,
+                principal_type: PrincipalType::User,
+                principal_id: 7,
+                resource_type: rt,
+                resource_id: Some(id),
+                grant,
+                is_deny,
+            };
+            grant_raw(c, &rule(ResourceType::Storage, 1, READ, false))?;
+            assert!(resolve(c, 7, &[], 1, "a/b/c.txt", Action::Read)?);
+            grant_raw(c, &rule(ResourceType::File, 13, READ, true))?;
+            for path in ["", "a/", "a/b/c.txt", "z.txt"] {
+                assert!(!resolve(c, 7, &[], 1, path, Action::Read)?, "{path:?}");
+            }
+            // and what is nearer still wins
+            grant_raw(c, &rule(ResourceType::File, 11, READ, false))?;
+            assert!(resolve(c, 7, &[], 1, "a/b/c.txt", Action::Read)?);
+            assert!(!resolve(c, 7, &[], 1, "a/", Action::Read)?);
             Ok(())
         })
         .unwrap();
