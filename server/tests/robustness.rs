@@ -216,6 +216,36 @@ async fn a_failed_scan_releases_the_storage() {
     }
 }
 
+/// Until PostgreSQL has looked at a table that has grown, a search may take
+/// seconds instead of milliseconds.
+#[tokio::test]
+async fn postgres_looks_at_a_big_scan_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let db = open(d.path());
+    if !db.is_postgres() {
+        return;
+    }
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..10_000 {
+        std::fs::File::create(root.join(i.to_string())).unwrap();
+    }
+    let jobs = Jobs::default();
+    let settings = ScanSettings::default();
+    jobs.start(db.clone(), 1, root, String::new(), settings)
+        .unwrap();
+    while jobs.is_running(1) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let rows: i64 = db
+        .read_sync(|c| {
+            let sql = "SELECT CAST(reltuples AS BIGINT) FROM pg_class WHERE relname='files'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(rows, 10_000);
+}
+
 /// Storage calls that never return (a dead network mount) must not take the
 /// database connections — and so sign-in and everything else — with them.
 #[tokio::test(flavor = "multi_thread")]

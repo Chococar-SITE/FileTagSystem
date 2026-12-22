@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 
 const BATCH: usize = 1000;
 
+/// So many items make a tenth of a second for [`Db::count_files`] worth it.
+const BIG_SCAN: i64 = 10_000;
+
 /// Fixed-width UTC timestamps so string comparison orders correctly.
 pub fn ts() -> String {
     crate::clock::rfc3339_micros(crate::clock::now())
@@ -457,6 +460,11 @@ impl Jobs {
             }))
             .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
             let _ = db.tidy();
+            if progress.load(Ordering::Relaxed) >= BIG_SCAN {
+                if let Err(e) = db.count_files() {
+                    tracing::warn!("PostgreSQL cannot look at its data: {e}");
+                }
+            }
             jobs.finish(storage_id, result, cancel.load(Ordering::Relaxed));
         });
         Ok(())

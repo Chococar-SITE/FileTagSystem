@@ -1062,6 +1062,8 @@ PRAGMA synchronous = NORMAL;    -- WAL 下安全且快
 
 > **吞吐天花板**:單寫者讓寫入完全序列化——本機單實例足夠,但「多人同時貼標 / 大量攝入」會排隊。WAL + `busy_timeout` 可吸收尖峰;PostgreSQL 目前也只用一條寫連線,不會因此變快;要更高的寫入併發或水平擴展多實例,還需把掃描工作與登入限流改為跨實例共享——目前都只在單實例成立。
 
+> **PostgreSQL 的統計資訊**:掃描處理了一萬項以上時,結束後立即執行 `ANALYZE files`(20 萬個檔案約 0.1 秒)。autovacuum 要幾分鐘內才會做,在那之前仍照原來的少數檔案規劃查詢:實測 20 萬個檔案的標籤搜尋要 2 至 3 秒,之後不到 0.1 秒。
+
 > **PostgreSQL 的連線**(`db/pg.rs`):在自己的小型 tokio runtime 上執行,對其他程式碼仍是同步介面。唯讀連線設 `default_transaction_read_only`。寫連線持有工作階段層級的 advisory lock,第二台伺服器會被拒絕(§2.4)。連線中斷時,進行中的交易整筆失敗,下一個請求自動重新連線;keepalive 讓雙方在一分鐘左右發現對方已消失。伺服器旁的指令(`export-database`、`recover-admin`)不取得這個鎖,可與伺服器同時執行。
 
 攝入採批次 UPSERT(交易內每數百~千筆 commit 一次),搭配 §3.4 的 `scan_start` 機制偵測外部刪除:

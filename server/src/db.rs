@@ -337,6 +337,16 @@ impl Db {
         self.checkpoint().map(drop)
     }
 
+    /// Has PostgreSQL count what is in `files` after a big scan. It does so by
+    /// itself, but only within minutes; until then it plans for the few files
+    /// there were before, and a search takes seconds instead of milliseconds.
+    pub fn count_files(&self) -> Result<()> {
+        match self.postgres {
+            true => self.write_sync(|c| Ok(c.execute_batch("ANALYZE files")?)),
+            false => Ok(()),
+        }
+    }
+
     /// Puts SQLite's log (`-wal`) back into the file, which is then complete by
     /// itself. False if something is still being read that is in the way.
     pub fn checkpoint(&self) -> Result<bool> {
