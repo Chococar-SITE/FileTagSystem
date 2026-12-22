@@ -142,6 +142,14 @@ impl Resolver {
         })
     }
 
+    /// Without what `admin` grants; what it denies still counts.
+    pub fn without_admin(mut self) -> Self {
+        for r in self.rows.iter_mut().filter(|r| !r.is_deny) {
+            r.grant.admin = false;
+        }
+        self
+    }
+
     /// Does a rule apply to `target`? A rule on a folder (path ending in `/`,
     /// or `""` for the storage's root) covers everything below it; a rule on a
     /// file covers only that file — a rule on `a.txt` must not leak onto
@@ -170,6 +178,22 @@ impl Resolver {
 
     pub fn effective(&self, target: &str) -> PermSet {
         effective(&self.rows_for(target))
+    }
+
+    /// Would handing `set` on `target` to somebody give them nothing the
+    /// subject lacks? `admin` stands for every action (see [`check`]), and a
+    /// right on a folder reaches the places in it where the subject's own end.
+    fn may_hand_out(&self, target: &str, set: &PermSet) -> bool {
+        let covers = |path: &str| {
+            let mine = self.effective(path);
+            let given = |a: Action| set.admin || set.has(a);
+            Action::ALL.iter().all(|a| !given(*a) || mine.has(*a))
+        };
+        let folder = target.is_empty() || target.ends_with('/');
+        let inside = |r: &&Row| {
+            folder && r.resource_type == ResourceType::File && r.path.starts_with(target)
+        };
+        covers(target) && self.rows.iter().filter(inside).all(|r| covers(&r.path))
     }
 
     /// Does the way to something readable lead through folder `dir` (`""` =
@@ -219,16 +243,6 @@ pub fn resolve(
         &fetch_rows(c, user, groups, storage_id, target)?,
         action,
     ))
-}
-
-pub fn resolve_effective(
-    c: &Connection,
-    user: i64,
-    groups: &[i64],
-    storage_id: i64,
-    target: &str,
-) -> Result<PermSet> {
-    Ok(effective(&fetch_rows(c, user, groups, storage_id, target)?))
 }
 
 // ── administration ───────────────────────────────────────────────────────────
@@ -286,17 +300,22 @@ fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)> {
 
 /// Inserts a permission on behalf of `granter`, enforcing anti-escalation
 /// (§6.3.1, §6.4): the granter needs `admin` on the target, and a grant (not a
-/// deny) may not exceed the granter's own effective permissions there.
+/// deny) may not exceed the granter's own effective permissions, there or (but
+/// for a system admin) further down.
 pub fn grant(c: &Connection, granter: i64, granter_groups: &[i64], p: &Permission) -> Result<i64> {
     if p.resource_type == ResourceType::System && p.resource_id.is_some() {
         return Err(Error::invalid("invalid resource"));
     }
     let (sid, path) = resource_context(c, p)?;
-    let mine = resolve_effective(c, granter, granter_groups, sid, &path)?;
+    let rules = Resolver::load(c, granter, granter_groups, sid)?;
+    let mine = rules.effective(&path);
     if !mine.admin {
         return Err(Error::forbidden());
     }
-    if !p.is_deny && !mine.covers(&p.grant) {
+    let within = mine.covers(&p.grant)
+        && (rules.may_hand_out(&path, &p.grant)
+            || resolve(c, granter, granter_groups, 0, "", Action::Admin)?);
+    if !p.is_deny && !within {
         return Err(Error::Forbidden(
             "cannot grant permissions beyond your own".into(),
         ));
@@ -325,11 +344,14 @@ pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
 pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<Permission> {
     let p = permission_target(c, id)?;
     let (sid, path) = resource_context(c, &p).unwrap_or((0, String::new()));
-    let mine = resolve_effective(c, revoker, groups, sid, &path)?;
-    if !mine.admin {
+    let rules = Resolver::load(c, revoker, groups, sid)?;
+    if !rules.check(&path, Action::Admin) {
         return Err(Error::forbidden());
     }
-    if p.is_deny && !mine.covers(&p.grant) && !resolve(c, revoker, groups, 0, "", Action::Admin)? {
+    if p.is_deny
+        && !rules.may_hand_out(&path, &p.grant)
+        && !resolve(c, revoker, groups, 0, "", Action::Admin)?
+    {
         return Err(Error::Forbidden(
             "cannot lift a restriction beyond your own permissions".into(),
         ));
@@ -738,6 +760,54 @@ mod tests {
             grant_raw(c, &p(7, ResourceType::File, Some(11), READ, false))?;
             assert!(read("a/b/c.txt")?);
             assert!(!read("a/")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// `admin` gives every right that nothing denies, and a right on a folder
+    /// covers what is below it: neither may lead past the granter's own.
+    #[test]
+    fn a_grant_ends_where_the_granters_rights_do() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            let storage = |who, grant, deny| p(who, ResourceType::Storage, Some(1), grant, deny);
+            let file = |who, id, grant, deny| p(who, ResourceType::File, Some(id), grant, deny);
+            let beyond = |r| matches!(r, Err(Error::Forbidden(m)) if m.contains("beyond"));
+            grant_raw(c, &storage(10, ADMIN, false))?;
+            grant_raw(c, &file(10, 11, READ, true))?; // a/b/
+            for over in [
+                storage(20, ADMIN, false),
+                storage(20, READ, false),
+                file(20, 10, READ, false),
+                file(20, 11, ADMIN, false),
+            ] {
+                assert!(beyond(grant(c, 10, &[], &over)), "{over:?}");
+            }
+            for fine in [
+                storage(20, READ, true),
+                file(20, 12, ADMIN, false),
+                file(20, 12, READ, false),
+                storage(
+                    20,
+                    PermSet {
+                        manage: true,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            ] {
+                assert!(grant(c, 10, &[], &fine).is_ok(), "{fine:?}");
+            }
+            // lifting a deny is limited in the same way
+            let deny = grant_raw(c, &storage(20, READ, true))?;
+            assert!(matches!(revoke(c, 10, &[], deny), Err(Error::Forbidden(_))));
+
+            // not so a system admin, who can lift the deny anyway
+            grant_raw(c, &p(1, ResourceType::System, None, ADMIN, false))?;
+            grant_raw(c, &file(1, 11, READ, true))?;
+            assert!(grant(c, 1, &[], &storage(21, ADMIN, false)).is_ok());
             Ok(())
         })
         .unwrap();

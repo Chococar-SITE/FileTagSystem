@@ -141,8 +141,9 @@ pub fn clear_twofa(c: &Connection, id: i64) -> Result<()> {
 
 /// Gets an operator back in (`filetag-server recover-admin`): sets the
 /// password, removes 2FA, reactivates the account, ends its sessions, and makes
-/// sure it has system admin rights again.
-pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> {
+/// sure it has system admin rights again. Returns its id and the groups it had
+/// to leave for that.
+pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<(i64, Vec<String>)> {
     let id: i64 = c.query_row("SELECT id FROM users WHERE username=?", [username], |r| {
         r.get(0)
     })?;
@@ -150,15 +151,35 @@ pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> 
     clear_twofa(c, id)?;
     set_active(c, id, true)?;
     revoke_sessions(c, id)?;
-    let groups = user_group_ids(c, id)?;
     use crate::models::{Action, PermSet, Permission, ResourceType};
-    if !crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)? {
-        // A deny would outrank the new grant, so clear this user's own ones.
+    let is_admin = || {
+        let groups = user_group_ids(c, id)?;
+        crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)
+    };
+    let mut left = Vec::new();
+    if !is_admin()? {
+        // A deny outranks any grant, so clear this user's own ones, and take
+        // them out of groups that have one.
         c.execute(
             "DELETE FROM permissions WHERE principal_type='user' AND principal_id=?
                AND resource_type='system' AND is_deny AND can_admin",
             [id],
         )?;
+        const DENIED: &str = "IN (SELECT principal_id FROM permissions WHERE principal_type='group'
+               AND resource_type='system' AND is_deny AND can_admin)";
+        left = c
+            .prepare(&format!(
+                "SELECT g.name FROM groups g JOIN user_groups ug ON ug.group_id=g.id
+                 WHERE ug.user_id=? AND g.id {DENIED} ORDER BY g.name"
+            ))?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        c.execute(
+            &format!("DELETE FROM user_groups WHERE user_id=? AND group_id {DENIED}"),
+            [id],
+        )?;
+    }
+    if !is_admin()? {
         crate::perm::grant_raw(
             c,
             &Permission {
@@ -174,27 +195,55 @@ pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<i64> 
                 is_deny: false,
             },
         )?;
-        if !crate::perm::resolve(c, id, &groups, 0, "", Action::Admin)? {
-            return Err(Error::conflict(
-                "a group this user belongs to is denied admin; pick another account",
-            ));
-        }
     }
-    Ok(id)
+    Ok((id, left))
 }
 
 pub fn count_users(c: &Connection) -> Result<i64> {
     Ok(c.query_row("SELECT count(*) FROM users", [], |r| r.get(0))?)
 }
 
-/// (id, password hash, active) for a username.
-pub(crate) fn credentials(c: &Connection, username: &str) -> Result<Option<(i64, String, bool)>> {
+/// What a password is checked against, and what else counts when it is right.
+pub(crate) struct Credentials {
+    pub id: i64,
+    pub hash: String,
+    pub is_active: bool,
+    /// See [`revoke_sessions`]: a new one while the password is being checked
+    /// means that the result no longer counts.
+    pub epoch: i64,
+}
+
+pub(crate) fn credentials(c: &Connection, username: &str) -> Result<Option<Credentials>> {
     Ok(c.query_row(
-        "SELECT id, password_hash, is_active FROM users WHERE username=?",
+        "SELECT id, password_hash, is_active, session_epoch FROM users WHERE username=?",
         [username],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| {
+            Ok(Credentials {
+                id: r.get(0)?,
+                hash: r.get(1)?,
+                is_active: r.get(2)?,
+                epoch: r.get(3)?,
+            })
+        },
     )
     .optional()?)
+}
+
+pub(crate) fn session_epoch(c: &Connection, id: i64) -> Result<i64> {
+    Ok(
+        c.query_row("SELECT session_epoch FROM users WHERE id=?", [id], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// Is `epoch` still the user's, and the account active?
+pub(crate) fn is_current(c: &Connection, id: i64, epoch: i64) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id=? AND is_active AND session_epoch=?)",
+        params![id, epoch],
+        |r| r.get(0),
+    )?)
 }
 
 /// Deletes a principal and its polymorphic permission rows (§4.3), unless that
@@ -252,7 +301,7 @@ pub fn add_member(c: &Connection, group: i64, user: i64) -> Result<()> {
         "INSERT INTO user_groups(user_id, group_id) VALUES (?,?) ON CONFLICT DO NOTHING",
         params![user, group],
     )?;
-    Ok(())
+    crate::perm::ensure_admin_remains(c) // the group may be denied it
 }
 
 pub fn remove_member(c: &Connection, group: i64, user: i64) -> Result<()> {

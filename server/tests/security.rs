@@ -226,6 +226,9 @@ async fn oauth_sign_in_round_trip() {
     }
     let mut c = Client::new(&env);
     assert_eq!(sign_in(&mut c).await, "/login?error=no_account");
+    let e = &a.get("/api/audit?limit=1").await.json()[0];
+    assert_eq!(e["action"], "login.fail");
+    assert!(e["detail"].as_str().unwrap().contains("google"), "{e}");
     let bob = a
         .post(
             "/api/users",
@@ -251,6 +254,8 @@ async fn oauth_sign_in_round_trip() {
         .await;
     let mut c = Client::new(&env);
     assert_eq!(sign_in(&mut c).await, "/login?error=oauth");
+    let e = &a.get("/api/audit?limit=1").await.json()[0];
+    assert_eq!(e["action"], "login.fail");
     assert_eq!(c.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -320,6 +325,21 @@ async fn the_last_admin_cannot_be_removed() {
         a.delete(&format!("/api/groups/{gid}")).await.status,
         StatusCode::CONFLICT
     );
+    // nor may joining a group that is denied the right
+    let gid = a.post("/api/groups", json!({"name": "blocked"})).await;
+    let gid = gid.json()["id"].as_i64().unwrap();
+    let deny = json!({"principal_type": "group", "principal_id": gid,
+        "resource_type": "system", "grant": {"admin": true}, "is_deny": true});
+    assert_eq!(
+        a.post("/api/permissions", deny).await.status,
+        StatusCode::CREATED
+    );
+    let members = format!("/api/groups/{gid}/members");
+    assert_eq!(
+        a.post(&members, json!({ "user_id": me })).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(a.get(&members).await.json(), json!([]));
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
 }
 
@@ -558,16 +578,20 @@ async fn operator_can_recover_a_locked_out_admin() {
                 "UPDATE users SET is_active=FALSE WHERE username='admin';
                  INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (1,'x',TRUE);
                  DELETE FROM permissions;
+                 INSERT INTO groups(id,name) VALUES (1,'blocked'),(2,'staff');
+                 INSERT INTO user_groups(user_id,group_id) VALUES (1,1),(1,2);
                  INSERT INTO permissions(principal_type,principal_id,resource_type,can_admin,is_deny)
-                   VALUES ('user',1,'system',TRUE,TRUE);",
+                   VALUES ('user',1,'system',TRUE,TRUE),('group',1,'system',TRUE,TRUE);",
             )?;
             Ok(())
         })
         .unwrap();
     let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
-    env.db
+    let (_, left) = env
+        .db
         .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
         .unwrap();
+    assert_eq!(left, ["blocked"], "and stays in the others");
     let mut a = Client::new(&env);
     assert_eq!(
         a.login("admin", "brand-new-pass").await.status,
@@ -632,4 +656,223 @@ async fn changes_and_their_audit_record_are_atomic() {
         })
         .unwrap();
     assert_eq!((tags, values, storages), (0, 2, 1));
+}
+
+/// A password reset ends all sessions, also the one that somebody with the old
+/// password is starting at that very moment.
+#[tokio::test]
+async fn no_session_from_the_old_password_survives_a_reset() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let id = new_user(&mut a, "bob").await;
+    let mut thief = Client::new(&env);
+    let reset = async {
+        // Comparing the password has started by then.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        env.db
+            .write_tx_sync(|c| {
+                filetag_server::auth::set_password_hash(c, id, "x")?;
+                filetag_server::auth::revoke_sessions(c, id)
+            })
+            .unwrap();
+    };
+    tokio::join!(thief.login("bob", "password-1"), reset);
+    assert_eq!(
+        thief.get("/api/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        thief.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// The entries of the audit log since entry `after`, oldest first: action and
+/// detail.
+async fn audited(a: &mut Client, after: usize) -> Vec<(String, serde_json::Value)> {
+    let log = a.get("/api/audit?limit=1000").await.json();
+    let mut log: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let detail = e["detail"].as_str().unwrap_or("null");
+            (
+                e["action"].as_str().unwrap().to_string(),
+                serde_json::from_str(detail).unwrap(),
+            )
+        })
+        .collect();
+    log.reverse();
+    log.split_off(after)
+}
+
+/// Names no account can have do not get around the lockout, or anybody could
+/// fill the audit log.
+#[tokio::test]
+async fn overlong_names_are_locked_out_too() {
+    let env = setup_with(|c| c.login_max_fails = 2); // per IP: 8
+    let mut a = admin(&env).await;
+    let before = audited(&mut a, 0).await.len();
+    let long = "x".repeat(65);
+    let mut c = Client::new(&env);
+    for i in 0..12 {
+        let want = if i < 8 { 401 } else { 429 };
+        assert_eq!(c.login(&long, "guess").await.status, want, "{i}");
+    }
+    let log = audited(&mut a, before).await;
+    let count = |what: &str| log.iter().filter(|(a, _)| a == what).count();
+    assert_eq!((count("login.fail"), count("login.locked")), (8, 1));
+}
+
+/// Every lock is on record, once, and so are wrong guesses at the password of
+/// somebody who is signed in.
+#[tokio::test]
+async fn lockouts_are_audited() {
+    let env = setup_with(|c| c.login_max_fails = 2);
+    let mut a = admin(&env).await;
+    let id = new_user(&mut a, "bob").await;
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let before = audited(&mut a, 0).await.len();
+    for _ in 0..4 {
+        Client::new(&env).login("bob", "guess").await;
+    }
+    for _ in 0..4 {
+        let guess = json!({"current": "guess", "new": "password-2"});
+        bob.post("/api/auth/password", guess).await;
+    }
+    // A new password that is too short is no guess.
+    let short = json!({"current": "password-1", "new": "x"});
+    bob.post("/api/auth/password", short).await;
+    let fail = (
+        "login.fail".to_string(),
+        json!({"username": "bob", "ip": "10.0.0.1"}),
+    );
+    let guess = (
+        "login.fail".to_string(),
+        json!({"password_change": true, "ip": "10.0.0.1"}),
+    );
+    let locked = |detail| ("login.locked".to_string(), detail);
+    assert_eq!(
+        audited(&mut a, before).await,
+        [
+            fail.clone(),
+            locked(fail.1.clone()),
+            fail,
+            guess.clone(),
+            locked(json!({"check": "password"})),
+            guess,
+        ]
+    );
+
+    // A reset gives them a fresh start with the new password.
+    let new = json!({"password": "password-3"});
+    let r = a.put(&format!("/api/users/{id}"), new).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(bob.login("bob", "password-3").await.status, StatusCode::OK);
+    let change = json!({"current": "password-3", "new": "password-4"});
+    let r = bob.post("/api/auth/password", change).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+/// Without the master key the codes of the app cannot be checked; everything
+/// else about such an account goes on, and a backup code still gets them in.
+#[tokio::test]
+async fn a_lost_master_key_does_not_lock_everybody_out() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(setup["secret"].as_str().unwrap());
+    let codes = a
+        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .await
+        .json();
+    env.db
+        .write_sync(|c| {
+            let sql = "UPDATE user_2fa SET totp_secret='gone:AAAA'";
+            Ok(c.execute(sql, [])?)
+        })
+        .unwrap();
+    assert_eq!(a.get("/api/auth/me").await.json()["twofa_enabled"], true);
+    let mut c = Client::new(&env);
+    let r = c.login("admin", ADMIN_PASS).await;
+    assert_eq!(r.json()["twofa_required"], true);
+    let code = |i: usize| json!({ "code": codes["backup_codes"][i] });
+    let r = c.post("/api/auth/2fa/verify", code(0)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = c.post("/api/auth/2fa/disable", code(1)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+/// What is gone has to be in the log by name: SQLite gives its id to the next.
+#[tokio::test]
+async fn the_audit_log_says_what_was_removed() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let bob = new_user(&mut a, "bob").await;
+    let team = a.post("/api/groups", json!({"name": "team"})).await.json()["id"].clone();
+    let rule = json!({"principal_type": "group", "principal_id": team, "resource_type": "system",
+        "grant": {"read": true}, "is_deny": true});
+    let id = a.post("/api/permissions", rule).await.json()["id"].clone();
+    let before = audited(&mut a, 0).await.len();
+    for url in [
+        format!("/api/permissions/{id}"),
+        format!("/api/groups/{team}"),
+        format!("/api/users/{bob}"),
+    ] {
+        assert_eq!(a.delete(&url).await.status, StatusCode::NO_CONTENT, "{url}");
+    }
+    let log = audited(&mut a, before - 1).await;
+    assert_eq!(log[0].0, "perm.grant");
+    assert_eq!(log[1], ("perm.revoke".into(), log[0].1.clone()));
+    assert_eq!(log[2], ("group.change".into(), json!({"deleted": "team"})));
+    assert_eq!(log[3], ("user.delete".into(), json!({"username": "bob"})));
+}
+
+/// Over HTTPS every cookie that gets somebody in is `Secure`.
+#[tokio::test]
+async fn cookies_are_secure_over_https() {
+    let google = |c: &mut filetag_server::config::Config| {
+        c.google.client_id = "id".into();
+        c.google.client_secret = "secret".into();
+    };
+    /// Each cookie set by signing in (either way) and refreshing, and whether
+    /// it is `Secure`; and the last response.
+    async fn cookies(env: &Env, headers: &[(&str, &str)]) -> (Vec<bool>, Resp) {
+        let mut c = Client::new(env);
+        let body = json!({"username": "admin", "password": ADMIN_PASS});
+        let mut all = Vec::new();
+        let mut last = None;
+        for (method, url, body) in [
+            (Method::POST, "/api/auth/login", Some(body)),
+            (Method::POST, "/api/auth/refresh", None),
+            (Method::GET, "/api/auth/oauth/google", None),
+        ] {
+            let r = c.req(method, url, body, headers).await;
+            all.extend(r.headers.get_all("set-cookie").iter().cloned());
+            last = Some(r);
+        }
+        let secure = |c: &axum::http::HeaderValue| c.to_str().unwrap().contains("; Secure");
+        (all.iter().map(secure).collect(), last.unwrap())
+    }
+    let https = [("x-forwarded-proto", "https")];
+
+    let env = setup_with(|c| {
+        google(c);
+        c.cookie_secure = true;
+    });
+    let (secure, r) = cookies(&env, &[]).await;
+    assert_eq!(secure, [true; 6]);
+    assert!(r.headers.contains_key("strict-transport-security"));
+
+    let env = setup_with(|c| {
+        google(c);
+        c.trust_proxy = 1;
+    });
+    assert_eq!(cookies(&env, &https).await.0, [true; 6]);
+    assert_eq!(cookies(&env, &[]).await.0, [false; 6]);
+    // Anybody can send the header when there is no proxy.
+    let env = setup_with(google);
+    assert_eq!(cookies(&env, &https).await.0, [false; 6]);
 }

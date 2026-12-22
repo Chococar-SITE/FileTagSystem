@@ -103,7 +103,8 @@ impl Lockout {
         }
     }
 
-    pub fn fail(&self, key: &str) {
+    /// Counts a failure; true if it is the one that locks `key`.
+    pub fn fail(&self, key: &str) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         // Keep the map bounded: drop idle, unlocked entries.
@@ -118,9 +119,11 @@ impl Lockout {
             *e = (0, now, None);
         }
         e.0 += 1;
+        let was_locked = e.2.is_some();
         if self.max > 0 && e.0 >= self.max {
             e.2 = Some(now + self.lockout);
         }
+        !was_locked && e.2.is_some()
     }
 
     pub fn reset(&self, key: &str) {
@@ -128,6 +131,14 @@ impl Lockout {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
+    }
+
+    /// [`reset`](Self::reset) for all keys that start with `prefix`.
+    pub fn reset_all(&self, prefix: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| !k.starts_with(prefix));
     }
 }
 
@@ -169,11 +180,18 @@ mod tests {
     fn lockout_after_max() {
         let l = Lockout::new(2, Duration::from_secs(60));
         assert!(l.allowed("u"));
-        l.fail("u");
+        assert!(!l.fail("u"));
         assert!(l.allowed("u"));
-        l.fail("u");
+        assert!(l.fail("u"), "this one locks");
         assert!(!l.allowed("u"));
+        assert!(!l.fail("u"), "locked already");
         l.reset("u");
         assert!(l.allowed("u"));
+        l.fail("v");
+        l.fail("v");
+        l.reset_all("u");
+        assert!(!l.allowed("v"));
+        l.reset_all("v");
+        assert!(l.allowed("v"));
     }
 }

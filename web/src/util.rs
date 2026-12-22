@@ -121,9 +121,6 @@ pub fn zh_error(msg: &str) -> String {
     let known = match msg {
         "2FA is already enabled; disable it first" => "兩步驟驗證已經啟用，請先停用",
         "a field type with this name already exists" => "已經有同名的欄位",
-        "a group this user belongs to is denied admin; pick another account" => {
-            "此使用者所屬的群組被拒絕管理員權限，請改用其他帳號"
-        }
         "a scan is already running" => "已有掃描在進行中",
         "a scan is running; cancel it first" => "掃描進行中，請先取消掃描",
         "a value with this name already exists at the destination" => "目的地已經有同名的值",

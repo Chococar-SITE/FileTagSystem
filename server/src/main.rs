@@ -87,30 +87,35 @@ fn recover_admin(username: Option<String>) -> i32 {
         .or_else(|| std::env::var("ADMIN_USERNAME").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin".into());
-    let run = || -> std::result::Result<String, String> {
+    let run = || -> std::result::Result<(String, Vec<String>), String> {
         let db = open_beside()?;
         let password = crypto::random_hex(16);
         let hash = filetag_server::auth::hash_password(&password).map_err(|e| e.to_string())?;
-        db.write_tx_sync(|c| {
-            let id = filetag_server::auth::recover_admin(c, &username, &hash)?;
-            filetag_server::audit::log(
-                c,
-                None,
-                filetag_server::audit::USER_RECOVER,
-                Some("user"),
-                Some(id),
-                None,
-            )
-        })
-        .map_err(|e| match e {
-            Error::NotFound => format!("no user named {username:?}"),
-            e => e.to_string(),
-        })?;
-        Ok(password)
+        let left = db
+            .write_tx_sync(|c| {
+                let (id, left) = filetag_server::auth::recover_admin(c, &username, &hash)?;
+                filetag_server::audit::log(
+                    c,
+                    None,
+                    filetag_server::audit::USER_RECOVER,
+                    Some("user"),
+                    Some(id),
+                    (!left.is_empty()).then(|| serde_json::json!({ "left_groups": left })),
+                )?;
+                Ok(left)
+            })
+            .map_err(|e| match e {
+                Error::NotFound => format!("no user named {username:?}"),
+                e => e.to_string(),
+            })?;
+        Ok((password, left))
     };
     match run() {
-        Ok(password) => {
+        Ok((password, left)) => {
             println!("user {username:?}: new password {password:?}; two-step verification removed, system admin rights restored. Change the password after signing in.");
+            if !left.is_empty() {
+                println!("Taken out of the groups that are denied admin rights: {left:?}.");
+            }
             0
         }
         Err(e) => {

@@ -139,11 +139,8 @@ impl AppState {
 
     /// The caller's rules for one storage, for checking many paths.
     pub async fn resolver(&self, p: &Principal, sid: i64) -> ApiResult<crate::perm::Resolver> {
-        let (uid, groups) = (p.user_id, p.groups.clone());
-        Ok(self
-            .db
-            .read(move |c| crate::perm::Resolver::load(c, uid, &groups, sid))
-            .await?)
+        let p = p.clone();
+        Ok(self.db.read(move |c| p.rules(c, sid)).await?)
     }
 
     /// Looks up a caller-supplied path, requiring `action` on it. The rights
@@ -171,22 +168,10 @@ impl AppState {
     }
 
     /// May `p` perform `action` on (storage, path)? Errors count as "no".
-    /// With `REQUIRE_ADMIN_2FA`, `admin` additionally needs 2FA on the account.
     pub async fn can(&self, p: &Principal, storage_id: i64, path: &str, action: Action) -> bool {
-        let (uid, groups, path) = (p.user_id, p.groups.clone(), path.to_string());
-        let gate = action == Action::Admin && self.cfg.require_admin_2fa;
-        match self
-            .db
-            .read(move |c| {
-                if gate && !crate::auth::Auth::has_2fa(c, uid)? {
-                    return Ok(false);
-                }
-                crate::perm::resolve(c, uid, &groups, storage_id, &path, action)
-            })
-            .await
-        {
-            Ok(ok) => ok,
-            Err(e) => {
+        match self.resolver(p, storage_id).await {
+            Ok(rules) => rules.check(path, action),
+            Err(ApiError(e)) => {
                 tracing::warn!("permission resolve failed: {e}");
                 false
             }
@@ -200,22 +185,11 @@ impl AppState {
     /// Refuses admin-only writes that check rights inside the store layer
     /// (granting / revoking permissions) when the 2FA policy is unmet.
     pub async fn admin_2fa_gate(&self, p: &Principal) -> ApiResult<()> {
-        if !self.cfg.require_admin_2fa {
-            return Ok(());
+        if p.needs_2fa {
+            let why = "enable two-step verification before using admin rights";
+            return Err(Error::Forbidden(why.into()).into());
         }
-        let uid = p.user_id;
-        if self
-            .db
-            .read(move |c| crate::auth::Auth::has_2fa(c, uid))
-            .await?
-        {
-            Ok(())
-        } else {
-            Err(
-                Error::Forbidden("enable two-step verification before using admin rights".into())
-                    .into(),
-            )
-        }
+        Ok(())
     }
 
     /// Seeds a system admin when the install has no users.

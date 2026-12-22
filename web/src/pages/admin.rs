@@ -694,6 +694,7 @@ fn action_label(a: &str) -> &str {
     match a {
         "login" => "登入",
         "login.fail" => "登入失敗",
+        "login.locked" => "失敗過多，暫時鎖定",
         "login.pending" => "密碼正確，待驗證碼",
         "tag.apply" => "貼標籤",
         "tag.remove" => "移除標籤",
@@ -764,7 +765,7 @@ fn AuditTab(ctx: AdminCtx) -> impl IntoView {
             <thead><tr><th>"時間"</th><th>"使用者"</th><th>"操作"</th><th>"對象"</th><th>"細節"</th></tr></thead>
             <tbody>
                 <For each=move || entries.get() key=|e| e.id let(e)>
-                    <tr class:warn=e.action == "login.fail">
+                    <tr class:warn=matches!(&*e.action, "login.fail" | "login.locked")>
                         <td class="nowrap small">{e.created_at.clone()}</td>
                         <td>{move || name_of(e.user_id)}</td>
                         <td>{action_label(&e.action).to_string()}</td>
