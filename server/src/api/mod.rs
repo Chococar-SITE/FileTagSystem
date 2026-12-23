@@ -3,6 +3,7 @@
 
 mod admin;
 mod auth;
+mod bundle;
 mod error;
 mod extract;
 mod files;
@@ -46,6 +47,8 @@ pub struct AppState {
     /// Caps concurrent work on storages. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub io_slots: Arc<tokio::sync::Semaphore>,
+    /// ZIP downloads.
+    bundles: bundle::Bundles,
     /// See [`AppState::transcoder`].
     transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
@@ -104,6 +107,7 @@ impl AppState {
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
             io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            bundles: Default::default(),
             transcoder: Arc::default(),
         })
     }
@@ -271,6 +275,11 @@ pub fn router(state: AppState) -> Router {
             post(storages::forget_missing),
         )
         .route("/storages/{id}/cover", put(storages::set_cover))
+        .route(
+            "/storages/{id}/zip",
+            post(bundle::prepare).layer(DefaultBodyLimit::max(2 << 20)),
+        )
+        .route("/zip/{id}", get(bundle::send))
         .route("/files/{id}/relink", post(storages::relink_file))
         .route(
             "/storages/{id}/permissions",

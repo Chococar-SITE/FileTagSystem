@@ -19,7 +19,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 
-const MAX_BATCH: usize = 2000;
+pub const MAX_BATCH: usize = 2000;
 
 /// Values and fields that one batch may apply and remove, together. Each takes
 /// a statement of its own over all targets, and nobody else can write (or sign
