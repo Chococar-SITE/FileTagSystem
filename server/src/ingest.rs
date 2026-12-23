@@ -174,10 +174,12 @@ impl<'a> Ingestor<'a> {
                 .iter()
                 .any(|u| path == u || u.is_empty() || (u.ends_with('/') && path.starts_with(u)))
         };
+        // Seen rows carry exactly `start`; a later time is from when the clock
+        // was ahead.
         let unseen = |c: &Connection| -> Result<Vec<Known>> {
             let mut st = c.prepare(
                 "SELECT id, path, path_status = 'missing' FROM files
-                 WHERE storage_id=? AND (last_scanned IS NULL OR last_scanned < ?)
+                 WHERE storage_id=? AND (last_scanned IS NULL OR last_scanned <> ?)
                    AND substr(path, 1, length(?)) = ? AND path <> ?",
             )?;
             let rows = st.query_map(params![sid, start, prefix, prefix, prefix], |r| {
@@ -728,6 +730,18 @@ mod tests {
         let n = run_scan(&db, 1, root.join("A"), "A/", &settings, &no, &p).unwrap();
         assert_eq!(n.items, 2);
         assert_eq!(status(&db, "A/deep/2.txt"), "missing");
+        assert_eq!(status(&db, "B/3.txt"), "ok");
+        // A clock that was ahead during the last scan does not hide a deletion.
+        db.write_sync(|c| {
+            Ok(c.execute(
+                "UPDATE files SET last_scanned='2999-01-01T00:00:00.000000Z'",
+                [],
+            )?)
+        })
+        .unwrap();
+        std::fs::remove_file(root.join("A/1.txt")).unwrap();
+        run_scan(&db, 1, root.clone(), "", &settings, &no, &p).unwrap();
+        assert_eq!(status(&db, "A/1.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Excluding a folder after it was indexed does not make it "missing".
         let no_b = ScanSettings {
