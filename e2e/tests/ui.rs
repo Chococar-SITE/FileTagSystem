@@ -2778,4 +2778,13 @@ fn downloading_a_folder() {
     ui.api("POST", "/api/storages/1/zip", all);
     ui.click_text("button", "下載選取");
     ui.see("您已有 2 個 ZIP 下載在進行中");
+
+    // On a phone the button leaves the filter its room.
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 340, "height": 700, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    let wide = "String(document.querySelector('.list-filter').offsetWidth > 100)";
+    ui.wait_text(wide, "true");
 }
