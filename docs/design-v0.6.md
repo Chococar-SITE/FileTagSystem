@@ -368,7 +368,7 @@ CREATE TABLE files (
   path            TEXT NOT NULL,     -- 相對路徑,正斜線,目錄結尾帶 /
   is_dir          BOOLEAN DEFAULT FALSE,
   parent_id       INTEGER REFERENCES files(id) ON DELETE CASCADE,
-  thumbnail_path  TEXT,              -- 指定的封面:'file:<圖片的 files.id>'
+  thumbnail_path  TEXT,              -- 指定的封面:'file:<檔案的 files.id>'
   path_status     TEXT DEFAULT 'ok', -- 'ok' | 'missing'（掃描後標記）
 
   -- 檔案元資料（不支援的平台存 NULL）
@@ -1322,7 +1322,7 @@ GET    /api/search/facets                 分面計數 {fields, only_first}(參�
 GET    /api/search?...&inherit=1          含繼承搜尋
 GET    /api/storages/:id/tags?path=       依路徑取有效標籤
 GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
-                                          依路徑預覽(不需 files 列);資料夾縮圖取封面,沒有封面或呼叫者看不到它時,取第一張他看得到的圖
+                                          依路徑預覽(不需 files 列);資料夾縮圖取封面,沒有封面或呼叫者看不到它時,取第一張他看得到的圖,其次 PDF,再其次影片(§9.8)
 GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON;自動判斷 UTF-8 / UTF-16 / Big5 / GBK / Shift_JIS 等編碼;UTF-8 檔案夾雜少數壞位元組時仍視為 UTF-8,壞的位置顯示 �)
 GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章用)
 PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者)
@@ -1501,12 +1501,13 @@ GET /api/storages/:id/video?path=&start=&player=
 - **資料夾**:取指定的封面(`files.thumbnail_path`,§4.1,照片、PDF、影片都可以);沒有封面或呼叫者看不到它時,取資料夾內第一張他看得到的圖,其次 PDF,再其次影片(§5.7)。
 - **輸出**:長寬最多 256 像素,依 EXIF 轉正;JPEG,含透明或原圖就很小的用 PNG。
 - **上限**:解碼前先檢查,超過 5000 萬像素的不產生;原圖只讀前 50 MiB。同時解碼的數量也有上限。
-- **影片**(`transcode::frame`):ffmpeg 以軟體解碼取一張畫面,執行方式與限制同 §9.9(已開啟的檔案、白名單、不含密鑰)。取一分鐘後的 3 個關鍵影格,較短的影片取開頭的 10 個,由 ffmpeg 的 `thumbnail` 濾鏡挑最有代表性的一張,避開全黑的片頭。只要有 ffmpeg 就能用,與 `TRANSCODE` 無關,也不需要 `transcode` 權限(一張畫面的成本與照片縮圖相當)。
+- **影片**(`transcode::frame`):ffmpeg 以軟體解碼取一張畫面,執行方式與限制同 §9.9(已開啟的檔案、白名單、不含密鑰)。取一分鐘後的 3 個關鍵影格,較短的影片取 3 秒後的 3 個,由 ffmpeg 的 `thumbnail` 濾鏡挑最有代表性的一張,避開全黑的片頭;3 秒後沒有關鍵影格的短片,解碼到第 3 秒取那一張(太大而來不及的,以及不到 3 秒的,取開頭的關鍵影格)。只要有 ffmpeg 就能用,與 `TRANSCODE` 無關,也不需要 `transcode` 權限(一張畫面的成本通常與照片縮圖相當)。
 - **PDF**(`pdf.rs`):以純 Rust 的 `hayro` 畫出第一頁。幾百位元組的 PDF 就能要求無限的時間或記憶體,而執行緒無法從外部停止、記憶體用盡會結束整個程序,所以由**另一個 `filetag-server` 程序**(內部指令 `draw-pdf`,從標準輸入讀檔)來畫:記憶體上限 384 MiB(由配置器計數,各平台相同),檔案上限 128 MiB。需要密碼的 PDF 沒有縮圖;沒有內嵌的中日韓字型不會顯示。
-- **影片與 PDF 的資源**:每個程序最多 10 秒,逾時即終止;整台伺服器同時最多 2 個,與轉檔播放、照片縮圖的名額分開;以較低的優先權執行,不拖慢正在播放的影片。程序真正結束後才釋出名額。
-- **做不出來的**(照片也是):在快取中留一個空檔案,約一天內不再嘗試;檔案有變更就立即重試。缺少 ffmpeg 不算,裝好後就會有縮圖。沒有縮圖時顯示圖示。
-- **快取**:存於 `<DATA_DIR>/thumbnails`,以路徑、大小與修改時間為鍵,檔案改變就重新產生;總量維持在 `THUMB_CACHE_MB` 以下,最久未使用者先刪(§8.11)。
-- **瀏覽器端**:縮圖回應帶 `ETag`(即快取鍵)與 `Cache-Control: private, no-cache`:瀏覽器每次都會詢問,未變更時回 304,換圖後立即更新。
+- **影片與 PDF 的資源**:每個檔案最多 10 秒,逾時即終止;整台伺服器同時最多 2 個,與轉檔播放、照片縮圖的名額分開;以較低的優先權執行,不拖慢正在播放的影片。幾百位元組的影片也能讓 ffmpeg 要求數 GB 的索引,所以在 Linux 上每個程序最多 1 GiB 記憶體(`RLIMIT_DATA`);Windows 與 macOS 沒有這個上限。
+- **排隊**:每位使用者在每個儲存空間同時也最多 2 個,其餘的先不排隊,別人不必等一個人要的全部做完。等待加上產生超過 30 秒就先顯示圖示(瀏覽器的連線有限;已開始的會做完並存入快取)。網路磁碟沒有回應時,連終止的程序都不會結束:20 秒後讓出整台伺服器的名額,只占住那位使用者在那個儲存空間的名額,直到磁碟恢復。
+- **做不出來的**(照片也是):在快取中留一個空檔案,約一天內不再嘗試;檔案有變更就立即重試。缺少 ffmpeg、排隊太久、程序被外力終止(停止伺服器、系統記憶體不足)都不算。沒有縮圖時顯示圖示。
+- **快取**:存於 `<DATA_DIR>/thumbnails`,以路徑、大小、修改時間與種類(照片、PDF、影片)為鍵,檔案改變就重新產生;總量維持在 `THUMB_CACHE_MB` 以下,最久未使用者先刪(§8.11)。
+- **瀏覽器端**:縮圖回應帶 `ETag`(即快取鍵)與 `Cache-Control: private, no-cache`:瀏覽器每次都會詢問,未變更時回 304,換圖後立即更新。縮圖以低優先順序載入(`fetchpriority`),點選的動作先送出。
 
 ### 9.9 伺服器端影片轉檔與其權限
 

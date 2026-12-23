@@ -128,7 +128,7 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # 首次設定要用的設定碼
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 20 MB、壓縮後約 9 MB)、非 root 執行、不含 shell 與 libc;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 27 MB、壓縮後約 12 MB)、非 root 執行、不含 shell 與 libc;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
 
 **還原備份**:映像裡沒有 shell,所以借用 `busybox` 複製檔案。先從清單選一個快照,再把它複製成資料庫檔案:
 
@@ -324,7 +324,7 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # the code for the first setup
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~20 MB, ~9 MB compressed), runs as non-root and has no shell or libc; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~27 MB, ~12 MB compressed), runs as non-root and has no shell or libc; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
 
 **Restoring a backup**: the image has no shell, so `busybox` does the copying. Pick a snapshot from the list, then copy it over the database file:
 
