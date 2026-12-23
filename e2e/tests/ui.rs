@@ -6,7 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
-use headless_chrome::protocol::cdp::Emulation;
+use headless_chrome::protocol::cdp::{Emulation, Page};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -2719,4 +2719,63 @@ fn the_audit_log_in_words() {
     ui.see("角色：甲 → 乙");
     ui.see("1 項：作品B/");
     ui.see("連同 1 條權限規則：作品B/：拒絕 eve 讀取");
+}
+
+/// A folder, or what is ticked in it, comes as one file; that there is no
+/// place left is said on the page.
+#[test]
+fn downloading_a_folder() {
+    let Some(server) = start_server() else { return };
+    // Chrome saves other names than ASCII only in a UTF-8 locale.
+    for name in ["Set", "Other"] {
+        std::fs::create_dir_all(server.library.join(name).join("角色")).unwrap();
+        std::fs::write(server.library.join(name).join("角色/01.png"), png()).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    let saved = tempfile::tempdir().unwrap();
+    let to = Page::SetDownloadBehavior {
+        behavior: Page::SetDownloadBehaviorBehaviorOption::Allow,
+        download_path: saved.path().to_str().map(str::to_string),
+    };
+    ui.tab.call_method(to).unwrap();
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let holds = |file: &str, name: &str| {
+        let start = Instant::now();
+        let archive = loop {
+            if let Ok(archive) = std::fs::read(saved.path().join(file)) {
+                break archive;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "no {file}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(archive.starts_with(b"PK"));
+        archive.windows(name.len()).any(|w| w == name.as_bytes())
+    };
+    ui.go("/browser");
+    ui.open("Set");
+    ui.xpath("//button[normalize-space(.)='角色']");
+    ui.click_text("button", "下載資料夾");
+    ui.see("開始下載 ZIP");
+    assert!(holds("Set.zip", "Set/角色/01.png"));
+
+    ui.click_text("button", "根目錄");
+    ui.tick("Other");
+    ui.click_text("button", "下載選取");
+    assert!(holds("Other.zip", "Other/角色/01.png"));
+    assert!(!holds("Other.zip", "Set/"));
+
+    let all = serde_json::json!({"paths": [""]});
+    ui.api("POST", "/api/storages/1/zip", all.clone());
+    ui.api("POST", "/api/storages/1/zip", all);
+    ui.click_text("button", "下載選取");
+    ui.see("您已有 2 個 ZIP 下載在進行中");
 }

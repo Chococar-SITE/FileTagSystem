@@ -131,6 +131,12 @@ pub fn zh_error(msg: &str) -> String {
         "the server is converting as many videos as it can, try later" => {
             "伺服器同時轉檔的影片已達上限，請稍後再試"
         }
+        "the server is sending as many ZIP downloads as it can, try later" => {
+            "伺服器同時進行的 ZIP 下載已達上限，請稍後再試"
+        }
+        "your other ZIP downloads are still running" => {
+            "您已有 2 個 ZIP 下載在進行中，請等其中一個完成或取消後再試"
+        }
         "this server cannot convert videos" => "這台伺服器無法轉檔",
         "this video cannot be converted" => "這部影片無法轉檔（檔案可能已損壞）",
         "you may not have videos converted" => "您沒有使用伺服器轉檔的權限",

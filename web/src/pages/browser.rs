@@ -16,6 +16,7 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_url};
 use leptos_router::NavigateOptions;
 use std::collections::HashSet;
+use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort {
@@ -49,6 +50,16 @@ fn is_image(path: &str) -> bool {
         .any(|e| l.ends_with(e))
 }
 
+/// Has the browser download `url`, as if a link to it had been clicked.
+fn save(url: &str) {
+    if let Ok(link) = document().create_element("a") {
+        let link: web_sys::HtmlElement = link.unchecked_into();
+        let _ = link.set_attribute("href", url);
+        let _ = link.set_attribute("download", "");
+        link.click();
+    }
+}
+
 /// How the list of a folder was left.
 pub struct FolderPlace {
     top: i32,
@@ -62,6 +73,7 @@ pub fn BrowserPage() -> impl IntoView {
     let url = use_url();
     let navigate = use_navigate();
     let session = expect_context::<Session>();
+    let notice = notice();
     let storage = Memo::new(move |_| {
         url.with(|u| query_param(u.search(), "s"))
             .and_then(|s| s.parse::<i64>().ok())
@@ -172,6 +184,31 @@ pub fn BrowserPage() -> impl IntoView {
                 }
             });
         }
+    };
+    let downloading = RwSignal::new(false);
+    // What is ticked, or else the whole folder.
+    let download = move |_| {
+        let Some(sid) = storage.get_untracked() else {
+            return;
+        };
+        if downloading.get_untracked() {
+            return;
+        }
+        let mut paths = selected.get_untracked();
+        if paths.is_empty() {
+            paths.push(path.get_untracked());
+        }
+        downloading.set(true);
+        spawn_local(async move {
+            match api::zip(sid, paths).await {
+                Ok(url) => {
+                    save(&url);
+                    notice.ok("開始下載 ZIP");
+                }
+                Err(e) => notice.err(e),
+            }
+            downloading.try_set(false);
+        });
     };
     let list = NodeRef::<html::Div>::new();
     let top = StoredValue::new(0);
@@ -407,6 +444,9 @@ pub fn BrowserPage() -> impl IntoView {
                                 {move || listing.with(Option::is_some).then(|| format!("{} 項", filtered.with(Vec::len)))}
                                 {move || batch.get().then(|| view! { <span class="picked">{format!("，已選 {} 項", selected.with(Vec::len))}</span> })}
                             </span>
+                            <button class="btn small" title="下載成一個 ZIP 檔" on:click=download>
+                                {move || if batch.get() { "下載選取" } else { "下載資料夾" }}
+                            </button>
                             // The panel comes after all rows: too far to tab to.
                             <Show when=move || batch.get()>
                                 <button class="btn small picked" on:click=|_| focus_on(".side")>"批次標籤"</button>
