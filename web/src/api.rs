@@ -253,6 +253,17 @@ pub async fn login_with_passkey(signed: &PasskeyAssertion) -> ApiResult<LoginRes
     json(M::Post, "/api/auth/passkey/login", to_value(signed)).await
 }
 
+/// What a one-time code is good for. Not signed in, like the next one.
+pub async fn ask_with_code(code: &str) -> ApiResult<PasskeyCodeStart> {
+    let body = CodeRequest { code: code.into() };
+    json(M::Post, "/api/auth/passkey/code/start", to_value(&body)).await
+}
+
+/// Signs in as well.
+pub async fn use_code(with: &PasskeyCodeUse) -> ApiResult<LoginResponse> {
+    json(M::Post, "/api/auth/passkey/code", to_value(with)).await
+}
+
 pub async fn passkeys() -> ApiResult<Vec<PasskeyInfo>> {
     json(M::Get, "/api/auth/passkeys", None).await
 }
