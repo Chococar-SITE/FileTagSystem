@@ -2,6 +2,7 @@
 //! single `resolve()` choke point (§7.3); callers must STILL enforce `read`
 //! (or stronger) permission on top (§6.3).
 
+use crate::disk::answers;
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
 use std::cell::RefCell;
@@ -208,6 +209,7 @@ impl LocalProvider {
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
+        answers();
         let mut at = Located {
             abs: self.root.clone(),
             canonical: self.real_root.clone(),
@@ -250,6 +252,7 @@ impl LocalProvider {
         let dir = self.locate(rel, &Seen::default())?;
         let entry = |e: std::io::Result<std::fs::DirEntry>| {
             let e = e?;
+            answers();
             let name = e.file_name();
             let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
             let plain =
@@ -289,6 +292,7 @@ impl Names {
         tests::READ.set(tests::READ.get() + 1);
         let (mut plain, mut odd) = (HashSet::new(), Vec::new());
         for entry in std::fs::read_dir(dir)?.flatten() {
+            answers();
             match entry.file_name().into_string() {
                 Ok(name) => {
                     plain.insert(hasher.hash_one(name.as_str()));
@@ -653,6 +657,7 @@ impl Provider for LocalProvider {
         let mut full = at.canonical.clone();
         let mut denied = None;
         for entry in rd.flatten() {
+            answers();
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(e) => {
