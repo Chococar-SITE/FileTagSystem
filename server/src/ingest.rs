@@ -328,8 +328,9 @@ fn wrong(prov: &dyn Provider, mut rows: Vec<Known>, cancel: &AtomicBool) -> Resu
             }
         }
     }
-    prov.stat("")?; // The storage itself may be gone.
-                    // A disk that was unmounted meanwhile leaves an empty folder behind.
+    // The storage itself may be gone.
+    prov.stat("")?;
+    // A disk that was unmounted meanwhile leaves an empty folder behind.
     if out.iter().any(|r| !r.missing) && prov.entries("")?.is_empty() {
         return Err(Error::conflict(EMPTY));
     }

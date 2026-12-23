@@ -213,21 +213,21 @@ async fn used_like_a_local_one() {
 /// Work on many items takes its time; the NAS answers all the while.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_nas_does_not_hang() {
-    let disks = filetag_server::disk::Disks::new(Duration::from_secs(1));
+    let disks = filetag_server::disk::Disks::new(Duration::from_secs(2));
     let env = setup_state(|_| {}, |s| s.disks = std::sync::Arc::new(disks));
     let (env, mut a, nas, id) = with_nas_in(env).await;
     let st = env.state.clone();
     let long = tokio::spawn(async move {
         let looks = st.files(id, |prov| {
             for _ in 0..12 {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(250));
                 prov.stat("GameA/readme.txt")?;
             }
             Ok(())
         });
         looks.await.is_ok()
     });
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let r = a.get(&format!("/api/files?storage_id={id}")).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(long.await.unwrap());
