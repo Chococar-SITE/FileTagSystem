@@ -1072,6 +1072,8 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - 登入:user handle 屬於該帳號、簽章正確、簽章計數比上次大(一直是 0 的除外)。
 - CBOR 只接受 WebAuthn 用到的部分:長度固定、最短編碼、沒有重複的鍵、最多 4 層、每部分最多 32 KiB。
 
+**不提供 RSA 的代價**:只會 RS256 的裝置無法新增 Passkey(據了解主要是部分電腦的 Windows Hello,其 TPM 只能產生 RSA 金鑰;未實測),Chrome 的主控台也會因此提出警告。請改用手機、安全金鑰或密碼管理器。
+
 **登入**:不必輸入帳號(discoverable credential),伺服器不送出任何 credential id;不認得、停用的帳號與驗證失敗都是同一個回答,因此看不出誰有帳號或 Passkey。限流與鎖定沿用 §7.4 的三種門檻,以 Passkey 取代其中的帳號。之後和其他方式一樣建立工作階段(§6.4)。
 
 **與兩步驟驗證**:Passkey 要有裝置,又要指紋或 PIN,等於兩個要素,所以略過驗證碼。但 `REQUIRE_ADMIN_2FA` 看的仍是帳號**有沒有啟用驗證器 App**,與這次用什麼登入無關:只加了 Passkey 的帳號還是能單憑密碼登入。
