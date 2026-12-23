@@ -28,7 +28,8 @@ fn address() -> IpAddr {
 }
 
 /// A folder that also answers to other spellings, as Windows and Samba do, and
-/// takes its time for whatever is called `slow…` once it has been looked at.
+/// takes its time for whatever is called `slow…` once it has been looked at, and
+/// much more for `asleep…`.
 struct Lenient(LocalFsBackend, Mutex<HashMap<String, u32>>);
 
 fn listed_name(asked: &SmbPath) -> SmbPath {
@@ -46,7 +47,12 @@ impl ShareBackend for Lenient {
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
         let name = path.display_backslash();
-        if name.contains("slow") {
+        let secs = match () {
+            _ if name.contains("slow") => 2,
+            _ if name.contains("asleep") => 8,
+            _ => 0,
+        };
+        if secs > 0 {
             // For its size and its name, then to be read.
             let opened = {
                 let mut opened = self.1.lock().unwrap();
@@ -55,7 +61,7 @@ impl ShareBackend for Lenient {
                 *n
             };
             if opened == 3 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(secs)).await;
             }
         }
         self.0.open(&listed_name(path), opts).await
@@ -504,4 +510,75 @@ async fn a_nas_that_is_off_or_hangs() {
         })
         .unwrap();
     assert_eq!(flagged, 0);
+}
+
+/// Somebody wants many files the NAS has to wake a disk for. It answers one
+/// after another, so the last ones wait too long although it is never silent.
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_files_do_not_stop_the_storage() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let url = format!("/api/storages/{id}");
+    let slow: Vec<_> = (0..6)
+        .map(|i| {
+            std::fs::write(format!("{}/asleep{i}.txt", env.root), b"late").unwrap();
+            let url = format!("{url}/raw?path=asleep{i}.txt");
+            let mut c = Client::new(&env);
+            c.cookies = a.cookies.clone();
+            tokio::spawn(async move { c.get(&url).await })
+        })
+        .collect();
+    let mut given_up = 0;
+    for r in slow {
+        let r = r.await.unwrap();
+        if r.status != StatusCode::OK {
+            assert_eq!(r.json()["error"], "the NAS cannot be reached");
+            given_up += 1;
+        }
+    }
+    assert!(given_up > 0);
+    // Saving the settings tries again at once.
+    let same = json!({"smb": nas.settings(), "password": PASS});
+    let r = a.put(&url, same).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let r = a.get(&format!("{url}/raw?path=GameA/readme.txt")).await;
+    assert_eq!(r.body, b"hello world");
+    nas.stop().await;
+}
+
+/// Nothing is missing because the NAS went away during a scan, and that scan
+/// is forgotten once the settings lead elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nas_that_goes_away_during_a_scan() {
+    let (env, mut a, nas, id) = with_nas().await;
+    assert_eq!(scan(&mut a, id).await["state"], "done");
+    let root = PathBuf::from(&env.root);
+    std::fs::remove_dir_all(root.join("GameB")).unwrap();
+    std::fs::create_dir(root.join("slow")).unwrap();
+    let url = format!("/api/storages/{id}");
+    let r = a.post(&format!("{url}/scan"), json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+    // It has listed the storage's own folder and waits for the next one.
+    while env.state.jobs.status(id).processed == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    nas.stop().await;
+    while env.state.jobs.is_running(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s = a.get(&format!("{url}/status")).await.json();
+    let why = "the NAS cannot be reached";
+    assert_eq!((&s["state"], &s["error"]), (&json!("error"), &json!(why)));
+    assert_eq!(missing(&mut a, id).await, 0);
+
+    let hour = Duration::from_secs(3600);
+    assert!(env.state.jobs.gave_up_within(id, hour));
+    let nas = Nas::start(&env.root, 0).await;
+    let moved = json!({"smb": nas.settings(), "password": PASS});
+    let r = a.put(&url, moved).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    // A scheduled one may start again.
+    assert!(!env.state.jobs.gave_up_within(id, hour));
+    let s = a.get(&format!("{url}/status")).await.json();
+    assert_eq!(s["state"], "idle");
+    nas.stop().await;
 }

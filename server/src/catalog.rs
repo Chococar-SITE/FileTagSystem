@@ -5,7 +5,7 @@
 use crate::db::placeholders;
 use crate::db::{params, params_from_iter, Connection, Param, Row};
 use crate::error::{Error, Result};
-use crate::storage::{smb, FileInfo};
+use crate::storage::{smb, FileInfo, Source};
 use filetag_shared::{FileEntry, FileRow, ScanSettings, Storage, StorageImpact};
 use rusqlite::OptionalExtension;
 use std::collections::HashMap;
@@ -34,13 +34,6 @@ fn storage_from_row(r: &Row) -> rusqlite::Result<Storage> {
         last_scan_at: r.get(6)?,
         smb: None,
     })
-}
-
-/// How to get at the files of a storage.
-pub struct Source {
-    pub kind: String,
-    pub root_path: String,
-    pub smb: Option<smb::Stored>,
 }
 
 pub fn get_source(c: &Connection, id: i64) -> Result<Source> {

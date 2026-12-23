@@ -4,7 +4,6 @@
 
 pub mod smb;
 
-use crate::catalog::Source;
 use crate::crypto::KeyRing;
 use crate::disk::answers;
 use crate::error::{Error, Result};
@@ -144,6 +143,13 @@ impl Seek for Content {
             Content::Remote(f) => f.seek(pos),
         }
     }
+}
+
+/// How to get at the files of a storage.
+pub struct Source {
+    pub kind: String,
+    pub root_path: String,
+    pub smb: Option<smb::Stored>,
 }
 
 /// Where a storage is.

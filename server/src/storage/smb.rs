@@ -40,12 +40,19 @@ const UNREACHABLE: &str = "the NAS cannot be reached";
 const REFUSED: &str = "the NAS refused the account or its password";
 const NO_FOLDER: &str = "the storage's folder is not available";
 
-/// One thing the NAS is asked for. It ends in time, whatever comes of it, so
-/// that a call always gets on (see [`crate::disk`]) and tells what is wrong.
-async fn step<T>(asked: impl Future<Output = T>) -> T {
-    let done = asked.await;
+/// Something that ends in time, whatever comes of it, so that a call always
+/// gets on (see [`crate::disk`]) and tells what is wrong.
+async fn step<T>(limited: impl Future<Output = T>) -> T {
+    let done = limited.await;
     answers();
     done
+}
+
+/// One thing the NAS is asked for. The limit of `smb2` itself is no more than
+/// one for silence: it waits longer while the NAS answers anything else.
+async fn ask<T>(asked: impl Future<Output = smb2::Result<T>>) -> smb2::Result<T> {
+    let done = step(tokio::time::timeout(ANSWER, asked)).await;
+    done.unwrap_or(Err(smb2::Error::Timeout))
 }
 
 /// `storage_providers.config` → `"smb"`.
@@ -322,7 +329,7 @@ impl Share {
     /// The item itself, not what a link leads to.
     async fn look(&self, up: &Up, at: &str) -> Result<(smb2::FileInfo, Option<u64>)> {
         let mut conn = up.conn();
-        match step(up.tree.stat_with_identity(&mut conn, at)).await {
+        match ask(up.tree.stat_with_identity(&mut conn, at)).await {
             // Some have no numbers and send zeros.
             Ok((info, id)) => Ok((info, id.map(|i| i.index_number).filter(|&i| i != 0))),
             Err(e) => Err(self.failed(up, e).await),
@@ -334,7 +341,7 @@ impl Share {
     /// end). `None` if the NAS does not tell, as many do before SMB 3.1.1.
     async fn named(&self, up: &Up, at: &str) -> Result<Option<String>> {
         let mut conn = up.conn();
-        match step(up.tree.resolve(&mut conn, at)).await {
+        match ask(up.tree.resolve(&mut conn, at)).await {
             Ok(found) => Ok(Some(found.path)),
             Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
             Err(e) => Err(self.failed(up, e).await),
@@ -371,13 +378,13 @@ impl Share {
     ) -> Result<(Vec<smb2::DirectoryEntry>, Arc<Names>)> {
         let options = ListOptions::new().index_numbers(true);
         let reader = up.tree.open_directory_reader_with(up.conn(), at, options);
-        let mut reader = match step(reader).await {
+        let mut reader = match ask(reader).await {
             Ok(reader) => reader,
             Err(e) => return Err(self.failed(up, e).await),
         };
         let mut out = Vec::new();
         loop {
-            match step(reader.next_batch()).await {
+            match ask(reader.next_batch()).await {
                 Ok(Some(batch)) => out.extend(batch),
                 Ok(None) => break,
                 Err(e) => return Err(self.failed(up, e).await),
@@ -494,7 +501,7 @@ impl Share {
             return Err(Error::IsDir);
         }
         let reader = up.tree.open_file_reader(up.conn(), &found.at);
-        let reader = match step(reader).await {
+        let reader = match ask(reader).await {
             Ok(reader) => reader,
             Err(e) => return Err(self.failed(up, e).await),
         };
@@ -583,7 +590,7 @@ impl Read for SmbFile {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let len = buf.len().min(PIECE);
         let got = self.rt.block_on(async {
-            match step(self.reader.read_at(self.at, len as u64)).await {
+            match ask(self.reader.read_at(self.at, len as u64)).await {
                 Ok(got) => Ok(got),
                 Err(e) => Err(self.share.failed(&self.up, e).await),
             }
