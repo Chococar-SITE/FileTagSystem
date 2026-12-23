@@ -41,12 +41,14 @@ This project is in early development; only the latest `main` is supported.
 
 ## Passkeys · Passkey 登入
 
-- A passkey signs in without password and code, so adding one takes the current password, and a code if two-step verification is on. It is an extra way in: the password still works. `REQUIRE_ADMIN_2FA` therefore still asks for the authenticator app.
-  Passkey 登入時不需要密碼與驗證碼,因此新增時要輸入目前的密碼(與兩步驟驗證碼)。它是另外的登入方式,密碼照常可用,所以 `REQUIRE_ADMIN_2FA` 仍然要求驗證器 App。
+- A passkey signs in without password and code, so adding one takes the current password, and a code if two-step verification is on. For ordinary users it is an extra way in: the password still works. `REQUIRE_ADMIN_2FA` therefore still asks for the authenticator app.
+  Passkey 登入時不需要密碼與驗證碼,因此新增時要輸入目前的密碼(與兩步驟驗證碼)。對一般使用者,它是另外的登入方式,密碼照常可用,所以 `REQUIRE_ADMIN_2FA` 仍然要求驗證器 App。
+- **System administrators can be limited to passkeys**: new installations are once the first one is made at an https address, others with a button under 管理 → 使用者. A password, GitHub or Google then no longer signs in an administrator who has a passkey, and admin rights only count in a session that has proven one. A stolen password gives neither the rights nor a new passkey: that takes a passkey of the account or a one-time code. Only a command on the server goes back (`recover-admin --password`), so whoever can run commands there, or write to the database, is still an administrator. `admin` on a single storage or folder is not covered. Make a second passkey on another device.
+  **系統管理員可以限定只用 Passkey**:新安裝在 https 網址建立第一個之後就是如此,其他的在「管理 → 使用者」啟用。之後密碼、GitHub 與 Google 都不能登入有 Passkey 的系統管理員,管理權限也只在證明過 Passkey 的登入中有效。偷到密碼既得不到權限,也無法新增 Passkey:那需要該帳號的 Passkey 或一次性代碼。只有在伺服器上執行指令才能改回來(`recover-admin --password`),因此能在那裡執行指令或寫入資料庫的人仍然等於管理員。只在某個儲存空間或資料夾有「管理員」權限的不包括在內。請在另一個裝置上再建立一個 Passkey。
 - If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys. To get an account back by yourself, change the password **and** remove every passkey you do not know under 我的帳號 (My account); removing one also signs out all other devices.
   帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey。要自己收回帳號,請變更密碼,**並**到「我的帳號」移除不認得的 Passkey;移除時也會登出其他所有裝置。
-- `recover-admin` with the address of the site prints a **one-time code**. Whoever has it can take over that administrator account within 30 minutes, so do not leave it on a screen or in a log, and open the link only if the address is yours. It works once; the server keeps only its hash. Using it removes all other passkeys of the account and ends its sessions.
-  `recover-admin` 加上網站的網址時會印出**一次性代碼**。30 分鐘內拿到它的人就能接管那個管理員帳號,請不要留在螢幕或紀錄檔裡,並先確認網址是您的網站再開啟連結。它只能用一次,伺服器只保存雜湊;使用後,該帳號其他的 Passkey 全部移除,所有裝置都會登出。
+- `recover-admin` prints a **one-time code** if it is given the address of the site, or if administrators sign in only with a passkey. Whoever has it can take over that administrator account within 30 minutes, so do not leave it on a screen or in a log, and open the link only if the address is yours. It works once; the server keeps only its hash. Using it removes all other passkeys of the account and ends its sessions.
+  `recover-admin` 加上網站的網址,或系統管理員只能用 Passkey 登入時,會印出**一次性代碼**。30 分鐘內拿到它的人就能接管那個管理員帳號,請不要留在螢幕或紀錄檔裡,並先確認網址是您的網站再開啟連結。它只能用一次,伺服器只保存雜湊;使用後,該帳號其他的 Passkey 全部移除,所有裝置都會登出。
 
 ## Video Conversion · 影片轉檔
 
