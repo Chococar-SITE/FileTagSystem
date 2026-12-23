@@ -241,7 +241,7 @@ async fn odd_names_links_and_what_cannot_be_read() {
         "odd/C_x",
         "odd/___",
         "odd/a_",
-        "odd/_a_",
+        "odd/2_a_",
         "odd/尾_",
         "odd/沒有下載到的項目.txt",
         "odd/back/",
@@ -256,7 +256,7 @@ async fn odd_names_links_and_what_cannot_be_read() {
     there.sort();
     assert_eq!(names(&all), there);
     assert_eq!(all["odd/a_"], b"a?");
-    assert_eq!(all["odd/_a_"], b"a_");
+    assert_eq!(all["odd/2_a_"], b"a_");
     let note = String::from_utf8(all[NOTE].clone()).unwrap();
     let missed: Vec<&str> = note.lines().skip(2).collect();
     let missed_ = [
@@ -322,14 +322,34 @@ async fn a_few_at_a_time() {
 
 #[tokio::test]
 async fn it_ends_with_the_right_to_it() {
-    let mut w = world().await;
-    large(&w.env.root);
-    let url = url(&prepare(&mut w.bob, w.sid, &["GameB"]).await);
-    let mut r = w.bob.open(Method::GET, &url, None, &[]).await;
-    r.body_mut().frame().await.unwrap().unwrap();
-    w.bob.post("/api/auth/logout", json!({})).await;
+    let mut running = Vec::new();
+    for change in ["signed out", "another storage", "another database"] {
+        let mut w = world().await;
+        large(&w.env.root);
+        // A right that is left when the storage is gone, with its denials.
+        let bob = w.bob.get("/api/auth/me").await.json()["user"]["id"].clone();
+        let rule = json!({"principal_type": "user", "principal_id": bob,
+            "grant": {"read": true}, "resource_type": "system"});
+        let r = w.admin.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        let url = url(&prepare(&mut w.bob, w.sid, &["GameB"]).await);
+        let mut r = w.bob.open(Method::GET, &url, None, &[]).await;
+        r.body_mut().frame().await.unwrap().unwrap();
+        match change {
+            "signed out" => drop(w.bob.post("/api/auth/logout", json!({})).await),
+            "another storage" => {
+                let r = w.admin.delete(&format!("/api/storages/{}", w.sid)).await;
+                assert_eq!(r.status, StatusCode::NO_CONTENT);
+                // On SQLite with the same number.
+                storage(&mut w.admin, &format!("{}/GameA", w.env.root)).await;
+            }
+            _ => w.env.db.replace_with(|_| Ok(())).unwrap(),
+        }
+        running.push((change, r, w));
+    }
     tokio::time::sleep(Duration::from_secs(6)).await;
-    // The connection breaks: half an archive must not look like a whole one.
-    let rest = r.into_body().collect().await;
-    assert!(rest.is_err());
+    for (change, r, _w) in running {
+        // The connection breaks: half an archive must not look like a whole one.
+        assert!(r.into_body().collect().await.is_err(), "{change}");
+    }
 }

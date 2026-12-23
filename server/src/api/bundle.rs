@@ -17,7 +17,7 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::Response;
 use filetag_shared::paths::{file_name, normalize_dir, parent_dir};
-use filetag_shared::{ZipReady, ZipRequest};
+use filetag_shared::{Storage, ZipReady, ZipRequest};
 use std::cell::RefCell;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::io::{self, Write};
@@ -62,11 +62,9 @@ impl Drop for Place {
 
 struct Job {
     place: Place,
-    storage: i64,
+    storage: Storage,
     /// Of the archive.
     name: String,
-    /// Of the storage.
-    title: String,
     items: Vec<FileInfo>,
     offset: UtcOffset,
 }
@@ -139,17 +137,15 @@ pub async fn prepare(
             paths.iter().map(look).collect::<Result<Vec<_>>>()
         })
         .await?;
-    let title = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
-    let title = title.name;
+    let storage = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
     let name = match file_name(if items.len() > 1 { &folder } else { &first }) {
-        "" => &title,
+        "" => &storage.name,
         name => name,
     };
     let job = Job {
         place,
-        storage: sid,
         name: format!("{name}.zip"),
-        title,
+        storage,
         items,
         offset: UtcOffset::from_whole_seconds(req.utc_offset.clamp(-1439, 1439) * 60)
             .map_err(Error::internal)?,
@@ -187,12 +183,23 @@ pub async fn send(
     };
     tokio::spawn(async move {
         let (db, require_2fa) = (state.db.clone(), state.cfg.require_admin_2fa);
-        let sid = job.storage;
+        let (sid, storage) = (job.storage.id, job.storage);
         let made = state.files(sid, move |prov| {
             let _place = job.place;
             let load = || -> Result<_> {
-                let rules = |c: &_| Principal::signed_in(c, &claims, require_2fa)?.rules(c, sid);
-                Ok((Instant::now(), Rc::new(db.read_sync(rules)?)))
+                // One that was moved away from hears of no change any more.
+                db.must_be_open()?;
+                let rules = db.read_sync(|c| {
+                    let rules = Principal::signed_in(c, &claims, require_2fa)?.rules(c, sid)?;
+                    // The denials go with a storage, and another may get its
+                    // number. Looked up last: then the rules were still its own.
+                    let now = catalog::get_storage(c, sid)?;
+                    if now.root_path != storage.root_path || now.created_at != storage.created_at {
+                        return Err(Error::NotFound);
+                    }
+                    Ok(rules)
+                })?;
+                Ok((Instant::now(), Rc::new(rules)))
             };
             let known = RefCell::new(load()?);
             let rules = || {
@@ -202,7 +209,7 @@ pub async fn send(
                 }
                 Ok(known.1.clone())
             };
-            pack(prov, job.items, &job.title, job.offset, rules, out)
+            pack(prov, job.items, &storage.name, job.offset, rules, out)
         });
         if let Err(ApiError(e)) = made.await {
             if !tx.is_closed() {

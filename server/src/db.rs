@@ -253,7 +253,8 @@ impl Db {
         f(&mut conn)
     }
 
-    fn must_be_open(&self) -> Result<()> {
+    /// Fails while everything is being moved to another database, and after that.
+    pub fn must_be_open(&self) -> Result<()> {
         match self.closed.load(Ordering::Acquire) {
             true => Err(Error::Moving),
             false => Ok(()),

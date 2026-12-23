@@ -10,7 +10,7 @@ use crate::models::Action;
 use crate::perm::Resolver;
 use crate::storage::{open_permitted, FileInfo, Provider};
 use filetag_shared::paths::file_name;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::rc::Rc;
 use time::{OffsetDateTime, UtcOffset};
@@ -124,13 +124,19 @@ struct Folder {
 /// The items with their names in the archive, each of them only once.
 fn named(items: Vec<FileInfo>, title: &str) -> Vec<(String, FileInfo)> {
     let mut taken = HashSet::new();
+    // How often a name was wanted: counting from the start each time would take
+    // for ever in a folder made for that.
+    let mut wanted = HashMap::new();
     let name_of = |item: FileInfo| {
-        let mut name = safe(match file_name(&item.path) {
+        let plain = safe(match file_name(&item.path) {
             "" => title,
             name => name,
         });
+        let mut name = plain.clone();
         while !taken.insert(name.clone()) {
-            name.insert(0, '_');
+            let n = wanted.entry(plain.clone()).or_insert(1);
+            *n += 1;
+            name = format!("{n}_{plain}");
         }
         (name, item)
     };
@@ -463,6 +469,33 @@ mod tests {
         ] {
             assert_eq!(safe(name), is);
         }
+    }
+
+    #[test]
+    fn many_names_that_become_the_same() {
+        // Told apart only by characters that Windows refuses, or like the
+        // names given to those.
+        let odd = |i: usize| -> String {
+            let digit = |n: usize| b":*?\"<>|\\"[i >> (3 * n) & 7] as char;
+            (0..5).map(digit).collect()
+        };
+        let all = (0..20_000).map(|i| match i % 2 {
+            0 => odd(i),
+            _ => format!("{i}______"),
+        });
+        let item = |path| FileInfo {
+            path,
+            is_dir: false,
+            size: 0,
+            modified: None,
+            real: None,
+        };
+        let start = std::time::Instant::now();
+        let named = named(all.map(item).collect(), "");
+        assert!(start.elapsed().as_secs() < 5);
+        let names: HashSet<_> = named.iter().map(|(name, _)| name).collect();
+        assert_eq!(names.len(), 20_000);
+        assert!(names.iter().all(|name| name.len() < 12));
     }
 
     #[test]
