@@ -10,7 +10,7 @@ use crate::places::{address, address_shown, Places};
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
 use filetag_shared::{FieldType, MeResponse, User, SETUP_REQUIRED};
-use leptos::ev::MouseEvent;
+use leptos::ev::{self, MouseEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
@@ -34,6 +34,33 @@ pub struct Session {
 }
 
 impl Session {
+    /// Opens the app for the `user` who has just signed in, in whichever way,
+    /// unless the browser refused the cookies: every request would then lead
+    /// back to an empty login page.
+    pub async fn signed_in(&self, user: Option<User>) -> Result<(), &'static str> {
+        if matches!(api::me().await, Err(e) if e.status == 401) {
+            return Err(
+                "帳號驗證成功，但瀏覽器沒有保留登入狀態。網址開頭是 http:// 時最常這樣，\
+                 請改用 https:// 的網址；已經是的話，請確認瀏覽器沒有封鎖 Cookie。",
+            );
+        }
+        self.user.set(user);
+        Ok(())
+    }
+
+    /// The cookies are shared: another tab may have signed in as somebody else,
+    /// for whom this one would act under the name it shows.
+    async fn check_user(self) {
+        let shown = move || self.user.with_untracked(|u| u.as_ref().map(|u| u.id));
+        let Some(before) = shown() else { return };
+        // A 401 leads to the login page; other errors say nothing about it.
+        if let Ok(m) = api::me().await {
+            if m.user.id != before && shown() == Some(before) {
+                let _ = window().location().reload();
+            }
+        }
+    }
+
     /// Re-reads `/auth/me` (after login, 2FA changes, …).
     pub fn refresh(&self) {
         let s = *self;
@@ -66,7 +93,10 @@ impl Session {
                     renewed = js_sys::Date::now();
                 } else if ttl_ms > 0.0 && js_sys::Date::now() - renewed >= ttl_ms * 2.0 / 3.0 {
                     match api::renew().await {
-                        Ok(true) => renewed = js_sys::Date::now(),
+                        Ok(true) => {
+                            renewed = js_sys::Date::now();
+                            self.check_user().await;
+                        }
                         Ok(false) => self.user.set(None),
                         Err(_) => {} // offline or busy: try again next round
                     }
@@ -212,6 +242,11 @@ pub fn App() -> impl IntoView {
         checked.set(true);
     });
     session.keep_alive();
+    window_event_listener(ev::visibilitychange, move |_| {
+        if !document().hidden() {
+            spawn_local(session.check_user());
+        }
+    });
     // On login (user None → Some): load the vocabulary and the account flags.
     Effect::new(move |prev: Option<bool>| {
         let logged_in = user.with(Option::is_some);
