@@ -165,7 +165,7 @@ trait Provider {
 
 - 設定(位址、連接埠、分享、資料夾、帳號、網域)只有系統層級的 `manage` 能新增、修改與查看;`root_path` 存成 `smb://位址/分享/資料夾` 供顯示,不含帳號。密碼加密存放(§7.2),不會由 API 傳回;換了位址、連接埠、帳號或網域就必須重新輸入,否則能改設定的人可以讓伺服器把密碼用在自己的機器上。
 - **只讀取**,沒有任何寫入的呼叫。以 NTLM 登入;NAS 支援 SMB 3 加密就全程加密,否則至少簽章。拒絕 SMB 1 與訪客連線,不跟隨 DFS 轉介。
-- 每個儲存空間一條連線,用到時才建立,斷了就重連一次。同時最多 8 個讀取,所以連不上的 NAS 不會占住其他儲存空間要用的執行緒。連線最多等 5 秒、每個回應 15 秒;失敗後 10 秒內(帳號或密碼被拒絕則 5 分鐘,以免帳號被 NAS 鎖定)直接回覆原因,不再嘗試。修改設定會立即重試。
+- 每個儲存空間一條連線,用到時才建立,斷了就重連一次。同時最多 8 個讀取,所以連不上的 NAS 不會占住其他儲存空間要用的執行緒。縮圖要讀的圖片另外限 4 張,讀完才使用所有儲存空間共用的解碼名額。連線最多等 5 秒、每個回應 15 秒,含重新連線最久約 30 秒;失敗後 10 秒內(帳號或密碼被拒絕則 5 分鐘,以免帳號被 NAS 鎖定)直接回覆原因,不再嘗試。修改設定會立即重試。
 - 掃描改以 `list_dir` 逐層走訪。連不上時整個掃描失敗、不標記遺失;個別資料夾讀不到則列為「無法讀取」(§3.4)。
 - **影片不能由伺服器轉檔**(§9.9):ffmpeg 只接受已開啟的本機檔案。瀏覽器能播的影片不受影響,其他的只能下載。
 
@@ -1146,7 +1146,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 - **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀;同一次查詢或列目錄中,每個資料夾最多讀一次)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
 - **儲存空間內的符號連結**:可以使用,權限由連結所在的路徑決定,但實際位置的規則若明確拒絕,仍然拒絕(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`、`storage::open_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。「明確拒絕」是指那裡的規則對該動作的判定為 deny,或沒提到該動作而 `admin` 的判定為 deny(§6.3.4)。實際位置的規則沒有提到時不算拒絕,因此可以用連結集合一份選集,只授權連結所在的資料夾;換句話說,授權一個資料夾,也就開放了其中連結所指的內容。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
 - **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
-- **NAS(`smb`)** 套用相同的 `clean_rel` 與逐層比對名稱。連結(符號連結、junction)一律不列出、不跟隨。開檔後再找一次,途中的項目編號(index number)要相同,否則重來。Samba 自己跟隨的符號連結在協定裡看起來像一般項目,只有指回上層時認得出來;它指向的內容因此適用連結所在位置的規則,要避免就在 NAS 關閉跟隨(`follow symlinks = no`)。
+- **NAS(`smb`)** 套用相同的 `clean_rel` 與逐層比對名稱。連結(符號連結、junction)一律不列出、不跟隨。開檔後再找一次,途中的項目編號(index number)要相同,否則重來。Samba 預設會自己跟隨符號連結,在協定裡看起來像一般項目。**指向資料夾的**認得出來:底下的項目,NAS 回報的名稱(`Share::named`)不在這個資料夾裡,一律視為不存在(連結本身仍會列出,掃描時算作「無法讀取」)。**認不出來的**是指向單一檔案的連結(NAS 回報的就是連結的名稱),以及伺服器不回報名稱時的資料夾連結(指回上層的除外);這些內容適用連結所在位置的規則,可以繞過對原位置的 deny。要避免就在 NAS 關閉跟隨(`follow symlinks = no`),新增儲存空間的表單也有提醒。
 - 其他遠端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
 - **路徑防護與授權是兩層,都要做**:resolve 通過後,仍須跑 §6.3 的 `read` 權限檢查;絕不把使用者傳入的 path 直接拿去開檔或交給遠端 client。
 - **遠端來源的 SSRF 防護**(`storage/smb.rs` 的 `refused`):位址只有系統管理員能設定。NAS 就在私有網路裡,所以**允許私網段**;拒絕的是伺服器自己(loopback、`0.0.0.0/8`)、link-local(含 `169.254.169.254`)、群播,以及其他雲端 metadata 位址(`100.100.100.200`、`192.0.0.192`、`168.63.129.16`、`fd00:ec2::254`、`fd20:ce::254`)。先解析名稱、逐一檢查 IP(IPv4-mapped 的 IPv6 也換回 IPv4),再連到**檢查過的那個 IP**,不重新解析(防 rebinding)。日後 S3 等以 `link()` 302 / 預簽名 URL 轉址時,還須驗證目標主機。
@@ -1359,8 +1359,8 @@ GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
 ### 8.10 儲存空間、掃描與遺失項目(v0.6 後續)
 
 ```
-POST   /api/storages                      新增;root_path 必須是伺服器上既有的絕對路徑資料夾;可帶 scan 設定
-PUT    /api/storages/:id                  部分更新 name / root_path / scan
+POST   /api/storages                      新增;`type` 為 `local`(預設)時 root_path 必須是伺服器上既有的絕對路徑資料夾,為 `smb` 時改帶 smb {host, port, share, folder?, username, domain?} 與 password,連得上才會新增;可帶 scan 設定
+PUT    /api/storages/:id                  部分更新 name / root_path(限 local)/ smb、password(限 smb)/ scan;host、port、username、domain 有變就必須附 password。類型不能改。smb 只出現在列表,且只給系統層級的 manage;password 一律不傳回
 DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permissions}(不刪)
 POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
 GET    /api/storages/:id/missing          {total, can_manage, items:[{file, tags, permissions, only_below, candidate}]},依序為本身帶有權限規則、本身或其下帶有標籤 / 封面 / 權限、其餘
@@ -1520,7 +1520,7 @@ GET /api/storages/:id/video?path=&start=&player=
 
 **原則:瀏覽器能播的就由瀏覽器播,不需要任何額外權限;播不了的才由伺服器轉檔,而且只給有 `transcode` 權限的人。**
 
-- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
+- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`remote`(在 NAS 上,不能轉檔)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
 - **何時用**:前端先讓 `<video>` 直接播放原檔。`error` 事件,或載入後 `videoWidth` 為 0(有聲無畫,例如 HEVC)即視為播不了,顯示「由伺服器轉檔播放」;沒有權限者看到的是原因。音訊編碼不支援(AC-3、DTS)時瀏覽器只會靜音而不報錯,所以有權限的人一律看得到這個按鈕。**要按下才開始轉檔**:瀏覽預覽不應佔用 GPU。
 - **編碼器**(`TRANSCODE`,預設 `auto`):啟動時實際編碼一小段來挑選第一個可用的 NVENC → QSV → VA-API(每個 `/dev/dri/renderD*`)→ AMF → VideoToolbox;光看 ffmpeg 支援清單無法得知硬體與驅動能不能用。全部失敗就是不可用——**不會自動退回 CPU**,那要明確設 `cpu`。
 - **輸出**:H.264 + AAC 的 fragmented MP4,最高 1080p,HDR 轉為 SDR(ffmpeg 需有 `zscale`),最多每秒 60 格,去交錯、依旋轉資訊轉正。邊轉邊送,不落地、不快取。回應帶 `Content-Type`(含 codecs)與 `X-Duration`。

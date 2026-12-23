@@ -1022,7 +1022,7 @@ fn NasFields(f: StorageForm, stored: bool) -> impl IntoView {
                 value=f.password.get_untracked() on:input=move |ev| f.password.set(event_target_value(&ev))/></label>
             {text("網域（通常留空）", false, |n| &mut n.domain)}
         </div>
-        <p class="hint">"建議在 NAS 上另開一個只能讀取這個分享的帳號。能瀏覽、掃描、貼標籤、預覽與下載，但瀏覽器不支援的影片無法由伺服器轉檔。"{stored.then_some("換了位址或帳號時，需要重新輸入密碼。")}</p>
+        <p class="hint">"建議在 NAS 上另開一個只能讀取這個分享的帳號。能瀏覽、掃描、貼標籤、預覽與下載，但瀏覽器不支援的影片無法由伺服器轉檔。如果要用權限規則隱藏其中的資料夾，請在 NAS 關閉「跟隨符號連結」（Samba 的 follow symlinks = no），否則裡面的檔案可能經由別處的連結被看到。"{stored.then_some("換了位址或帳號時，需要重新輸入密碼。")}</p>
     }
 }
 

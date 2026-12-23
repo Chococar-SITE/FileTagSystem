@@ -148,6 +148,8 @@ pub struct Share {
     password: String,
     link: tokio::sync::Mutex<Link>,
     slots: Arc<Semaphore>,
+    /// See [`super::Place::thumb_slots`].
+    pub thumb_slots: Arc<Semaphore>,
     names: Mutex<NameCache>,
     hasher: RandomState,
 }
@@ -156,6 +158,9 @@ pub struct Share {
 struct Located {
     /// From the top of the share.
     at: String,
+    /// The same in the NAS's own words, if it has any: see [`Share::named`].
+    /// Not for the storage's own folder, which may well be a link.
+    real: Option<String>,
     info: smb2::FileInfo,
     /// The index numbers of the folders on the way, and its own.
     ids: Vec<u64>,
@@ -168,6 +173,7 @@ impl Share {
             password,
             link: Default::default(),
             slots: Arc::new(Semaphore::new(AT_ONCE)),
+            thumb_slots: Arc::new(Semaphore::new(AT_ONCE / 2)),
             names: Default::default(),
             hasher: Default::default(),
         }
@@ -326,6 +332,37 @@ impl Share {
         }
     }
 
+    /// What the NAS itself calls the item at `at`. Samba follows links and does
+    /// not mention it, but this gives away those on the way (not one at the
+    /// end). `None` if the NAS does not tell, as many do before SMB 3.1.1.
+    async fn named(&self, up: &Up, at: &str) -> Result<Option<String>> {
+        match up.tree.resolve(&mut up.conn(), at).await {
+            Ok(found) => Ok(Some(found.path)),
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(self.failed(up, e).await),
+        }
+    }
+
+    /// Whether the folder is a link after all, which shows in what the NAS
+    /// calls the `entries` it lists. One that can be asked about will do.
+    async fn leads_away(
+        &self,
+        up: &Up,
+        dir: &Located,
+        entries: &[smb2::DirectoryEntry],
+    ) -> Result<bool> {
+        if dir.real.is_none() {
+            return Ok(false);
+        }
+        for e in entries.iter().filter(|e| !e.is_link()).take(10) {
+            match self.named(up, &format!("{}/{}", dir.at, e.name)).await {
+                Err(Error::NotFound | Error::Io(_)) => continue,
+                named => return Ok(!inside(&dir.real, &named?)),
+            }
+        }
+        Ok(!entries.is_empty())
+    }
+
     /// Reads the folder `at`, last changed at the time `modified`, and
     /// remembers its names.
     async fn read(
@@ -374,8 +411,8 @@ impl Share {
     /// own. A name must be spelled as its folder lists it (see
     /// [`super::entry_named`]). Asking the NAS about the one name would not do:
     /// Samba answers with the spelling in the question if its disk ignores case.
-    /// Links are not followed, nor is a folder that is also one above it: that
-    /// is a link the NAS does not call one.
+    /// Links are not followed, nor those the NAS does not call one: a folder
+    /// that is also one above it, or whose items the NAS says are elsewhere.
     async fn locate(&self, up: &Up, clean: &str) -> Result<Located> {
         let at = self.settings.folder.clone();
         let (info, id) = self.look(up, &at).await.map_err(|e| match e {
@@ -387,6 +424,7 @@ impl Share {
         }
         let mut found = Located {
             at,
+            real: None,
             info,
             ids: id.into_iter().collect(),
         };
@@ -410,10 +448,16 @@ impl Share {
                 found.at.push('/');
             }
             found.at.push_str(name);
-            let (info, id) = self.look(up, &found.at).await?;
+            let (item, real) = tokio::join!(self.look(up, &found.at), self.named(up, &found.at));
+            let (info, id) = item?;
             if info.is_link() || id.is_some_and(|id| found.ids.contains(&id)) {
                 return Err(Error::NotFound);
             }
+            let real = real?;
+            if !inside(&found.real, &real) {
+                return Err(Error::NotFound);
+            }
+            found.real = real;
             found.info = info;
             found.ids.extend(id);
         }
@@ -426,6 +470,9 @@ impl Share {
             return Err(Error::NotFound);
         }
         let (entries, _) = self.read(up, &dir.at, dir.info.modified).await?;
+        if self.leads_away(up, &dir, &entries).await? {
+            return Err(Error::NotFound);
+        }
         let above = |e: &smb2::DirectoryEntry| e.index_number.is_some_and(|i| dir.ids.contains(&i));
         let slash = if clean.is_empty() { "" } else { "/" };
         let items = entries
@@ -452,7 +499,8 @@ impl Share {
             Ok(reader) => reader,
             Err(e) => return Err(self.failed(up, e).await),
         };
-        if self.locate(up, clean).await?.ids != found.ids {
+        let same = reader.resolved_path() == found.real.as_deref();
+        if !same || self.locate(up, clean).await?.ids != found.ids {
             return Ok(None);
         }
         let info = to_info(clean.into(), false, reader.size(), reader.info().modified);
@@ -464,6 +512,15 @@ impl Share {
             rt: Handle::current(),
         };
         Ok(Some((Content::Remote(Box::new(file)), info)))
+    }
+}
+
+/// Whether the item the NAS calls `item` is right in the folder it calls `dir`,
+/// as far as it tells (see [`Share::named`]).
+fn inside(dir: &Option<String>, item: &Option<String>) -> bool {
+    match (dir, item) {
+        (Some(dir), Some(item)) => item.rsplit_once('/').map_or("", |(d, _)| d) == dir,
+        _ => true,
     }
 }
 
@@ -555,5 +612,31 @@ impl Seek for SmbFile {
 impl Remote for SmbFile {
     fn slots(&self) -> Arc<Semaphore> {
         self.share.slots()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names as Samba 4.19 gives them, one folder after another.
+    #[test]
+    fn what_a_nas_calls_elsewhere() {
+        let name = |s: &str| (s != "-").then(|| s.to_string());
+        for (dir, item, want) in [
+            ("a/b", "a/b/c", true),
+            ("a", "a/b", true),
+            // a/link → ../Secret
+            ("a/link", "Secret/plan.txt", false),
+            ("a/link", "a/other", false),
+            ("a", "a/b/c", false),
+            ("a", "plan.txt", false),
+            // Right in the storage's folder, or no name (impacket has them for
+            // the first folder only).
+            ("-", "elsewhere/a", true),
+            ("a", "-", true),
+        ] {
+            assert_eq!(inside(&name(dir), &name(item)), want, "{dir} {item}");
+        }
     }
 }
