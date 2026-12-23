@@ -8,14 +8,13 @@
 use crate::catalog;
 use crate::db::{params, params_from_iter, Connection, Db, Param};
 use crate::error::{Error, Result};
-use crate::storage::{LocalProvider, Provider};
+use crate::storage::{Place, Provider};
 use crate::tags::RuleRun;
 use filetag_scanner::ndjson::FileRecord;
-use filetag_scanner::scan::{walk, ScanOptions};
+use filetag_scanner::scan::{walk, ScanOptions, WalkReport};
 use filetag_shared::paths::{ancestor_paths, file_name, parent_dir};
 use filetag_shared::{ScanSettings, ScanStatus};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -264,10 +263,9 @@ pub fn missing_in(c: &Connection, storage_id: i64, dir: &str) -> Result<Vec<Know
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Those of the `missing` items that are there after all, in the storage whose
-/// folder is `root`.
-pub fn found(root: &Path, missing: Vec<Known>) -> Result<HashSet<Known>> {
-    let found = wrong(root, missing, &AtomicBool::new(false))?;
+/// Those of the `missing` items that are there after all.
+pub fn found(prov: &dyn Provider, missing: Vec<Known>) -> Result<HashSet<Known>> {
+    let found = wrong(prov, missing, &AtomicBool::new(false))?;
     Ok(found.into_iter().collect())
 }
 
@@ -287,11 +285,9 @@ pub fn correct(c: &Connection, mut rows: Vec<Known>, wrong: &HashSet<Known>) -> 
 
 const EMPTY: &str = "the storage folder is empty; nothing was marked missing";
 
-/// Which of `rows` are flagged wrongly, in the storage whose folder is `root`:
-/// as missing though they are there, or the reverse. A row whose folder cannot
-/// be read is right for all one can tell.
-fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<Known>> {
-    let prov = LocalProvider::new(root)?;
+/// Which of `rows` are flagged wrongly: as missing though they are there, or the
+/// reverse. A row whose folder cannot be read is right for all one can tell.
+fn wrong(prov: &dyn Provider, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<Known>> {
     // Folder by folder, each one after those above it.
     rows.sort_by_cached_key(|r| parent_dir(&r.path));
     let mut out = Vec::new();
@@ -332,12 +328,10 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
             }
         }
     }
-    if !root.is_dir() {
-        return Err(Error::conflict("the storage's folder is not available"));
-    }
+    // The storage itself may be gone.
+    prov.stat("")?;
     // A disk that was unmounted meanwhile leaves an empty folder behind.
-    let empty = || std::fs::read_dir(root).map_or(true, |mut d| d.next().is_none());
-    if out.iter().any(|r| !r.missing) && empty() {
+    if out.iter().any(|r| !r.missing) && prov.entries("")?.is_empty() {
         return Err(Error::conflict(EMPTY));
     }
     Ok(out)
@@ -345,7 +339,7 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
 
 /// Fails unless none of the remembered `items` (path by id) is there any more,
 /// as far as the disk can tell.
-pub fn confirm_gone(root: &Path, items: HashMap<i64, String>) -> Result<()> {
+pub fn confirm_gone(prov: &dyn Provider, items: HashMap<i64, String>) -> Result<()> {
     let known = items.into_iter().map(|(id, path)| Known {
         id,
         path,
@@ -353,7 +347,7 @@ pub fn confirm_gone(root: &Path, items: HashMap<i64, String>) -> Result<()> {
     });
     let known: Vec<_> = known.collect();
     let n = known.len();
-    if wrong(root, known, &AtomicBool::new(false))?.len() == n {
+    if wrong(prov, known, &AtomicBool::new(false))?.len() == n {
         return Ok(());
     }
     Err(Error::conflict(
@@ -385,29 +379,66 @@ fn has_known_items(db: &Db, storage_id: i64, settings: &ScanSettings) -> Result<
     })
 }
 
-/// Walks `root` (the on-disk folder for `prefix`) and ingests as it goes.
+/// [`walk`] for a storage on another machine, below the folder `prefix`. Fails
+/// if that machine cannot be reached.
+fn walk_remote(
+    prov: &dyn Provider,
+    prefix: &str,
+    settings: &ScanSettings,
+    mut visit: impl FnMut(FileRecord) -> bool,
+) -> Result<WalkReport> {
+    let mut report = WalkReport::default();
+    let mut todo = vec![String::new()];
+    while let Some(dir) = todo.pop() {
+        let items = match prov.list_dir(&format!("{prefix}{dir}")) {
+            Ok(items) => items,
+            Err(e) => {
+                prov.stat("")?;
+                tracing::warn!("cannot read {prefix}{dir}: {e}");
+                report.unread.push(dir);
+                continue;
+            }
+        };
+        for fi in items {
+            let path = fi.path[prefix.len()..].to_string();
+            if excluded_by(settings, &path) {
+                continue;
+            }
+            let record = FileRecord {
+                path: path.clone(),
+                is_dir: fi.is_dir,
+                size_bytes: (!fi.is_dir).then_some(fi.size as u64),
+                modified_at_fs: fi.modified,
+                created_at_fs: None,
+            };
+            if !visit(record) {
+                return Ok(report);
+            }
+            if fi.is_dir {
+                todo.push(path);
+            }
+        }
+    }
+    report.completed = true;
+    Ok(report)
+}
+
+/// Walks the folder `prefix` of the storage at `place` and ingests as it goes.
 /// `require_2fa` is the policy for administrators, who may have made rules.
 #[allow(clippy::too_many_arguments)]
 pub fn run_scan(
     db: &Db,
     storage_id: i64,
-    root: PathBuf,
+    place: impl Into<Place>,
     prefix: &str,
     settings: &ScanSettings,
     cancel: &AtomicBool,
     progress: &AtomicI64,
     require_2fa: bool,
 ) -> Result<Scanned> {
-    let depth = prefix.matches('/').count();
-    // The storage's own folder, `depth` levels up.
-    let top = root.ancestors().nth(depth).unwrap_or(&root).to_path_buf();
-    let mut opts = ScanOptions::new(root);
-    opts.skip = crate::storage::is_private;
-    opts.skip_hidden = settings.skip_hidden;
-    opts.exclude = settings.exclude.clone();
     // Depth is relative to the storage root, so shrink it for a subfolder.
-    let depth = depth as u32;
-    opts.max_depth = settings.max_depth.map(|d| d.saturating_sub(depth));
+    let depth = prefix.matches('/').count() as u32;
+    let max_depth = settings.max_depth.map(|d| d.saturating_sub(depth));
     if settings.max_depth.is_some_and(|d| d < depth) {
         return Err(Error::invalid(
             "folder is deeper than the storage's max depth",
@@ -417,7 +448,7 @@ pub fn run_scan(
     let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone(), cancel);
     ing.rules = RuleRun::new(require_2fa, None);
     let mut failure: Option<Error> = None;
-    let report = walk(&opts, |r| {
+    let visit = |r| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
@@ -427,16 +458,30 @@ pub fn run_scan(
         }
         progress.store(ing.processed(), Ordering::Relaxed);
         true
-    })
-    .map_err(|e| {
-        // It names the folder on the server, which is not everyone's business.
-        tracing::warn!("scan of storage {storage_id}: {e}");
-        Error::invalid(if prefix.is_empty() {
-            "the storage's folder is not available"
-        } else {
-            "the folder cannot be read"
-        })
-    })?;
+    };
+    let prov = place.into().open()?;
+    let report = if let Some(root) = prov.local_path(prefix)? {
+        let mut opts = ScanOptions::new(root);
+        opts.skip = crate::storage::is_private;
+        opts.skip_hidden = settings.skip_hidden;
+        opts.exclude = settings.exclude.clone();
+        opts.max_depth = max_depth;
+        walk(&opts, visit).map_err(|e| {
+            // It names the folder on the server, which is not everyone's business.
+            tracing::warn!("scan of storage {storage_id}: {e}");
+            Error::invalid(if prefix.is_empty() {
+                "the storage's folder is not available"
+            } else {
+                "the folder cannot be read"
+            })
+        })?
+    } else {
+        let below = ScanSettings {
+            max_depth,
+            ..settings.clone()
+        };
+        walk_remote(&*prov, prefix, &below, visit)?
+    };
     if let Some(e) = failure {
         return Err(e);
     }
@@ -452,7 +497,7 @@ pub fn run_scan(
     if prefix.is_empty() && ing.processed() == 0 && has_known_items(db, storage_id, settings)? {
         return Err(Error::invalid(EMPTY));
     }
-    let scanned = ing.finish(&report.unread, |rows| wrong(&top, rows, cancel))?;
+    let scanned = ing.finish(&report.unread, |rows| wrong(&*prov, rows, cancel))?;
     progress.store(scanned.items, Ordering::Relaxed);
     Ok(scanned)
 }
@@ -495,16 +540,16 @@ impl Jobs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Starts a background scan of folder `prefix` (`""` = whole storage),
-    /// whose on-disk location is `root`.
+    /// Starts a background scan of folder `prefix` (`""` = whole storage).
     pub fn start(
         &self,
         db: Db,
         storage_id: i64,
-        root: PathBuf,
+        place: impl Into<Place>,
         prefix: String,
         settings: ScanSettings,
     ) -> Result<()> {
+        let place = place.into();
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicI64::new(0));
         {
@@ -545,7 +590,7 @@ impl Jobs {
                 run_scan(
                     &db,
                     storage_id,
-                    root,
+                    place,
                     &prefix,
                     &settings,
                     &cancel,
@@ -805,7 +850,7 @@ mod tests {
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Subfolder scan maps paths back and respects depth relative to root.
         std::fs::remove_file(root.join("A/deep/2.txt")).unwrap();
-        let n = run_scan(&db, 1, root.join("A"), "A/", &settings, &no, &p, false).unwrap();
+        let n = run_scan(&db, 1, root.clone(), "A/", &settings, &no, &p, false).unwrap();
         assert_eq!(n.items, 2);
         assert_eq!(status(&db, "A/deep/2.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
@@ -843,17 +888,7 @@ mod tests {
             max_depth: Some(0),
             ..ScanSettings::default()
         };
-        assert!(run_scan(
-            &db,
-            1,
-            root.join("A/deep"),
-            "A/deep/",
-            &shallow,
-            &no,
-            &p,
-            false
-        )
-        .is_err());
+        assert!(run_scan(&db, 1, root.clone(), "A/deep/", &shallow, &no, &p, false).is_err());
     }
 
     /// A scan that waits (here for the database, elsewhere for a dead network
@@ -876,8 +911,9 @@ mod tests {
         })
         .unwrap();
         let jobs = Jobs::default();
-        let start =
-            |root: &PathBuf| jobs.start(db.clone(), 1, root.clone(), "".into(), Default::default());
+        let start = |root: &std::path::PathBuf| {
+            jobs.start(db.clone(), 1, root.clone(), "".into(), Default::default())
+        };
         let flag = db
             .write_sync(|_| {
                 start(&old)?;
