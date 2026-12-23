@@ -237,7 +237,7 @@ pub async fn delete_value(
                 audit::VALUE_DELETE,
                 Some("field_value"),
                 Some(id),
-                Some(json!({"value": v.value, "values": d.values, "files": d.files})),
+                Some(json!({"value": v.value, "values": d.values, "files": d.files, "rules": d.rules})),
             )?;
             Ok(())
         })

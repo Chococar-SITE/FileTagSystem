@@ -1,4 +1,4 @@
-//! Search by tags and names (§5.3–§5.7, §5.13). The URL is the state, so every
+//! Search by tags and names (§5.3–§5.7, §5.14). The URL is the state, so every
 //! search is linkable (chips elsewhere link here). Facets drive drill-down.
 
 use crate::api;

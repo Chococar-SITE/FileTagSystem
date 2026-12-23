@@ -1,4 +1,4 @@
-//! Search by tags and names (§5.3–§5.7, §5.13, §8.7).
+//! Search by tags and names (§5.3–§5.7, §5.14, §8.7).
 //!
 //! Conditions are AND-combined. A tag is *fuzzy* (the value plus its whole
 //! subtree via the Materialized Path) or *strict* (that node only). By default only

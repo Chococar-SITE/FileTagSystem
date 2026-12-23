@@ -34,6 +34,7 @@ fn scan(db: &Db, root: &Path) -> filetag_server::error::Result<i64> {
         &ScanSettings::default(),
         &AtomicBool::new(false),
         &AtomicI64::new(0),
+        false,
     )
     .map(|s| s.items)
 }
@@ -215,7 +216,7 @@ fn upgrades_can_be_retried_and_downgrades_are_refused() {
              INSERT INTO files(id,storage_id,path,path_status) VALUES (1,1,'a.txt','missing');
              INSERT INTO field_types(id,name,allow_multi) VALUES (1,'f',0);
              INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'凱爾希','/1/');
-             INSERT INTO file_fields VALUES (1,1,1);
+             INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (1,1,1);
              PRAGMA user_version=1;",
             include_str!("../src/db/migrations/0001_init.sql")
         ))
@@ -580,7 +581,7 @@ fn large_vocabularies_can_be_searched() {
         let mut v = c.prepare(
             "INSERT INTO field_values(id,field_type_id,parent_id,value,path) VALUES (?1,1,1,'v',?2)",
         )?;
-        let mut a = c.prepare("INSERT INTO file_fields VALUES (1,1,?)")?;
+        let mut a = c.prepare("INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (1,1,?)")?;
         for i in 2..n {
             v.execute(filetag_server::db::params![i, format!("/1/{i}/")])?;
             if i % 2 == 0 {

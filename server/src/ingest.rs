@@ -9,6 +9,7 @@ use crate::catalog;
 use crate::db::{params, params_from_iter, Connection, Db, Param};
 use crate::error::{Error, Result};
 use crate::storage::{LocalProvider, Provider};
+use crate::tags::RuleRun;
 use filetag_scanner::ndjson::FileRecord;
 use filetag_scanner::scan::{walk, ScanOptions};
 use filetag_shared::paths::{ancestor_paths, file_name, parent_dir};
@@ -43,6 +44,8 @@ pub struct Ingestor<'a> {
     left_out: usize,
     settings: ScanSettings,
     cancel: &'a AtomicBool,
+    /// Tags what is new.
+    rules: RuleRun,
 }
 
 /// Whether the settings keep `path` (storage-relative) out of scans — such
@@ -61,6 +64,17 @@ pub fn excluded_by(settings: &ScanSettings, path: &str) -> bool {
     }) || settings
         .max_depth
         .is_some_and(|d| segs.len() as u32 > d + 1)
+}
+
+/// One transaction, unless the scan was cancelled: by the time it is its turn
+/// to write, the storage may have another folder, or be gone.
+fn write<T>(db: &Db, cancel: &AtomicBool, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    db.write_tx_sync(|tx| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict("cancelled"));
+        }
+        f(tx)
+    })
 }
 
 impl<'a> Ingestor<'a> {
@@ -95,18 +109,8 @@ impl<'a> Ingestor<'a> {
             left_out: 0,
             settings,
             cancel,
+            rules: RuleRun::default(),
         }
-    }
-
-    /// One transaction, unless the scan was cancelled: by the time it is its
-    /// turn to write, the storage may have another folder, or be gone.
-    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.db.write_tx_sync(|tx| {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(Error::conflict("cancelled"));
-            }
-            f(tx)
-        })
     }
 
     pub fn processed(&self) -> i64 {
@@ -128,14 +132,14 @@ impl<'a> Ingestor<'a> {
             return Ok(());
         }
         let (sid, prefix, start) = (self.storage_id, &self.prefix, &self.scan_start);
-        let batch = &self.buf;
-        let left_out = self.write(|tx| {
+        let (batch, rules) = (&self.buf, &mut self.rules);
+        let left_out = write(self.db, self.cancel, |tx| {
             let paths = batch.iter().map(|r| (r, format!("{prefix}{}", r.path)));
             let (fits, too_long): (Vec<_>, Vec<_>) = paths.partition(|(_, path)| tx.fits(path));
             for (_, path) in &too_long {
                 tracing::warn!("too long for PostgreSQL, left out: {path:?}");
             }
-            let rows = fits.into_iter().map(|(r, path)| {
+            let rows = fits.iter().map(|(r, path)| {
                 [
                     sid.value(),
                     path.value(),
@@ -155,6 +159,9 @@ impl<'a> Ingestor<'a> {
                    last_scanned=excluded.last_scanned, path_status='ok'",
                 rows.map(params_from_iter),
             )?;
+            // At once: a cancelled scan would leave them known, but not tagged.
+            let paths: Vec<&str> = fits.iter().map(|(_, path)| &**path).collect();
+            rules.tag_found(tx, sid, start, &paths)?;
             Ok(too_long.len())
         })?;
         self.done += self.buf.len() as i64;
@@ -211,7 +218,7 @@ impl<'a> Ingestor<'a> {
         rows.retain(|r| r.missing || !(excluded_by(&settings, &r.path) || unknown(&r.path)));
         // This touches the disk, so not while holding a connection.
         let wrong: HashSet<Known> = wrong(rows)?.into_iter().collect();
-        self.write(|tx| {
+        write(self.db, self.cancel, |tx| {
             if !wrong.is_empty() {
                 correct(tx, unseen(tx)?, &wrong)?;
             }
@@ -379,6 +386,8 @@ fn has_known_items(db: &Db, storage_id: i64, settings: &ScanSettings) -> Result<
 }
 
 /// Walks `root` (the on-disk folder for `prefix`) and ingests as it goes.
+/// `require_2fa` is the policy for administrators, who may have made rules.
+#[allow(clippy::too_many_arguments)]
 pub fn run_scan(
     db: &Db,
     storage_id: i64,
@@ -387,6 +396,7 @@ pub fn run_scan(
     settings: &ScanSettings,
     cancel: &AtomicBool,
     progress: &AtomicI64,
+    require_2fa: bool,
 ) -> Result<Scanned> {
     let depth = prefix.matches('/').count();
     // The storage's own folder, `depth` levels up.
@@ -405,6 +415,7 @@ pub fn run_scan(
     }
 
     let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone(), cancel);
+    ing.rules = RuleRun::new(require_2fa, None);
     let mut failure: Option<Error> = None;
     let report = walk(&opts, |r| {
         if cancel.load(Ordering::Relaxed) {
@@ -464,9 +475,18 @@ impl Job {
 #[derive(Default, Clone)]
 pub struct Jobs {
     inner: Arc<Mutex<HashMap<i64, Job>>>,
+    /// `REQUIRE_ADMIN_2FA`
+    require_2fa: bool,
 }
 
 impl Jobs {
+    pub fn new(require_2fa: bool) -> Self {
+        Jobs {
+            require_2fa,
+            ..Default::default()
+        }
+    }
+
     /// The table is only ever changed by single assignments, so it is still
     /// sound after another thread panicked while holding the lock.
     fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Job>> {
@@ -523,7 +543,14 @@ impl Jobs {
             // against further scans) until the next restart.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_scan(
-                    &db, storage_id, root, &prefix, &settings, &cancel, &progress,
+                    &db,
+                    storage_id,
+                    root,
+                    &prefix,
+                    &settings,
+                    &cancel,
+                    &progress,
+                    jobs.require_2fa,
                 )
             }))
             .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
@@ -769,16 +796,16 @@ mod tests {
         .unwrap();
         let settings = ScanSettings::default();
         let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
-        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p).unwrap();
+        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false).unwrap();
         assert_eq!(n.items, 6, "node_modules excluded by default");
         // A pre-cancelled rescan ingests nothing and sweeps nothing.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let yes = AtomicBool::new(true);
-        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p).is_err());
+        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p, false).is_err());
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Subfolder scan maps paths back and respects depth relative to root.
         std::fs::remove_file(root.join("A/deep/2.txt")).unwrap();
-        let n = run_scan(&db, 1, root.join("A"), "A/", &settings, &no, &p).unwrap();
+        let n = run_scan(&db, 1, root.join("A"), "A/", &settings, &no, &p, false).unwrap();
         assert_eq!(n.items, 2);
         assert_eq!(status(&db, "A/deep/2.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
@@ -791,7 +818,7 @@ mod tests {
         })
         .unwrap();
         std::fs::remove_file(root.join("A/1.txt")).unwrap();
-        run_scan(&db, 1, root.clone(), "", &settings, &no, &p).unwrap();
+        run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false).unwrap();
         assert_eq!(status(&db, "A/1.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Excluding a folder after it was indexed does not make it "missing".
@@ -800,7 +827,7 @@ mod tests {
             ..ScanSettings::default()
         };
         std::thread::sleep(std::time::Duration::from_millis(2));
-        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p).unwrap();
+        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p, false).unwrap();
         assert_eq!(status(&db, "B/3.txt"), "ok");
         assert_eq!(status(&db, "B/"), "ok");
         assert!(excluded_by(&no_b, "x/B/y.txt"));
@@ -816,7 +843,17 @@ mod tests {
             max_depth: Some(0),
             ..ScanSettings::default()
         };
-        assert!(run_scan(&db, 1, root.join("A/deep"), "A/deep/", &shallow, &no, &p).is_err());
+        assert!(run_scan(
+            &db,
+            1,
+            root.join("A/deep"),
+            "A/deep/",
+            &shallow,
+            &no,
+            &p,
+            false
+        )
+        .is_err());
     }
 
     /// A scan that waits (here for the database, elsewhere for a dead network
