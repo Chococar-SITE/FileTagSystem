@@ -292,10 +292,11 @@ impl Auth {
         origin: &str,
         by: &Claims,
         with: &PasskeyStart,
+        ip: &str,
     ) -> Result<Value> {
         let domain = domain(origin)?;
         let uid = by.uid;
-        self.confirm_password(uid, &with.password).await?;
+        self.confirm_password(uid, &with.password, ip).await?;
         if self.twofa_enabled(uid).await? {
             self.confirm_twofa(uid, &with.code).await?;
         }
@@ -467,7 +468,10 @@ mod tests {
         };
         let mut device = Authenticator::new(HERE, -7);
         for removed in [false, true] {
-            let options = auth.ask_for_new_passkey(HERE, &by, &with).await.unwrap();
+            let options = auth
+                .ask_for_new_passkey(HERE, &by, &with, "::1")
+                .await
+                .unwrap();
             device.id[0] ^= 1;
             let new = serde_json::from_value(device.create(&options)).unwrap();
             auth.add_passkey(HERE, &by, &new).await.unwrap();

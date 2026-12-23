@@ -8,7 +8,7 @@ use filetag_shared::{FieldValue, Usage};
 use std::collections::HashSet;
 
 /// Folds value `id` into `target`: applications are repointed (deduped, and
-/// single-value fields keep one value), `id`'s aliases plus its own label
+/// single-value fields keep one value), and so are rules; `id`'s aliases plus its own label
 /// become aliases of `target`, then `id` is removed. `id` must be a leaf. Run
 /// inside a transaction.
 pub fn merge_value(c: &Connection, id: i64, target: i64) -> Result<()> {
@@ -37,6 +37,10 @@ pub fn merge_value(c: &Connection, id: i64, target: i64) -> Result<()> {
         params![target, id],
     )?;
     c.execute("DELETE FROM file_fields WHERE field_value_id=?", [id])?;
+    c.execute(
+        "UPDATE tag_rules SET field_value_id=? WHERE field_value_id=?",
+        params![target, id],
+    )?;
     c.execute(
         "UPDATE field_value_aliases SET field_value_id=? WHERE field_value_id=?
            AND lower(alias) NOT IN (SELECT lower(alias) FROM field_value_aliases WHERE field_value_id=?)

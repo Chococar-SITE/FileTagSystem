@@ -85,9 +85,10 @@ pub async fn add_start(
     Json(req): Json<PasskeyStart>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
     let by = session(&state, &jar)?;
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
     let options = state
         .auth
-        .ask_for_new_passkey(origin(&headers)?, &by, &req)
+        .ask_for_new_passkey(origin(&headers)?, &by, &req, &ip)
         .await;
     if matches!(&options, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
         let (uid, detail) = (Some(p.user_id), json!({"passkey_add": true}));

@@ -42,10 +42,13 @@ pub fn LoginPage() -> impl IntoView {
             } else {
                 api::login(username.get_untracked().trim(), &password.get_untracked()).await
             };
-            busy.set(false);
             match res {
                 Ok(r) if r.twofa_required => twofa.set(true),
-                Ok(r) => session.user.set(r.user),
+                Ok(r) => {
+                    if let Err(e) = session.signed_in(r.user).await {
+                        error.set(Some(e.into()));
+                    }
+                }
                 // The same answer for a wrong code and for a sign-in started
                 // too long ago; the way back below helps with the latter.
                 Err(e) if e.status == 401 => error.set(Some(
@@ -58,6 +61,7 @@ pub fn LoginPage() -> impl IntoView {
                 )),
                 Err(e) => error.set(Some(e.to_string())),
             }
+            busy.set(false);
         });
     };
 
@@ -71,10 +75,12 @@ pub fn LoginPage() -> impl IntoView {
         spawn_local(async move {
             let done = async {
                 let question = api::ask_for_passkey().await?;
-                Ok(match passkey::sign(&question, signal).await {
-                    Ok(signed) => Ok(api::login_with_passkey(&signed).await?),
-                    Err(failed) => Err(failed),
-                })
+                let signed = match passkey::sign(&question, signal).await {
+                    Ok(signed) => signed,
+                    Err(failed) => return Ok(Err(failed)),
+                };
+                let user = api::login_with_passkey(&signed).await?.user;
+                Ok(session.signed_in(user).await.map_err(Failed::Because))
             };
             let done: api::ApiResult<_> = done.await;
             // The page is gone.
@@ -82,7 +88,7 @@ pub fn LoginPage() -> impl IntoView {
                 return;
             }
             match done {
-                Ok(Ok(r)) => return session.user.set(r.user),
+                Ok(Ok(())) => return,
                 Ok(Err(Failed::Cancelled)) => passkey_note.set(true),
                 Ok(Err(Failed::Because(why))) => error.set(Some(why.into())),
                 Err(e) if e.status == 401 => error.set(Some(

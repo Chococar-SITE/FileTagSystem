@@ -14,20 +14,27 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  # A new push supersedes a PR's running checks; every main commit is kept.
+  # A new push supersedes a PR's running checks. On main they are finished;
+  # of the commits that wait meanwhile, only the newest is checked.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: v0.22.2
 
+# Without a limit of its own a job that hangs would go on for six hours, and
+# the checks of the next commits on main would wait for it.
 jobs:
-  # Docs-only pull requests (Markdown, docs/) skip the build jobs.
+  # What a pull request has to run. `run` is one of
+  #   none: only documents changed,
+  #   web:  only web/ and e2e/ (and documents): the Rust and browser jobs,
+  #   all:  anything else, any path not known here, and everything but a PR.
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
-      code: ${{ steps.diff.outputs.code }}
+      run: ${{ steps.diff.outputs.run }}
       dockerfile: ${{ steps.diff.outputs.dockerfile }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -39,29 +46,38 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
-            { echo "code=true"; echo "dockerfile=true"; } >> "$GITHUB_OUTPUT"
+            { echo "run=all"; echo "dockerfile=true"; } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # HEAD is the PR's merge commit; its first parent is the base tip.
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          printf '%s\n' "$changed"
-          if printf '%s\n' "$changed" | grep -qvE '(\.md$|^docs/|^LICENSE$)'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-          if printf '%s\n' "$changed" | grep -qE '^(Dockerfile|\.dockerignore|\.github/image-test\.sh)$'; then
-            echo "dockerfile=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "dockerfile=false" >> "$GITHUB_OUTPUT"
-          fi
+          # A moved file counts in both places (--no-renames). The PR chooses
+          # the names: NUL-separated (-z), and quoted where they are printed.
+          changed="$RUNNER_TEMP/changed"
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$changed"
+          run=none
+          [ -s "$changed" ] || run=all
+          dockerfile=false
+          while IFS= read -r -d '' path; do
+            printf 'changed: %q\n' "$path"
+            case "$path" in
+              *.md | docs/* | LICENSE) ;;
+              */Cargo.toml) run=all ;;
+              web/* | e2e/*) [ "$run" = all ] || run=web ;;
+              *) run=all ;;
+            esac
+            case "$path" in
+              Dockerfile | .dockerignore | .github/image-test.sh) dockerfile=true ;;
+            esac
+          done < "$changed"
+          { echo "run=$run"; echo "dockerfile=$dockerfile"; } | tee -a "$GITHUB_OUTPUT"
 
   # Scanner, shared types, server and web UI are one Cargo workspace.
   rust:
     name: Rust (fmt, clippy, test)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.run == 'all' || needs.changes.outputs.run == 'web'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -78,7 +94,7 @@ jobs:
       - name: clippy (web, wasm32)
         run: cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings
       - name: Install ffmpeg (video conversion tests)
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+        run: bash .github/install-ffmpeg.sh
       - run: cargo test --workspace
         env:
           FFMPEG_REQUIRED: "1"
@@ -88,8 +104,9 @@ jobs:
   postgres:
     name: PostgreSQL ${{ matrix.version }} (server tests)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.run == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -149,11 +166,18 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
+  # The browser tests run one after another, so they are shared out over
+  # several machines.
   web:
-    name: Web UI (trunk build, browser e2e)
+    name: Web UI (trunk build, browser e2e ${{ matrix.part }}/${{ strategy.job-total }})
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.run == 'all' || needs.changes.outputs.run == 'web'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -163,7 +187,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # PRs restore main's cache but never save their own (no cache thrash).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The parts share one cache; the first saves it.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
       - name: Install trunk
         run: |
           set -euo pipefail
@@ -173,15 +198,29 @@ jobs:
         working-directory: web
         run: trunk build --release
       - name: Install ffmpeg (video conversion test)
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+        run: bash .github/install-ffmpeg.sh
       - name: Browser end-to-end tests (real server + headless Chrome)
         env:
           E2E_REQUIRED: "1"
           CHROME: /usr/bin/google-chrome
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
         run: |
+          set -euo pipefail
           cargo build -p filetag-server
-          cargo test -p filetag-e2e -- --test-threads=1
+          # Every PARTS-th test of the program's own list, so a new test is in
+          # one of the parts by itself. An empty choice would run all of them.
+          cargo test -p filetag-e2e -- --list > "$RUNNER_TEMP/list"
+          awk -v part="$PART" -v parts="$PARTS" \
+            'sub(/: test$/, "") && n++ % parts == part - 1' "$RUNNER_TEMP/list" > "$RUNNER_TEMP/part"
+          mapfile -t tests < "$RUNNER_TEMP/part"
+          [ "${#tests[@]}" -gt 0 ] || { echo "::error::No tests for part $PART"; exit 1; }
+          cargo test -p filetag-e2e -- --test-threads=1 --exact "${tests[@]}" | tee "$RUNNER_TEMP/log"
+          # "test result: ok. 8 passed; ...", once for each test file.
+          passed=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' "$RUNNER_TEMP/log")
+          [ "$passed" -eq "${#tests[@]}" ] || { echo "::error::$passed tests ran, not ${#tests[@]}"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.part == 1
         with:
           name: web-dist
           path: web/dist
@@ -192,8 +231,9 @@ jobs:
   windows:
     name: Windows (build, test)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.run == 'all'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -209,8 +249,9 @@ jobs:
   docker:
     name: Docker image (build)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.run == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -236,34 +277,61 @@ jobs:
       - name: Start the image
         if: needs.changes.outputs.dockerfile == 'true'
         run: bash .github/image-test.sh filetag:ci
-      # The other base image. There is no GPU here, but it must know them.
-      - name: ffmpeg base image
+      # The small image without ffmpeg. The same arguments as above, so that
+      # everything but the last few copies comes from that build.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: needs.changes.outputs.dockerfile == 'true'
+        with:
+          context: .
+          push: false
+          load: true
+          tags: filetag:small
+          build-args: |
+            BASE=scratch
+            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'false' || 'fat' }}
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
+          cache-from: type=gha
+      - name: Start the small image
+        if: needs.changes.outputs.dockerfile == 'true'
+        run: bash .github/image-test.sh filetag:small without-ffmpeg
+      - name: Image sizes
         if: needs.changes.outputs.dockerfile == 'true'
         run: |
-          docker buildx build --load --target ffmpeg -t filetag:ffmpeg .
-          docker run --rm filetag:ffmpeg ffmpeg -hide_banner -encoders > encoders.txt
-          for e in h264_nvenc h264_qsv h264_vaapi libx264 aac; do grep -w "$e" encoders.txt; done
-          docker run --rm filetag:ffmpeg ffmpeg -hide_banner -filters | grep -w zscale
+          docker image ls filetag
+          for i in filetag:ci filetag:small; do
+            echo "$i: $(docker save "$i" | gzip | wc -c) bytes to pull"
+          done
 
-  # Single stable status check for branch protection.
-  # Skipped build jobs are fine only for a docs-only change.
+  # Single stable status check for branch protection: PRs merge by themselves
+  # when it is green. A job may be skipped only where `changes` said so.
   ci:
     needs: [changes, rust, postgres, web, windows, docker]
-    # Not `always()`: a run superseded by a newer push is cancelled, not failed.
-    # A single job that ends up cancelled (e.g. a timeout) still fails below.
-    if: ${{ !cancelled() }}
+    # Not `!cancelled()`: GitHub counts a required check that is skipped as
+    # passed, so this one has to run, and fail, in a cancelled run too.
+    if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Verify no job failed
+      - name: Verify every job passed or did not have to run
         env:
-          CODE: ${{ needs.changes.outputs.code }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RUN: ${{ needs.changes.outputs.run }}
+          DOCKERFILE: ${{ needs.changes.outputs.dockerfile }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "code changed: ${CODE:-unknown}; job results: $RESULTS"
-          for r in $RESULTS; do
-            case "$r" in
-              success) ;;
-              skipped) [ "$CODE" = "false" ] || { echo "::error::A CI job was skipped"; exit 1; } ;;
-              *) echo "::error::A CI job ended with '$r'"; exit 1 ;;
+          set -euo pipefail
+          results=$(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "$NEEDS")
+          printf 'run: %s, dockerfile: %s\n%s\n' "$RUN" "$DOCKERFILE" "$results"
+          case "$RUN $DOCKERFILE" in
+            "all true" | "all false") may_skip="" ;;
+            "web false") may_skip="postgres windows docker" ;;
+            "none false") may_skip="rust postgres web windows docker" ;;
+            *) echo "::error::Unexpected answer of the change detection"; exit 1 ;;
+          esac
+          while read -r job result; do
+            case "$result" in
+              success) continue ;;
+              skipped) [[ " $may_skip " == *" $job "* ]] && continue ;;
             esac
-          done
+            echo "::error::Job '$job' ended with '$result'"
+            exit 1
+          done <<< "$results"

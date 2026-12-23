@@ -15,9 +15,10 @@ const TABLES: &[Table] = &[
     ("files", 1, "id, storage_id, path, is_dir, parent_id, thumbnail_path, path_status, size_bytes, created_at_fs, modified_at_fs, last_scanned, created_at"),
     ("field_types", 1, "id, name, allow_multi, created_at, description"),
     ("field_values", 1, "id, field_type_id, parent_id, value, path, created_at"),
-    ("file_fields", 3, "file_id, field_type_id, field_value_id"),
+    ("file_fields", 3, "file_id, field_type_id, field_value_id, by_rule"),
     ("field_value_aliases", 1, "id, field_value_id, alias, created_at"),
     ("users", 1, "id, username, email, password_hash, is_active, created_at, session_epoch"),
+    ("tag_rules", 1, "id, user_id, storage_id, folder, on_files, on_folders, name_test, text, field_value_id, created_at"),
     ("groups", 1, "id, name, created_at"),
     ("user_groups", 2, "user_id, group_id"),
     ("user_oauth", 1, "id, user_id, provider, provider_id, created_at"),
@@ -193,6 +194,7 @@ mod tests {
                    (9,1,NULL,'root','/9/'),(4,1,9,'O''Neil \"?1\" %_','/9/4/'),(5,2,NULL,'🙂','/5/');
                  INSERT INTO field_value_aliases(id,field_value_id,alias) VALUES (7,4,'Doctor');
                  INSERT INTO users(id,username,email,password_hash,is_active,session_epoch) VALUES (2,'ann','a@x','h',TRUE,4),(6,'Ben','b@x','h',FALSE,0);
+                 INSERT INTO tag_rules(id,user_id,storage_id,folder,on_files,on_folders,name_test,text,field_value_id) VALUES (3,2,3,'A/',TRUE,FALSE,'contains','x',4),(5,NULL,NULL,'',TRUE,TRUE,'extension','png',5);
                  INSERT INTO groups(id,name) VALUES (1,'g');
                  INSERT INTO user_groups VALUES (2,1),(6,1);
                  INSERT INTO user_oauth(user_id,provider,provider_id) VALUES (2,'github','1');
@@ -216,7 +218,7 @@ mod tests {
                     params![i, path, size],
                 )?;
             }
-            c.execute_batch("INSERT INTO file_fields VALUES (20000,1,4),(1,2,5)")?;
+            c.execute_batch("INSERT INTO file_fields VALUES (20000,1,4,FALSE),(1,2,5,TRUE)")?;
             Ok(())
         })
         .unwrap();

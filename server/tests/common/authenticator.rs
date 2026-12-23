@@ -52,11 +52,11 @@ pub fn head(kind: u8, n: usize) -> Vec<u8> {
     }
 }
 
-fn bytes(b: &[u8]) -> Vec<u8> {
+pub fn bytes(b: &[u8]) -> Vec<u8> {
     [head(2, b.len()), b.to_vec()].concat()
 }
 
-fn text(t: &str) -> Vec<u8> {
+pub fn text(t: &str) -> Vec<u8> {
     [head(3, t.len()), t.as_bytes().to_vec()].concat()
 }
 

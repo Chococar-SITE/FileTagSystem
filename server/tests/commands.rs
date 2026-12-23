@@ -10,9 +10,14 @@ use std::time::{Duration, Instant};
 
 const PASSWORD: &str = "admin-pass-123";
 
+const PROGRAM: &str = env!("CARGO_BIN_EXE_filetag-server");
+
 /// The program in `dir`, with nothing set but where to listen.
 fn program(dir: &Path, addr: &str) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_filetag-server"));
+    set_up(Command::new(PROGRAM), dir, addr)
+}
+
+fn set_up(mut c: Command, dir: &Path, addr: &str) -> Command {
     for k in [
         "ADMIN_PASSWORD",
         "ADMIN_USERNAME",
@@ -62,13 +67,17 @@ fn healthy(addr: &str) -> bool {
 
 /// `url`: a PostgreSQL database, or nothing for SQLite.
 fn start(url: String) -> Server {
+    start_by(|| Command::new(PROGRAM), url)
+}
+
+fn start_by(command: impl Fn() -> Command, url: String) -> Server {
     // The free port may be taken by someone else before the server has it.
     for _ in 0..5 {
         let dir = tempfile::tempdir().unwrap();
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = free.local_addr().unwrap().to_string();
         drop(free);
-        let child = program(dir.path(), &addr)
+        let child = set_up(command(), dir.path(), &addr)
             .env("ADMIN_PASSWORD", PASSWORD)
             .env("DATABASE_URL", &url)
             .stdout(Stdio::null())
@@ -222,6 +231,23 @@ fn a_short_key_for_sessions_is_refused_at_once() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     let said = run("exactly-32-characters-0123456789");
     assert!(said.contains("HTTP_ADDR"), "{said}");
+}
+
+/// Few open files are allowed by default, but more if the program asks.
+#[cfg(unix)]
+#[test]
+fn it_may_have_many_open_files() {
+    let few = || {
+        let mut c = Command::new("sh");
+        c.args(["-c", "ulimit -S -n 64 && exec \"$0\"", PROGRAM]);
+        c
+    };
+    let server = start_by(few, String::new());
+    let open: Vec<_> = (0..100)
+        .map(|_| TcpStream::connect(&server.addr).unwrap())
+        .collect();
+    assert!(healthy(&server.addr));
+    drop(open);
 }
 
 /// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards

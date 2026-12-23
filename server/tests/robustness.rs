@@ -34,6 +34,7 @@ fn scan(db: &Db, root: &Path) -> filetag_server::error::Result<i64> {
         &ScanSettings::default(),
         &AtomicBool::new(false),
         &AtomicI64::new(0),
+        false,
     )
     .map(|s| s.items)
 }
@@ -215,7 +216,7 @@ fn upgrades_can_be_retried_and_downgrades_are_refused() {
              INSERT INTO files(id,storage_id,path,path_status) VALUES (1,1,'a.txt','missing');
              INSERT INTO field_types(id,name,allow_multi) VALUES (1,'f',0);
              INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'凱爾希','/1/');
-             INSERT INTO file_fields VALUES (1,1,1);
+             INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (1,1,1);
              PRAGMA user_version=1;",
             include_str!("../src/db/migrations/0001_init.sql")
         ))
@@ -329,6 +330,162 @@ async fn hung_storage_does_not_block_the_rest() {
     assert_eq!(me.status, StatusCode::OK);
 }
 
+/// Two storages, `env.root` and `other`; a disk that is silent for two seconds
+/// counts as hanging.
+async fn two_disks() -> (Env, Client, i64, i64) {
+    let patience = std::time::Duration::from_secs(2);
+    let env = setup_state(
+        |_| {},
+        |s| {
+            s.disks = std::sync::Arc::new(filetag_server::disk::Disks::new(patience));
+            s.thumb_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        },
+    );
+    let other = env._dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("pic.png"), png(600, 300)).unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let other = json!({"name": "other", "type": "local", "root_path": other});
+    let other = a.post("/api/storages", other).await.json()["id"].as_i64();
+    (env, a, sid, other.unwrap())
+}
+
+/// The answer, which must not take long.
+async fn at_once(c: &mut Client, url: &str) -> Resp {
+    let answer = tokio::time::timeout(std::time::Duration::from_millis(1500), c.get(url));
+    answer.await.expect("answers at once")
+}
+
+/// However often a dead disk is asked for something, all others go on. It is
+/// refused at once itself, until it answers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_hangs_is_left_alone() {
+    let (env, mut a, sid, other) = two_disks().await;
+    let bob = json!({"username": "bob", "email": "", "password": "password-1"});
+    assert_eq!(a.post("/api/users", bob).await.status, StatusCode::CREATED);
+    let mut b = Client::new(&env);
+    b.login("bob", "password-1").await;
+
+    let (hanging, dead) = std::sync::mpsc::channel::<()>();
+    let dead = std::sync::Arc::new(std::sync::Mutex::new(dead));
+    let mut viewers = tokio::task::JoinSet::new();
+    for i in 0..80 {
+        let (st, dead) = (env.state.clone(), dead.clone());
+        let work = async move {
+            let look = st.files(sid, move |_| Ok(dead.lock().unwrap().recv().is_ok()));
+            if i < 40 {
+                // They have closed the page.
+                let left = tokio::time::timeout(std::time::Duration::from_millis(50), look);
+                assert!(left.await.is_err());
+                None
+            } else {
+                Some(look.await.map_err(|e| e.0.to_string()))
+            }
+        };
+        viewers.spawn(work);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (dead_list, other_list) = (
+        format!("/api/files?storage_id={sid}"),
+        format!("/api/files?storage_id={other}"),
+    );
+    assert_eq!(at_once(&mut a, &other_list).await.status, StatusCode::OK);
+
+    // Nobody is kept waiting for ever, also those who never got a place.
+    for viewer in viewers.join_all().await.into_iter().flatten() {
+        assert_eq!(viewer, Err(filetag_shared::NOT_ANSWERING.to_string()));
+    }
+    let thumb = format!("/api/storages/{sid}/thumbnail?path=GameA/art/pic.png");
+    for url in [&dead_list, &thumb] {
+        let r = at_once(&mut a, url).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{url}");
+        assert_eq!(r.json()["error"], filetag_shared::NOT_ANSWERING);
+        // Whether it hangs is not everyone's business.
+        let r = at_once(&mut b, url).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    assert_eq!(at_once(&mut a, &other_list).await.status, StatusCode::OK);
+
+    drop(hanging);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for url in [&dead_list, &thumb] {
+        assert_eq!(a.get(url).await.status, StatusCode::OK, "{url}");
+    }
+}
+
+/// Moved to another place, a storage does not wait for the one it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_storage_can_leave_a_disk_that_hangs() {
+    let (env, mut a, sid, _) = two_disks().await;
+    let (st, (release, dead)) = (env.state.clone(), std::sync::mpsc::channel::<()>());
+    let hung = st.files(sid, move |_| Ok(dead.recv().is_ok()));
+    assert!(hung.await.is_err());
+    let list = format!("/api/files?storage_id={sid}");
+    let hangs = at_once(&mut a, &list).await;
+    assert_eq!(hangs.status, StatusCode::SERVICE_UNAVAILABLE);
+    let root = json!({"root_path": env._dir.path().join("other")});
+    let url = format!("/api/storages/{sid}/root");
+    assert_eq!(a.put(&url, root).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(at_once(&mut a, &list).await.status, StatusCode::OK);
+    drop(release);
+}
+
+/// Work on many items takes its time; the disk answers all the while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_disk_does_not_hang() {
+    let (env, mut a, sid, _) = two_disks().await;
+    let st = env.state.clone();
+    let long = tokio::spawn(async move {
+        let looks = st.files(sid, |prov| {
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                prov.stat("GameA/readme.txt")?;
+            }
+            Ok(())
+        });
+        looks.await.is_ok()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let list = format!("/api/files?storage_id={sid}");
+    assert_eq!(at_once(&mut a, &list).await.status, StatusCode::OK);
+    assert!(long.await.unwrap());
+}
+
+/// A picture that cannot be read holds up no thumbnails but those of its disk.
+/// Opening a file on which somebody has a lease waits until that is given back.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_on_a_disk_that_hangs_hold_up_no_others() {
+    use std::os::fd::AsRawFd;
+    let (env, mut a, sid, other) = two_disks().await;
+    let pic = Path::new(&env.root).join("GameA/art/pic.png");
+    let lease = std::fs::File::options().write(true).open(pic).unwrap();
+    // SAFETY: neither touches any memory. The kernel asks for the lease back
+    // with a signal, which would end this program.
+    let leased = unsafe {
+        libc::signal(libc::SIGIO, libc::SIG_IGN);
+        libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
+    };
+    assert_eq!(leased, 0, "{}", std::io::Error::last_os_error());
+    let url = format!("/api/storages/{sid}/thumbnail?path=GameA/art/pic.png");
+    let mut viewers = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (app, cookies) = (a.app.clone(), a.cookies.clone());
+        let (mut c, url) = (Client { app, cookies }, url.clone());
+        viewers.spawn(async move { c.get(&url).await.status });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let healthy = format!("/api/storages/{other}/thumbnail?path=pic.png");
+    assert_eq!(at_once(&mut a, &healthy).await.status, StatusCode::OK);
+    for status in viewers.join_all().await {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    drop(lease);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(a.get(&url).await.status, StatusCode::OK);
+}
+
 /// Opening a named pipe would wait forever for a writer.
 #[cfg(unix)]
 #[tokio::test]
@@ -424,7 +581,7 @@ fn large_vocabularies_can_be_searched() {
         let mut v = c.prepare(
             "INSERT INTO field_values(id,field_type_id,parent_id,value,path) VALUES (?1,1,1,'v',?2)",
         )?;
-        let mut a = c.prepare("INSERT INTO file_fields VALUES (1,1,?)")?;
+        let mut a = c.prepare("INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (1,1,?)")?;
         for i in 2..n {
             v.execute(filetag_server::db::params![i, format!("/1/{i}/")])?;
             if i % 2 == 0 {
@@ -616,6 +773,50 @@ fn an_unmounted_disk_loses_no_tagged_items() {
     add("tagged/");
     assert!(scan(&db, &root).is_err());
     assert_eq!(missing(&db), Vec::<String>::new());
+}
+
+/// Nor does one that is unmounted while it is being scanned. (Windows lists a
+/// folder with all that a scan asks for, so none of this one would be missed.)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_goes_away_during_a_scan_loses_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    // More than are saved at a time.
+    for i in 0..1500 {
+        std::fs::write(root.join(i.to_string()), b"").unwrap();
+    }
+    let db = open(d.path());
+    assert_eq!(scan(&db, &root).unwrap(), 1500);
+    let jobs = Jobs::default();
+    db.write_sync(|_| {
+        // Halfway, it waits for its turn to write.
+        let settings = ScanSettings::default();
+        jobs.start(db.clone(), 1, root.clone(), String::new(), settings)?;
+        while jobs.status(1).processed < 999 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&root)?;
+        std::fs::create_dir(&root)?;
+        Ok(())
+    })
+    .unwrap();
+    while jobs.is_running(1) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let st = jobs.status(1);
+    let why = "the storage folder is empty; nothing was marked missing";
+    assert_eq!(
+        (st.state.as_str(), st.error.as_deref()),
+        ("error", Some(why))
+    );
+    assert_eq!(missing(&db), Vec::<String>::new());
+
+    // With nothing left to lose, an empty folder is just that.
+    db.write_sync(|c| Ok(c.execute("UPDATE files SET path_status='missing'", [])?))
+        .unwrap();
+    assert_eq!(scan(&db, &root).unwrap(), 0);
 }
 
 /// What is scanned, tagged or lies above it exists, whatever was the case before.

@@ -7,6 +7,7 @@ use crate::components::{ScanControl, StorageSelect};
 use crate::focus::{focus_in, when_gone};
 use crate::latest::latest;
 use crate::pages::database::DatabaseTab;
+use crate::pages::rules::describe;
 use crate::util::clear_sent;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
@@ -760,6 +761,9 @@ fn action_label(a: &str) -> &str {
         "tag.apply" => "貼標籤",
         "tag.remove" => "移除標籤",
         "tag.batch" => "批次標籤",
+        "tag.rule" => "依規則貼標籤",
+        "tag_rule.create" => "新增標籤規則",
+        "tag_rule.delete" => "刪除標籤規則",
         "field_value.delete" => "刪除標籤值",
         "field_value.merge" => "合併標籤值",
         "field_type.delete" => "刪除欄位",
@@ -800,6 +804,18 @@ fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
         ),
         "passkey.add" => format!("{}（{}）", text("name")?, text("origin")?),
         "passkey.remove" => text("name")?.to_string(),
+        "tag.rule" => {
+            let ids = d["rules"].as_array()?.iter().map(|id| format!("#{id}"));
+            let ids: Vec<String> = ids.collect();
+            let n = d["count"].as_i64()?;
+            format!("規則 {} 貼上 {n} 個標籤", ids.join("、"))
+        }
+        "tag_rule.create" | "tag_rule.delete" => format!(
+            "{} → {}：{}",
+            describe(&serde_json::from_value(d.clone()).ok()?, text("storage")),
+            text("field")?,
+            text("value")?
+        ),
         "group.change" if !d["add_user"].is_null() => format!("加入 {}", text("username")?),
         "group.change" if !d["remove_user"].is_null() => format!("移出 {}", text("username")?),
         "file.forget" => {
@@ -1199,6 +1215,18 @@ mod tests {
         let merged = json!({"field": "角色", "value": "a", "into": 3, "into_value": "b"});
         let want = Some(vec!["角色：a → b".to_string()]);
         assert_eq!(lines("field_value.merge", merged), want);
+        let done = json!({"count": 12, "rules": [3, 5]});
+        assert_eq!(
+            lines("tag.rule", done).unwrap(),
+            ["規則 #3、#5 貼上 12 個標籤"]
+        );
+        let rule = json!({"storage_id": 1, "folder": "A/", "files": true, "folders": false,
+            "test": "extension", "text": "cbz", "field_value_id": 4,
+            "storage": "s", "field": "種類", "value": "漫畫"});
+        assert_eq!(
+            lines("tag_rule.create", rule).unwrap(),
+            ["「s」的「A/」裡副檔名是「cbz」的檔案 → 種類：漫畫"]
+        );
         let joined = json!({"add_user": 3, "username": "eve"});
         assert_eq!(lines("group.change", joined).unwrap(), ["加入 eve"]);
         let left = json!({"remove_user": 3, "username": "eve"});

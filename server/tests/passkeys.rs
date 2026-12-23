@@ -108,6 +108,37 @@ async fn from_adding_one_to_removing_it() {
     assert_eq!(login_status(&env, &device).await, StatusCode::UNAUTHORIZED);
 }
 
+/// Requests for signing in must be small (`DefaultBodyLimit`): these are the
+/// longest key, signature and id, with a signature and certificates of the
+/// device, which some send although we do not ask.
+#[tokio::test]
+async fn the_largest_ones_fit() {
+    use common::authenticator::{b64, bytes, head, text, unb64};
+    let env = setup();
+    let mut a = admin(&env).await;
+    let mut device = Authenticator::new(HERE, -50);
+    device.id = (0..1023u16).map(|i| i as u8).collect();
+    let with = json!({ "password": ADMIN_PASS });
+    let options = post_from(&mut a, HERE, START, with).await.json();
+    let mut new = device.create(&options);
+    let object = unb64(&new["attestation"]);
+    let none = [text("fmt"), text("none"), text("attStmt"), head(5, 0)].concat();
+    assert!(object[1..].starts_with(&none));
+    let sent = [
+        head(5, 3),
+        [text("fmt"), text("packed"), text("attStmt"), head(5, 2)].concat(),
+        [text("sig"), bytes(&[7; 4627])].concat(),
+        [text("x5c"), bytes(&[7; 2048])].concat(),
+        object[1 + none.len()..].to_vec(),
+    ];
+    new["attestation"] = b64(sent.concat()).into();
+    new["name"] = "機".repeat(200).into();
+    assert!(new.to_string().len() > 14 << 10);
+    let r = post_from(&mut a, HERE, LIST, new).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    assert_eq!(login_status(&env, &device).await, StatusCode::OK);
+}
+
 /// The questions are what browsers need to hear, and tell nobody anything.
 #[tokio::test]
 async fn what_the_browser_is_asked() {

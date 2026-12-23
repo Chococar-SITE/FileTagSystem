@@ -27,7 +27,9 @@ impl std::fmt::Display for ApiError {
             (404, "not found") => "找不到項目".to_string(),
             (429, "rate limit exceeded") => "請求太頻繁，請稍後再試".to_string(),
             (0, _) => "連不上伺服器，請檢查網路後再試".to_string(),
-            (s, m) if s >= 500 && m != MOVING => "伺服器發生錯誤，請稍後再試".to_string(),
+            (s, m) if s >= 500 && ![MOVING, NOT_ANSWERING].contains(&m) => {
+                "伺服器發生錯誤，請稍後再試".to_string()
+            }
             (_, m) => crate::util::zh_error(m),
         };
         f.write_str(&friendly)
@@ -625,6 +627,26 @@ pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<(Vec<ValueHit>
     let more = hits.len() > MOST;
     hits.truncate(MOST);
     Ok((hits, more))
+}
+
+pub async fn tag_rules() -> ApiResult<Vec<TagRule>> {
+    json(M::Get, "/api/tag-rules", None).await
+}
+
+pub async fn preview_tag_rule(rule: &TagRuleInput) -> ApiResult<RulePreview> {
+    json(M::Post, "/api/tag-rules/preview", to_value(rule)).await
+}
+
+pub async fn create_tag_rule(rule: &TagRuleInput) -> ApiResult<TagRule> {
+    json(M::Post, "/api/tag-rules", to_value(rule)).await
+}
+
+pub async fn delete_tag_rule(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/tag-rules/{id}"), None).await
+}
+
+pub async fn apply_tag_rule(id: i64) -> ApiResult<CountResponse> {
+    json(M::Post, &format!("/api/tag-rules/{id}/apply"), None).await
 }
 
 // ── administration ───────────────────────────────────────────────────────────

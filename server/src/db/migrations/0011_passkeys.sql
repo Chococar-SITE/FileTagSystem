@@ -1,4 +1,4 @@
--- Schema v10.
+-- Schema v11.
 -- user_passkeys: a passkey (WebAuthn credential) signs its owner in without a
 -- password (§6.5). credential_id and public_key are base64url; neither is a
 -- secret. `origin` is the address it was made at, and the only one it is

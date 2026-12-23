@@ -318,7 +318,11 @@ pub async fn change_password(
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
     let by = session(&state, &jar)?;
-    let changed = state.auth.change_password(by, &req.current, &req.new).await;
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
+    let changed = state
+        .auth
+        .change_password(by, &req.current, &req.new, &ip)
+        .await;
     if matches!(&changed, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
         let (uid, detail) = (Some(p.user_id), json!({"password_change": true}));
         record(&state, uid, audit::LOGIN_FAIL, detail, (&headers, peer)).await?;
