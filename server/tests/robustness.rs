@@ -618,7 +618,9 @@ fn an_unmounted_disk_loses_no_tagged_items() {
     assert_eq!(missing(&db), Vec::<String>::new());
 }
 
-/// Nor does one that is unmounted while it is being scanned.
+/// Nor does one that is unmounted while it is being scanned. (Windows lists a
+/// folder with all that a scan asks for, so none of this one would be missed.)
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_that_goes_away_during_a_scan_loses_nothing() {
     let d = tempfile::tempdir().unwrap();
