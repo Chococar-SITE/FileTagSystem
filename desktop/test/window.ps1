@@ -3,6 +3,7 @@
 # of that does not work. The pictures are also printed, small, into the log.
 param([Parameter(Mandatory)] $Program, [Parameter(Mandatory)] $Pictures)
 $ErrorActionPreference = 'Stop'
+chcp.com 65001 | Out-Null
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type @'
@@ -194,7 +195,8 @@ try {
   Click ($r.R / $k / 2) (($r.B / $k - 26) / 2 + 6)
   Start-Sleep 4; Shot 'dialog'
   [void][Win]::Type($library); Start-Sleep 1
-  Key 0x0D 0x1C
+  # Goes there first, and takes it the second time.
+  Key 0x0D 0x1C; Start-Sleep 2; Key 0x0D 0x1C
   $chosen = Wait-Log '資料夾已開啟' 15
   Start-Sleep 1; Shot 'chosen'
   Check $chosen 'a folder chosen with the button and the dialog of the system'

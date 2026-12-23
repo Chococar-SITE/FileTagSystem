@@ -20,7 +20,7 @@ jobs:
   windows:
     name: Build, open the window, take pictures
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     defaults:
       run:
         shell: pwsh
@@ -38,6 +38,22 @@ jobs:
           workspaces: desktop
           # The window may fail to appear; what was compiled is still good.
           cache-on-failure: true
+      - name: Start to fetch the input method of Taiwan
+        working-directory: .
+        run: |
+          @'
+          $ErrorActionPreference = 'Continue'
+          & {
+            Get-Service wuauserv, bits, dosvc | Format-Table Name, Status, StartType
+            Set-Service wuauserv -StartupType Manual; Start-Service wuauserv
+            $t = Get-Date
+            Add-WindowsCapability -Online -Name 'Language.Basic~~~zh-TW~0.0.1.0'
+            "took $((Get-Date) - $t)"
+            Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-TW*'
+          } *>&1 | Out-File $env:RUNNER_TEMP\ime.log
+          'x' | Out-File $env:RUNNER_TEMP\ime.done
+          '@ | Out-File $env:RUNNER_TEMP\ime.ps1
+          Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$env:RUNNER_TEMP\ime.ps1" -WindowStyle Hidden
       # GPUI's build script compiles the shaders with fxc.exe, which it finds
       # in the Windows SDK; the linker's settings are in .cargo/config.toml.
       - name: Build
@@ -59,14 +75,15 @@ jobs:
           # With a mark at the front and CRLF, which every Notepad understands.
           $text = (Get-Content README.txt -Raw) -replace "`r?`n", "`r`n"
           [IO.File]::WriteAllText("$PWD\dist\README.txt", $text, [Text.UTF8Encoding]::new($true))
-      # Microsoft Bopomofo, to see where its list of candidates appears. The
-      # program itself does not need it, so the test goes on without.
+      # Microsoft Bopomofo, to see where its list of candidates appears. Comes
+      # from Windows Update, which takes its time. The program itself does not
+      # need it, so the test goes on without.
       - name: Input method of Taiwan
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 25
         run: |
-          Get-WindowsCapability -Online -Name 'Language.*zh-TW*' | Format-Table Name, State -AutoSize
-          Add-WindowsCapability -Online -Name 'Language.Basic~~~zh-TW~0.0.1.0' | Format-List
+          while (-not (Test-Path $env:RUNNER_TEMP\ime.done)) { Start-Sleep 5 }
+          Get-Content $env:RUNNER_TEMP\ime.log
           $list = Get-WinUserLanguageList
           $list.Add('zh-Hant-TW')
           Set-WinUserLanguageList $list -Force
