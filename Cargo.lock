@@ -1390,6 +1390,7 @@ dependencies = [
  "image",
  "libc",
  "postgres-protocol",
+ "qrcode",
  "rand 0.10.5",
  "rcgen",
  "reqwest",

@@ -117,7 +117,7 @@ impl Server {
         write!(
             s,
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookies}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+             Origin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -183,9 +183,67 @@ fn commands_work_beside_a_running_server() {
     assert_eq!(server.sign_in(PASSWORD).0, 401);
     assert_eq!(server.sign_in(new).0, 200);
 
+    // No address, no code.
+    assert!(!said.contains("One-time code"), "{said}");
+
+    // A bad address, or anything else that is unclear, changes nothing.
+    for args in [
+        &["admin", "http://files.example"][..],
+        &["admin", "https://10.0.0.1"],
+        &["admin", "https://files.example/x"],
+        &["admin", "https://files.example/x:80"],
+        &["admin", "https://files.example?x"],
+        &["admin", "https://files.example#x"],
+        &["admin", "https://files.example\\x"],
+        &["admin", "https://me@files.example"],
+        &["admin", "https://files example"],
+        &["admin", "https://files.example:80:80"],
+        &["admin", "https://"],
+        &["admin", "files.example"],
+        &["https://a.example", "https://b.example"],
+    ] {
+        let out = server.run(&[&["recover-admin"], args].concat());
+        assert_eq!(code(&out), 1, "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+    }
+    assert_eq!(server.sign_in(new).0, 200);
+
+    // Good ones; the code counts at once.
+    let mut codes = Vec::new();
+    for (args, address) in [
+        (
+            &["admin", "https://files.example/"][..],
+            "https://files.example",
+        ),
+        (&["http://localhost:8080"], "http://localhost:8080"),
+    ] {
+        let out = server.run(&[&["recover-admin"], args].concat());
+        assert_eq!(code(&out), 0, "{out:?}");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let link = format!("  {address}/passkey#");
+        let link = said.lines().find_map(|l| l.strip_prefix(&link));
+        let link = link.expect("a link").to_string();
+        assert_eq!(link.len(), 20, "{said}");
+        let words = said.split_whitespace();
+        let typed = words.clone().find(|w| w.replace('-', "") == link);
+        assert_eq!(typed.expect("the code").len(), 23, "{said}");
+        // Only for people: this output goes to a file.
+        assert!(!said.contains('\x1b') && !said.contains('█'), "{said}");
+        assert!(said.find("One-time code") < said.find("new password"));
+        codes.push(link);
+    }
+    assert_eq!(server.sign_in(new).0, 401, "a new password as well");
+    for (typed, want) in [(&codes[0], 400), (&codes[1], 200)] {
+        let body = json!({ "code": typed });
+        let r = server.post("/api/auth/passkey/code/start", "", body);
+        assert_eq!(r.0, want, "the later one replaces the earlier");
+    }
+
     server.child.kill().unwrap();
     server.child.wait().unwrap();
     assert_eq!(code(&server.run(&["healthcheck"])), 1);
+    let out = server.run(&["recover-admin", "admin", "https://files.example"]);
+    assert_eq!(code(&out), 0, "{out:?}");
 }
 
 /// A command must find the database there is, not make one, nor a key.
