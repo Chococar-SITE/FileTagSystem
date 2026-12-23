@@ -4,10 +4,11 @@
 //! `Origin` and `Host` are whatever a client likes to send. `admin` on a
 //! storage or folder has nothing to do with it.
 
+use super::{get_user, revoke_sessions, set_password_hash};
 use crate::audit;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
-use crate::perm::is_system_admin;
+use crate::perm::{is_system_admin, system_admins};
 use rusqlite::OptionalExtension;
 
 /// `settings.admin_passkey`.
@@ -62,6 +63,29 @@ pub fn turn_on(c: &Connection, by: i64) -> Result<()> {
     set_state(c, State::On)?;
     let detail = Some(serde_json::json!({ "state": "on" }));
     audit::log(c, Some(by), audit::ADMIN_PASSKEY, None, None, detail)
+}
+
+/// The way back, from the terminal only: administrators sign in with their
+/// passwords again. If it was in force, only `keep` can. A password that has
+/// opened nothing for long may have leaked long ago, so the others get one that
+/// nobody knows (`hash`). Returns their names.
+pub fn turn_off(c: &Connection, keep: i64, hash: &str) -> Result<Vec<String>> {
+    let before = state(c)?;
+    if before == State::Off {
+        return Ok(Vec::new());
+    }
+    set_state(c, State::Off)?;
+    let detail = Some(serde_json::json!({ "state": "off" }));
+    audit::log(c, None, audit::ADMIN_PASSKEY, None, None, detail)?;
+    let mut names = Vec::new();
+    if before == State::On {
+        for uid in system_admins(c)?.into_iter().filter(|uid| *uid != keep) {
+            set_password_hash(c, uid, hash)?;
+            revoke_sessions(c, uid)?;
+            names.push(get_user(c, uid)?.username);
+        }
+    }
+    Ok(names)
 }
 
 pub fn has_passkey(c: &Connection, uid: i64) -> Result<bool> {

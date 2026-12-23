@@ -445,7 +445,7 @@ async fn who_gets_an_account_back_gets_it_alone() {
     add_passkey(&mut a, ADMIN_PASS, &mut device).await;
     let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
     env.db
-        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
+        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", Some(&hash)))
         .unwrap();
     assert_eq!(login_status(&env, &device).await, refused);
     assert_eq!(a.get("/api/auth/me").await.status, refused);
@@ -821,7 +821,7 @@ async fn when_a_code_is_no_longer_valid() {
             "issuer no administrator" => no_admin(eve),
             "issuer recovered" => env
                 .db
-                .write_tx_sync(|c| filetag_server::auth::recover_admin(c, &name, "x").map(drop))
+                .write_tx_sync(|c| filetag_server::auth::recover_admin(c, &name, None).map(drop))
                 .unwrap(),
             _ => {
                 let mut by = Client::new(&env);

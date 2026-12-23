@@ -271,6 +271,30 @@ async fn a_password_alone_makes_no_administrator() {
     }
 }
 
+/// What a later administrator gets instead: a one-time code.
+#[tokio::test]
+async fn a_code_makes_the_first_passkey() {
+    let env = setup();
+    let (mut a, _) = admin_by_passkey(&env).await;
+    let ben = new_user(&mut a, "ben").await;
+    grant_admin(&mut a, ("user", ben), ("system", None)).await;
+    let issue = |c: &_| filetag_server::auth::issue_code(c, ben, Some(1));
+    let code = json!({ "code": env.db.write_tx_sync(|c| issue(c)).unwrap() });
+    let mut c = Client::new(&env);
+    let start = "/api/auth/passkey/code/start";
+    let r = post_from(&mut c, HERE, start, code.clone()).await;
+    let mut device = Authenticator::new(HERE, -7);
+    let mut made = device.create(&r.json()["options"]);
+    made["code"] = code["code"].clone();
+    let r = post_from(&mut c, HERE, "/api/auth/passkey/code", made).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(me(&mut c).await, told("yes", true));
+    let r = passkey_login(&mut Client::new(&env), &device).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = Client::new(&env).login("ben", PASS).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
 /// Asked for with the password while that was enough, made when it no longer is.
 #[tokio::test]
 async fn a_passkey_begun_before_is_refused_after() {
