@@ -3,7 +3,7 @@
 use crate::api;
 use crate::pages::sleep;
 use crate::pages::{
-    AccountPage, AdminPage, BrowserPage, FolderPlace, LoginPage, MissingPage, SearchPage,
+    AccountPage, AdminPage, BrowserPage, CodePage, FolderPlace, LoginPage, MissingPage, SearchPage,
     SearchPlace, SetupPage, TagsPage,
 };
 use crate::places::{address, address_shown, Places};
@@ -192,7 +192,10 @@ pub fn vocab() -> Vocab {
 #[component]
 pub fn App() -> impl IntoView {
     let user = RwSignal::new(None::<User>);
-    let checked = RwSignal::new(false);
+    // For somebody who cannot sign in, so before the login page; and also for
+    // somebody who is signed in, maybe as another user.
+    let with_code = window().location().pathname().as_deref() == Ok("/passkey");
+    let checked = RwSignal::new(with_code);
     let unreachable = RwSignal::new(None::<String>);
     let new_server = RwSignal::new(false);
     let session = Session {
@@ -268,7 +271,9 @@ pub fn App() -> impl IntoView {
                     {move || unreachable.get().map_or_else(|| "載入中…".to_string(), |e| format!("{e}（自動重試中…）"))}
                 </div>
             }>
-                <Show when=move || user.get().is_some() fallback=move || if new_server.get() {
+                <Show when=move || user.get().is_some() && !with_code fallback=move || if with_code {
+                    view! { <CodePage/> }.into_any()
+                } else if new_server.get() {
                     view! { <SetupPage needed=new_server/> }.into_any()
                 } else {
                     view! { <LoginPage/> }.into_any()

@@ -76,7 +76,7 @@ impl Challenges {
         used.insert(start.to_vec(), ends).is_none()
     }
 
-    fn issue(&self, purpose: &str) -> String {
+    pub fn issue(&self, purpose: &str) -> String {
         B64URL.encode(self.issue_at(purpose, now()))
     }
 
@@ -158,7 +158,7 @@ pub fn list_passkeys(c: &Connection, uid: i64) -> Result<Vec<PasskeyInfo>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn valid_name(name: &str) -> Result<&str> {
+pub(super) fn valid_name(name: &str) -> Result<&str> {
     let name = name.trim();
     if name.is_empty() {
         return Err(Error::invalid("name required"));
@@ -204,8 +204,11 @@ pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
 }
 
 /// Removes all of an account's, for whoever gets it back to its owner: one of
-/// them may be somebody else's. Returns how many there were.
+/// them may be somebody else's. Returns how many there were. The one-time code
+/// first: with PostgreSQL, one being used just now is waited for, and its
+/// passkey removed as well.
 pub fn clear_passkeys(c: &Connection, uid: i64) -> Result<usize> {
+    c.execute("DELETE FROM passkey_codes WHERE user_id=?", [uid])?;
     Ok(c.execute("DELETE FROM user_passkeys WHERE user_id=?", [uid])?)
 }
 
@@ -300,7 +303,7 @@ impl Auth {
         with: &PasskeyStart,
         ip: &str,
     ) -> Result<Value> {
-        let domain = domain(origin)?;
+        domain(origin)?;
         let uid = by.uid;
         self.db
             .read(move |c| policy::password_is_enough_to_add(c, uid))
@@ -309,59 +312,35 @@ impl Auth {
         if self.twofa_enabled(uid).await? {
             self.confirm_twofa(uid, &with.code).await?;
         }
+        let challenge = self.challenges.issue(&to_add(origin, by));
         let here = origin.to_string();
-        let (name, created_at, ids) = self
-            .db
-            .read(move |c| {
-                let sql = "SELECT username, COALESCE(created_at, '') FROM users WHERE id=?";
-                let (name, at): (String, String) =
-                    c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                has_room(c, uid)?;
-                let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=? AND origin=?";
-                let ids: Vec<String> = c
-                    .prepare(sql)?
-                    .query_map(params![uid, here], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                Ok((name, at, ids))
-            })
-            .await?;
-        let entry = |id: String| json!({ "type": "public-key", "id": id });
-        Ok(json!({
-            "rp": { "id": domain, "name": "FileTag" },
-            "user": {
-                "id": B64URL.encode(user_handle(uid, &created_at)),
-                "name": name,
-                "displayName": name,
-            },
-            "challenge": self.challenges.issue(&to_add(origin, by)),
-            "pubKeyCredParams": ALGORITHMS.map(|alg| json!({ "type": "public-key", "alg": alg })),
-            "timeout": TTL * 1000,
-            // Not twice on the same device. One made at another port does not
-            // work here, so the device may replace it.
-            "excludeCredentials": ids.into_iter().map(entry).collect::<Vec<_>>(),
-            "authenticatorSelection": {
-                "residentKey": "required",
-                "requireResidentKey": true,
-                "userVerification": "required",
-            },
-            "attestation": "none",
-        }))
+        self.db
+            .read(move |c| new_options(c, &here, uid, true, challenge))
+            .await
     }
 
-    pub async fn add_passkey(&self, origin: &str, by: &Claims, new: &NewPasskey) -> Result<()> {
-        let name = valid_name(&new.name)?.to_string();
+    /// What the browser made, if that was for this purpose.
+    pub(super) fn check_new_passkey(
+        &self,
+        origin: &str,
+        new: &NewPasskey,
+        purpose: &str,
+    ) -> Result<Credential> {
         let refused = |why| {
             tracing::info!("new passkey refused: {why}");
             Error::invalid("the passkey could not be checked; try again")
         };
         let answer = webauthn::registration(new, origin).map_err(refused)?;
-        if !self
-            .challenges
-            .redeem(&answer.challenge, &to_add(origin, by))
-        {
+        if !self.challenges.redeem(&answer.challenge, purpose) {
             return Err(refused("challenge: too old, used before, or not ours"));
         }
-        let (by, key) = (by.clone(), answer.about);
+        Ok(answer.about)
+    }
+
+    pub async fn add_passkey(&self, origin: &str, by: &Claims, new: &NewPasskey) -> Result<()> {
+        let name = valid_name(&new.name)?.to_string();
+        let key = self.check_new_passkey(origin, new, &to_add(origin, by))?;
+        let by = by.clone();
         self.db
             .write_tx(move |c| {
                 // The password was reset, the account deactivated, or this
@@ -373,31 +352,7 @@ impl Auth {
                 // Again: this may have come into force, or the account become
                 // an administrator, since it was asked for.
                 policy::password_is_enough_to_add(c, uid)?;
-                has_room(c, uid)?;
-                c.insert(
-                    "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
-                                               origin, backup_eligible, sign_count, name)
-                     VALUES (?,?,?,?,?,?,?,?)",
-                    params![
-                        uid,
-                        key.id,
-                        key.algorithm,
-                        key.public_key,
-                        key.origin,
-                        key.backup_eligible,
-                        key.sign_count,
-                        name
-                    ],
-                )
-                .map_err(|e| match e {
-                    rusqlite::Error::SqliteFailure(f, _)
-                        if f.code == rusqlite::ErrorCode::ConstraintViolation =>
-                    {
-                        Error::conflict("this passkey exists already")
-                    }
-                    e => e.into(),
-                })?;
-                policy::passkey_stored(c, uid, &key.origin)?;
+                insert_passkey(c, uid, &key, &name)?;
                 c.execute(
                     "UPDATE user_sessions SET passkey_at=CURRENT_TIMESTAMP WHERE id=?",
                     [&by.sid],
@@ -419,6 +374,78 @@ impl Auth {
 fn domain(origin: &str) -> Result<&str> {
     passkey_domain(origin)
         .ok_or_else(|| Error::invalid("passkeys need https and a name instead of an IP address"))
+}
+
+/// What to ask the browser for, for a new passkey of `uid`. `adds`: next to
+/// those there are, not in place of them.
+pub(super) fn new_options(
+    c: &Connection,
+    origin: &str,
+    uid: i64,
+    adds: bool,
+    challenge: String,
+) -> Result<Value> {
+    let sql = "SELECT username, COALESCE(created_at, '') FROM users WHERE id=?";
+    let (name, created_at): (String, String) =
+        c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut ids: Vec<String> = Vec::new();
+    if adds {
+        has_room(c, uid)?;
+        let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=? AND origin=?";
+        ids = c
+            .prepare(sql)?
+            .query_map(params![uid, origin], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    let entry = |id: String| json!({ "type": "public-key", "id": id });
+    Ok(json!({
+        "rp": { "id": domain(origin)?, "name": "FileTag" },
+        "user": {
+            "id": B64URL.encode(user_handle(uid, &created_at)),
+            "name": name,
+            "displayName": name,
+        },
+        "challenge": challenge,
+        "pubKeyCredParams": ALGORITHMS.map(|alg| json!({ "type": "public-key", "alg": alg })),
+        "timeout": TTL * 1000,
+        // Not twice on the same device. One made at another port does not
+        // work here, so the device may replace it.
+        "excludeCredentials": ids.into_iter().map(entry).collect::<Vec<_>>(),
+        "authenticatorSelection": {
+            "residentKey": "required",
+            "requireResidentKey": true,
+            "userVerification": "required",
+        },
+        "attestation": "none",
+    }))
+}
+
+pub(super) fn insert_passkey(c: &Connection, uid: i64, key: &Credential, name: &str) -> Result<()> {
+    has_room(c, uid)?;
+    c.insert(
+        "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
+                                   origin, backup_eligible, sign_count, name)
+         VALUES (?,?,?,?,?,?,?,?)",
+        params![
+            uid,
+            key.id,
+            key.algorithm,
+            key.public_key,
+            key.origin,
+            key.backup_eligible,
+            key.sign_count,
+            name
+        ],
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Error::conflict("this passkey exists already")
+        }
+        e => e.into(),
+    })?;
+    policy::passkey_stored(c, uid, &key.origin)
 }
 
 fn has_room(c: &Connection, uid: i64) -> Result<()> {

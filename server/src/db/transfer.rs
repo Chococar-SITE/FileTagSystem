@@ -25,6 +25,7 @@ const TABLES: &[Table] = &[
     ("user_2fa", 1, "id, user_id, totp_secret, is_enabled, created_at, last_used_step"),
     ("user_backup_codes", 1, "id, user_id, code_hash, used_at, created_at"),
     ("user_passkeys", 1, "id, user_id, credential_id, algorithm, public_key, origin, backup_eligible, sign_count, name, created_at, last_used_at"),
+    ("passkey_codes", 1, "user_id, code_hash, issued_by, expires_at"),
     ("refresh_tokens", 1, "id, user_id, token_hash, family_id, expires_at, revoked_at, created_at"),
     ("user_sessions", 1, "id, user_id, created_at, last_seen_at, ip, user_agent, revoked_at, passkey_at"),
     ("permissions", 1, "id, principal_type, principal_id, resource_type, resource_id, can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, created_at, can_transcode"),
@@ -202,6 +203,7 @@ mod tests {
                  INSERT INTO user_2fa(user_id,totp_secret,is_enabled,last_used_step) VALUES (2,'k:c',TRUE,99);
                  INSERT INTO user_backup_codes(user_id,code_hash,used_at) VALUES (2,'c1',CURRENT_TIMESTAMP),(2,'c2',NULL);
                  INSERT INTO user_passkeys(user_id,credential_id,algorithm,public_key,origin,backup_eligible,sign_count,name) VALUES (2,'id',-7,'key','https://a.example',TRUE,4294967295,'手機');
+                 INSERT INTO passkey_codes VALUES (2,'h',NULL,'2030-01-01 00:00:00'),(6,'i',2,'2030-01-01 00:00:00');
                  INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES (2,'t','fam','2030-01-01T00:00:00Z');
                  INSERT INTO user_sessions(id,user_id,ip,passkey_at) VALUES ('fam',2,'::1',CURRENT_TIMESTAMP);
                  INSERT INTO settings VALUES ('admin_passkey','new');

@@ -29,6 +29,10 @@ pub const STORAGE_DELETE: &str = "storage.delete";
 pub const TWOFA_CHANGE: &str = "2fa.change";
 pub const PASSKEY_ADD: &str = "passkey.add";
 pub const PASSKEY_REMOVE: &str = "passkey.remove";
+/// A one-time code was made for an account; by nobody: at the terminal.
+pub const PASSKEY_CODE: &str = "passkey.code";
+/// A passkey was made with one.
+pub const PASSKEY_RECOVER: &str = "passkey.recover";
 /// Administrators sign in only with a passkey from now on.
 pub const ADMIN_PASSKEY: &str = "admin.passkey";
 pub const PASSWORD_CHANGE: &str = "user.password";

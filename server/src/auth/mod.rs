@@ -3,6 +3,8 @@
 //! Passkeys (§6.5) are an alternative to password and code.
 
 mod cbor;
+mod codes;
+pub use codes::issue_code;
 mod jwt;
 mod oauth;
 mod passkey;

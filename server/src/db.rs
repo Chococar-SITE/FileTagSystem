@@ -77,6 +77,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         include_str!("db/migrations/0011_passkeys.sql"),
     ),
     (
+        12,
+        "0012_passkey_codes.sql",
+        include_str!("db/migrations/0012_passkey_codes.sql"),
+    ),
+    (
         13,
         "0013_admin_passkey.sql",
         include_str!("db/migrations/0013_admin_passkey.sql"),
@@ -95,6 +100,11 @@ const PG_MIGRATIONS: &[(i64, &str, &str)] = &[
         11,
         "0011_passkeys.sql",
         include_str!("db/postgres/0011_passkeys.sql"),
+    ),
+    (
+        12,
+        "0012_passkey_codes.sql",
+        include_str!("db/postgres/0012_passkey_codes.sql"),
     ),
     (
         13,
