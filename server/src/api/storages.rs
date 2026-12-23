@@ -117,8 +117,6 @@ async fn require_root_change(state: &AppState, p: &Principal, id: i64) -> ApiRes
     if state.jobs.is_running(id) {
         return Err(Error::conflict("a scan is running; cancel it first").into());
     }
-    // A cancelled one that still waits for the old disk is not in the way.
-    state.jobs.forget(id);
     Ok(())
 }
 
@@ -150,6 +148,7 @@ pub async fn update(
         .map(catalog::validate_scan_settings)
         .transpose()?;
     let uid = p.user_id;
+    let moved = root.is_some();
     let st = state
         .db
         .write_tx(move |c| {
@@ -168,6 +167,10 @@ pub async fn update(
             catalog::get_storage(c, id)
         })
         .await?;
+    if moved {
+        // One cancelled while it waits for the old disk is not in the way.
+        state.jobs.forget(id);
+    }
     Ok(axum::Json(st))
 }
 
@@ -200,6 +203,7 @@ pub async fn set_root(
             )
         })
         .await?;
+    state.jobs.forget(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
