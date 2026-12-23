@@ -244,6 +244,9 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/providers", get(auth::providers))
         .route("/auth/oauth/{provider}", get(auth::oauth_start))
         .route("/auth/oauth/{provider}/callback", get(auth::oauth_callback))
+        // For the routes above: anybody can send these, and what has come of
+        // an unfinished one is kept in memory.
+        .layer(DefaultBodyLimit::max(16 << 10))
         // storages
         .route("/storages", get(storages::list).post(storages::create))
         .route(
