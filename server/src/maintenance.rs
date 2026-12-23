@@ -223,6 +223,10 @@ pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::erro
         if !due || jobs.is_running(st.id) || jobs.gave_up_within(st.id, interval) {
             continue;
         }
+        // Looking at a dead disk would stop all upkeep, of other storages too.
+        if jobs.hangs(st.id) {
+            continue;
+        }
         // Not checked here: if the folder is gone, the scan reports it, where
         // people look, and is not tried again on every tick.
         let root = catalog::provider(&st).map(|p| p.root().to_path_buf());
