@@ -14,12 +14,14 @@ pub fn Thumb(src: Option<String>, is_dir: bool, #[prop(optional)] big: bool) -> 
             let _ = img.remove_attribute("src");
         }
     });
+    // They may take the server seconds, on all the connections a browser opens:
+    // what is clicked on goes first (before `src`, which starts the loading).
     move || {
         if failed.get() {
             view! { <span class="icon" class:big=big>{if is_dir { "📁" } else { "📄" }}</span> }
                 .into_any()
         } else {
-            view! { <img node_ref=img src=src.clone() loading="lazy" alt="" on:error=move |_| failed.set(true)/> }
+            view! { <img node_ref=img fetchpriority="low" loading="lazy" src=src.clone() alt="" on:error=move |_| failed.set(true)/> }
             .into_any()
         }
     }
