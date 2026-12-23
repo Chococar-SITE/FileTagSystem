@@ -79,20 +79,22 @@ fn is_snapshot(p: &Path, ext: &str) -> bool {
 /// not by uptime: a server that keeps restarting would otherwise replace a
 /// week of history with copies from the last few minutes.
 pub fn backup_due(dir: &Path) -> bool {
-    let newest = std::fs::read_dir(dir)
+    // Without those from the future: written while the clock was ahead, they
+    // would hide how old the others are until it has caught up.
+    let age = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| is_snapshot(&e.path(), ".db"))
-        .filter_map(|e| e.metadata().ok()?.modified().ok())
-        .max();
-    // A time in the future (clock set back) counts as old.
-    newest.is_none_or(|t| t.elapsed().map_or(true, |age| age >= 24 * HOUR))
+        .filter_map(|e| e.metadata().ok()?.modified().ok()?.elapsed().ok())
+        .min();
+    age.is_none_or(|age| age >= 24 * HOUR)
 }
 
 /// Writes a consistent snapshot of the live database to
 /// `dir/filetag-<stamp>.db` with `VACUUM INTO` (a reader connection, so
-/// writers are not blocked), owner-only on Unix, then keeps the newest `keep`.
+/// writers are not blocked), owner-only on Unix, then keeps it and the newest
+/// of the others, `keep` in all.
 pub fn backup(
     db: &Db,
     dir: &Path,
@@ -120,9 +122,9 @@ pub fn backup(
     let path = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
     db.read_sync(|c| crate::db::snapshot(c, &path))?;
     let mut snaps = files()?;
-    snaps.retain(|p| is_snapshot(p, ".db"));
+    snaps.retain(|p| is_snapshot(p, ".db") && *p != path);
     snaps.sort(); // stamps sort chronologically
-    let excess = snaps.len().saturating_sub(keep);
+    let excess = snaps.len().saturating_sub(keep.saturating_sub(1));
     for old in &snaps[..excess] {
         let _ = std::fs::remove_file(old);
     }
@@ -308,6 +310,36 @@ mod tests {
         }
         assert!(backup_due(&dir));
         assert!(backup_due(&d.path().join("none-yet")));
+    }
+
+    /// Snapshots stamped while the clock was ahead neither make every check
+    /// write another copy nor push out the one just written.
+    #[test]
+    fn a_clock_that_was_ahead_does_not_wear_out_the_backups() {
+        let (d, db) = test_db();
+        let dir = d.path().join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (now, real_now) = (clock::now(), SystemTime::now());
+        let ahead = dir.join("filetag-29990101-000000.db");
+        let by_hand = dir.join("filetag-before-upgrade.db");
+        for (p, modified) in [
+            (&ahead, real_now + 8 * HOUR),
+            (&by_hand, real_now - 48 * HOUR),
+        ] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(modified).unwrap();
+        }
+        assert!(backup_due(&dir), "the newest real one is two days old");
+        let new = backup(&db, &dir, 3, now).unwrap();
+        assert!(!backup_due(&dir), "there is one from just now");
+        assert!(new.exists() && ahead.exists() && by_hand.exists());
+
+        let newer = backup(&db, &dir, 1, now + clock::Duration::seconds(1)).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(left, [newer]);
     }
 
     /// A full disk, say. What is left of the attempt would keep it full.
