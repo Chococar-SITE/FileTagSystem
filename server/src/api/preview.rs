@@ -6,7 +6,7 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
-use crate::disk::answers;
+use crate::disk::{answers, finished};
 use crate::error::Error;
 use crate::models::Action;
 use crate::storage::{open_permitted, FileInfo};
@@ -638,6 +638,7 @@ async fn archive_at(
                     is_dir: e.is_dir(),
                 });
             }
+            finished();
             for (e, name) in out.iter_mut().zip(crate::text::decode_names(names)) {
                 e.name.reserve(name.len());
                 let parts = name.split(['/', '\\']);
@@ -757,13 +758,14 @@ async fn thumb_for(
     }
     let rules = state.resolver(p, sid).await?;
     let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
-    let picture = state.disks.at(&st.root_path).picture().await?;
+    let size = (source.size.max(0) as u64).min(THUMB_INPUT_LIMIT);
+    let picture = state.disks.at(&st.root_path).picture(size).await?;
     let (buf, same, picture) = state
         .files(sid, move |prov| {
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             let (file, fi) = open_permitted(prov, &source.path, may)?;
-            let mut buf = Vec::new();
-            let mut file = file.take(THUMB_INPUT_LIMIT);
+            let mut buf = Vec::with_capacity(size as usize);
+            let mut file = file.take(size);
             while file.by_ref().take(1 << 20).read_to_end(&mut buf)? > 0 {
                 answers();
             }
