@@ -436,7 +436,7 @@ fn TextPreview(sid: i64, path: String) -> impl IntoView {
         async move { api::preview_text(sid, &p).await }
     });
     move || match text.get() {
-        None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+        None => view! { <p class="hint soon">"載入中…"</p> }.into_any(),
         Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
         Some(Ok(t)) => view! {
             <pre class="pv-text">{t.text}</pre>
@@ -453,7 +453,7 @@ fn ArchivePreview(sid: i64, path: String) -> impl IntoView {
         async move { api::preview_archive(sid, &p).await }
     });
     move || match list.get() {
-        None => view! { <p class="hint">"載入中…"</p> }.into_any(),
+        None => view! { <p class="hint soon">"載入中…"</p> }.into_any(),
         Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
         Some(Ok(l)) => {
             let shown = l.entries.len();
