@@ -1,0 +1,74 @@
+name: Desktop trial (Windows)
+
+# A trial that is never merged: builds the desktop program and looks whether
+# its window really appears on Windows. Runs for this one branch only.
+on:
+  push:
+    branches: [claude/desktop-windows-trial]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-trial
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Build, open the window, take pictures
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          # The oldest that GPUI 0.3.0 compiles with.
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: desktop
+          # The window may fail to appear; what was compiled is still good.
+          cache-on-failure: true
+      # GPUI's build script compiles the shaders with fxc.exe, which it finds
+      # in the Windows SDK; the linker's settings are in .cargo/config.toml.
+      - name: Build
+        run: cargo build --release --locked
+      - name: What the program needs from Windows
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $exe = 'target\release\filetag-desktop.exe'
+          "size: $((Get-Item $exe).Length)"
+          & $dumpbin /nologo /headers $exe | Select-String 'size of stack reserve', 'subsystem \('
+          $dlls = & $dumpbin /nologo /dependents $exe | Select-String '^\s+\S+\.dll$' | ForEach-Object { $_.Line.Trim() }
+          "libraries: $($dlls -join ' ')"
+          if ($dlls -match '^(vcruntime|msvcp|ucrtbase|api-ms-win-crt)') { throw 'needs the C runtime of Visual Studio' }
+      - name: Put the program together
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target\release\filetag-desktop.exe dist\FileTag.exe
+          # With a mark at the front and CRLF, which every Notepad understands.
+          $text = (Get-Content README.txt -Raw) -replace "`r?`n", "`r`n"
+          [IO.File]::WriteAllText("$PWD\dist\README.txt", $text, [Text.UTF8Encoding]::new($true))
+      - name: Open the window and look
+        timeout-minutes: 12
+        run: ./test/window.ps1 -Program dist\FileTag.exe -Pictures pictures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FileTag-Windows-trial
+          path: desktop/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: FileTag-Windows-pictures
+          path: desktop/pictures/

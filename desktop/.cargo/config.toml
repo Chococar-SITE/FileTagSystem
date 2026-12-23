@@ -1,0 +1,4 @@
+# The C runtime goes into the program: a fresh Windows has none. The main
+# thread, which draws, gets 8 MB of stack instead of 1.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/STACK:8388608"]
