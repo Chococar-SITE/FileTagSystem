@@ -37,6 +37,22 @@ pub fn png(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
+/// Whoever opens the file `path` hangs, until this is dropped: somebody has a
+/// lease on it, and does not give it back.
+#[cfg(target_os = "linux")]
+pub fn lease(path: impl AsRef<std::path::Path>) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    // SAFETY: neither touches any memory. The kernel asks for the lease back
+    // with a signal, which would end this program.
+    let leased = unsafe {
+        libc::signal(libc::SIGIO, libc::SIG_IGN);
+        libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
+    };
+    assert_eq!(leased, 0, "{}", std::io::Error::last_os_error());
+    file
+}
+
 pub fn setup_with(f: impl FnOnce(&mut Config)) -> Env {
     setup_state(f, |_| {})
 }

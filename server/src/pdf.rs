@@ -6,6 +6,7 @@
 //! program draws the page: it may take [`MEMORY`], is ended when it takes too
 //! long, and has nothing to do with the database.
 
+use crate::disk::Disk;
 use crate::error::{Error, Result};
 use crate::transcode::{command, picture, PICTURE_TIME};
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -15,6 +16,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 /// The first argument that makes `filetag-server` draw what it reads.
@@ -27,14 +29,20 @@ const MEMORY: isize = 384 << 20;
 /// Pixels on the longer side, see [`crate::transcode::FRAME`].
 const SIZE: f32 = 512.0;
 
-/// Draws the first page of `file`, with `program`: ourselves.
-pub async fn first_page(program: &Path, file: File) -> Result<Vec<u8>> {
-    if file.metadata()?.len() > MAX_FILE {
+/// Draws the first page of `file`, of `size` bytes and on `disk`, with
+/// `program`: ourselves.
+pub async fn first_page(
+    program: &Path,
+    file: File,
+    size: i64,
+    disk: &Arc<Disk>,
+) -> Result<Vec<u8>> {
+    if size > MAX_FILE as i64 {
         return Err(Error::invalid("the PDF is too large"));
     }
     let mut c = command(program);
     c.arg(COMMAND).stdin(file);
-    let page = picture(c, Instant::now() + PICTURE_TIME).await?;
+    let page = picture(c, Instant::now() + PICTURE_TIME, disk).await?;
     page.ok_or_else(|| Error::invalid("the PDF cannot be drawn"))
 }
 

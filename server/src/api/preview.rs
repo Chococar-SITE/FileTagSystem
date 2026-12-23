@@ -6,11 +6,11 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
+use crate::disk::{answers, finished, Disk};
 use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::perm::Resolver;
 use crate::storage::{open_permitted, FileInfo, Provider};
-use crate::transcode::PICTURE_TIME;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -21,9 +21,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::fs::File;
-use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
-use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +48,7 @@ struct Metered<R> {
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
+        answers();
         match self.left.get().checked_sub(n as u64) {
             Some(rest) if rest > 0 => {
                 self.left.set(rest);
@@ -642,6 +641,7 @@ async fn archive_at(
                     is_dir: e.is_dir(),
                 });
             }
+            finished();
             for (e, name) in out.iter_mut().zip(crate::text::decode_names(names)) {
                 e.name.reserve(name.len());
                 let parts = name.split(['/', '\\']);
@@ -766,86 +766,107 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
+    let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
+    let disk = state.disks.at(&st.root_path);
     if rank != PICTURE {
         let share = state.media_share(p.user_id, sid);
-        let work = media_thumb(state.clone(), sid, source, rules, cache);
-        let thumb = timeout(MEDIA_WAIT, in_turn(state, share, work)).await;
+        let thumb = media_thumb(state, disk, share, sid, source, rules, cache);
+        let thumb = timeout(MEDIA_WAIT, thumb).await;
         return Ok(thumb_response(etag, thumb.map_err(|_| Error::NotFound)??));
     }
-    let slot = state.thumb_slots.clone().acquire_owned().await;
-    let slot = slot.map_err(Error::internal)?;
-    let thumb = state
+    let size = (source.size.max(0) as u64).min(THUMB_INPUT_LIMIT);
+    let picture = disk.picture(size).await?;
+    let (buf, same, picture) = state
         .files(sid, move |prov| {
-            // Held until the work is done, also if the viewer has gone.
-            let _slot = slot;
-            // Somebody may have asked for the same one meanwhile.
-            if let Ok(data) = std::fs::read(&cache) {
-                return kept(data);
-            }
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             let (file, fi) = open_permitted(prov, &source.path, may)?;
-            let mut buf = Vec::new();
-            file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
-            finish(Ok(buf), &cache, fi == source)
+            let mut buf = Vec::with_capacity(size as usize);
+            let mut file = file.take(size);
+            while file.by_ref().take(1 << 20).read_to_end(&mut buf)? > 0 {
+                answers();
+            }
+            Ok((buf, fi == source, picture))
         })
         .await?;
-    Ok(thumb_response(etag, thumb))
-}
-
-/// Does `work` when there is a place for it, see [`AppState::media_slots`].
-async fn in_turn<T: Send + 'static>(
-    state: &AppState,
-    share: Arc<Semaphore>,
-    work: impl Future<Output = ApiResult<T>> + Send + 'static,
-) -> ApiResult<T> {
-    let share = share.acquire_owned().await.map_err(Error::internal)?;
-    let slot = state.media_slots.clone().acquire_owned().await;
+    // Not before: a disk that hangs must not hold up the pictures of others.
+    let slot = state.thumb_slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
-    // A task: finished, and the places held, also if the viewer has gone.
-    let done = tokio::spawn(async move {
-        let _share = share;
-        let mut work = pin!(work);
-        let in_time = timeout(2 * PICTURE_TIME, &mut work).await;
-        // Later than that, it is the disk that hangs. Not even a program that
-        // was ended is gone then, but it does nothing.
-        drop(slot);
-        match in_time {
-            Ok(done) => done,
-            Err(_) => work.await,
+    let thumb = tokio::task::spawn_blocking(move || {
+        // Held until the work is done, also if the viewer has gone.
+        let _held = (picture, slot);
+        // Somebody may have asked for the same one meanwhile.
+        if let Ok(data) = std::fs::read(&cache) {
+            return kept(data);
         }
-    });
-    done.await.map_err(Error::internal)?
+        finish(Ok(buf), &cache, same)
+    })
+    .await
+    .map_err(Error::internal)??;
+    Ok(thumb_response(etag, thumb))
 }
 
 /// The thumbnail of a video or a PDF. Another program makes a picture of it.
 async fn media_thumb(
-    state: AppState,
+    state: &AppState,
+    disk: Arc<Disk>,
+    share: Arc<Semaphore>,
     sid: i64,
     source: FileInfo,
     rules: Resolver,
     cache: std::path::PathBuf,
 ) -> ApiResult<Vec<u8>> {
+    let share = share.acquire_owned().await.map_err(Error::internal)?;
+    let source = Arc::new((source, rules));
+    // Before there is a place for the program: a disk that hangs must not take
+    // it from others.
+    let (file, is_current, on_disk) = open_for_program(state, sid, &source).await?;
+    let slot = state.media_slots.clone().acquire_owned().await;
+    let slot = slot.map_err(Error::internal)?;
     // Somebody may have asked for the same one meanwhile.
     if let Ok(data) = tokio::fs::read(&cache).await {
         return Ok(kept(data)?);
     }
-    let path = source.path.clone();
-    let (file, fi, on_disk) = state
-        .files(sid, move |prov| {
-            let may = |fi: &_| rules.check_item(fi, Action::Read);
-            let (file, fi) = open_permitted(prov, &path, may)?;
-            Ok((file, fi, on_disk(prov, &path)?))
-        })
-        .await?;
-    let picture = if thumb_rank(&source.path) == Some(PDF) {
-        let itself = state.cfg.itself.as_ref().ok_or(Error::NotFound)?;
-        crate::pdf::first_page(itself, file).await
-    } else {
-        crate::transcode::frame(&state.cfg.ffmpeg, file, &on_disk).await
+    let state = state.clone();
+    // A task: finished, and the places held, also if the viewer has gone.
+    let made = tokio::spawn(async move {
+        let _share = share;
+        let picture = if thumb_rank(&source.0.path) == Some(PDF) {
+            let itself = state.cfg.itself.as_ref().ok_or(Error::NotFound)?;
+            crate::pdf::first_page(itself, file, source.0.size, &disk).await
+        } else {
+            crate::transcode::frame(&state.cfg.ffmpeg, file, &on_disk, &disk).await
+        };
+        drop(slot);
+        if matches!(picture, Err(Error::Invalid(_))) {
+            // Or was it the disk that failed the program, or kept it waiting?
+            open_for_program(&state, sid, &source).await?;
+        }
+        let work = move || finish(picture, &cache, is_current);
+        let thumb = tokio::task::spawn_blocking(work).await;
+        Ok(thumb.map_err(Error::internal)??)
+    });
+    made.await.map_err(Error::internal)?
+}
+
+/// Opens a file for another program; also tells whether it is still the same,
+/// and where it is on systems where a program cannot be given an opened file.
+/// Reads from it, too: a disk that has been asleep starts now, not in the time
+/// the program has.
+async fn open_for_program(
+    state: &AppState,
+    sid: i64,
+    source: &Arc<(FileInfo, Resolver)>,
+) -> ApiResult<(File, bool, std::path::PathBuf)> {
+    let source = source.clone();
+    let open = move |prov: &dyn Provider| {
+        let (source, rules) = &*source;
+        let may = |fi: &_| rules.check_item(fi, Action::Read);
+        let (mut file, fi) = open_permitted(prov, &source.path, may)?;
+        file.by_ref().take(1).read_to_end(&mut Vec::new())?;
+        file.rewind()?;
+        Ok((file, fi == *source, on_disk(prov, &source.path)?))
     };
-    let work = move || finish(picture, &cache, fi == source);
-    let thumb = tokio::task::spawn_blocking(work).await;
-    Ok(thumb.map_err(Error::internal)??)
+    state.files(sid, open).await
 }
 
 /// Where ffmpeg finds a file, on systems where it cannot be given the opened

@@ -8,6 +8,7 @@
 //! only the container formats listed here. Our secrets are not passed on.
 
 use crate::config::{Config, Transcode, SECRETS};
+use crate::disk::Disk;
 use crate::error::{Error, Result};
 use crate::thumbnail::MAX_PIXELS;
 use axum::body::{Body, Bytes};
@@ -41,6 +42,8 @@ const CHUNK: usize = 64 * 1024;
 pub const FRAME: u32 = 512;
 /// For the [`picture`] of a file, from the start of the program to its end.
 pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(10);
+/// How long a program that was ended may take to be gone, unless it hangs.
+const DYING: Duration = Duration::from_secs(2);
 /// Bytes of memory a program may ask for to make one: the index of a video of
 /// a few hundred bytes can claim to need any amount.
 #[cfg(target_os = "linux")]
@@ -265,11 +268,12 @@ async fn drain(mut r: impl AsyncRead + Unpin) -> String {
 }
 
 /// The picture `c` writes before `end`, `None` if there is none. The program is
-/// gone when this returns, and gives way to others: somebody may be watching a
-/// video.
+/// gone when this returns, unless `disk` hangs, from which it reads. It gives
+/// way to others: somebody may be watching a video.
 pub(crate) async fn picture(
     #[cfg_attr(not(windows), allow(unused_mut))] mut c: Command,
     end: Instant,
+    disk: &Arc<Disk>,
 ) -> Result<Option<Vec<u8>>> {
     #[cfg(windows)]
     c.creation_flags(0x4000); // BELOW_NORMAL_PRIORITY_CLASS
@@ -292,9 +296,24 @@ pub(crate) async fn picture(
         child.wait().await
     };
     let Ok(status) = timeout_at(end, ended).await else {
-        child.kill().await?;
-        tracing::debug!("no picture in time");
-        return Ok(None);
+        if let Ok(gone) = timeout(DYING, child.kill()).await {
+            gone?;
+            tracing::debug!("no picture in time");
+            return Ok(None);
+        }
+        // Like a call that hangs, for as long as it does: then nobody starts
+        // more programs for files on this disk.
+        let disk = disk.clone();
+        tokio::spawn(async move {
+            let gone = move || {
+                while child.try_wait()?.is_none() {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                Ok(())
+            };
+            disk.run(gone).await
+        });
+        return Err(Error::NotAnswering);
     };
     let status = status?;
     if status.success() && !data.is_empty() {
@@ -321,8 +340,8 @@ fn was_stopped(status: ExitStatus) -> bool {
     status.code() == Some(255)
 }
 
-/// A picture of the video `file`, for its thumbnail (§9.8). `path` as in
-/// [`Transcoder::start`].
+/// A picture of the video `file` on `disk`, for its thumbnail (§9.8). `path` as
+/// in [`Transcoder::start`].
 ///
 /// Films begin in the dark, and with somebody's logo: it is one from after the
 /// first minute, or a few seconds into shorter videos, which often fade in. Of
@@ -330,7 +349,12 @@ fn was_stopped(status: ExitStatus) -> bool {
 /// the rest, which a black one is not. A short video may have a single one like
 /// that, at its start: then some seconds are decoded, which costs more. What is
 /// too short or too large for that is looked at from the beginning.
-pub async fn frame(ffmpeg: &Path, mut file: File, path: &Path) -> Result<Vec<u8>> {
+pub async fn frame(
+    ffmpeg: &Path,
+    mut file: File,
+    path: &Path,
+    disk: &Arc<Disk>,
+) -> Result<Vec<u8>> {
     let end = Instant::now() + PICTURE_TIME;
     for (start, skip, choose) in [
         ("60", "nokey", ",thumbnail=3"),
@@ -358,7 +382,7 @@ pub async fn frame(ffmpeg: &Path, mut file: File, path: &Path) -> Result<Vec<u8>
         } else {
             end - Duration::from_secs(3)
         };
-        if let Some(frame) = picture(c, end).await? {
+        if let Some(frame) = picture(c, end, disk).await? {
             return Ok(frame);
         }
     }

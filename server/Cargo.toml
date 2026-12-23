@@ -19,7 +19,9 @@ axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["fs", "catch-panic", "compression-br", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["fs", "catch-panic", "compression-br", "compression-gzip", "timeout"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -64,4 +66,5 @@ tikv-jemallocator = "0.7"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 http-body-util = "0.1"
+libc = "0.2"
 tokio = { version = "1", features = ["test-util"] }

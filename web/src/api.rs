@@ -27,7 +27,9 @@ impl std::fmt::Display for ApiError {
             (404, "not found") => "找不到項目".to_string(),
             (429, "rate limit exceeded") => "請求太頻繁，請稍後再試".to_string(),
             (0, _) => "連不上伺服器，請檢查網路後再試".to_string(),
-            (s, m) if s >= 500 && m != MOVING => "伺服器發生錯誤，請稍後再試".to_string(),
+            (s, m) if s >= 500 && ![MOVING, NOT_ANSWERING].contains(&m) => {
+                "伺服器發生錯誤，請稍後再試".to_string()
+            }
             (_, m) => crate::util::zh_error(m),
         };
         f.write_str(&friendly)

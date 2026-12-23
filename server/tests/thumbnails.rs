@@ -5,10 +5,14 @@ mod common;
 
 use axum::http::{header, Method, StatusCode};
 use common::*;
+use filetag_server::disk::Disks;
 use serde_json::json;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MOMENT: Duration = Duration::from_secs(1);
 
 /// A page of 300 × 400 points with `content`, encoded with `filters`; `forms`
 /// follow as objects 5, 6, … and are known to all of them as `/F5`, `/F6`, …
@@ -53,10 +57,15 @@ struct World {
 }
 
 async fn world(change: impl FnOnce(&mut filetag_server::config::Config)) -> World {
-    let env = setup_with(|c| {
-        c.itself = Some(env!("CARGO_BIN_EXE_filetag-server").into());
-        change(c);
-    });
+    let itself = Some(env!("CARGO_BIN_EXE_filetag-server").into());
+    let env = setup_state(
+        |c| {
+            c.itself = itself;
+            change(c);
+        },
+        // On a busy machine, too, no disk hangs here that is not meant to.
+        |s| s.disks = Arc::new(Disks::new(3 * MOMENT)),
+    );
     let mut a = admin(&env).await;
     let sid = storage(&mut a, &env.root).await;
     World { env, admin: a, sid }
@@ -234,8 +243,8 @@ async fn a_frame_of_a_video() {
     assert_eq!(w.status("list.mp4").await, StatusCode::NOT_FOUND);
 }
 
-/// Videos wait for their turn, but not for ever, and not for all of those that
-/// another user asked for.
+/// Videos wait for their turn, but not for all of those that another user asked
+/// for.
 #[cfg(unix)]
 #[tokio::test]
 async fn nobody_takes_all_the_places() {
@@ -265,18 +274,18 @@ async fn nobody_takes_all_the_places() {
     assert_eq!(w.status("GameB/mine.mp4").await, StatusCode::NOT_FOUND);
     let before = std::iter::from_fn(|| all.try_join_next()).count();
     assert!(before <= 5, "after {before} of the other's");
-    all.shutdown().await;
+}
 
-    // Something that never ends. Nothing is known about the file then.
-    w.put("last.mp4", "a video");
+/// Something else that never ends. Nothing is known about the file then.
+#[tokio::test]
+async fn waiting_has_an_end() {
+    let mut w = world(|_| {}).await;
+    w.put("a.mp4", "a video");
     let slots = w.env.state.media_slots.clone();
-    let places = slots.acquire_many(2).await.unwrap();
-    let known = w.cached().len();
+    let _places = slots.acquire_many(2).await.unwrap();
     tokio::time::pause();
-    assert_eq!(w.status("last.mp4").await, StatusCode::NOT_FOUND);
-    tokio::time::resume();
-    assert_eq!(w.cached().len(), known);
-    drop(places);
+    assert_eq!(w.status("a.mp4").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.cached(), [0; 0]);
 }
 
 /// A program that takes the place of ffmpeg.
@@ -331,6 +340,56 @@ async fn a_link_with_another_ending() {
     std::os::unix::fs::symlink("pic.png", link).unwrap();
     assert_eq!(w.status("GameA/art/pic.pdf").await, StatusCode::NOT_FOUND);
     assert_eq!(w.status("GameA/art/pic.png").await, StatusCode::OK);
+}
+
+/// Files that cannot be opened take the places of nobody else, and are not
+/// remembered as having no thumbnail.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_hangs_holds_up_no_others() {
+    let mut w = world(|c| c.ffmpeg = program(c, "exit 1")).await;
+    let other = w.env._dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("b.mp4"), "a video").unwrap();
+    let other = json!({"name": "other", "type": "local", "root_path": other});
+    let other = w.admin.post("/api/storages", other).await.json()["id"].clone();
+
+    for name in ["a.mp4", "a.pdf"] {
+        w.put(name, "a file");
+        let lease = lease(Path::new(&w.env.root).join(name));
+        let mut viewers = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let (url, mut c) = (w.url(name), Client::new(&w.env));
+            c.cookies = w.admin.cookies.clone();
+            viewers.spawn(async move { c.get(&url).await.status });
+        }
+        tokio::time::sleep(MOMENT / 5).await;
+        assert_eq!(w.env.state.media_slots.available_permits(), 2);
+        let healthy = format!("/api/storages/{other}/thumbnail?path=b.mp4");
+        let healthy = tokio::time::timeout(2 * MOMENT, w.admin.get(&healthy)).await;
+        assert_eq!(healthy.unwrap().status, StatusCode::NOT_FOUND);
+        for status in viewers.join_all().await {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(w.cached(), [0], "only that of the healthy disk");
+        drop(lease);
+        tokio::time::sleep(MOMENT / 5).await;
+    }
+}
+
+/// The program fails because the disk does: that says nothing about the file.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_fails_during_the_work() {
+    // From then on, the file cannot be opened any more.
+    let script = "cd ${0%/*}/library && mv hangs a.mp4; exit 1";
+    let mut w = world(|c| c.ffmpeg = program(c, script)).await;
+    w.put("a.mp4", "a video");
+    w.put("hangs", "a video");
+    let lease = lease(Path::new(&w.env.root).join("hangs"));
+    assert_eq!(w.status("a.mp4").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(w.cached(), [0; 0]);
+    drop(lease);
 }
 
 /// Without ffmpeg there is an icon, and thumbnails once it is installed.

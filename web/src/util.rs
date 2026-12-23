@@ -123,6 +123,9 @@ pub fn zh_error(msg: &str) -> String {
         "2FA is already enabled; disable it first" => "兩步驟驗證已經啟用，請先停用",
         "a field type with this name already exists" => "已經有同名的欄位",
         "a scan is already running" => "已有掃描在進行中",
+        "the cancelled scan has not ended yet" => {
+            "剛才取消的掃描還在等磁碟回應，請稍後再試；若磁碟已經無法使用，請更改根目錄或重新啟動伺服器"
+        }
         "a scan is running; cancel it first" => "掃描進行中，請先取消掃描",
         "a value with this name already exists at the destination" => "目的地已經有同名的值",
         "a value with this name already exists here" => "這一層已經有同名的值",
@@ -160,6 +163,9 @@ pub fn zh_error(msg: &str) -> String {
         "covers are set on folders" => "只有資料夾能設定封面",
         "current password is incorrect" => "目前的密碼不正確",
         filetag_shared::MOVING => "資料庫正在搬移，完成之前無法修改，請稍後再試",
+        filetag_shared::NOT_ANSWERING => {
+            "這個儲存空間的磁碟沒有回應，暫時無法讀取裡面的檔案，請稍後再試"
+        }
         "that is the database in use" => "目前使用的就是這個資料庫",
         "the CA certificate cannot be read; it must be in PEM format" => {
             "無法讀取憑證機構的憑證，格式必須是 PEM（以 -----BEGIN CERTIFICATE----- 開頭）"
