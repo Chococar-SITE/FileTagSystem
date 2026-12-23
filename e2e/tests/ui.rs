@@ -1282,7 +1282,7 @@ fn search_on_a_phone() {
     ui.go("/search");
     ui.wait_count(".facet-item", 30);
     ui.see("還有 3 個");
-    ui.fill(".search-side input[type=search]", "nowhere");
+    ui.fill("input[aria-label=找標籤]", "nowhere");
     ui.see("沒有符合的標籤");
 
     // Choosing one folds the facets, also when they were opened by hand.
@@ -1307,6 +1307,80 @@ fn search_on_a_phone() {
     ui.click_text("a", "⚠ 遺失");
     ui.see("遺失的項目");
     ui.see("作品B/");
+}
+
+/// Untagged files are found by a part of their name, with the keyboard, alone
+/// or together with a tag; and the page says what it cannot find.
+#[test]
+fn search_by_name() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.field("角色", &["a"]);
+    ui.api(
+        "POST",
+        &format!("/api/storages/{}/tags", st["id"]),
+        serde_json::json!({"path": "作品A/角色甲/01.png", "field_type_id": ft, "field_value_id": 1}),
+    );
+
+    const FIELD: &str = "input[aria-label=找檔名]";
+    let search = |words: &str| {
+        ui.tab.wait_for_element(FIELD).unwrap().focus().unwrap();
+        ui.run("document.activeElement.select()");
+        ui.tab.type_str(words).unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    ui.go("/search");
+    ui.see("「lib」還沒有完整掃描過");
+    search("PNG");
+    ui.wait_count(".result", 1);
+    ui.api(
+        "POST",
+        &format!("/api/storages/{}/scan", st["id"]),
+        serde_json::json!({}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ui.api("GET", "/api/storages", Value::Null)[0]["last_scan_at"].is_null() {
+        assert!(Instant::now() < deadline, "the scan does not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ui.tab.reload(false, None).unwrap();
+    ui.wait_count(".result", 4);
+    assert!(!ui.text_of("document.body.innerText").contains("掃描過，"));
+    let typed = format!("document.querySelector('{FIELD}').value");
+    ui.wait_text(&typed, "PNG");
+
+    // All words, and in the name itself: not 作品B/cover.png.
+    search("0 .png");
+    ui.wait_count(".result", 3);
+    search("品");
+    ui.wait_count(".result", 2);
+    ui.run("history.back()");
+    ui.wait_count(".result", 3);
+    ui.wait_text(&typed, "0 .png");
+    ui.xpath("//button[contains(@class,'facet-item')]")
+        .click()
+        .unwrap();
+    ui.wait_count(".result", 1);
+    ui.wait_count(".filter", 2);
+
+    ui.xpath("//button[@aria-label='移除條件 檔名：0 .png']")
+        .click()
+        .unwrap();
+    ui.wait_count(".filter", 1);
+    ui.wait_text(&typed, "");
+    ui.wait_text("document.activeElement.className", "chip-x");
+    search("nowhere");
+    ui.see("沒有符合的項目");
 }
 
 /// An open preview is a step of its own in the browser's history: "back" closes
