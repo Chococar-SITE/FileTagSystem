@@ -3,7 +3,7 @@
 use crate::api;
 use crate::app::{notice, vocab, Session};
 use crate::components::{Apply, Chip, ChipList, PreviewDrawer, ScanControl, TagPicker, Thumb};
-use crate::focus::{focus_on, pass_focus};
+use crate::focus::{focus_nth, focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
 use crate::util::{browse_href, group_fields, query_param, union_chips};
@@ -150,6 +150,23 @@ pub fn BrowserPage() -> impl IntoView {
                 v
             })
             .unwrap_or_default()
+    });
+    let files = Memo::new(move |_| {
+        let sid = storage.get().unwrap_or_default();
+        filtered.with(|f| {
+            let files = f.iter().filter(|e| !e.is_dir);
+            files.map(|e| (sid, e.path.clone())).collect::<Vec<_>>()
+        })
+    });
+    // The list goes to the file seen last, in the preview.
+    let follow = Callback::new(move |(_, path): (i64, String)| {
+        let row = filtered.with_untracked(|f| f.iter().position(|e| e.path == path));
+        if let Some(row) = row {
+            if row >= shown.get_untracked() {
+                shown.set((row / PAGE + 1) * PAGE);
+            }
+            focus_nth(".row-item [title=預覽]", row);
+        }
     });
     // Which panel to show. Were it asked of `selected` itself, each tick would
     // draw the panel, with the field chosen in it, anew.
@@ -463,7 +480,7 @@ pub fn BrowserPage() -> impl IntoView {
                     }
                 }}
             </div>
-            <PreviewDrawer target=preview/>
+            <PreviewDrawer target=preview files=files on_close=follow/>
         </div>
     }
 }

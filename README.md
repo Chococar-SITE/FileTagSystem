@@ -31,7 +31,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 - **多人 + 細粒度權限**:user / group 主體,6 種 action,「最具體優先 + deny 優先」逐 action 判定。
 - **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP,含 QR code 設定)、備用碼;自助變更密碼。
 - **管理介面**:使用者(建立、停用、重設密碼)、群組成員、權限規則(允許 / 拒絕,可指定到資料夾)、有效權限檢查、稽核紀錄。
-- **線上預覽**:圖片、文字、影音(HTTP Range 串流)、PDF、zip 列目錄;其他格式(含 Office)提供下載。
+- **線上預覽**:圖片、文字、影音(HTTP Range 串流)、PDF、zip 列目錄;可直接看上一個 / 下一個檔案;其他格式(含 Office)提供下載。
 - **GPU 影片轉檔**(選用):瀏覽器無法播放的影片(HEVC、AVI、WMV…)由伺服器的 GPU 即時轉檔播放,只開放給有「影片轉檔」權限的人;瀏覽器能播的影片不受影響。
 - **跨平台**:Windows / Linux,單一 SQLite,易於自部署。
 
@@ -245,7 +245,7 @@ Unlike a plain file browser, this system lets users **define their own field typ
 - **Multi-user, fine-grained permissions** — user/group principals, 6 actions, most-specific-wins + deny-wins per action.
 - **Auth** — password, GitHub / Google OAuth, 2FA (TOTP with QR enrollment), backup codes; self-service password change.
 - **Admin UI** — users (create, deactivate, reset password), group membership, allow/deny permission rules down to a folder, an effective-permission checker, and the audit log.
-- **Online preview** — images, text, audio/video (HTTP Range streaming), PDF, zip listing; other formats (Office included) are offered for download.
+- **Online preview** — images, text, audio/video (HTTP Range streaming), PDF, zip listing; step to the previous or next file without closing; other formats (Office included) are offered for download.
 - **GPU video conversion** (optional) — videos the browser cannot play (HEVC, AVI, WMV, …) are converted on the server's GPU while they are watched, only for people with the "影片轉檔" (video conversion) right; what the browser can play needs no such right.
 - **Cross-platform** — Windows / Linux, a single SQLite file (or your PostgreSQL server), easy self-hosting.
 

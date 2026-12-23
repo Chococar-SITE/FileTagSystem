@@ -21,6 +21,16 @@ pub fn focus_in(el: &Element, css: &str) {
     }
 }
 
+/// The match with this number, from 0 on, once the page is drawn.
+pub fn focus_nth(css: &'static str, n: usize) {
+    request_animation_frame(move || {
+        let all = document().query_selector_all(css).ok();
+        if let Some(el) = all.and_then(|all| all.item(n as u32)) {
+            let _ = el.unchecked_into::<HtmlElement>().focus();
+        }
+    });
+}
+
 /// Nothing has the focus.
 pub fn focus_lost() -> bool {
     document()
