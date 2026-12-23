@@ -129,9 +129,13 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # 首次設定要用的設定碼
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 20 MB、壓縮後約 9 MB)、非 root 執行、不含 shell 與 libc;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 Debian slim 為基底,內含 ffmpeg 與 GPU 驅動(約 600 MB、壓縮後約 215 MB),非 root 執行;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
 
-**還原備份**:映像裡沒有 shell,所以借用 `busybox` 複製檔案。先從清單選一個快照,再把它複製成資料庫檔案:
+**請定期更新映像**:ffmpeg 與其他 Debian 套件的安全性更新只隨新的映像而來。使用發佈的映像時執行 `docker compose pull && docker compose up -d`;自己建置時執行 `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`。ffmpeg 是獨立的 GPL 程式,未經修改,授權條款在映像的 `/usr/share/doc`,原始碼由 Debian 提供。
+
+不需要轉檔的話,`docker build --build-arg BASE=scratch -t filetag:small .` 會建置只有靜態執行檔的小映像(約 20 MB、壓縮後約 9 MB),不含 ffmpeg、shell 與 libc。
+
+**還原備份**:借用 `busybox` 複製檔案(小映像裡沒有 shell)。先從清單選一個快照,再把它複製成資料庫檔案:
 
 ```bash
 docker compose stop filetag
@@ -175,7 +179,7 @@ video conversion: h264_nvenc
 然後在「管理 → 權限」把**影片轉檔**授予使用者或群組(可以只限某個儲存空間或資料夾);系統管理員預設就有。沒有這項權限的人仍可播放瀏覽器支援的影片,其他的只能下載。
 
 - 直接執行:安裝 ffmpeg 並放在 `PATH`(或設 `FFMPEG=/path/to/ffmpeg`)。
-- Docker:預設映像不含 ffmpeg;以 `docker build --build-arg BASE=ffmpeg -t filetag:gpu .` 建置,並把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
+- Docker:映像已內含 ffmpeg,只要把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
 - `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
 
 ### 放在反向代理後面
@@ -325,9 +329,13 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # the code for the first setup
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~20 MB, ~9 MB compressed), runs as non-root and has no shell or libc; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is based on Debian slim, contains ffmpeg and GPU drivers (~600 MB, ~215 MB compressed) and runs as non-root; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
 
-**Restoring a backup**: the image has no shell, so `busybox` does the copying. Pick a snapshot from the list, then copy it over the database file:
+**Update the image regularly**: security updates of ffmpeg and the other Debian packages only come with a new image. With a released image, run `docker compose pull && docker compose up -d`; if you build it yourself, `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`. ffmpeg is a separate program under the GPL, unmodified; its licence is in `/usr/share/doc` in the image, its source code is available from Debian.
+
+If you do not need conversion, `docker build --build-arg BASE=scratch -t filetag:small .` builds a small image of static binaries only (~20 MB, ~9 MB compressed), without ffmpeg, shell or libc.
+
+**Restoring a backup**: `busybox` does the copying (the small image has no shell). Pick a snapshot from the list, then copy it over the database file:
 
 ```bash
 docker compose stop filetag
@@ -350,7 +358,7 @@ This is for SQLite, the default, and for a PostgreSQL database chosen in the web
 Videos that browsers cannot play can be converted by the server. That takes **ffmpeg (with ffprobe)** and a **GPU** (NVIDIA NVENC, Intel Quick Sync, AMD / Intel VA-API, AMD AMF or Apple VideoToolbox). The server tries them when it starts and logs the encoder it chose, or why there is none. Then grant **影片轉檔** (video conversion) to users or groups under 管理 → 權限 (Admin → Permissions), for one folder or for everything; system administrators have it anyway. Everybody else can still play what their browser supports, and download the rest.
 
 - Running it directly: install ffmpeg and have it in `PATH` (or set `FFMPEG=/path/to/ffmpeg`).
-- Docker: the default image has no ffmpeg. Build one with `docker build --build-arg BASE=ffmpeg -t filetag:gpu .` and hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
+- Docker: the image already contains ffmpeg. Just hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
 - `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
 
 ### Behind a reverse proxy

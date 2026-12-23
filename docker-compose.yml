@@ -33,12 +33,8 @@ services:
     #   postgres:
     #     condition: service_healthy
 
-    # To convert videos that browsers cannot play on this machine's GPU, build
-    # the image with ffmpeg (instead of `build: .` above) …
-    #   build:
-    #     context: .
-    #     args: { BASE: ffmpeg }
-    # … and hand it the GPU. Intel, AMD (the group: stat -c %g /dev/dri/renderD128):
+    # To convert videos that browsers cannot play, hand over this machine's GPU.
+    # Intel, AMD (the group: stat -c %g /dev/dri/renderD128):
     #   devices: ["/dev/dri:/dev/dri"]
     #   group_add: ["993"]
     # NVIDIA, with its container toolkit installed on the host:
