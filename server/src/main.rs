@@ -7,9 +7,9 @@ use filetag_server::crypto::{self, KeyRing};
 use filetag_server::database::{self, Place};
 use filetag_server::db::{self, Db};
 use filetag_server::error::{Error, Result};
+use filetag_server::serve::Limits;
 use filetag_server::storage::PrivatePaths;
 use socket2::{SockRef, TcpKeepalive};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -187,6 +187,8 @@ fn serve() {
         // Colour only on a terminal: container / journald logs stay plain text.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
+    #[cfg(unix)]
+    raise_open_files();
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let result = runtime.block_on(run());
     // Ends the tasks, and ffmpeg with them, but does not wait for a scan or a
@@ -196,6 +198,20 @@ fn serve() {
     if let Err(e) = result {
         tracing::error!("fatal: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Every connection is an open file. By default a program may have 1024 of
+/// them, but also ask for more.
+#[cfg(unix)]
+fn raise_open_files() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let raise = |current| setrlimit(Resource::Nofile, Rlimit { current, ..limit });
+    // macOS says "unlimited" and then refuses more than this.
+    const MACOS: u64 = 10240;
+    if raise(limit.maximum).is_err() && limit.current.is_some_and(|n| n < MACOS) {
+        let _ = raise(Some(MACOS));
     }
 }
 
@@ -268,12 +284,13 @@ async fn run() -> Result<()> {
         cfg.http_addr,
         cfg.data_dir.display()
     );
+    let mut limits = Limits::default();
+    if cfg.trust_proxy > 0 {
+        // The proxy's connections are those of everybody.
+        limits.connections = usize::MAX;
+    }
     let (stop, stopping) = tokio::sync::oneshot::channel();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown({
+    let server = filetag_server::serve::serve(listener, app, limits, {
         let site = site.clone();
         async move {
             shutdown_signal().await;
@@ -289,7 +306,7 @@ async fn run() -> Result<()> {
         tokio::time::sleep(Duration::from_secs(7)).await;
     };
     tokio::select! {
-        r = server => r?,
+        _ = server => {}
         _ = too_long => tracing::info!("open downloads were cut off"),
     }
     site.close().await;
