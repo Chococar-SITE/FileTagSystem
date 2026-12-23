@@ -40,7 +40,8 @@ multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 # A quantum computer breaks elliptic curves and RSA. Ours is symmetric, and TLS
-# uses ML-KEM from AWS-LC (server/src/tls.rs), which `ring` does not have.
+# uses ML-KEM from AWS-LC (server/src/tls.rs), which `ring` does not have. The one
+# exception, signatures of passkeys (server/src/auth/webauthn.rs), is AWS-LC, too.
 deny = [
     { name = "ring" },
     { name = "openssl" },

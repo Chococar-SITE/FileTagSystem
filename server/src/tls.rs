@@ -99,7 +99,7 @@ mod tests {
 
     #[test]
     fn keys_are_agreed_on_with_ml_kem() {
-        use aws_lc_rs::{kx_group, ALL_KX_GROUPS};
+        use super::aws_lc_rs::{kx_group, ALL_KX_GROUPS};
         // Whatever the server likes best.
         let mut all = ALL_KX_GROUPS.to_vec();
         assert_eq!(negotiated(all.clone()), Some(NamedGroup::X25519MLKEM768));

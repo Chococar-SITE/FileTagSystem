@@ -2,6 +2,8 @@
 //! that keeps cookies.
 #![allow(dead_code)]
 
+pub mod authenticator;
+
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
@@ -206,6 +208,33 @@ pub async fn storage(c: &mut Client, root: &str) -> i64 {
         String::from_utf8_lossy(&r.body)
     );
     r.json()["id"].as_i64().unwrap()
+}
+
+/// A POST the way a browser sends it from a page at `origin`.
+pub async fn post_from(c: &mut Client, origin: &str, uri: &str, v: Value) -> Resp {
+    let host = origin.split_once("://").unwrap().1;
+    let from = [("host", host), ("origin", origin)];
+    c.req(Method::POST, uri, Some(v), &from).await
+}
+
+/// Adds a passkey to the account that `c` is signed in with.
+pub async fn add_passkey(
+    c: &mut Client,
+    password: &str,
+    a: &mut authenticator::Authenticator,
+) -> Resp {
+    let (from, ask) = (a.origin.clone(), json!({ "password": password }));
+    let options = post_from(c, &from, "/api/auth/passkeys/start", ask).await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.json());
+    let made = a.create(&options.json());
+    post_from(c, &from, "/api/auth/passkeys", made).await
+}
+
+pub async fn passkey_login(c: &mut Client, a: &authenticator::Authenticator) -> Resp {
+    let options = post_from(c, &a.origin, "/api/auth/passkey/start", json!({})).await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.json());
+    let signed = a.get(&options.json());
+    post_from(c, &a.origin, "/api/auth/passkey/login", signed).await
 }
 
 /// The current code for a base32 TOTP secret.

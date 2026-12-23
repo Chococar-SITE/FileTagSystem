@@ -1,12 +1,19 @@
 //! Authentication (§6): password + OAuth login, TOTP 2FA, algorithm-locked
 //! JWT access tokens, and refresh-token rotation with replay detection (§6.4).
+//! Passkeys (§6.5) are an alternative to password and code.
 
+mod cbor;
 mod jwt;
 mod oauth;
+mod passkey;
+pub use passkey::{clear_passkeys, list_passkeys, remove_passkey, rename_passkey};
 mod tokens;
-pub use tokens::{describe_session, list_sessions, revoke_session, session_of_refresh};
+pub use tokens::{
+    describe_session, list_sessions, revoke_other_sessions, revoke_session, session_of_refresh,
+};
 mod twofa;
 mod users;
+mod webauthn;
 
 pub use jwt::{Claims, Jwt};
 pub use oauth::{new_pkce, new_state, OAuthProvider, OAuthUser, Pkce};
@@ -65,6 +72,11 @@ async fn is_password(turn: Turn, hash: String, pw: &str) -> Result<bool> {
         .map_err(Error::internal)
 }
 
+/// The key of a name and an address in `Auth::limiter`.
+fn pair(name: &str, ip: &str) -> String {
+    format!("{name}\u{0}{ip}")
+}
+
 /// Outcome of a successful first factor.
 #[derive(Debug, Clone)]
 pub enum LoginOutcome {
@@ -95,6 +107,7 @@ pub struct Auth {
     /// Passwords compared at the same time (see `password_turn`).
     password_slots: Arc<Semaphore>,
     password_clients: AtOnce,
+    challenges: passkey::Challenges,
     issuer: String,
     oauth: BTreeMap<String, OAuthProvider>,
     http: reqwest::Client,
@@ -125,6 +138,7 @@ impl Auth {
                 std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
             )),
             password_clients: AtOnce::new(CHECKS_PER_CLIENT),
+            challenges: passkey::Challenges::new(),
             issuer: "FileTagSystem".into(),
             oauth: BTreeMap::new(),
             http: reqwest::Client::builder()
@@ -154,14 +168,8 @@ impl Auth {
                 .await?;
             return Err(Error::InvalidCredentials);
         }
-        let pair = format!("{username}\u{0}{ip}");
-        let locked = || {
-            !self.limiter.allowed(&pair)
-                || !self.ip_limiter.allowed(ip)
-                || !self.account_limiter.allowed(username)
-        };
         let turn = self.password_turn(ip).await?;
-        if locked() {
+        if self.locked(username, ip) {
             return Err(Error::Locked);
         }
         let uname = username.to_string();
@@ -172,25 +180,45 @@ impl Auth {
             .unwrap_or_else(|| DUMMY_HASH.clone());
         // Always run bcrypt so timing does not reveal whether the user exists.
         let ok = is_password(turn, hash, password).await?;
-        if locked() {
+        if self.locked(username, ip) {
             return Err(Error::Locked); // as in `throttled`
         }
         match cred {
             Some(c) if ok && c.is_active => {
-                self.limiter.reset(&pair);
+                self.not_failed(username, ip);
                 self.finish_login(c.id, c.epoch).await
             }
             _ => {
-                let both = json!({"username": username, "ip": ip});
-                self.count_failure(&self.limiter, &pair, None, both).await?;
-                self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
-                    .await?;
-                let who = json!({ "username": username });
-                self.count_failure(&self.account_limiter, username, None, who)
+                self.failed(username, ip, json!({ "username": username }))
                     .await?;
                 Err(Error::InvalidCredentials)
             }
         }
+    }
+
+    /// Too many failures to sign in as `name` from `ip`, from there at all, or
+    /// as `name` from everywhere?
+    fn locked(&self, name: &str, ip: &str) -> bool {
+        !self.limiter.allowed(&pair(name, ip))
+            || !self.ip_limiter.allowed(ip)
+            || !self.account_limiter.allowed(name)
+    }
+
+    /// Counts a failure for [`Auth::locked`]. `who`: what the audit log says of
+    /// `name`.
+    async fn failed(&self, name: &str, ip: &str, who: serde_json::Value) -> Result<()> {
+        let mut both = who.clone();
+        both["ip"] = ip.into();
+        self.count_failure(&self.limiter, &pair(name, ip), None, both)
+            .await?;
+        self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
+            .await?;
+        self.count_failure(&self.account_limiter, name, None, who)
+            .await
+    }
+
+    fn not_failed(&self, name: &str, ip: &str) {
+        self.limiter.reset(&pair(name, ip));
     }
 
     /// Counts a failure under `key`, and notes when that locks it: once, not
@@ -269,7 +297,19 @@ impl Auth {
             let pending = self.jwt.issue_pending(user_id, epoch)?;
             return Ok(LoginOutcome::TwoFaRequired { user, pending });
         }
-        let (access, refresh) = self.issue_tokens(user_id, epoch).await?;
+        self.signed_in(user_id, epoch, None).await
+    }
+
+    /// All that was needed has been checked, in session epoch `epoch`. Refuses
+    /// an account deactivated, or a passkey removed, since then.
+    async fn signed_in(
+        &self,
+        uid: i64,
+        epoch: i64,
+        passkey: Option<String>,
+    ) -> Result<LoginOutcome> {
+        let user = self.db.read(move |c| users::get_user(c, uid)).await?;
+        let (access, refresh) = self.issue_tokens(uid, epoch, passkey).await?;
         Ok(LoginOutcome::Tokens {
             user,
             access,
@@ -289,32 +329,25 @@ impl Auth {
         if !self.throttled("2fa", uid, check).await? {
             return Err(Error::InvalidCredentials);
         }
-        let user = self.db.read(move |c| users::get_user(c, uid)).await?;
-        // Refuses an account deactivated since the password step, too.
-        let (access, refresh) = self.issue_tokens(uid, claims.sep).await?;
-        Ok(LoginOutcome::Tokens {
-            user,
-            access,
-            refresh,
-        })
+        self.signed_in(uid, claims.sep, None).await
     }
 }
 
 impl Auth {
     /// Has somebody who is signed in enter their password again (throttled like
-    /// a login). Returns the session epoch the password was checked in.
-    pub async fn confirm_password(&self, uid: i64, password: &str, ip: &str) -> Result<i64> {
-        let sql = "SELECT password_hash, session_epoch FROM users WHERE id=?";
-        let (hash, epoch): (String, i64) = self
+    /// a login).
+    pub async fn confirm_password(&self, uid: i64, password: &str, ip: &str) -> Result<()> {
+        let sql = "SELECT password_hash FROM users WHERE id=?";
+        let hash: String = self
             .db
-            .read(move |c| Ok(c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?))
+            .read(move |c| Ok(c.query_row(sql, [uid], |r| r.get(0))?))
             .await?;
         let ip = &limit_key(ip);
         let check = async { is_password(self.password_turn(ip).await?, hash, password).await };
         if !self.throttled("password", uid, check).await? {
             return Err(Error::invalid(WRONG_PASSWORD));
         }
-        Ok(epoch)
+        Ok(())
     }
 
     /// Self-service password change: verifies the current password (throttled
@@ -322,13 +355,14 @@ impl Auth {
     /// other sessions end. Returns a fresh token pair for the caller.
     pub async fn change_password(
         &self,
-        uid: i64,
+        by: Claims,
         current: &str,
         new: &str,
         ip: &str,
     ) -> Result<(String, String)> {
         validate_password(new)?;
-        let epoch = self.confirm_password(uid, current, ip).await?;
+        let uid = by.uid;
+        self.confirm_password(uid, current, ip).await?;
         let new = new.to_string();
         let new_hash = tokio::task::spawn_blocking(move || hash_password(&new))
             .await
@@ -336,8 +370,9 @@ impl Auth {
         let epoch = self
             .db
             .write_tx(move |c| {
-                // Reset by an admin in the meantime: theirs is to stay.
-                if !users::is_current(c, uid, epoch)? {
+                // Reset by an admin in the meantime: theirs is to stay. Or
+                // this device was signed out.
+                if !tokens::is_signed_in(c, &by)? {
                     return Err(Error::Unauthorized);
                 }
                 set_password_hash(c, uid, &new_hash)?;
@@ -353,7 +388,7 @@ impl Auth {
                 users::session_epoch(c, uid)
             })
             .await?;
-        self.issue_tokens(uid, epoch).await
+        self.issue_tokens(uid, epoch, None).await
     }
 }
 

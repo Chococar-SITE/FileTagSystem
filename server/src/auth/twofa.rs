@@ -154,8 +154,7 @@ impl Auth {
     /// session alone cannot strip the second factor.
     pub async fn disable_twofa(&self, uid: i64, code: &str) -> Result<()> {
         if self.twofa_enabled(uid).await? {
-            self.throttled_2fa(uid, self.verify_twofa(uid, code))
-                .await?;
+            self.confirm_twofa(uid, code).await?;
         }
         self.db
             .write_tx(move |c| {
@@ -163,6 +162,11 @@ impl Auth {
                 audit_change(c, uid, false)
             })
             .await
+    }
+
+    /// Has somebody who is signed in enter a code again.
+    pub(super) async fn confirm_twofa(&self, uid: i64, code: &str) -> Result<()> {
+        self.throttled_2fa(uid, self.verify_twofa(uid, code)).await
     }
 
     /// Runs a code check under the same per-user lockout as the login step, so
