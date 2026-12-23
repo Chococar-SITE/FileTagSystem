@@ -7,7 +7,8 @@
 # Build:   docker build -t filetag .
 # Run:     see docker-compose.yml (mount your library read-only).
 #
-# With ffmpeg and GPU drivers, to convert videos browsers cannot play (§9.9):
+# With ffmpeg and GPU drivers, to convert videos browsers cannot play (§9.9)
+# and for thumbnails of videos (§9.8):
 #          docker build --build-arg BASE=ffmpeg -t filetag:gpu .
 #
 # The server and the web UI compile in parallel stages, which overlaps the

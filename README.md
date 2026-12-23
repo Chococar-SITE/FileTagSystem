@@ -175,6 +175,7 @@ video conversion: h264_nvenc
 
 - 直接執行:安裝 ffmpeg 並放在 `PATH`(或設 `FFMPEG=/path/to/ffmpeg`)。
 - Docker:預設映像不含 ffmpeg;以 `docker build --build-arg BASE=ffmpeg -t filetag:gpu .` 建置,並把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
+- 影片的**縮圖**只需要 ffmpeg,不需要 GPU 或權限;沒有 ffmpeg 時顯示圖示。預設的 Docker 映像不含 ffmpeg,要影片縮圖請用上述方式建置(不必交出 GPU)。PDF 與照片的縮圖不需要另外安裝。
 - `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
 
 ### 放在反向代理後面
@@ -349,6 +350,7 @@ Videos that browsers cannot play can be converted by the server. That takes **ff
 
 - Running it directly: install ffmpeg and have it in `PATH` (or set `FFMPEG=/path/to/ffmpeg`).
 - Docker: the default image has no ffmpeg. Build one with `docker build --build-arg BASE=ffmpeg -t filetag:gpu .` and hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
+- **Thumbnails** of videos only take ffmpeg, no GPU and no right; without ffmpeg there is an icon. The default Docker image has no ffmpeg: build the one above for them (it needs no GPU). Those of PDF files and pictures take nothing extra.
 - `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
 
 ### Behind a reverse proxy
