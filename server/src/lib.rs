@@ -3,7 +3,7 @@
 //!
 //! Layering (no cycles): `models`/`error` → `crypto`/`tls`/`config` → `db` →
 //! `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` →
-//! `api`.
+//! `api` → `serve`.
 
 pub mod api;
 pub mod audit;
@@ -22,6 +22,7 @@ pub mod perm;
 pub mod ratelimit;
 pub mod relink;
 pub mod search;
+pub mod serve;
 pub mod storage;
 pub mod tags;
 pub mod text;
