@@ -361,8 +361,8 @@ fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>) -> impl IntoView {
         <tr>
             <td>{name}</td>
             <td class="small">{p.origin}</td>
-            <td class="nowrap small">{p.created_at}</td>
-            <td class="nowrap small">{p.last_used_at.unwrap_or_else(|| "尚未使用".into())}</td>
+            <td class="small">{p.created_at}</td>
+            <td class="small">{p.last_used_at.unwrap_or_else(|| "尚未使用".into())}</td>
             <td class="actions" node_ref=cell>
                 {move || match asking.get() {
                     Some(Ask::Name) => view! {
