@@ -683,6 +683,21 @@ pub struct BatchTagRequest {
     pub remove_values: Vec<FieldRef>,
 }
 
+/// Items of one folder to be downloaded as one ZIP archive (§9.10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZipRequest {
+    pub paths: Vec<String>,
+    /// The user's time zone, in minutes east of UTC: ZIP keeps local times.
+    #[serde(default)]
+    pub utc_offset: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZipReady {
+    /// Where the archive is, for one download, begun within a minute.
+    pub url: String,
+}
+
 // ── automatic tagging rules (§5.13) ──────────────────────────────────────────
 
 /// What a rule looks for in an item's name, regardless of case.
