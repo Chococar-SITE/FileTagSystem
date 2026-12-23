@@ -1,6 +1,7 @@
 //! App shell: session, shared vocabulary, notifications, routing.
 
 use crate::api;
+use crate::components::ConfirmDialog;
 use crate::pages::sleep;
 use crate::pages::{
     AccountPage, AdminPage, BrowserPage, FolderPlace, LoginPage, MissingPage, SearchPage,
@@ -294,6 +295,7 @@ pub fn App() -> impl IntoView {
                             <Route path=path!("/admin") view=AdminPage/>
                         </Routes>
                     </main>
+                    <ConfirmDialog/>
                 </Show>
             </Show>
             // Always there: screen readers announce what changes in such an

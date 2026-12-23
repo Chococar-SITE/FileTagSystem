@@ -157,6 +157,7 @@ pub fn zh_error(msg: &str) -> String {
             "Passkey 需要以 https 與網域名稱開啟本站，不能用 IP 位址"
         }
         "the passkey could not be checked; try again" => "無法確認這個 Passkey，請再試一次",
+        filetag_shared::CONFIRM => "這項操作需要以 Passkey 確認是您本人，請再試一次",
         "this passkey exists already" => "這個 Passkey 已經登記過了",
         "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
         "at most 200 excluded names" => "略過的名稱最多 200 個",

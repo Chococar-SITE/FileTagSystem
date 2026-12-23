@@ -1003,6 +1003,9 @@ pub const MOVING: &str = "nothing can be changed while the database is being mov
 /// Error message for files on a disk that hangs.
 pub const NOT_ANSWERING: &str = "the storage does not answer";
 
+/// Error message for what an administrator has to confirm first.
+pub const CONFIRM: &str = "confirm with your passkey";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetupRequest {
     /// From the server's log: only its operator can set it up.
