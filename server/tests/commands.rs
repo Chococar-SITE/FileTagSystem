@@ -1,6 +1,8 @@
 //! The program itself: its commands, and how it stops. With
 //! `TEST_DATABASE_URL` the commands are tried with PostgreSQL.
 
+use filetag_server::auth::{self, policy};
+use filetag_server::db::{self, Db};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -117,7 +119,7 @@ impl Server {
         write!(
             s,
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookies}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+             Origin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -133,9 +135,56 @@ impl Server {
     }
 
     fn sign_in(&self, password: &str) -> (u16, String) {
-        let body = json!({"username": "admin", "password": password});
+        self.sign_in_as("admin", password)
+    }
+
+    fn sign_in_as(&self, name: &str, password: &str) -> (u16, String) {
+        let body = json!({"username": name, "password": password});
         self.post("/api/auth/login", "", body)
     }
+
+    /// Whether whoever has these cookies may do what administrators may.
+    fn is_admin(&self, cookies: &str) -> bool {
+        let name = filetag_server::crypto::random_hex(8);
+        match self.post("/api/groups", cookies, json!({ "name": name })).0 {
+            201 => true,
+            403 => false,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// Its database, beside it.
+    fn db(&self) -> Db {
+        let file = self.dir.path().join("data/filetag.db");
+        match self.url.as_str() {
+            "" => Db::open(&file),
+            url => Db::connect(db::Target::parse(url).unwrap(), false),
+        }
+        .unwrap()
+    }
+}
+
+/// A new database where the tests use PostgreSQL, or nothing for SQLite.
+fn new_database() -> String {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        return String::new();
+    };
+    let name = format!("ft_test_{}", filetag_server::crypto::random_hex(8));
+    db::connection(db::Target::parse(&url).unwrap())
+        .execute_batch(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .unwrap();
+    format!("{}/{name}", url.rsplit_once('/').unwrap().0)
+}
+
+/// What a command that was successful has said.
+fn said(out: Output) -> String {
+    assert_eq!(code(&out), 0, "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn new_password(said: &str) -> Option<&str> {
+    let words = said.split(|c: char| !c.is_ascii_hexdigit());
+    words.into_iter().find(|w| w.len() >= 16)
 }
 
 fn code(o: &Output) -> i32 {
@@ -144,14 +193,7 @@ fn code(o: &Output) -> i32 {
 
 #[test]
 fn commands_work_beside_a_running_server() {
-    let url = std::env::var("TEST_DATABASE_URL").map(|url| {
-        let name = format!("ft_test_{}", filetag_server::crypto::random_hex(8));
-        filetag_server::db::connection(filetag_server::db::Target::parse(&url).unwrap())
-            .execute_batch(&format!("CREATE DATABASE {name} TEMPLATE template0"))
-            .unwrap();
-        format!("{}/{name}", url.rsplit_once('/').unwrap().0)
-    });
-    let mut server = start(url.unwrap_or_default());
+    let mut server = start(new_database());
     assert_eq!(code(&server.run(&["healthcheck"])), 0);
 
     // A whole database, which is not replaced by the next one.
@@ -173,19 +215,154 @@ fn commands_work_beside_a_running_server() {
     let out = server.run(&["recover-admin", "nobody"]);
     assert_eq!(code(&out), 1, "{out:?}");
     assert_eq!(server.sign_in(PASSWORD).0, 200);
-    let out = server.run(&["recover-admin", "admin"]);
-    assert_eq!(code(&out), 0, "{out:?}");
-    let said = String::from_utf8_lossy(&out.stdout).into_owned();
-    let new = said
-        .split(|c: char| !c.is_ascii_hexdigit())
-        .find(|w| w.len() >= 16)
-        .expect("a password");
-    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    // `--password` says nothing new where passwords count anyway.
+    let mut last = PASSWORD.to_string();
+    for args in [
+        &["recover-admin", "admin"][..],
+        &["recover-admin", "--password"],
+    ] {
+        let said = said(server.run(args));
+        let new = new_password(&said).expect("a password");
+        assert_eq!(server.sign_in(&last).0, 401);
+        assert_eq!(server.sign_in(new).0, 200);
+        // No address, no code.
+        assert!(!said.contains("One-time code"), "{said}");
+        assert!(!said.contains("系統管理員"), "{said}");
+        last = new.into();
+    }
+    let new = &*last;
+
+    // A bad address, or anything else that is unclear, changes nothing.
+    for args in [
+        &["admin", "http://files.example"][..],
+        &["admin", "https://10.0.0.1"],
+        &["admin", "https://files.example/x"],
+        &["admin", "https://files.example/x:80"],
+        &["admin", "https://files.example?x"],
+        &["admin", "https://files.example#x"],
+        &["admin", "https://files.example\\x"],
+        &["admin", "https://me@files.example"],
+        &["admin", "https://files example"],
+        &["admin", "https://files.example:80:80"],
+        &["admin", "https://"],
+        &["admin", "files.example"],
+        &["https://a.example", "https://b.example"],
+        &["--password", "admin", "https://files.example"],
+    ] {
+        let out = server.run(&[&["recover-admin"], args].concat());
+        assert_eq!(code(&out), 1, "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+    }
     assert_eq!(server.sign_in(new).0, 200);
+
+    // Good ones; the code counts at once.
+    let mut codes = Vec::new();
+    for (args, address) in [
+        (
+            &["admin", "https://files.example/"][..],
+            "https://files.example",
+        ),
+        (&["http://localhost:8080"], "http://localhost:8080"),
+    ] {
+        let said = said(server.run(&[&["recover-admin"], args].concat()));
+        let link = format!("  {address}/passkey#");
+        let link = said.lines().find_map(|l| l.strip_prefix(&link));
+        let link = link.expect("a link").to_string();
+        assert_eq!(link.len(), 20, "{said}");
+        let words = said.split_whitespace();
+        let typed = words.clone().find(|w| w.replace('-', "") == link);
+        assert_eq!(typed.expect("the code").len(), 23, "{said}");
+        // Only for people: this output goes to a file.
+        assert!(!said.contains('\x1b') && !said.contains('█'), "{said}");
+        assert!(said.find("One-time code") < said.find("new password"));
+        codes.push(link);
+    }
+    assert_eq!(server.sign_in(new).0, 401, "a new password as well");
+    for (typed, want) in [(&codes[0], 400), (&codes[1], 200)] {
+        let body = json!({ "code": typed });
+        let r = server.post("/api/auth/passkey/code/start", "", body);
+        assert_eq!(r.0, want, "the later one replaces the earlier");
+    }
 
     server.child.kill().unwrap();
     server.child.wait().unwrap();
     assert_eq!(code(&server.run(&["healthcheck"])), 1);
+    let out = server.run(&["recover-admin", "admin", "https://files.example"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+}
+
+/// Where administrators sign in only with a passkey, the terminal gives a code
+/// for a new one, and goes back to passwords only if asked to.
+#[test]
+fn recovering_where_administrators_need_a_passkey() {
+    let server = start(new_database());
+    let db = server.db();
+    let hash = auth::hash_password("password-1").unwrap();
+    let set_up = |c: &db::Connection| {
+        policy::set_state(c, policy::State::On)?;
+        for (name, admin) in [("ben", true), ("eve", false)] {
+            let id = auth::insert_user(c, name, "", &hash)?;
+            if admin {
+                let rule = "INSERT INTO permissions(principal_type, principal_id, resource_type,
+                                                    can_admin, is_deny)
+                            VALUES ('user', ?, 'system', TRUE, FALSE)";
+                c.execute(rule, [id])?;
+            }
+        }
+        let passkey = "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
+                         origin, backup_eligible, sign_count, name)
+                       VALUES (1, 'x', -7, 'x', 'https://files.example', FALSE, 0, 'x')";
+        Ok(c.execute(passkey, [])?)
+    };
+    let ben = || server.sign_in_as("ben", "password-1");
+    let (_, before) = server.sign_in(PASSWORD);
+    assert!(server.is_admin(&before));
+    db.write_tx_sync(|c| set_up(c)).unwrap();
+    assert_eq!(server.sign_in(PASSWORD).0, 401);
+
+    // A code, with an address or not, and no password.
+    for args in [&["admin"][..], &["https://files.example"]] {
+        let said = said(server.run(&[&["recover-admin"], args].concat()));
+        assert!(said.contains("One-time code"), "{said}");
+        assert!(!said.contains("new password"), "{said}");
+        let link = "https://files.example/passkey#";
+        assert_eq!(said.contains(link), args[0] != "admin", "{said}");
+        let mut words = said.split_whitespace();
+        let typed = words.find(|w| w.len() == 23 && w.matches('-').count() == 3);
+        let body = json!({ "code": typed.expect("a code") });
+        let r = server.post("/api/auth/passkey/code/start", "", body);
+        assert_eq!(r.0, 200, "{said}");
+        // At once, not when the code is used.
+        let left = db.read_sync(|c| policy::has_passkey(c, 1)).unwrap();
+        assert!(!left);
+        assert_eq!(server.post("/api/groups", &before, json!({})).0, 401);
+        // The password signs in again, but not as an administrator.
+        let (status, cookies) = server.sign_in(PASSWORD);
+        assert_eq!(status, 200);
+        assert!(!server.is_admin(&cookies));
+    }
+    assert_eq!(db.read_sync(policy::state).unwrap(), policy::State::On);
+
+    // Back to passwords: the others' may have leaked long ago.
+    let (status, bens) = ben();
+    assert_eq!(status, 200);
+    let first = said(server.run(&["recover-admin", "--password", "admin"]));
+    assert_eq!(db.read_sync(policy::state).unwrap(), policy::State::Off);
+    let lines: Vec<&str> = first.lines().map(str::trim).collect();
+    assert!(lines.contains(&"ben") && !lines.contains(&"eve"), "{first}");
+    assert!(!first.contains("One-time code"), "{first}");
+    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    let (status, cookies) = server.sign_in(new_password(&first).expect("a password"));
+    assert_eq!(status, 200);
+    assert!(server.is_admin(&cookies));
+    assert_eq!(server.post("/api/groups", &bens, json!({})).0, 401);
+    assert_eq!(ben().0, 401);
+    assert_eq!(server.sign_in_as("eve", "password-1").0, 200);
+    let sql = "SELECT count(*) FROM audit_log WHERE action='admin.passkey' AND user_id IS NULL";
+    let noted: i64 = db
+        .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(noted, 1);
 }
 
 /// A command must find the database there is, not make one, nor a key.

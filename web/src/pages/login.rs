@@ -146,6 +146,12 @@ pub fn LoginPage() -> impl IntoView {
                     <p class="muted small" role="status">{move || passkey_note.get().then_some(
                         "沒有用 Passkey 登入。還沒有新增過的話，請用密碼登入，再到「我的帳號」新增。")}</p>
                 })}
+                {move || (providers.get().is_some_and(|p| p.admin_passkey) && !twofa.get()).then(|| view! {
+                    <p class="muted small">{match passkey::unavailable() {
+                        None => "系統管理員請用 Passkey 登入。",
+                        Some(_) => "系統管理員只能在設定 Passkey 的網址（https）登入，這個網址不行。",
+                    }}</p>
+                })}
                 {
                     let start_over = start_over.clone();
                     move || twofa.get().then(|| view! {
@@ -154,7 +160,7 @@ pub fn LoginPage() -> impl IntoView {
                     })
                 }
                 {move || {
-                    let ps = providers.get().unwrap_or_default();
+                    let ps = providers.get().unwrap_or_default().providers;
                     (!ps.is_empty() && !twofa.get()).then(|| view! {
                         <div class="oauth">
                             <p class="muted small">"或使用"</p>

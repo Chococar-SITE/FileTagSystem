@@ -12,7 +12,10 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
-use filetag_shared::{NameRequest, NewPasskey, PasskeyAssertion, PasskeyInfo, PasskeyStart};
+use filetag_shared::{
+    CodeRequest, NameRequest, NewPasskey, PasskeyAssertion, PasskeyCodeStart, PasskeyCodeUse,
+    PasskeyInfo, PasskeyStart,
+};
 use serde_json::json;
 use std::net::SocketAddr;
 
@@ -64,6 +67,42 @@ pub async fn login(
             }
             Err(e.into())
         }
+    }
+}
+
+/// With a one-time code; not signed in, like the next one.
+pub async fn code_start(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CodeRequest>,
+) -> ApiResult<axum::Json<PasskeyCodeStart>> {
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
+    let answer = state
+        .auth
+        .ask_with_code(origin(&headers)?, &req.code, &ip)
+        .await?;
+    Ok(axum::Json(answer))
+}
+
+pub async fn code_use(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(req): Json<PasskeyCodeUse>,
+) -> ApiResult<Response> {
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
+    match state.auth.use_code(origin(&headers)?, req, &ip).await? {
+        LoginOutcome::Tokens {
+            user,
+            access,
+            refresh,
+        } => {
+            let (detail, from) = (json!({ "passkey": true }), (&headers, peer));
+            welcome(&state, jar, user, access, refresh, detail, from).await
+        }
+        LoginOutcome::TwoFaRequired { .. } => Err(Error::InvalidCredentials.into()),
     }
 }
 

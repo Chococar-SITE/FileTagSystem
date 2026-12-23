@@ -353,7 +353,7 @@ pub async fn forget_missing(
 ) -> ApiResult<axum::Json<CountResponse>> {
     p.require(&state, id, "", Action::Manage).await?;
     let rules = state.resolver(&p, id).await?;
-    let admin = state.admin_2fa_gate(&p).await.is_ok();
+    let admin = state.admin_gate(&p).await.is_ok();
     let uid = p.user_id;
     if req.below {
         // What is below was not looked at one by one, so a folder that came
@@ -441,7 +441,7 @@ pub async fn relink_file(
     p.require(&state, sid, &f.path, Action::Manage).await?;
     let target = state.stat_for(&p, sid, &req.path, Action::Manage).await?;
     let rules = state.resolver(&p, sid).await?;
-    let admin = state.admin_2fa_gate(&p).await.is_ok();
+    let admin = state.admin_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
     let is_dir = target.is_dir;

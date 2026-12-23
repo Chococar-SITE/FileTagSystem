@@ -8,13 +8,23 @@
 //! and sign out individually.
 
 use super::users::is_current;
-use super::{Auth, Claims};
+use super::{policy, Auth, Claims};
 use crate::clock;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use filetag_shared::SessionInfo;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
+
+/// What a new session comes from.
+pub enum Proof {
+    /// The password, GitHub or Google, with the second factor if that is on.
+    Password,
+    /// A passkey: its credential id.
+    Passkey(String),
+    /// Another session, which has ended, and when that had proven a passkey.
+    Session { passkey_at: Option<String> },
+}
 
 /// How long a just-rotated token may be repeated (SQLite datetime modifier).
 const RETRY_WINDOW: clock::Duration = clock::Duration::seconds(20);
@@ -66,6 +76,14 @@ pub(super) fn is_signed_in(c: &Connection, by: &Claims) -> Result<bool> {
         is_current(c, by.uid, by.sep)?
             && c.query_row(sql, params![by.sid, by.uid], |r| r.get(0))?,
     )
+}
+
+/// Has the session of this refresh token proven a passkey?
+pub fn is_proven(c: &Connection, refresh: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM user_sessions s
+                              JOIN refresh_tokens t ON t.family_id=s.id
+                              WHERE t.token_hash=? AND s.passkey_at IS NOT NULL)";
+    Ok(c.query_row(sql, [hash_token(refresh)], |r| r.get(0))?)
 }
 
 /// Records where a freshly signed-in session comes from (shown to its owner).
@@ -185,12 +203,13 @@ impl Auth {
     /// A fresh access + refresh pair in a new family, for somebody whose
     /// password or code was checked in session epoch `epoch`. If their
     /// sessions were ended meanwhile, that one must not outlive them; nor the
-    /// passkey (its credential id) it comes from, if that was removed.
+    /// passkey it comes from, if that was removed. The password may no longer
+    /// be enough either, for somebody who was asked for a code before.
     pub async fn issue_tokens(
         &self,
         uid: i64,
         epoch: i64,
-        passkey: Option<String>,
+        proof: Proof,
     ) -> Result<(String, String)> {
         let family = random_token();
         let refresh = random_token();
@@ -205,16 +224,24 @@ impl Auth {
                 if !is_current(c, uid, epoch)? {
                     return Err(Error::InvalidCredentials);
                 }
-                if let Some(id) = passkey {
-                    let sql = "SELECT EXISTS (SELECT 1 FROM user_passkeys
-                                              WHERE credential_id=? AND user_id=?)";
-                    if !c.query_row(sql, params![id, uid], |r| r.get(0))? {
+                let passkey_at = match proof {
+                    Proof::Password if policy::passkey_only(c, uid)? => {
                         return Err(Error::InvalidCredentials);
                     }
-                }
+                    Proof::Password => None,
+                    Proof::Passkey(id) => {
+                        let sql = "SELECT EXISTS (SELECT 1 FROM user_passkeys
+                                                  WHERE credential_id=? AND user_id=?)";
+                        if !c.query_row(sql, params![id, uid], |r| r.get(0))? {
+                            return Err(Error::InvalidCredentials);
+                        }
+                        Some(clock::sqlite(clock::now()))
+                    }
+                    Proof::Session { passkey_at } => passkey_at,
+                };
                 c.execute(
-                    "INSERT INTO user_sessions(id, user_id) VALUES (?,?)",
-                    params![family, uid],
+                    "INSERT INTO user_sessions(id, user_id, passkey_at) VALUES (?,?,?)",
+                    params![family, uid, passkey_at],
                 )?;
                 c.execute(
                     "INSERT INTO refresh_tokens(user_id, token_hash, family_id, expires_at) VALUES (?,?,?,?)",

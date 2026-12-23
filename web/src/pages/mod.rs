@@ -1,7 +1,9 @@
 mod account;
 mod admin;
 mod browser;
+mod code;
 mod database;
+mod first_passkey;
 mod login;
 mod missing;
 mod rules;
@@ -12,6 +14,8 @@ mod tags;
 pub use account::AccountPage;
 pub use admin::AdminPage;
 pub use browser::{BrowserPage, FolderPlace};
+pub use code::CodePage;
+pub use first_passkey::FirstPasskeyPage;
 pub use login::LoginPage;
 pub use missing::MissingPage;
 pub use search::{SearchPage, SearchPlace};

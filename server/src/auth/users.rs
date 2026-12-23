@@ -1,4 +1,4 @@
-use super::hash_password;
+use super::{hash_password, policy};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::models::{Group, PrincipalType};
@@ -15,6 +15,15 @@ fn user_from_row(r: &Row) -> rusqlite::Result<User> {
     })
 }
 
+/// What it takes before the rights that `admin` grants count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminNeeds {
+    /// The session has to prove a passkey (see [`policy`]).
+    Passkey,
+    /// `REQUIRE_ADMIN_2FA`.
+    TwoFa,
+}
+
 /// Somebody whose rights count, such as the caller, plus group memberships (§6.3.1).
 #[derive(Debug, Clone)]
 pub struct Principal {
@@ -22,25 +31,59 @@ pub struct Principal {
     pub groups: Vec<i64>,
     /// `REQUIRE_ADMIN_2FA` is on and the account has no 2FA.
     pub needs_2fa: bool,
+    /// System administrators need a passkey (see [`policy`]).
+    pub in_force: bool,
+    /// When the session has last proven one.
+    pub passkey_at: Option<String>,
 }
 
 impl Principal {
+    /// Somebody who is not here, with the rights they have once signed in: a
+    /// passkey of theirs counts as proven.
     pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> Result<Self> {
+        let sql = "SELECT max(created_at) FROM user_passkeys WHERE user_id=?";
+        let passkey_at = c.query_row(sql, [user_id], |r| r.get(0))?;
+        let in_force = policy::in_force(c)?;
+        Self::signed_in(c, user_id, require_2fa, in_force, passkey_at)
+    }
+
+    /// The caller; `in_force` and `passkey_at` as in [`Principal`].
+    pub fn signed_in(
+        c: &Connection,
+        user_id: i64,
+        require_2fa: bool,
+        in_force: bool,
+        passkey_at: Option<String>,
+    ) -> Result<Self> {
         Ok(Principal {
             user_id,
             groups: user_group_ids(c, user_id)?,
             needs_2fa: require_2fa && !super::Auth::has_2fa(c, user_id)?,
+            in_force,
+            passkey_at,
         })
     }
 
+    /// Does what `admin` grants count, and if not, why? The one place that
+    /// decides it. `system_admin` is asked only if it matters.
+    pub fn admin_needs(
+        &self,
+        system_admin: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<AdminNeeds>> {
+        // A passkey is both factors, so such an administrator needs no other.
+        if self.in_force && system_admin()? {
+            return Ok(self.passkey_at.is_none().then_some(AdminNeeds::Passkey));
+        }
+        Ok(self.needs_2fa.then_some(AdminNeeds::TwoFa))
+    }
+
     /// The rules that count for them on one storage. All checks go through
-    /// here, or an admin without the 2FA they need would keep some rights.
+    /// here, or an admin without what they need would keep some rights.
     pub fn rules(&self, c: &Connection, storage: i64) -> Result<Resolver> {
         let rules = Resolver::load(c, self.user_id, &self.groups, storage)?;
-        Ok(if self.needs_2fa {
-            rules.without_admin()
-        } else {
-            rules
+        Ok(match self.admin_needs(|| Ok(rules.system_admin()))? {
+            Some(_) => rules.without_admin(),
+            None => rules,
         })
     }
 }
@@ -129,7 +172,8 @@ pub fn set_password_hash(c: &Connection, id: i64, hash: &str) -> Result<()> {
 
 /// Ends every session of a user: revokes all refresh tokens and moves the
 /// user's session epoch, which the request extractor checks on every access
-/// token.
+/// token. One-time codes they made end too; one that somebody else made for
+/// them does not, or a thief who knows the password could end it.
 pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
     c.execute(
         "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL",
@@ -144,6 +188,7 @@ pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
         "UPDATE users SET session_epoch = session_epoch + 1 WHERE id=?",
         [id],
     )?;
+    c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [id])?;
     Ok(())
 }
 
@@ -172,6 +217,7 @@ pub fn set_active(c: &Connection, id: i64, active: bool) -> Result<()> {
     if active {
         Ok(())
     } else {
+        c.execute("DELETE FROM passkey_codes WHERE user_id=?", [id])?;
         crate::perm::ensure_admin_remains(c)
     }
 }
@@ -184,14 +230,20 @@ pub fn clear_twofa(c: &Connection, id: i64) -> Result<()> {
 }
 
 /// Gets an operator back in (`filetag-server recover-admin`): sets the
-/// password, removes 2FA and passkeys, reactivates the account, ends its
-/// sessions, and makes sure it has system admin rights again. Returns its id and the groups it had
-/// to leave for that.
-pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<(i64, Vec<String>)> {
+/// password, if there is a new one, removes 2FA and passkeys, reactivates the
+/// account, ends its sessions, and makes sure it has system admin rights again.
+/// Returns its id and the groups it had to leave for that.
+pub fn recover_admin(
+    c: &Connection,
+    username: &str,
+    hash: Option<&str>,
+) -> Result<(i64, Vec<String>)> {
     let id: i64 = c.query_row("SELECT id FROM users WHERE username=?", [username], |r| {
         r.get(0)
     })?;
-    set_password_hash(c, id, hash)?;
+    if let Some(hash) = hash {
+        set_password_hash(c, id, hash)?;
+    }
     clear_twofa(c, id)?;
     super::clear_passkeys(c, id)?;
     set_active(c, id, true)?;
@@ -256,22 +308,31 @@ pub(crate) struct Credentials {
     /// See [`revoke_sessions`]: a new one while the password is being checked
     /// means that the result no longer counts.
     pub epoch: i64,
+    /// Even the right password does not sign them in.
+    pub passkey_only: bool,
 }
 
 pub(crate) fn credentials(c: &Connection, username: &str) -> Result<Option<Credentials>> {
-    Ok(c.query_row(
-        "SELECT id, password_hash, is_active, session_epoch FROM users WHERE username=?",
-        [username],
-        |r| {
-            Ok(Credentials {
-                id: r.get(0)?,
-                hash: r.get(1)?,
-                is_active: r.get(2)?,
-                epoch: r.get(3)?,
-            })
-        },
-    )
-    .optional()?)
+    let found = c
+        .query_row(
+            "SELECT id, password_hash, is_active, session_epoch FROM users WHERE username=?",
+            [username],
+            |r| {
+                Ok(Credentials {
+                    id: r.get(0)?,
+                    hash: r.get(1)?,
+                    is_active: r.get(2)?,
+                    epoch: r.get(3)?,
+                    passkey_only: false,
+                })
+            },
+        )
+        .optional()?;
+    let ask = |mut found: Credentials| {
+        found.passkey_only = policy::passkey_only(c, found.id)?;
+        Ok(found)
+    };
+    found.map(ask).transpose()
 }
 
 pub(crate) fn session_epoch(c: &Connection, id: i64) -> Result<i64> {

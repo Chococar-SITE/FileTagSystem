@@ -4,13 +4,14 @@ use crate::api;
 use crate::components::ConfirmDialog;
 use crate::pages::sleep;
 use crate::pages::{
-    AccountPage, AdminPage, BrowserPage, FolderPlace, LoginPage, MissingPage, SearchPage,
-    SearchPlace, SetupPage, TagsPage,
+    AccountPage, AdminPage, BrowserPage, CodePage, FirstPasskeyPage, FolderPlace, LoginPage,
+    MissingPage, SearchPage, SearchPlace, SetupPage, TagsPage,
 };
+use crate::passkey;
 use crate::places::{address, address_shown, Places};
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
-use filetag_shared::{FieldType, MeResponse, User, SETUP_REQUIRED};
+use filetag_shared::{AdminPasskey, FieldType, MeResponse, User, SETUP_REQUIRED};
 use leptos::ev::{self, MouseEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -28,6 +29,8 @@ pub struct Session {
     pub twofa: RwSignal<bool>,
     /// Admin rights locked until 2FA is enabled (server policy).
     pub admin_needs_2fa: RwSignal<bool>,
+    /// Whether administrators need a passkey, and what is missing.
+    pub admin_passkey: RwSignal<AdminPasskey>,
     /// May edit the vocabulary and add storages.
     pub can_manage: RwSignal<bool>,
     /// Access-token lifetime in seconds.
@@ -39,14 +42,31 @@ impl Session {
     /// unless the browser refused the cookies: every request would then lead
     /// back to an empty login page.
     pub async fn signed_in(&self, user: Option<User>) -> Result<(), &'static str> {
-        if matches!(api::me().await, Err(e) if e.status == 401) {
-            return Err(
-                "帳號驗證成功，但瀏覽器沒有保留登入狀態。網址開頭是 http:// 時最常這樣，\
-                 請改用 https:// 的網址；已經是的話，請確認瀏覽器沒有封鎖 Cookie。",
-            );
+        match api::me().await {
+            // Before the user: they decide which page is the first.
+            Ok(m) => self.set_flags(&m),
+            Err(e) if e.status == 401 => {
+                return Err(
+                    "帳號驗證成功，但瀏覽器沒有保留登入狀態。網址開頭是 http:// 時最常這樣，\
+                     請改用 https:// 的網址；已經是的話，請確認瀏覽器沒有封鎖 Cookie。",
+                );
+            }
+            Err(_) => {}
         }
         self.user.set(user);
         Ok(())
+    }
+
+    pub fn sign_out(self, notice: Notice) {
+        spawn_local(async move {
+            match api::logout().await {
+                Ok(()) => self.user.set(None),
+                Err(e) if e.status == 401 => self.user.set(None),
+                // Still signed in: showing the login page would hide that from
+                // someone leaving a shared computer.
+                Err(e) => notice.err(format!("登出失敗，您仍在登入狀態：{e}")),
+            }
+        });
     }
 
     /// The cookies are shared: another tab may have signed in as somebody else,
@@ -76,6 +96,7 @@ impl Session {
         self.is_admin.set(m.is_admin);
         self.twofa.set(m.twofa_enabled);
         self.admin_needs_2fa.set(m.admin_needs_2fa);
+        self.admin_passkey.set(m.admin_passkey);
         self.can_manage.set(m.can_manage);
         self.access_ttl.set(m.access_ttl_secs);
     }
@@ -193,7 +214,10 @@ pub fn vocab() -> Vocab {
 #[component]
 pub fn App() -> impl IntoView {
     let user = RwSignal::new(None::<User>);
-    let checked = RwSignal::new(false);
+    // For somebody who cannot sign in, so before the login page; and also for
+    // somebody who is signed in, maybe as another user.
+    let with_code = window().location().pathname().as_deref() == Ok("/passkey");
+    let checked = RwSignal::new(with_code);
     let unreachable = RwSignal::new(None::<String>);
     let new_server = RwSignal::new(false);
     let session = Session {
@@ -201,6 +225,7 @@ pub fn App() -> impl IntoView {
         is_admin: RwSignal::new(false),
         twofa: RwSignal::new(false),
         admin_needs_2fa: RwSignal::new(false),
+        admin_passkey: RwSignal::default(),
         can_manage: RwSignal::new(false),
         access_ttl: RwSignal::new(0),
     };
@@ -258,8 +283,18 @@ pub fn App() -> impl IntoView {
         if !logged_in {
             session.is_admin.set(false);
             session.can_manage.set(false);
+            session.admin_passkey.set(AdminPasskey::No);
         }
         logged_in
+    });
+    let origin = window().location().origin().unwrap_or_default();
+    let can_make = passkey::unavailable().is_none();
+    // Until the page is loaded again.
+    let skipped = RwSignal::new(false);
+    let passkey_first = Memo::new(move |_| {
+        user.with(Option::is_some)
+            && asks_for_passkey_first(session.admin_passkey.get(), &origin, can_make)
+            && !skipped.get()
     });
 
     view! {
@@ -269,7 +304,11 @@ pub fn App() -> impl IntoView {
                     {move || unreachable.get().map_or_else(|| "載入中…".to_string(), |e| format!("{e}（自動重試中…）"))}
                 </div>
             }>
-                <Show when=move || user.get().is_some() fallback=move || if new_server.get() {
+                <Show when=move || user.get().is_some() && !with_code && !passkey_first.get() fallback=move || if with_code {
+                    view! { <CodePage/> }.into_any()
+                } else if passkey_first.get() {
+                    view! { <FirstPasskeyPage skipped=skipped/> }.into_any()
+                } else if new_server.get() {
                     view! { <SetupPage needed=new_server/> }.into_any()
                 } else {
                     view! { <LoginPage/> }.into_any()
@@ -282,6 +321,12 @@ pub fn App() -> impl IntoView {
                             <div class="card policy-banner">
                                 "系統要求管理員先啟用兩步驟驗證，啟用後才能使用管理功能。"
                                 <a href="/account">"前往啟用"</a>
+                            </div>
+                        })}
+                        {move || (session.admin_passkey.get() == AdminPasskey::Needed).then(|| view! {
+                            <div class="card policy-banner">
+                                "系統管理員要用 Passkey 才能管理。已經有 Passkey：請登出，再用 Passkey 登入。\
+                                 還沒有：請另一位系統管理員到「管理 → 使用者」給您一次性代碼，或在伺服器上執行 recover-admin。"
                             </div>
                         })}
                         <Routes fallback=|| view! { <p class="center muted">"找不到頁面"</p> }>
@@ -307,6 +352,14 @@ pub fn App() -> impl IntoView {
             </div>
         </Router>
     }
+}
+
+/// In a new installation, an administrator who has signed in with the password
+/// makes a passkey before anything else: that is what brings it into force that
+/// administrators need one. Not at `http://localhost`, where everybody starts:
+/// that passkey would work nowhere else.
+fn asks_for_passkey_first(state: AdminPasskey, origin: &str, can_make: bool) -> bool {
+    state == AdminPasskey::First && origin.starts_with("https://") && can_make
 }
 
 /// In place of the page it is for, or "back" would lead there and here again.
@@ -402,17 +455,6 @@ fn AddressBar() -> impl IntoView {
 fn NavBar() -> impl IntoView {
     let session = expect_context::<Session>();
     let notice = notice();
-    let logout = move |_| {
-        spawn_local(async move {
-            match api::logout().await {
-                Ok(()) => session.user.set(None),
-                Err(e) if e.status == 401 => session.user.set(None),
-                // Still signed in: showing the login page would hide that from
-                // someone leaving a shared computer.
-                Err(e) => notice.err(format!("登出失敗，您仍在登入狀態：{e}")),
-            }
-        });
-    };
     view! {
         <nav class="nav" aria-label="主選單">
             <span class="brand">"🏷 FileTag"</span>
@@ -424,7 +466,38 @@ fn NavBar() -> impl IntoView {
             </Show>
             <span class="spacer"></span>
             <A href="/account">{move || session.user.get().map(|u| format!("👤 {}", u.username)).unwrap_or_default()}</A>
-            <button class="btn ghost" on:click=logout>"登出"</button>
+            <button class="btn ghost" on:click=move |_| session.sign_out(notice)>"登出"</button>
         </nav>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asks_for_passkey_first;
+    use filetag_shared::AdminPasskey::{First, Needed, No, Yes};
+
+    #[test]
+    fn the_passkey_comes_first_only_where_it_is_of_use() {
+        let https = "https://files.example";
+        assert!(asks_for_passkey_first(First, https, true));
+        assert!(asks_for_passkey_first(
+            First,
+            "https://files.example:8443",
+            true
+        ));
+        assert!(!asks_for_passkey_first(First, https, false));
+        assert!(!asks_for_passkey_first(
+            First,
+            "http://localhost:8080",
+            true
+        ));
+        assert!(!asks_for_passkey_first(
+            First,
+            "http://files.example",
+            false
+        ));
+        for state in [No, Needed, Yes] {
+            assert!(!asks_for_passkey_first(state, https, true), "{state:?}");
+        }
     }
 }

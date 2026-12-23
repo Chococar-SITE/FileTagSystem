@@ -103,11 +103,15 @@ fn start_new_server() -> Option<(Server, String)> {
     Some((server, code))
 }
 
+fn server_bin() -> PathBuf {
+    std::env::var("E2E_SERVER_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"))
+}
+
 /// `log`: the caller reads what the server writes.
 fn launch(env: &[(&str, &str)], log: bool) -> Option<Server> {
-    let bin = std::env::var("E2E_SERVER_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"));
+    let bin = server_bin();
     let web = std::env::var("E2E_WEB_DIST")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace().join("web/dist"));
@@ -3013,22 +3017,8 @@ fn signing_in_with_a_passkey() {
     assert_eq!(ui.count(".passkeys form"), 0);
 
     ui.base = server.base.replace("127.0.0.1", "localhost");
-    ui.tab
-        .call_method(WebAuthn::Enable { enable_ui: None })
-        .unwrap();
-    let options = serde_json::json!({"options": {"protocol": "ctap2", "transport": "internal",
-        "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true,
-        "automaticPresenceSimulation": true}});
-    let device: WebAuthn::AddVirtualAuthenticator = serde_json::from_value(options).unwrap();
-    let device = ui.tab.call_method(device).unwrap().authenticator_id;
-    let finger = |right: bool| {
-        ui.tab
-            .call_method(WebAuthn::SetUserVerified {
-                authenticator_id: device.clone(),
-                is_user_verified: right,
-            })
-            .unwrap();
-    };
+    let device = ui.device();
+    let finger = |right| ui.finger(&device, right);
     let there = |there: bool| {
         ui.tab
             .call_method(WebAuthn::SetAutomaticPresenceSimulation {
@@ -3117,7 +3107,96 @@ fn signing_in_with_a_passkey() {
     ui.see("這個 Passkey 無法登入");
 }
 
+/// With a code from the terminal, for somebody who knows nothing else.
+#[test]
+fn a_passkey_with_a_code_from_the_terminal() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let mut ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/passkey");
+    ui.see("目前的網址不能使用 Passkey");
+    assert_eq!(ui.count("form"), 0);
+
+    ui.base = server.base.replace("127.0.0.1", "localhost");
+    let device = ui.device();
+    let recover = Command::new(server_bin())
+        .args(["recover-admin", "admin", &ui.base])
+        .env_remove("DATABASE_URL")
+        .env("DATA_DIR", server._dir.path().join("data"))
+        .env("APP_KEYFILE", server._dir.path().join("keys/master.key"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8(recover.stdout).unwrap();
+    let start = format!("{}/passkey", ui.base);
+    let link = said.lines().find(|l| l.trim().starts_with(&start));
+    let link = link.expect("a link").trim();
+    let code = link.split_once('#').unwrap().1;
+
+    // The code moves from the address bar into the field, and stays there after
+    // another one that was wrong. Nothing is sent by itself.
+    ui.go("/passkey#0123");
+    let shown = "location.href + ' ' + document.querySelector('input').value";
+    ui.wait_text(shown, &format!("{start} 0123"));
+    ui.click_text("button", "繼續");
+    ui.see("這個代碼無效");
+    ui.wait_text("document.activeElement.tagName", "INPUT");
+    ui.run(&format!("location.hash = '{code}'"));
+    ui.wait_text(shown, &format!("{start} {code}"));
+    ui.click_text("button", "繼續");
+    ui.see("admin 原有的 Passkey 會全部移除");
+    ui.wait_text("document.activeElement.maxLength + ''", "200");
+
+    ui.finger(&device, false);
+    ui.click_text("button", "建立 Passkey");
+    ui.see("代碼還可以用");
+    ui.finger(&device, true);
+    ui.fill(".login input", "新手機");
+    ui.click_text("button", "建立 Passkey");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    ui.go("/account");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.see("新手機");
+    ui.go("/admin?tab=audit");
+    ui.see("以一次性代碼建立 Passkey");
+    ui.see(&format!("新手機（{}）", ui.base));
+
+    // Used up; and the page is there for those signed in, too.
+    ui.go("/passkey");
+    ui.fill(".login input", code);
+    ui.click_text("button", "繼續");
+    ui.see("這個代碼無效");
+    ui.go("/account");
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+}
+
 impl Ui {
+    /// Adds a device for passkeys to the browser, in use and unlocked.
+    fn device(&self) -> String {
+        self.tab
+            .call_method(WebAuthn::Enable { enable_ui: None })
+            .unwrap();
+        let options = serde_json::json!({"options": {"protocol": "ctap2", "transport": "internal",
+            "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true,
+            "automaticPresenceSimulation": true}});
+        let device: WebAuthn::AddVirtualAuthenticator = serde_json::from_value(options).unwrap();
+        self.tab.call_method(device).unwrap().authenticator_id
+    }
+
+    /// The right finger for this device from now on, or a wrong one.
+    fn finger(&self, device: &str, right: bool) {
+        self.tab
+            .call_method(WebAuthn::SetUserVerified {
+                authenticator_id: device.into(),
+                is_user_verified: right,
+            })
+            .unwrap();
+    }
+
     /// What the open preview shows, and where in the list that is.
     fn wait_preview(&self, name: &str, position: &str) {
         let shown = "['h2', '.drawer-title span'].map(

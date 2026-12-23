@@ -186,7 +186,7 @@ SQLite(一個檔案)是預設。也可以把**全部**資料放在 PostgreSQL 14
 
 PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫常比較晚就緒),之後才以錯誤結束。憑證或加密方式不合時不重試,因為再試也一樣。
 
-**首次設定**:伺服器只提供網頁與 `/api/setup*`、`/api/health`,其他 API 一律回 `503`。畫面會詢問資料庫與第一個管理員(選到已有資料的資料庫時不需要),並要求輸入**設定碼**:每次啟動重新產生,只印在伺服器的終端機(stderr,Docker 為 `docker compose logs`),證明設定的人看得到伺服器的輸出。完成後立即可用,不必重新啟動。
+**首次設定**:伺服器只提供網頁與 `/api/setup*`、`/api/health`,其他 API 一律回 `503`。畫面會詢問資料庫與第一個管理員(選到已有資料的資料庫時不需要),並要求輸入**設定碼**:每次啟動重新產生,只印在伺服器的終端機(stderr,Docker 為 `docker compose logs`),證明設定的人看得到伺服器的輸出。完成後立即可用,不必重新啟動。之後系統管理員在 https 網址建立第一個 Passkey 時,就開始只能用 Passkey 登入(§6.5;以 `ADMIN_PASSWORD` 建立的也一樣)。
 
 **由系統建立資料庫**:選 PostgreSQL 時可以給一個現成的空資料庫與帳號,或提供管理者帳號(superuser,或同時有 `CREATEROLE` 與 `CREATEDB`)由系統建立:
 
@@ -537,6 +537,13 @@ CREATE TABLE user_passkeys (    -- 遷移 0011(§6.5);沒有任何一欄是機�
 
 CREATE INDEX idx_user_passkeys_user ON user_passkeys(user_id);
 
+CREATE TABLE passkey_codes (    -- 一次性代碼(§6.5,遷移 0012);每個帳號最多一個
+  user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash  TEXT NOT NULL UNIQUE,       -- SHA-256
+  issued_by  INTEGER REFERENCES users(id) ON DELETE CASCADE,  -- NULL = 伺服器的終端機
+  expires_at TEXT NOT NULL
+);
+
 CREATE TABLE refresh_tokens (
   id         INTEGER PRIMARY KEY,
   user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -558,7 +565,13 @@ CREATE TABLE user_sessions (  -- 已登入的裝置(遷移 0006)
   last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   ip           TEXT,
   user_agent   TEXT,
-  revoked_at   TEXT               -- NULL = 有效
+  revoked_at   TEXT,              -- NULL = 有效
+  passkey_at   TEXT               -- 最近一次以 Passkey 證明是本人;NULL = 沒有(§6.5,遷移 0013)
+);
+
+CREATE TABLE settings (       -- 執行期間由管理員決定的事(遷移 0013)
+  name  TEXT PRIMARY KEY,     -- 目前只有 admin_passkey:new 或 on;沒有這一列 = 未啟用(§6.5)
+  value TEXT NOT NULL
 );
 
 CREATE INDEX idx_user_sessions_user ON user_sessions(user_id);
@@ -654,7 +667,7 @@ LIMIT 1;
 | 刪 `field_types` | cascade 刪其 `field_values`、`file_fields`、`tag_rules` |
 | 刪 `field_values` | cascade 刪子孫、別名、`file_fields`、`tag_rules` |
 | 刪 `tag_rules` | 只刪規則;它貼上的標籤保留 |
-| 刪 user / group | cascade 刪其 oauth / 2fa / backup / passkey / token / 工作階段 / 群組關聯;使用者建立的 `tag_rules` 留著但停擺(§5.13)|
+| 刪 user / group | cascade 刪其 oauth / 2fa / backup / passkey / 一次性代碼(給他的與他發出的)/ token / 工作階段 / 群組關聯;使用者建立的 `tag_rules` 留著但停擺(§5.13)|
 
 **刪標籤值的子樹走 `path`,不靠遞迴 cascade**(一句刪完,再由 cascade 清 `file_fields` 與別名):
 
@@ -1000,7 +1013,7 @@ ON CONFLICT DO NOTHING;
 | Google OAuth | 第三方登入,覆蓋率最廣 |
 | 2FA（TOTP） | Google Authenticator、Authy 等 App 支援;secret 加密存(§7.2)|
 | 備用碼 | 2FA 裝置遺失時的一次性救援碼;以 hash 儲存 |
-| Passkey | 以裝置的指紋、臉部或 PIN 登入,不必輸入帳號、密碼與驗證碼;另外的選擇,密碼照常可用(§6.5)|
+| Passkey | 以裝置的指紋、臉部或 PIN 登入,不必輸入帳號、密碼與驗證碼;一般使用者的密碼照常可用,系統管理員則可只用 Passkey(§6.5)|
 
 ### 6.2 登入流程
 
@@ -1103,13 +1116,14 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
 - **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。變更密碼與新增 Passkey 在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`):請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完。
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
-- **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。只有 Passkey 不算數:那個帳號仍可單憑密碼登入(§6.5)。
+- **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。只有 Passkey 不算數:那個帳號仍可單憑密碼登入(§6.5)。系統管理員只能用 Passkey 登入時,對他們改看 Passkey,不看這項設定;儲存空間或資料夾的管理員照舊。
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
 - **前端核對登入狀態**:登入成功(含第二步、Passkey 與首次設定)後,前端先讀一次 `/api/auth/me` 才進入畫面;得到 401 表示瀏覽器沒有收下 cookie(以 `http://` 開啟,但 cookie 帶 `Secure`,或瀏覽器存有同主機的 `Secure` cookie),留在表單上說明原因,其他錯誤不算。各分頁共用 cookie,因此分頁重新顯示時與主動換新 token 後也會再讀一次,使用者已不同就重新載入頁面。
 - **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔,以及直接放在 `DATA_DIR` 裡的所有檔案(先前的資料庫、匯出檔等,不論名稱;其中的其他資料夾不在此限)即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
-- **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`;它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
+- **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。只能用 Passkey 登入時,只算有 Passkey 的,所以移除 Passkey 的重設也一樣。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`(密碼、一次性代碼或兩者,§6.5);它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
 - **id 重用**:SQLite 會重用已刪除使用者的 id,因此 access token 必須對應到**該使用者**仍有效的 `user_sessions` 列才算數。
+- **cookie 的 `Secure`**:`COOKIE_SECURE=true` 時一律帶上。常有人忘了設,所以以 Passkey 證明過的登入,只要請求的 `Origin` 是 https 就帶。其他登入不會:同一個名稱也用 http 開啟的家庭,在那裡會變成無法登入。
 - **代理標頭**:`TRUST_PROXY` 只採信代理自己附加的那一筆 `X-Forwarded-For`(由右往左數;多層代理填層數),最左邊的值由用戶端任意填寫;IPv6 以 /64 為單位限流。
 
 ### 6.5 Passkey(WebAuthn)
@@ -1131,15 +1145,54 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 **登入**:不必輸入帳號(discoverable credential),伺服器不送出任何 credential id;不認得、停用的帳號與驗證失敗都是同一個回答,因此看不出誰有帳號或 Passkey。限流與鎖定沿用 §7.4 的三種門檻,以 Passkey 取代其中的帳號。之後和其他方式一樣建立工作階段(§6.4)。
 
-**與兩步驟驗證**:Passkey 要有裝置,又要指紋或 PIN,等於兩個要素,所以略過驗證碼。但 `REQUIRE_ADMIN_2FA` 看的仍是帳號**有沒有啟用驗證器 App**,與這次用什麼登入無關:只加了 Passkey 的帳號還是能單憑密碼登入。
+**與兩步驟驗證**:Passkey 要有裝置,又要指紋或 PIN,等於兩個要素,所以略過驗證碼。但 `REQUIRE_ADMIN_2FA` 看的仍是帳號**有沒有啟用驗證器 App**,與這次用什麼登入無關:只加了 Passkey 的帳號還是能單憑密碼登入。例外是下一段的系統管理員。
 
-**管理自己的 Passkey**:每個帳號最多 20 個。新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
+**系統管理員只能用 Passkey 登入**(`auth/policy.rs`):啟用後,`admin` 權限屬於「證明過 Passkey 的工作階段」(`user_sessions.passkey_at`),不屬於帳號,也不看網址:`Origin` 與 `Host` 是用戶端愛怎麼送就怎麼送的。這裡只指系統層的 `admin`(直接或經由群組);只在某個儲存空間或資料夾有 `admin` 的人,以及一般使用者,完全不受影響。
+
+| `settings.admin_passkey` | 來源 | 系統管理員的密碼 |
+|---|---|---|
+| 沒有這一列 = 未啟用 | 升級前就有的安裝 | 照舊;「管理 → 使用者」的「系統管理員的 Passkey」可以啟用 |
+| `new` | 新安裝,與第一個帳號一起寫入 | 照舊;在 https 網址登入後,網頁先請他建立 Passkey |
+| `on` = 啟用 | `new` 時系統管理員在 https 網址存入第一個 Passkey;或按下啟用 | 有 Passkey 的不能再用;沒有的能登入,但 `admin` 不算數 |
+
+- **只有 `new` → `on` 看網址**:README 請大家先開啟 `http://localhost:8080`,那裡建立的 Passkey 在別處無效,之後的 https 網址卻會拒絕密碼。假稱是別的網址沒有好處,因為那仍然需要密碼。
+- **先建立 Passkey 的頁面**只由網頁要求(伺服器上密碼還有效,沒有損失)。失敗或取消後說明可能的原因,並可「這次先略過」,直到重新載入;否則憑證不受信任的網站會走不下去。
+- **啟用的按鈕**每次都要以自己的 Passkey 簽章,並在寫入 `on` 的同一筆交易再確認仍是系統管理員。
+- **登入**:有 Passkey 的系統管理員,正確的密碼與錯誤的得到同樣的回答,也同樣計入失敗次數,否則看得出密碼是對的。GitHub 與 Google 同樣拒絕;建立工作階段的交易再檢查一次,所以之前停在第二步的登入也不行。登入頁固定說明管理員要怎麼登入。
+- **沒有證明過 Passkey 的工作階段**(啟用前就登入的、之後才成為管理員的)仍可做一般的事,`admin` 不算數。只由 `Principal::admin_needs` 決定。查詢別人的有效權限與執行標籤規則時,有 Passkey 就算證明過。
+- **新增 Passkey** 只憑密碼不行,否則偷到密碼就能成為管理員:要以現有的 Passkey 簽章(每次都要),還沒有的用一次性代碼。存入時再檢查一次,所以啟用前開始、之後才完成的也會拒絕。最後一個 Passkey 不能移除。
+- **變更密碼**保留工作階段的證明,不會產生新的。
+- **回到密碼**只有終端機的 `recover-admin --password`,沒有開關或環境變數。
+- 已知的限制:一般帳號在成為管理員**之前**被別人加上的 Passkey,之後也算數。「系統管理員的 Passkey」列出每個人全部的 Passkey;一次性代碼會移除原有的。
+
+**管理自己的 Passkey**:每個帳號最多 20 個。除了上述的系統管理員,新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
+
+**一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法,目前只由 `filetag-server recover-admin [帳號] [網址]` 發出。拿到代碼就等於拿到帳號,所以:
+
+- 80 位元亂數,30 分鐘內有效,只能用一次;只存 SHA-256。每個帳號最多一個,新的取代舊的。
+- 網頁 `/passkey` 不必登入,由連結(代碼在 `#` 之後,瀏覽器不會送出,頁面一開啟就從網址列移除)或手動輸入取得代碼,說明會發生什麼事,按下按鈕才送出。挑戰值綁定代碼的雜湊與網址。
+- 使用時在同一筆交易:再確認代碼有效、帳號仍是啟用中的系統管理員,刪除代碼,移除原有的 Passkey 並登出所有裝置,存入新的 Passkey。同時使用兩次只有一次成功。
+- 資料表另記發出的人(`issued_by`,終端機為 `NULL`),供之後由管理員在網頁上發出;規則已經實作,但還沒有這樣的端點或畫面。為自己發出的代碼只新增 Passkey,什麼都不移除。發出的人在使用當下也必須仍是啟用中的系統管理員;他的工作階段全部撤銷時(停用、重設、救援、變更密碼),他發出的代碼失效。
+- 帳號被停用、其 Passkey 被全部移除(下表第一列)時,給它的代碼失效。帳號**自己**變更密碼時不會,否則知道密碼的人能取消本人的代碼。
+- 無效的代碼一律是同一個回答,不分打錯、過期或用過;失敗只計入來源 IP(§7.4)。
+- **網址只取自命令列**,不取自 `user_passkeys.origin`:那是用戶端聲稱的,連結可能因此指向攻擊者的網站。它必須是能使用 Passkey 的網址,而且之後沒有別的內容,否則在更改任何東西之前就結束。輸出到終端機時另外印出 QR code。
+- 系統管理員還能用密碼登入時,指定網址仍然重設密碼:知道舊密碼的人不能留在裡面。
+
+**終端機**(`recover-admin`)都會恢復權限與啟用狀態,並立刻移除該帳號的兩步驟驗證與所有 Passkey、登出所有裝置:
+
+| 指令 | 系統管理員能用密碼時 | 只能用 Passkey 時 |
+|---|---|---|
+| `recover-admin [帳號]` | 新密碼 | 一次性代碼,在網站的 `/passkey` 輸入;密碼不變,它本來就不能用來管理 |
+| `recover-admin [帳號] [網址]` | 新密碼與代碼,附連結與 QR code | 代碼,附連結與 QR code |
+| `recover-admin --password [帳號]` | 新密碼 | 新密碼,並回到未啟用。**其他**系統管理員的密碼換成沒有人知道的、登出並列出名稱:很久沒有用的密碼可能早已外流 |
+
+**第二個網址或換網域**:Passkey 只在建立時的網址有效。搬走之前,先在原本的網址為自己發一個一次性代碼,到新的網址使用,兩邊的 Passkey 都保留。沒有事先準備時用終端機,再為其他管理員發代碼。電視、舊平板與區域網路裡的 http 請用另一個一般帳號。
 
 **收回帳號時**:
 
 | 動作 | Passkey |
 |---|---|
-| 管理員重設密碼、重設兩步驟驗證;`recover-admin` | **全部移除**:其中可能有別人加的,或在遺失的手機裡 |
+| 管理員重設密碼、重設兩步驟驗證;`recover-admin` | **全部移除**:其中可能有別人加的,或在遺失的手機裡。只能用 Passkey 的系統管理員,之後要用一次性代碼才能管理 |
 | 停用帳號 | 不能登入;重新啟用後恢復 |
 | 刪除帳號 | 一併刪除 |
 | 自己變更密碼、登出其他裝置 | 保留;「我的帳號」提醒變更密碼並移除不認得的 |
@@ -1253,8 +1306,9 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **登入速率限制**:密碼與驗證碼連續失敗達 `LOGIN_MAX_FAILS`(預設 5)次,鎖定 `LOGIN_LOCKOUT`(預設 15 分鐘);以「帳號 + IP」、IP、帳號三種門檻計算(§8.11)。超過長度上限的帳號名稱同樣計入 IP 的失敗次數。
 - **Passkey**:沒有帳號名稱,改以該 Passkey 計算;同一 IP 的失敗與密碼合併計算(§6.5)。
+- **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。
 - **解除鎖定**:管理員重設密碼或 2FA 時,一併解除該帳號的鎖定(IP 的鎖定除外)。`recover-admin` 是另一個程序,無法解除執行中伺服器的鎖定,需等鎖定時間過去或重新啟動。
-- **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」,OAuth 與 Passkey 同理。
+- **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」,OAuth 與 Passkey 同理。系統管理員只能用 Passkey 時,正確的密碼也得到同樣的回答與計數(§6.5)。
 - **一般限流**:所有 API 以 IP 為單位限流(`API_RATE_PER_SEC`、`API_RATE_BURST`,§8.10)。
 - **密碼比對的排隊**:比對密碼刻意很慢,同時只進行 CPU 核心數一半的數量,其餘排隊。每個位址(IPv6 為 /64)最多 5 個在排隊或進行中(登入、變更密碼、新增 Passkey 與搬移資料庫的確認合計),超過回 429,否則一個人反覆登入就會讓其他人等上一分鐘。
 - **連線的上限**(`serve.rs`;不必登入就能連線,所以另外限制):
@@ -1273,7 +1327,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **記錄對象**:
   - 登入:`login`、`login.pending`、`login.fail`、`login.locked`(§8.11)、`session.revoke`
-  - 帳號:`user.create`、`user.update`、`user.password`、`user.delete`、`user.recover`、`2fa.change`、`passkey.add`、`passkey.remove`、`group.change`
+  - 帳號:`user.create`、`user.update`、`user.password`、`user.delete`、`user.recover`、`2fa.change`、`passkey.add`、`passkey.remove`、`passkey.code`(發出一次性代碼;沒有 `user_id` = 終端機)、`passkey.recover`(以代碼建立 Passkey;記下移除了幾個)、`admin.passkey`(系統管理員只能用 Passkey 登入:`state` 為 `on`,由誰;終端機停用時為 `off`,沒有 `user_id`)、`group.change`
   - 權限:`perm.grant`、`perm.revoke`
   - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`tag.rule`、`tag_rule.create`、`tag_rule.delete`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
@@ -1290,7 +1344,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **分頁**:只有搜尋(`?limit=&cursor=`,§8.7)與稽核紀錄(`?limit=&before=`,§8.11)分頁,兩者都以 id 為游標。其他列表一次回傳全部,由前端分批呈現;遺失清單最多 500 項,`total` 為總數。沒有 `sort` 參數,排序在前端進行。
 - **搜尋 filter**:多個 filter 之間為 **AND**(全部條件需同時滿足)。
-- 除了登入流程(`login`、`2fa/verify`、`refresh`、`logout`、`providers`、`oauth`、`passkey/start`、`passkey/login`)、`/api/health` 與首次設定(§8.12),所有端點都需要登入,未登入回 `401`;無權者回 `403`(§6.3)。
+- 除了登入流程(`login`、`2fa/verify`、`refresh`、`logout`、`providers`、`oauth`、`passkey/start`、`passkey/login`、`passkey/code/start`、`passkey/code`)、`/api/health` 與首次設定(§8.12),所有端點都需要登入,未登入回 `401`;無權者回 `403`(§6.3)。
 - 欄位與標籤值登入即可讀取;新增、修改、刪除、合併與使用次數需系統層 `manage`。
 - `GET /api/health` 供健康檢查使用(§8.11)。
 
@@ -1307,7 +1361,7 @@ GET    /api/auth/sessions               列出自己已登入的裝置（§6.4�
 DELETE /api/auth/sessions/:id           登出單一裝置
 POST   /api/auth/sessions/revoke-others 登出其他所有裝置
 
-GET  /api/auth/providers                已設定的第三方登入
+GET  /api/auth/providers                已設定的第三方登入；`admin_passkey`：系統管理員只能用 Passkey 登入
 GET  /api/auth/oauth/:provider          第三方登入跳轉（github / google）
 GET  /api/auth/oauth/:provider/callback 第三方登入回調
 
@@ -1318,8 +1372,10 @@ POST /api/auth/2fa/disable              停用 2FA
 
 POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.credentials.get` 的選項）
 POST   /api/auth/passkey/login          以 Passkey 登入
+POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
+POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
 GET    /api/auth/passkeys               列出自己的 Passkey
-POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項
+POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附簽章 `signed`（§6.5），否則 403
 POST   /api/auth/passkeys               新增（名稱與瀏覽器的回答）
 PUT    /api/auth/passkeys/:id           改名
 DELETE /api/auth/passkeys/:id           移除，並登出其他裝置
@@ -1456,11 +1512,12 @@ GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章�
 PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者;兩種重設也移除其 Passkey)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
-GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs
+GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
+POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入;附呼叫者的簽章(§6.5)。`GET` 另回傳 `state`:`off`、`new` 或 `on`
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
 GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
-                                          依路徑查有效權限(未 materialize 的路徑也可);已計入 `REQUIRE_ADMIN_2FA` 與符號連結實際位置的拒絕規則
+                                          依路徑查有效權限(未 materialize 的路徑也可);已計入 `REQUIRE_ADMIN_2FA`、系統管理員的 Passkey(有就算證明過)與符號連結實際位置的拒絕規則
 ```
 
 - `POST /api/permissions` 對資料夾 / 檔案可改傳 `storage_id` + `path`:於同一交易 materialize `files` 列後授予;授予被拒則一併回滾。授予前檢查主體存在。

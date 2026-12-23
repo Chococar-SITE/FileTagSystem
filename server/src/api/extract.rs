@@ -1,5 +1,6 @@
 use super::error::{ApiError, ApiResult};
 use super::AppState;
+use crate::auth::policy::IN_FORCE;
 pub use crate::auth::Principal;
 use crate::error::Error;
 use crate::models::Action;
@@ -38,20 +39,18 @@ impl FromRequestParts<AppState> for Principal {
                 // The session must belong to this very account: SQLite may
                 // reuse a deleted user's id, and the session row (gone with
                 // the old account) is what tells the two apart.
-                let (active, epoch, signed_in): (bool, i64, bool) = c.query_row(
-                    "SELECT is_active, session_epoch,
-                            EXISTS (SELECT 1 FROM user_sessions
-                                    WHERE id=?2 AND user_id=?1 AND revoked_at IS NULL)
-                     FROM users WHERE id=?1",
-                    crate::db::params![uid, sid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                Ok((
-                    active,
-                    epoch,
-                    signed_in,
-                    Principal::load(c, uid, require_2fa)?,
-                ))
+                let sql = format!(
+                    "SELECT u.is_active, u.session_epoch, s.id IS NOT NULL, s.passkey_at, {IN_FORCE}
+                     FROM users u LEFT JOIN user_sessions s
+                       ON s.id=?2 AND s.user_id=u.id AND s.revoked_at IS NULL
+                     WHERE u.id=?1"
+                );
+                let (active, epoch, signed_in, passkey_at, in_force) =
+                    c.query_row(&sql, crate::db::params![uid, sid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?;
+                let caller = Principal::signed_in(c, uid, require_2fa, in_force, passkey_at)?;
+                Ok::<(bool, i64, bool, _), Error>((active, epoch, signed_in, caller))
             })
             .await
             .map_err(|e| match e {

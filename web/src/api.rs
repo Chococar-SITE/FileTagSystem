@@ -301,6 +301,17 @@ pub async fn confirm(signed: &PasskeyAssertion) -> ApiResult<()> {
     empty(M::Post, SIGN_CONFIRM, to_value(signed)).await
 }
 
+/// What a one-time code is good for. Not signed in, like the next one.
+pub async fn ask_with_code(code: &str) -> ApiResult<PasskeyCodeStart> {
+    let body = CodeRequest { code: code.into() };
+    json(M::Post, "/api/auth/passkey/code/start", to_value(&body)).await
+}
+
+/// Signs in as well.
+pub async fn use_code(with: &PasskeyCodeUse) -> ApiResult<LoginResponse> {
+    json(M::Post, "/api/auth/passkey/code", to_value(with)).await
+}
+
 pub async fn passkeys() -> ApiResult<Vec<PasskeyInfo>> {
     json(M::Get, "/api/auth/passkeys", None).await
 }
@@ -334,10 +345,8 @@ pub async fn revoke_other_sessions() -> ApiResult<CountResponse> {
     json(M::Post, "/api/auth/sessions/revoke-others", None).await
 }
 
-pub async fn providers() -> ApiResult<Vec<String>> {
-    json::<ProvidersResponse>(M::Get, "/api/auth/providers", None)
-        .await
-        .map(|p| p.providers)
+pub async fn providers() -> ApiResult<ProvidersResponse> {
+    json(M::Get, "/api/auth/providers", None).await
 }
 
 // ── storages / files ─────────────────────────────────────────────────────────
