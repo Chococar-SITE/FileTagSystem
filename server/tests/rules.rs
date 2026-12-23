@@ -95,6 +95,16 @@ impl World {
         assert_eq!(r.status, StatusCode::NO_CONTENT);
     }
 
+    /// Says that what was at `old` is now at `new`.
+    async fn relink(&mut self, old: &str, new: &str) -> StatusCode {
+        let missing = format!("/api/storages/{}/missing", self.sid);
+        let list = self.admin.get(&missing).await.json();
+        let mut items = list["items"].as_array().unwrap().iter();
+        let item = items.find(|i| i["file"]["path"] == old).unwrap();
+        let uri = format!("/api/files/{}/relink", item["file"]["id"]);
+        self.admin.post(&uri, json!({"path": new})).await.status
+    }
+
     fn write(&self, path: &str) {
         let path = std::path::Path::new(&self.env.root).join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -174,6 +184,8 @@ async fn a_scan_tags_what_is_new_and_leaves_what_people_did() {
     w.scan().await;
     assert_eq!(w.tags(), both);
     assert_eq!(w.admin.get("/api/tag-rules").await.json(), json!([]));
+    // An old page must not come upon the next rule.
+    assert_ne!(w.add(rule("x", w.x)).await, id);
     let made = &w.audited("tag_rule.create")[0].1;
     assert_eq!(made["text"], "PNG, Jpg");
     assert_eq!(made["folder"], "GameA/");
@@ -269,6 +281,14 @@ async fn a_rule_acts_with_the_rights_of_its_author() {
     w.grant(id, "GameA/art/", json!({"read": true}), true).await;
     let seen = bob.post("/api/tag-rules/preview", rule("pic", w.m)).await;
     assert_eq!(seen.json()["count"], 0);
+    // Nor do rules tell what there is, and what kind of thing.
+    for path in ["", "nope", "pic.png"] {
+        let mut at = rule("a", w.x);
+        at["storage_id"] = json!(w.sid);
+        at["folder"] = json!(format!("GameA/art/{path}"));
+        let r = bob.post("/api/tag-rules/preview", at).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
 
     // No right to manage tags: at a standstill, and the list says so.
     let works = |r: Resp| r.json()[0]["works"].clone();
@@ -418,22 +438,7 @@ async fn rules_follow_the_values_and_folders_they_name() {
     w.scan().await;
     assert_eq!(w.tags(), set(&[("Moved/readme.txt", w.y)]), "a new item");
     w.tag("Moved/readme.txt", w.y, "remove_values").await;
-    let missing = format!("/api/storages/{}/missing", w.sid);
-    let list = w.admin.get(&missing).await.json();
-    let items = list["items"].as_array().unwrap();
-    let folder = items
-        .iter()
-        .find(|i| i["file"]["path"] == "GameA/")
-        .unwrap()["file"]["id"]
-        .clone();
-    let r = w
-        .admin
-        .post(
-            &format!("/api/files/{folder}/relink"),
-            json!({"path": "Moved/"}),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(w.relink("GameA/", "Moved/").await, StatusCode::OK);
     let list = w.admin.get("/api/tag-rules").await.json();
     assert_eq!(list[0]["folder"], "Moved/");
 
@@ -460,12 +465,42 @@ async fn relinking_prefers_what_people_chose() {
     let root = std::path::Path::new(&w.env.root).to_owned();
     std::fs::rename(root.join("old.txt"), root.join("older.txt")).unwrap();
     w.scan().await;
-    let list = format!("/api/storages/{}/missing", w.sid);
-    let list = w.admin.get(&list).await.json();
-    let relink = format!("/api/files/{}/relink", list["items"][0]["file"]["id"]);
-    let r = w.admin.post(&relink, json!({"path": "older.txt"})).await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(w.relink("old.txt", "older.txt").await, StatusCode::OK);
     assert_eq!(w.tags(), set(&[("older.txt", w.y), ("older.txt", w.n)]));
+
+    // What somebody has confirmed at the new place is no longer the rule's.
+    std::fs::rename(root.join("older.txt"), root.join("oldest.txt")).unwrap();
+    w.scan().await;
+    w.tag("oldest.txt", w.x, "apply").await;
+    assert_eq!(w.relink("older.txt", "oldest.txt").await, StatusCode::OK);
+    assert_eq!(w.tags(), set(&[("oldest.txt", w.x), ("oldest.txt", w.n)]));
+}
+
+/// In a renamed folder, the tags of a rule only give way where something is
+/// remembered: on the item, or on a folder that passes it on.
+#[tokio::test]
+async fn relinking_a_folder_leaves_the_rest_to_the_rules() {
+    let mut w = world().await;
+    for path in ["Old/a.txt", "Old/b.txt", "Old/sub/c.txt"] {
+        w.write(path);
+    }
+    w.scan().await;
+    w.tag("Old/b.txt", w.y, "apply").await;
+    w.tag("Old/sub/", w.y, "apply").await;
+    w.tag("Old/", w.n, "apply").await;
+    w.add(rule("txt", w.x)).await;
+    let root = std::path::Path::new(&w.env.root).to_owned();
+    std::fs::rename(root.join("Old"), root.join("New")).unwrap();
+    w.scan().await;
+    assert_eq!(w.tags().iter().filter(|t| t.1 == w.x).count(), 3);
+    assert_eq!(w.relink("Old/", "New/").await, StatusCode::OK);
+    let want = [
+        ("New/", w.n),
+        ("New/a.txt", w.x),
+        ("New/b.txt", w.y),
+        ("New/sub/", w.y),
+    ];
+    assert_eq!(w.tags(), set(&want));
 }
 
 #[tokio::test]
@@ -535,4 +570,37 @@ async fn many_items_are_one_entry() {
         (&e["resource_type"], &e["resource_id"]),
         (&json!("tag_rule"), &json!(id))
     );
+}
+
+/// A folder that would be tagged passes that on to all below it, also to what
+/// the preview only comes to in a later portion.
+#[tokio::test]
+async fn a_preview_counts_what_is_then_tagged() {
+    let mut w = world().await;
+    let sid = w.sid;
+    w.env
+        .db
+        .write_sync(move |c| {
+            let other = c.insert(
+                "INSERT INTO storage_providers(name,type,root_path) VALUES ('other','local','/none')",
+                [],
+            )?;
+            let insert = |sid: i64, paths: Vec<String>| {
+                let sql = "INSERT INTO files(storage_id,path,is_dir,last_scanned) VALUES";
+                let sql = format!("{sql} ({sid},?,FALSE,'2020')");
+                c.execute_many(&sql, paths.into_iter().map(|p| [p]))
+            };
+            insert(sid, vec!["Pics/".into()])?;
+            insert(sid, (0..4100).map(|i| format!("Pics/pic {i}.png")).collect())?;
+            // There, the folder itself is not known.
+            insert(other, vec!["Pics/pic.png".into()])?;
+            Ok(())
+        })
+        .unwrap();
+    let rule = rule("pic", w.x);
+    let seen = w.admin.post("/api/tag-rules/preview", rule.clone()).await;
+    let seen = seen.json();
+    assert_eq!((&seen["count"], &seen["new"]), (&json!(4102), &json!(2)));
+    let id = w.add(rule).await;
+    assert_eq!(w.apply(id).await, seen["new"]);
 }

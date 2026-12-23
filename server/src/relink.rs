@@ -527,6 +527,7 @@ pub fn relink(
         }
     }
     if !merged.is_empty() {
+        make_way(c, &rows, &stay)?;
         merge(c, &old.path, &target.path, &merged, &stay)?;
     }
     rename(c, &old.path, &target.path, &renamed)?;
@@ -577,20 +578,41 @@ fn moving(c: &Connection, old: &FileRow, target: &str) -> Result<Vec<Moving>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// A scan found the new place first, so rules (§5.13) may have tagged the items
+/// `stay` there. They did not know what is remembered about `rows`: their tags
+/// go where one of these, or a folder it is in, has any in the same field.
+fn make_way(c: &Connection, rows: &[Moving], stay: &[i64]) -> Result<()> {
+    let places: HashMap<i64, &str> = rows.iter().map(|r| (r.id, &*r.new_path)).collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut st = c.prepare(
+        "SELECT DISTINCT file_id, field_type_id FROM file_fields
+         WHERE file_id IN (SELECT value FROM json_each(?))",
+    )?;
+    let tagged = st.query_map([id_list(&ids)], |r| Ok((places[&r.get(0)?], r.get(1)?)))?;
+    let tagged = tagged.collect::<rusqlite::Result<HashSet<(&str, i64)>>>()?;
+    let mut st = c.prepare(
+        "SELECT f.id, ff.field_type_id, f.path FROM file_fields ff JOIN files f ON f.id=ff.file_id
+         WHERE ff.by_rule AND f.id IN (SELECT value FROM json_each(?))",
+    )?;
+    let by_rule = st.query_map([id_list(stay)], |r| {
+        let (field, path) = (r.get(1)?, r.text(2)?);
+        let go = ancestor_paths(path).any(|p| tagged.contains(&(p, field)));
+        Ok(go.then_some([r.get(0)?, field]))
+    })?;
+    let gone = by_rule.collect::<rusqlite::Result<Vec<Option<[i64; 2]>>>>()?;
+    c.execute_many(
+        "DELETE FROM file_fields WHERE by_rule AND file_id=? AND field_type_id=?",
+        gone.into_iter().flatten(),
+    )?;
+    Ok(())
+}
+
 /// Folds the rows `merged`, at or below `old`, into the rows `stay`, which have
 /// the same place at or below `new`.
 fn merge(c: &Connection, old: &str, new: &str, merged: &[i64], stay: &[i64]) -> Result<()> {
     const PAIRS: &str = "files f JOIN files t
         ON t.storage_id=f.storage_id AND t.path=?1 || substr(f.path, length(?2) + 1)";
     let gone = id_list(merged);
-    // A scan found the new place first, so rules may have been at work there.
-    // They do not know what was remembered about these items, or taken off them.
-    c.execute(
-        "DELETE FROM file_fields WHERE by_rule AND file_id IN (SELECT value FROM json_each(?))
-           AND field_type_id IN (SELECT field_type_id FROM file_fields
-                                 WHERE file_id IN (SELECT value FROM json_each(?)))",
-        [&id_list(stay), &gone],
-    )?;
     // Multi-value fields: add; single-value: keep the target's own value.
     c.execute(
         &format!(

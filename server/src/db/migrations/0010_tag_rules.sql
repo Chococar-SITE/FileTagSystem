@@ -1,10 +1,11 @@
 -- Schema v10 — rules that tag items by their names (§5.13).
 --
 -- A rule acts with the rights of whoever made it, so it stays idle once
--- `user_id` is gone. No storage means all of them.
+-- `user_id` is gone. No storage means all of them. An id is not used again: an
+-- old page would apply or delete the wrong rule.
 
 CREATE TABLE tag_rules (
-  id             INTEGER PRIMARY KEY,
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id        INTEGER REFERENCES users(id) ON DELETE SET NULL,
   storage_id     INTEGER REFERENCES storage_providers(id) ON DELETE CASCADE,
   folder         TEXT NOT NULL,

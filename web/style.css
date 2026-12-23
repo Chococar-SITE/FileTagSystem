@@ -185,7 +185,7 @@ progress { width: 100%; accent-color: var(--accent); }
 .rule-add { align-self: flex-start; }
 .rule-form { border-top: 1px solid var(--border); padding-top: 12px; }
 .rule-form p { margin: 0; }
-.rule-matches { margin: 4px 0; }
+.rule-matches { margin: 4px 0; overflow-wrap: anywhere; }
 .tree { margin-top: 8px; --step: 20px; } .tree > li { padding-left: calc(var(--depth) * var(--step)); }
 .tree-row { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 4px; }
 .tree-row:hover { background: var(--surface-2); }

@@ -35,14 +35,13 @@ async fn checked(state: &AppState, p: &Principal, input: &TagRuleInput) -> ApiRe
     p.require_system(state, Action::Manage).await?;
     let mut rule = tags::checked_rule(input)?;
     if let Some(sid) = rule.storage_id {
+        // `read` first: what is there is not to be learned without it.
+        state.stat_for(p, sid, &rule.folder, Action::Read).await?;
         let at = state
             .stat_for(p, sid, &rule.folder, Action::WriteMeta)
             .await?;
         if !at.is_dir && !at.path.is_empty() {
             return Err(Error::invalid("this is not a folder").into());
-        }
-        if !tags::may_tag(&state.resolver(p, sid).await?, &at.path) {
-            return Err(Error::forbidden().into());
         }
         rule.folder = at.path;
     }

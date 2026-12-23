@@ -1227,6 +1227,8 @@ fn classification_forms_keep_the_focus() {
 fn tagging_rules() {
     let Some(server) = start_server() else { return };
     let Some(browser) = browser() else { return };
+    let long = format!("作品A/{}.png", "x".repeat(200));
+    std::fs::write(server.library.join(&long), png()).unwrap();
     let ui = Ui {
         tab: browser.new_tab().unwrap(),
         base: server.base.clone(),
@@ -1273,8 +1275,9 @@ fn tagging_rules() {
     ui.wait_count(".rule-matches", 0);
     assert_eq!(ui.count(".rule-form .btn.primary"), 1, "only the preview");
     ui.click("//button[.='預覽']");
-    ui.see("已知的項目中有 3 個符合，套用時會貼上其中 3 個");
-    let wide = "String(document.documentElement.scrollWidth > innerWidth)";
+    ui.see("已知的項目中有 4 個符合，套用時會貼上其中 4 個");
+    ui.see(&long);
+    let wide = "(e => String(e.scrollWidth > e.clientWidth))(document.querySelector('.tags-page'))";
     assert_eq!(ui.text_of(wide), "false", "fits on a phone");
     ui.click("//button[.='建立規則']");
     let what = "「lib」的「作品A/」裡副檔名是「PNG」的檔案";
@@ -1283,7 +1286,7 @@ fn tagging_rules() {
 
     press(&format!("//button[@aria-label='套用到現有項目：{what}']"));
     press("//button[.='確定套用']");
-    ui.see("已貼上 3 個標籤");
+    ui.see("已貼上 4 個標籤");
     ui.wait_text(focus, &format!("套用到現有項目：{what}"));
     assert_eq!(ui.text_of(wide), "false", "fits on a phone");
 
@@ -1301,7 +1304,7 @@ fn tagging_rules() {
     ui.see("還沒有規則");
     ui.wait_text(focus, "＋ 新增規則");
     ui.go("/admin?tab=audit");
-    ui.see("規則 #1 貼上 3 個標籤");
+    ui.see("規則 #1 貼上 4 個標籤");
     ui.see(&format!("{what} → 種類：圖片"));
     ui.go(&format!("/browser?s={}&p=作品A/角色甲/", st["id"]));
     ui.xpath("//span[contains(@class,'chip')][contains(., '圖片')]");

@@ -39,11 +39,12 @@ fn apply_to(c: &Connection, files: &str, ft: Option<i64>, value_id: i64) -> Resu
             params![v.field_type_id, value_id, files],
         )?;
     }
-    // `f.*` is the id: the column has another name in PostgreSQL.
+    // `f.*` is the id: the column has another name in PostgreSQL. Each counts
+    // once, or that refuses to update it. The tag is now a person's.
     c.execute(
         "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
-         SELECT f.*, ?, ? FROM (SELECT value FROM json_each(?)) AS f WHERE TRUE
-         ON CONFLICT DO NOTHING",
+         SELECT f.*, ?, ? FROM (SELECT value FROM json_each(?)) AS f GROUP BY 1
+         ON CONFLICT(file_id, field_type_id, field_value_id) DO UPDATE SET by_rule=FALSE",
         params![v.field_type_id, value_id, files],
     )?;
     Ok(())

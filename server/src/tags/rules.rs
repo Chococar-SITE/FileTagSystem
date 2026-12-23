@@ -205,7 +205,7 @@ pub fn describe_rules(c: &Connection, rules: Vec<Rule>, require_2fa: bool) -> Re
 
 /// May somebody with these rights have a rule tag what is at `path`? Without
 /// `read`, counting what has the value would tell them what is there.
-pub fn may_tag(rights: &Resolver, path: &str) -> bool {
+fn may_tag(rights: &Resolver, path: &str) -> bool {
     rights.check(path, Action::Read) && rights.check(path, Action::WriteMeta)
 }
 
@@ -269,12 +269,14 @@ struct Hit<'r> {
 }
 
 /// What `rules` find among `items`, which are sorted by path: folders come
-/// before what they pass their tags on to.
+/// before what they pass their tags on to. `above` are folders to be treated as
+/// if they had been given what the rules give.
 fn find<'r>(
     c: &Connection,
     storage: i64,
     items: &[Item],
     rules: &'r [AtWork],
+    above: &[String],
 ) -> Result<Vec<Hit<'r>>> {
     let mut hits = Vec::new();
     for (item, (_, path)) in items.iter().enumerate() {
@@ -295,6 +297,13 @@ fn find<'r>(
     for row in applied_on(c, storage, &paths)? {
         let of_field = there.entry(row.ft).or_default();
         of_field.entry(row.src_path).or_default().push(row.value_id);
+    }
+    for (rule, _) in rules {
+        let of_field = there.entry(rule.field).or_default();
+        for path in above {
+            let values = of_field.entry(path.clone()).or_default();
+            values.push(rule.input.field_value_id);
+        }
     }
     for hit in &mut hits {
         let (path, value) = (path(hit), hit.rule.input.field_value_id);
@@ -335,7 +344,7 @@ impl RuleRun {
     }
 
     fn tag(&mut self, c: &Connection, sid: i64, items: &[Item], rules: &[AtWork]) -> Result<()> {
-        let mut hits = find(c, sid, items, rules)?;
+        let mut hits = find(c, sid, items, rules, &[])?;
         hits.retain(|h| h.new);
         if hits.is_empty() {
             return Ok(());
@@ -440,6 +449,8 @@ impl RuleRun {
 pub struct Place {
     storage: i64,
     path: String,
+    /// The folders a preview would have tagged, of those the next item may be in.
+    above: Vec<String>,
 }
 
 /// A storage, some of its items, and where to go on after them.
@@ -455,8 +466,11 @@ fn known(c: &Connection, rule: &TagRuleInput, at: Option<Place>) -> Result<Optio
             params![last, rule.storage_id],
             |r| r.get(0),
         )?;
-        let path = rule.folder.clone();
-        Ok(next.map(|storage| Place { storage, path }))
+        Ok(next.map(|storage| Place {
+            storage,
+            path: rule.folder.clone(),
+            above: Vec::new(),
+        }))
     };
     let Some(at) = at.map_or_else(|| storage_after(0), |at| Ok(Some(at)))? else {
         return Ok(None);
@@ -486,15 +500,17 @@ pub fn preview_rule(
     c: &Connection,
     caller: &Principal,
     input: &TagRuleInput,
-    at: Option<Place>,
+    mut at: Option<Place>,
     sum: &mut RulePreview,
 ) -> Result<Option<Place>> {
     let rule = unsaved(c, input)?;
-    let Some((sid, items, next)) = known(c, input, at)? else {
+    let above = at.as_mut().map(|at| std::mem::take(&mut at.above));
+    let mut above = above.unwrap_or_default();
+    let Some((sid, items, mut next)) = known(c, input, at)? else {
         return Ok(None);
     };
     let rules = [(rule, vec![Rc::new(caller.rules(c, sid)?)])];
-    let hits = find(c, sid, &items, &rules)?;
+    let hits = find(c, sid, &items, &rules, &above)?;
     sum.count += hits.len() as i64;
     sum.new += hits.iter().filter(|h| h.new).count() as i64;
     let room = SHOWN - sum.first.len();
@@ -504,6 +520,12 @@ pub fn preview_rule(
             storage: storage.clone(),
             path: items[h.item].1.clone(),
         }));
+    }
+    if let Some(next) = next.as_mut().filter(|next| next.storage == sid) {
+        let new = hits.iter().filter(|h| h.new);
+        above.extend(new.map(|h| items[h.item].1.clone()));
+        above.retain(|p| p.ends_with('/') && next.path.starts_with(p));
+        next.above = above;
     }
     Ok(next)
 }

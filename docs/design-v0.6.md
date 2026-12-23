@@ -442,7 +442,7 @@ CREATE INDEX idx_file_fields_value ON file_fields(field_value_id);
 
 ```sql
 CREATE TABLE tag_rules (
-  id             INTEGER PRIMARY KEY,
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,   -- 不重用:舊頁面上的 id 不會指到別條規則
   user_id        INTEGER REFERENCES users(id) ON DELETE SET NULL,              -- 建立者;NULL 時規則停擺
   storage_id     INTEGER REFERENCES storage_providers(id) ON DELETE CASCADE,   -- NULL = 所有儲存空間
   folder         TEXT NOT NULL,      -- 只限此資料夾底下;'' = 不限
@@ -954,7 +954,7 @@ ON CONFLICT DO NOTHING;
 
 **人貼的優先**:規則只新增,不取代也不移除。單選欄位只填空的;多選欄位加在項目自己的值旁邊。已從上層資料夾繼承到該欄位的一律略過:貼在項目上的值會蓋掉繼承來的(§4.2)。父資料夾先處理,所以同一次掃描中,資料夾剛貼上的標籤底下不會重複貼。兩條規則要填同一個單選欄位時,先建立的優先。
 
-`file_fields.by_rule` 記下哪些是規則貼的,只用於 `relink`:改名後新位置先被掃描、貼上規則的標籤,之後才有人把遺失的舊項目接過來;這時舊項目記得的內容(包括人移除過標籤)優先,新位置上規則貼的同欄位標籤讓位。舊項目在該欄位什麼都沒有時,無法分辨是移除了還是從未貼過,新位置的標籤會留著。`relink` 資料夾時,限定在它底下的規則一起改路徑。
+`file_fields.by_rule` 記下哪些是規則貼的,只用於 `relink`:改名後新位置先被掃描、貼上規則的標籤,之後才有人把遺失的舊項目接過來;這時舊項目或它上層一起搬移的資料夾在該欄位記得的值優先,新位置上規則貼的同欄位標籤讓位。兩者在該欄位什麼都沒有時,無法分辨是移除了還是從未貼過,新位置的標籤會留著。`relink` 資料夾時,限定在它底下的規則一起改路徑。
 
 **權限**:規則以**建立者當下**的權限執行(每筆交易重新查一次,含 `REQUIRE_ADMIN_2FA`):帳號啟用中、有系統層 `manage`,且對項目有 `read` 與 `write_meta`。也要 `read`,是因為使用次數與預覽數量會透露讀不到的東西。建立者被停用、刪除或失去權限時規則停擺,清單上會註明;權限恢復就再度生效,帳號已刪除的則只能刪掉重建。按「套用到現有項目」的人,自己對每個項目也要有同樣的權限。看不到規則所指資料夾的人,看不到那條規則(刪除、套用一律 404)。預覽只計入呼叫者讀得到且可貼標的項目。
 
