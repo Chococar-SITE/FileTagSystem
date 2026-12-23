@@ -6,6 +6,7 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
+use crate::disk::{answers, finished};
 use crate::error::Error;
 use crate::models::Action;
 use crate::storage::{open_permitted, FileInfo};
@@ -39,6 +40,7 @@ struct Metered<R> {
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
+        answers();
         match self.left.get().checked_sub(n as u64) {
             Some(rest) if rest > 0 => {
                 self.left.set(rest);
@@ -636,6 +638,7 @@ async fn archive_at(
                     is_dir: e.is_dir(),
                 });
             }
+            finished();
             for (e, name) in out.iter_mut().zip(crate::text::decode_names(names)) {
                 e.name.reserve(name.len());
                 let parts = name.split(['/', '\\']);
@@ -754,29 +757,40 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
-    let slot = state.thumb_slots.clone().acquire_owned().await;
-    let slot = slot.map_err(Error::internal)?;
-    let thumb = state
+    let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
+    let size = (source.size.max(0) as u64).min(THUMB_INPUT_LIMIT);
+    let picture = state.disks.at(&st.root_path).picture(size).await?;
+    let (buf, same, picture) = state
         .files(sid, move |prov| {
-            // Held until the work is done, also if the viewer has gone.
-            let _slot = slot;
-            // Somebody may have asked for the same one meanwhile.
-            if let Ok(data) = std::fs::read(&cache) {
-                return Ok(data);
-            }
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             let (file, fi) = open_permitted(prov, &source.path, may)?;
-            let mut buf = Vec::new();
-            file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
-            let thumb =
-                crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
-            // Not another picture that has taken its place just now.
-            if fi == source {
-                keep(&cache, &thumb);
+            let mut buf = Vec::with_capacity(size as usize);
+            let mut file = file.take(size);
+            while file.by_ref().take(1 << 20).read_to_end(&mut buf)? > 0 {
+                answers();
             }
-            Ok(thumb)
+            Ok((buf, fi == source, picture))
         })
         .await?;
+    // Not before: a disk that hangs must not hold up the pictures of others.
+    let slot = state.thumb_slots.clone().acquire_owned().await;
+    let slot = slot.map_err(Error::internal)?;
+    let thumb = tokio::task::spawn_blocking(move || {
+        // Held until the work is done, also if the viewer has gone.
+        let _held = (picture, slot);
+        // Somebody may have asked for the same one meanwhile.
+        if let Ok(data) = std::fs::read(&cache) {
+            return Ok(data);
+        }
+        let thumb = crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
+        // Not another picture that has taken its place just now.
+        if same {
+            keep(&cache, &thumb);
+        }
+        Ok::<_, Error>(thumb)
+    })
+    .await
+    .map_err(Error::internal)??;
     Ok(thumb_response(etag, thumb))
 }
 
