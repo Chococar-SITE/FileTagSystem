@@ -25,6 +25,8 @@ This project is in early development; only the latest `main` is supported.
   OAuth client secret 與 `DATABASE_URL` 只從環境變數讀取,伺服器不會另外儲存。它們在 `.env` 裡是明文,請不要讓其他人讀取(`chmod 600 .env`)。
 - **Post-quantum**: data at rest and session tokens (HMAC-SHA256) use 256-bit symmetric keys; outgoing TLS (OAuth, PostgreSQL) agrees on keys with X25519MLKEM768, TLS 1.3 only. A PostgreSQL server only does that with `ssl_groups = 'X25519MLKEM768:X25519'` (version 18 or later, OpenSSL 3.5 or later); by default it uses X25519. HTTPS to the browser depends on your reverse proxy, see the README. Certificates are still signed with ECDSA/RSA, as public authorities issue no others yet.
   **抗量子**:儲存的資料與登入憑證(HMAC-SHA256)使用 256 位元對稱金鑰;對外 TLS(OAuth、PostgreSQL)以 X25519MLKEM768 協商金鑰、只用 TLS 1.3。PostgreSQL 伺服器要設 `ssl_groups = 'X25519MLKEM768:X25519'`(18 以上,搭配 OpenSSL 3.5 以上)才會使用它,預設只用 X25519。瀏覽器端的 HTTPS 取決於您的反向代理(見 README)。憑證本身仍以 ECDSA/RSA 簽署,因為公開憑證機構尚未簽發其他種類。
+- **Passkeys** are the one exception: the signature of a device is checked with ML-DSA if the device has it, else with Ed25519 or P-256. It only counts at the moment of signing in, so breaking a recording later gains nothing. Public keys of passkeys are stored as they are; they are no secrets.
+  **Passkey** 是唯一的例外:裝置支援時以 ML-DSA 驗證簽章,否則用 Ed25519 或 P-256。簽章只在登入的當下有效,事後破解錄下的內容沒有用處。Passkey 的公開金鑰不是機密,直接儲存。
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.
   `.env`、`*.db`、key 檔與本地 `config.toml` 均已被 git 忽略,提交前請再次確認。
 
@@ -37,6 +39,13 @@ This project is in early development; only the latest `main` is supported.
 - A new server can only be set up with the code it prints to its terminal or log.
   全新的伺服器只有輸入它印在終端機(或紀錄)的設定碼才能設定。
 
+## Passkeys · Passkey 登入
+
+- A passkey signs in without password and code, so adding one takes the current password, and a code if two-step verification is on. It is an extra way in: the password still works. `REQUIRE_ADMIN_2FA` therefore still asks for the authenticator app.
+  Passkey 登入時不需要密碼與驗證碼,因此新增時要輸入目前的密碼(與兩步驟驗證碼)。它是另外的登入方式,密碼照常可用,所以 `REQUIRE_ADMIN_2FA` 仍然要求驗證器 App。
+- If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys; look through the list under 我的帳號 (My account).
+  帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey,請到「我的帳號」檢查清單。
+
 ## Video Conversion · 影片轉檔
 
 If ffmpeg is installed, the server runs it on the videos in your library for people with the "影片轉檔" right. It is given the opened file, only plain container formats, no network protocols and none of our secrets, but it runs as the server's user and parses untrusted files: **keep ffmpeg up to date**, or set `TRANSCODE=off`.
@@ -44,6 +53,6 @@ If ffmpeg is installed, the server runs it on the videos in your library for peo
 
 ## Scope Highlights · 設計中的防護重點
 
-Path-traversal guards (a symlink inside a storage opens nothing that the rules for its target explicitly deny; where they say nothing, the rules for the link decide), JWT algorithm pinning + httpOnly/SameSite cookies + an Origin check against CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. SSRF guards come with remote storages (M9). See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
+Path-traversal guards (a symlink inside a storage opens nothing that the rules for its target explicitly deny; where they say nothing, the rules for the link decide), JWT algorithm pinning + httpOnly/SameSite cookies + an Origin check against CSRF, OAuth `state`/PKCE/`email_verified` account linking, passkeys with user verification and single-use challenges, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. SSRF guards come with remote storages (M9). See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
 
-路徑穿越防護(儲存空間內的符號連結不會打開其目標規則明確拒絕的內容;目標的規則沒有提到時,由連結所在位置的規則決定)、JWT 演算法鎖定 + httpOnly/SameSite cookie + 防 CSRF 的 Origin 檢查、OAuth `state`/PKCE/`email_verified` 帳號連結、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。SSRF 防護隨遠端儲存來源(M9)加入。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。
+路徑穿越防護(儲存空間內的符號連結不會打開其目標規則明確拒絕的內容;目標的規則沒有提到時,由連結所在位置的規則決定)、JWT 演算法鎖定 + httpOnly/SameSite cookie + 防 CSRF 的 Origin 檢查、OAuth `state`/PKCE/`email_verified` 帳號連結、要求驗證使用者且挑戰值只能用一次的 Passkey、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。SSRF 防護隨遠端儲存來源(M9)加入。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。
