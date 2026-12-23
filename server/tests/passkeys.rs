@@ -53,6 +53,7 @@ async fn audited(a: &mut Client, n: usize) -> Vec<(String, Value)> {
 #[tokio::test]
 async fn from_adding_one_to_removing_it() {
     let env = setup();
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     for algorithm in [-48, -49, -50, -8, -7] {
         let mut device = Authenticator::new(HERE, algorithm);
@@ -143,6 +144,7 @@ async fn the_largest_ones_fit() {
 #[tokio::test]
 async fn what_the_browser_is_asked() {
     let env = setup();
+    passkeys_optional(&env);
     let mut nobody = Client::new(&env);
     let q = ask(&mut nobody).await;
     assert_eq!(q["rpId"], "files.example");
@@ -395,6 +397,7 @@ async fn there_is_a_most_and_no_id_twice() {
 #[tokio::test]
 async fn who_gets_an_account_back_gets_it_alone() {
     let env = setup();
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     let (id, mut bob, device) = user_with(&env, &mut a, "bob").await;
     let user = format!("/api/users/{id}");
@@ -570,6 +573,7 @@ async fn failures_lock_like_those_of_passwords() {
 #[tokio::test]
 async fn a_passkey_is_not_the_second_factor_admins_need() {
     let env = setup_with(|c| c.require_admin_2fa = true);
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     let mut device = phone();
     add_passkey(&mut a, ADMIN_PASS, &mut device).await;

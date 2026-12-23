@@ -106,6 +106,9 @@ pub async fn update_user(
                 true => auth::clear_passkeys(c, id)?,
                 false => 0,
             };
+            if reset {
+                perm::ensure_admin_remains(c)?;
+            }
             if hash.is_some() || req.reset_2fa || req.is_active == Some(false) {
                 auth::revoke_sessions(c, id)?;
             }
@@ -317,7 +320,7 @@ pub async fn grant(
     if !req.grant.any() {
         return Err(Error::invalid("grant at least one action").into());
     }
-    state.admin_2fa_gate(&p).await?;
+    state.admin_gate(&p).await?;
     // Folder/file by path: look it up (normalizing the path) before the write lock.
     let target = match (req.resource_type, req.storage_id, &req.path) {
         (ResourceType::File, Some(sid), Some(raw)) => {
@@ -378,7 +381,7 @@ pub async fn revoke(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    state.admin_2fa_gate(&p).await?;
+    state.admin_gate(&p).await?;
     let (uid, groups) = (p.user_id, p.groups.clone());
     state
         .db

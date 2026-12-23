@@ -45,6 +45,22 @@ pub struct LoginResponse {
     pub twofa_required: bool,
 }
 
+/// What administrators only signing in with a passkey (§6.5) means for the
+/// current user in this session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminPasskey {
+    /// Nothing: no system administrator, or not in force.
+    #[default]
+    No,
+    /// They should make their first one: that brings it into force.
+    First,
+    /// Their rights are locked until they sign in with one.
+    Needed,
+    /// They have signed in with one.
+    Yes,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeResponse {
     pub user: User,
@@ -58,6 +74,8 @@ pub struct MeResponse {
     /// (`REQUIRE_ADMIN_2FA`).
     #[serde(default)]
     pub admin_needs_2fa: bool,
+    #[serde(default)]
+    pub admin_passkey: AdminPasskey,
     /// System-level `manage`: may edit the vocabulary and add storages.
     #[serde(default)]
     pub can_manage: bool,
@@ -240,6 +258,9 @@ pub struct CodeRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProvidersResponse {
     pub providers: Vec<String>,
+    /// Administrators can sign in only with a passkey (§6.5).
+    #[serde(default)]
+    pub admin_passkey: bool,
 }
 
 // ── storages / files ─────────────────────────────────────────────────────────

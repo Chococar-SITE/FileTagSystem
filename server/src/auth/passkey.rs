@@ -4,10 +4,10 @@
 use super::cbor::Checked;
 use super::tokens::{hash_token, is_signed_in, revoke_other_sessions};
 use super::webauthn::{self, Credential, ALGORITHMS};
-use super::{Auth, Claims, LoginOutcome};
+use super::{policy, Auth, Claims, LoginOutcome, Proof};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
-use crate::{audit, crypto};
+use crate::{audit, crypto, perm};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use filetag_shared::{passkey_domain, NewPasskey, PasskeyAssertion, PasskeyInfo, PasskeyStart};
@@ -179,12 +179,18 @@ pub fn rename_passkey(c: &Connection, uid: i64, id: i64, name: &str) -> Result<(
 }
 
 /// Signs out the other devices too: if the passkey was somebody else's, they may
-/// be signed in with it.
+/// be signed in with it. An administrator who needs one keeps one, whatever
+/// address it is for.
 pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
     let uid = by.uid;
     let sql = "SELECT name FROM user_passkeys WHERE id=? AND user_id=?";
     let name: String = c.query_row(sql, [id, uid], |r| r.get(0))?;
     c.execute("DELETE FROM user_passkeys WHERE id=?", [id])?;
+    if policy::in_force(c)? && !policy::has_passkey(c, uid)? && perm::is_system_admin(c, uid)? {
+        return Err(Error::conflict(
+            "an administrator needs at least one passkey",
+        ));
+    }
     revoke_other_sessions(c, uid, Some(&by.sid))?;
     let detail = Some(json!({ "name": name }));
     audit::log(
@@ -231,7 +237,7 @@ impl Auth {
             return Err(Error::Locked);
         }
         let done = match self.check_passkey(origin, signed).await? {
-            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Some(id)).await,
+            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Proof::Passkey(id)).await,
             Err(why) => {
                 tracing::info!("passkey refused: {why}");
                 Err(Error::InvalidCredentials)
@@ -296,6 +302,9 @@ impl Auth {
     ) -> Result<Value> {
         let domain = domain(origin)?;
         let uid = by.uid;
+        self.db
+            .read(move |c| policy::password_is_enough_to_add(c, uid))
+            .await?;
         self.confirm_password(uid, &with.password, ip).await?;
         if self.twofa_enabled(uid).await? {
             self.confirm_twofa(uid, &with.code).await?;
@@ -361,6 +370,9 @@ impl Auth {
                     return Err(Error::Unauthorized);
                 }
                 let uid = by.uid;
+                // Again: this may have come into force, or the account become
+                // an administrator, since it was asked for.
+                policy::password_is_enough_to_add(c, uid)?;
                 has_room(c, uid)?;
                 c.insert(
                     "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
@@ -385,6 +397,11 @@ impl Auth {
                     }
                     e => e.into(),
                 })?;
+                policy::passkey_stored(c, uid, &key.origin)?;
+                c.execute(
+                    "UPDATE user_sessions SET passkey_at=CURRENT_TIMESTAMP WHERE id=?",
+                    [&by.sid],
+                )?;
                 let detail = Some(json!({ "name": name, "origin": key.origin }));
                 audit::log(
                     c,
@@ -460,7 +477,7 @@ mod tests {
         let uid = db
             .write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
             .unwrap();
-        let (access, _) = auth.issue_tokens(uid, 0, None).await.unwrap();
+        let (access, _) = auth.issue_tokens(uid, 0, Proof::Password).await.unwrap();
         let by = auth.jwt.verify(&access).unwrap();
         let with = PasskeyStart {
             password: "owner-pass-1".into(),
@@ -484,7 +501,7 @@ mod tests {
                 let id = db.read_sync(last).unwrap();
                 db.write_tx_sync(|c| remove_passkey(c, &by, id)).unwrap();
             }
-            let out = auth.signed_in(uid, epoch, Some(id)).await;
+            let out = auth.signed_in(uid, epoch, Proof::Passkey(id)).await;
             let refused = matches!(out, Err(Error::InvalidCredentials));
             assert_eq!(refused, removed);
         }

@@ -7,9 +7,11 @@ mod jwt;
 mod oauth;
 mod passkey;
 pub use passkey::{clear_passkeys, list_passkeys, remove_passkey, rename_passkey};
+pub mod policy;
 mod tokens;
 pub use tokens::{
-    describe_session, list_sessions, revoke_other_sessions, revoke_session, session_of_refresh,
+    describe_session, is_proven, list_sessions, revoke_other_sessions, revoke_session,
+    session_of_refresh, Proof,
 };
 mod twofa;
 mod users;
@@ -183,8 +185,14 @@ impl Auth {
         if self.locked(username, ip) {
             return Err(Error::Locked); // as in `throttled`
         }
+        // Before anything is counted: to refuse the right password otherwise
+        // than a wrong one would tell that it is right.
+        let refused = cred.as_ref().is_some_and(|c| c.passkey_only);
+        if ok && refused {
+            tracing::info!("password refused: {username:?} signs in with a passkey only");
+        }
         match cred {
-            Some(c) if ok && c.is_active => {
+            Some(c) if ok && c.is_active && !refused => {
                 self.not_failed(username, ip);
                 self.finish_login(c.id, c.epoch).await
             }
@@ -289,27 +297,31 @@ impl Auth {
     /// Completes a first factor verified in session epoch `epoch`: pending
     /// 2FA, or tokens.
     pub(crate) async fn finish_login(&self, user_id: i64, epoch: i64) -> Result<LoginOutcome> {
-        let user = self.db.read(move |c| users::get_user(c, user_id)).await?;
-        if !user.is_active {
+        let (user, passkey_only) = self
+            .db
+            .read(move |c| {
+                let user = users::get_user(c, user_id)?;
+                Ok((user, policy::passkey_only(c, user_id)?))
+            })
+            .await?;
+        if passkey_only {
+            tracing::info!("{:?} signs in with a passkey only", user.username);
+        }
+        if !user.is_active || passkey_only {
             return Err(Error::InvalidCredentials);
         }
         if self.twofa_enabled(user_id).await? {
             let pending = self.jwt.issue_pending(user_id, epoch)?;
             return Ok(LoginOutcome::TwoFaRequired { user, pending });
         }
-        self.signed_in(user_id, epoch, None).await
+        self.signed_in(user_id, epoch, Proof::Password).await
     }
 
     /// All that was needed has been checked, in session epoch `epoch`. Refuses
     /// an account deactivated, or a passkey removed, since then.
-    async fn signed_in(
-        &self,
-        uid: i64,
-        epoch: i64,
-        passkey: Option<String>,
-    ) -> Result<LoginOutcome> {
+    async fn signed_in(&self, uid: i64, epoch: i64, proof: Proof) -> Result<LoginOutcome> {
         let user = self.db.read(move |c| users::get_user(c, uid)).await?;
-        let (access, refresh) = self.issue_tokens(uid, epoch, passkey).await?;
+        let (access, refresh) = self.issue_tokens(uid, epoch, proof).await?;
         Ok(LoginOutcome::Tokens {
             user,
             access,
@@ -329,7 +341,7 @@ impl Auth {
         if !self.throttled("2fa", uid, check).await? {
             return Err(Error::InvalidCredentials);
         }
-        self.signed_in(uid, claims.sep, None).await
+        self.signed_in(uid, claims.sep, Proof::Password).await
     }
 }
 
@@ -367,7 +379,7 @@ impl Auth {
         let new_hash = tokio::task::spawn_blocking(move || hash_password(&new))
             .await
             .map_err(Error::internal)??;
-        let epoch = self
+        let (epoch, passkey_at) = self
             .db
             .write_tx(move |c| {
                 // Reset by an admin in the meantime: theirs is to stay. Or
@@ -385,10 +397,13 @@ impl Auth {
                     Some(uid),
                     None,
                 )?;
-                users::session_epoch(c, uid)
+                let sql = "SELECT passkey_at FROM user_sessions WHERE id=?";
+                let passkey_at = c.query_row(sql, [&by.sid], |r| r.get(0))?;
+                Ok((users::session_epoch(c, uid)?, passkey_at))
             })
             .await?;
-        self.issue_tokens(uid, epoch, None).await
+        self.issue_tokens(uid, epoch, Proof::Session { passkey_at })
+            .await
     }
 }
 
