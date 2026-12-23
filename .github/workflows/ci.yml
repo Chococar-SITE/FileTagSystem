@@ -268,14 +268,30 @@ jobs:
       - name: Start the image
         if: needs.changes.outputs.dockerfile == 'true'
         run: bash .github/image-test.sh filetag:ci
-      # The other base image. There is no GPU here, but it must know them.
-      - name: ffmpeg base image
+      # The small image without ffmpeg. The same arguments as above, so that
+      # everything but the last few copies comes from that build.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: needs.changes.outputs.dockerfile == 'true'
+        with:
+          context: .
+          push: false
+          load: true
+          tags: filetag:small
+          build-args: |
+            BASE=scratch
+            CARGO_PROFILE_RELEASE_LTO=${{ github.event_name == 'pull_request' && 'false' || 'fat' }}
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${{ github.event_name == 'pull_request' && '16' || '1' }}
+          cache-from: type=gha
+      - name: Start the small image
+        if: needs.changes.outputs.dockerfile == 'true'
+        run: bash .github/image-test.sh filetag:small without-ffmpeg
+      - name: Image sizes
         if: needs.changes.outputs.dockerfile == 'true'
         run: |
-          docker buildx build --load --target ffmpeg -t filetag:ffmpeg .
-          docker run --rm filetag:ffmpeg ffmpeg -hide_banner -encoders > encoders.txt
-          for e in h264_nvenc h264_qsv h264_vaapi libx264 aac; do grep -w "$e" encoders.txt; done
-          docker run --rm filetag:ffmpeg ffmpeg -hide_banner -filters | grep -w zscale
+          docker image ls filetag
+          for i in filetag:ci filetag:small; do
+            echo "$i: $(docker save "$i" | gzip | wc -c) bytes to pull"
+          done
 
   # Single stable status check for branch protection: PRs merge by themselves
   # when it is green. A job may be skipped only where `changes` said so.

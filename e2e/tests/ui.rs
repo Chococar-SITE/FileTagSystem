@@ -209,6 +209,8 @@ fn browser() -> Option<Browser> {
             std::ffi::OsStr::new("--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,NetworkTimeServiceQuerying"),
             std::ffi::OsStr::new("--disable-default-apps"),
             std::ffi::OsStr::new("--no-default-browser-check"),
+            // A name to which, unlike 127.0.0.1, the rules for plain http apply.
+            std::ffi::OsStr::new("--host-resolver-rules=MAP nas.test 127.0.0.1"),
             // The first tab must not load the (remote) New Tab Page.
             std::ffi::OsStr::new("about:blank"),
         ])
@@ -493,6 +495,84 @@ fn expired_access_token_does_not_sign_out() {
         ui.see("依分類瀏覽");
     }
     assert_eq!(ui.count("input[autocomplete=current-password]"), 0);
+}
+
+/// The right password, but the browser refuses the cookies: the form says so
+/// instead of coming back empty. A network error is no reason to.
+#[test]
+fn cookies_refused_over_http() {
+    let Some(server) = start_server_with(&[("COOKIE_SECURE", "true")]) else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let open = |base: String| {
+        let tab = browser.new_tab().unwrap();
+        let ui = Ui { tab, base };
+        ui.go("/");
+        ui.wait_count("form.login", 1);
+        ui
+    };
+    let sign_in = |ui: &Ui| {
+        ui.fill("input[autocomplete=username]", "admin");
+        ui.fill("input[autocomplete=current-password]", ADMIN_PASS);
+        ui.click_text("button", "登入");
+    };
+    let refused = open(server.base.replace("127.0.0.1", "nas.test"));
+    sign_in(&refused);
+    refused.xpath("//*[@role='alert'][contains(., 'https://')]");
+    refused.wait_count("button[type=submit]:enabled", 1);
+
+    let kept = open(server.base.clone());
+    kept.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('/auth/me')
+           ? Promise.reject(new TypeError('offline')) : answer(r)",
+    );
+    sign_in(&kept);
+    kept.xpath("//nav//a[contains(., 'admin')]");
+}
+
+/// Somebody else signs in in another tab: this one notices when it is shown
+/// again, or else when it renews its token. Otherwise it is left alone.
+#[test]
+fn somebody_else_in_another_tab() {
+    for (ttl, shown_again) in [("15m", true), ("6s", false)] {
+        let Some(server) = start_server_with(&[("ACCESS_TTL", ttl)]) else {
+            return;
+        };
+        let Some(browser) = browser() else { return };
+        let ui = || Ui {
+            tab: browser.new_tab().unwrap(),
+            base: server.base.clone(),
+        };
+        let old = ui();
+        old.login();
+        let bob = serde_json::json!({"username": "bob", "password": "bob-pass-1"});
+        old.api("POST", "/api/users", bob.clone());
+        old.go("/account");
+        old.see("系統管理員");
+        old.run("window.kept = 'kept'");
+        let new = ui(); // in front from here on
+        if shown_again {
+            old.tab.bring_to_front().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!(old.text_of("window.kept"), "kept");
+            new.tab.bring_to_front().unwrap();
+        }
+
+        // No page of the app, and not signed out first: were `old` to renew its
+        // token with nobody signed in, the login page would be right.
+        new.go("/api/auth/providers");
+        new.api("POST", "/api/auth/login", bob);
+        if shown_again {
+            old.tab.bring_to_front().unwrap();
+        }
+        old.xpath("//nav//a[contains(., 'bob')]");
+        old.see("兩步驟驗證");
+        assert!(!old
+            .text_of("document.body.innerText")
+            .contains("系統管理員"));
+        assert_eq!(old.count("nav a[href='/admin']"), 0);
+    }
 }
 
 /// The second step takes a backup code however it is typed, and leads back to
