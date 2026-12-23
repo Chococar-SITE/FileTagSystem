@@ -396,7 +396,9 @@ async fn addresses_that_are_no_nas() {
         "[::1]",
         "::ffff:127.0.0.1",
         "169.254.169.254",
-        "2852039166", // the same as one number
+        // The same as one number. Windows takes that for a name nobody has.
+        #[cfg(not(windows))]
+        "2852039166",
         "fe80::1",
         "fd00:ec2::254",
         "fd20:ce::254",
