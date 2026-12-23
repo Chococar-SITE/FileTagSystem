@@ -8,7 +8,7 @@
 //! only the container formats listed here. Our secrets are not passed on.
 
 use crate::config::{Config, Transcode, SECRETS};
-use crate::disk::Disk;
+use crate::disk::{Held, Program};
 use crate::error::{Error, Result};
 use crate::thumbnail::MAX_PIXELS;
 use axum::body::{Body, Bytes};
@@ -23,7 +23,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{spawn_blocking, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 
 /// Plain containers only: nothing that refers to other files.
@@ -42,7 +42,8 @@ const CHUNK: usize = 64 * 1024;
 pub const FRAME: u32 = 512;
 /// For the [`picture`] of a file, from the start of the program to its end.
 pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(10);
-/// How long a program that was ended may take to be gone, unless it hangs.
+/// How long a program may take to start, or to be gone when it was ended,
+/// unless it hangs.
 const DYING: Duration = Duration::from_secs(2);
 /// Bytes of memory a program may ask for to make one: the index of a video of
 /// a few hundred bytes can claim to need any amount.
@@ -248,9 +249,22 @@ pub(crate) fn command(program: &Path) -> Command {
     c
 }
 
-/// Starts `c`; returns what it writes, and what it complains about.
-fn run(mut c: Command) -> Result<(Child, ChildStdout, JoinHandle<String>)> {
-    let mut child = c.spawn()?;
+/// Starts `c` before `end`; returns what it writes, and what it complains about.
+/// `c` has a file open, and closing that may hang: then the thread that does it
+/// also keeps `place`.
+async fn run(
+    mut c: Command,
+    end: Instant,
+    place: impl Send + 'static,
+) -> Result<(Child, ChildStdout, JoinHandle<String>)> {
+    let started = spawn_blocking(move || {
+        let child = c.spawn();
+        drop((c, place));
+        child
+    });
+    let started = timeout_at(end, started).await;
+    let started = started.map_err(|_| Error::NotAnswering)?;
+    let mut child = started.map_err(Error::internal)??;
     let out = child.stdout.take();
     let out = out.ok_or_else(|| Error::internal("no stdout"))?;
     let err = child.stderr.take();
@@ -268,16 +282,24 @@ async fn drain(mut r: impl AsyncRead + Unpin) -> String {
 }
 
 /// The picture `c` writes before `end`, `None` if there is none. The program is
-/// gone when this returns, unless `disk` hangs, from which it reads. It gives
-/// way to others: somebody may be watching a video.
+/// gone when this returns, unless it hangs: then it keeps `place`. It gives way
+/// to others: somebody may be watching a video.
 pub(crate) async fn picture(
     #[cfg_attr(not(windows), allow(unused_mut))] mut c: Command,
     end: Instant,
-    disk: &Arc<Disk>,
+    place: &Arc<Program>,
 ) -> Result<Option<Vec<u8>>> {
     #[cfg(windows)]
     c.creation_flags(0x4000); // BELOW_NORMAL_PRIORITY_CLASS
-    let (mut child, out, complaints) = run(c)?;
+    let now = Instant::now();
+    if now >= end {
+        return Ok(None);
+    }
+    let started = run(c, end.max(now + DYING), place.clone()).await;
+    if matches!(started, Err(Error::NotAnswering)) {
+        place.hangs();
+    }
+    let (mut child, out, complaints) = started?;
     // Not the lowest: on a busy machine nothing would be done in time.
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
@@ -301,17 +323,13 @@ pub(crate) async fn picture(
             tracing::debug!("no picture in time");
             return Ok(None);
         }
-        // Like a call that hangs, for as long as it does: then nobody starts
-        // more programs for files on this disk.
-        let disk = disk.clone();
+        // Its disk does not answer. Or another one: before a program begins, it
+        // closes what the server had open, and that hangs just the same.
+        place.hangs();
+        let place = place.clone();
         tokio::spawn(async move {
-            let gone = move || {
-                while child.try_wait()?.is_none() {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                Ok(())
-            };
-            disk.run(gone).await
+            let _ = child.wait().await;
+            drop(place);
         });
         return Err(Error::NotAnswering);
     };
@@ -340,8 +358,8 @@ fn was_stopped(status: ExitStatus) -> bool {
     status.code() == Some(255)
 }
 
-/// A picture of the video `file` on `disk`, for its thumbnail (§9.8). `path` as
-/// in [`Transcoder::start`].
+/// A picture of the video `file`, for its thumbnail (§9.8). `path` as in
+/// [`Transcoder::start`]; `place` is for the program.
 ///
 /// Films begin in the dark, and with somebody's logo: it is one from after the
 /// first minute, or a few seconds into shorter videos, which often fade in. Of
@@ -351,9 +369,9 @@ fn was_stopped(status: ExitStatus) -> bool {
 /// too short or too large for that is looked at from the beginning.
 pub async fn frame(
     ffmpeg: &Path,
-    mut file: File,
+    mut file: Held<File>,
     path: &Path,
-    disk: &Arc<Disk>,
+    place: Arc<Program>,
 ) -> Result<Vec<u8>> {
     let end = Instant::now() + PICTURE_TIME;
     for (start, skip, choose) in [
@@ -382,7 +400,7 @@ pub async fn frame(
         } else {
             end - Duration::from_secs(3)
         };
-        if let Some(frame) = picture(c, end, disk).await? {
+        if let Some(frame) = picture(c, end, &place).await? {
             return Ok(frame);
         }
     }
@@ -455,7 +473,7 @@ impl Transcoder {
     /// browsers and proxies, so that is not waited for.
     pub async fn start(
         &self,
-        file: File,
+        file: Held<File>,
         path: PathBuf,
         start: f64,
         player: (i64, String),
@@ -477,7 +495,7 @@ impl Transcoder {
 
     async fn convert(
         &self,
-        mut file: File,
+        mut file: Held<File>,
         path: PathBuf,
         start: f64,
         replaced: Arc<Notify>,
@@ -496,7 +514,7 @@ impl Transcoder {
         let mut c = command(&self.ffmpeg);
         c.args(self.arguments(video, sound, start, &input(&path)))
             .stdin(stdin_of(&mut file)?);
-        let (mut child, mut out, complaints) = run(c)?;
+        let (mut child, mut out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
 
         // Wait for the first bytes: until then a failure can still be told.
         let first = timeout(PATIENCE, chunk(&mut out)).await;
@@ -545,7 +563,7 @@ impl Transcoder {
             .args(["-read_intervals", &format!("+{start:.3}%+{AHEAD}")])
             .args(["-i", &input(path)])
             .stdin(stdin_of(file)?);
-        let (mut child, out, complaints) = run(c)?;
+        let (mut child, out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
         let mut json = Vec::new();
         let ended = async {
             out.take(PROBE_LIMIT).read_to_end(&mut json).await?;

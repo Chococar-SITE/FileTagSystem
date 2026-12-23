@@ -6,7 +6,7 @@
 //! program draws the page: it may take [`MEMORY`], is ended when it takes too
 //! long, and has nothing to do with the database.
 
-use crate::disk::Disk;
+use crate::disk::{self, Held};
 use crate::error::{Error, Result};
 use crate::transcode::{command, picture, PICTURE_TIME};
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -29,20 +29,20 @@ const MEMORY: isize = 384 << 20;
 /// Pixels on the longer side, see [`crate::transcode::FRAME`].
 const SIZE: f32 = 512.0;
 
-/// Draws the first page of `file`, of `size` bytes and on `disk`, with
-/// `program`: ourselves.
+/// Draws the first page of `file`, of `size` bytes, with `program`: ourselves.
+/// `place` is for that.
 pub async fn first_page(
     program: &Path,
-    file: File,
+    file: Held<File>,
     size: i64,
-    disk: &Arc<Disk>,
+    place: Arc<disk::Program>,
 ) -> Result<Vec<u8>> {
     if size > MAX_FILE as i64 {
         return Err(Error::invalid("the PDF is too large"));
     }
     let mut c = command(program);
-    c.arg(COMMAND).stdin(file);
-    let page = picture(c, Instant::now() + PICTURE_TIME, disk).await?;
+    c.arg(COMMAND).stdin(file.try_clone()?);
+    let page = picture(c, Instant::now() + PICTURE_TIME, &place).await?;
     page.ok_or_else(|| Error::invalid("the PDF cannot be drawn"))
 }
 

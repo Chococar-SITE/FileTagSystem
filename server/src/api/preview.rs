@@ -6,7 +6,7 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
-use crate::disk::{answers, finished, Disk};
+use crate::disk::{answers, finished, hold, Disk, Held};
 use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::perm::Resolver;
@@ -17,6 +17,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use filetag_shared::paths::file_name;
 use filetag_shared::{ArchiveEntry, ArchiveListing, PreviewInfo, Transcode};
+use futures_util::stream::{poll_fn, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -24,7 +25,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
@@ -32,8 +33,12 @@ use tokio_util::io::ReaderStream;
 const THUMB_MAX_DIM: u32 = 256;
 const THUMB_INPUT_LIMIT: u64 = 50 << 20;
 /// For the thumbnail of a video or a PDF. Then there is an icon: a browser has
-/// few connections, and needs them for more than pictures.
-const MEDIA_WAIT: Duration = Duration::from_secs(30);
+/// few connections, and needs them for more than pictures. Longer than a disk
+/// has to answer: that it does not is what the viewer should hear.
+const MEDIA_WAIT: Duration = Duration::from_secs(crate::disk::PATIENCE.as_secs() + 5);
+/// A disk that takes this long to open a file, just after it has done so, has
+/// not been answering.
+const STALL: Duration = Duration::from_secs(1);
 const ARCHIVE_MAX_ENTRIES: usize = 10_000;
 /// Bytes of a zip's index read before giving up. Every entry is kept in
 /// memory, so a crafted archive that is nothing but index would exhaust it.
@@ -384,7 +389,7 @@ async fn raw_at(
                     let may = |fi: &_| rules.check_item(fi, Action::Read);
                     let (mut file, fi) = open_permitted(prov, &path, may)?;
                     let kind = kind_in(&path, &mut file);
-                    (None, Some((file, fi, kind)))
+                    (None, Some((hold(file), fi, kind)))
                 }
             })
         })
@@ -448,8 +453,11 @@ async fn raw_at(
     file.seek(SeekFrom::Start(start))?;
     // Each piece is a trip to another thread; by default they have only 4 KiB.
     let piece = count.clamp(1, 256 << 10) as usize;
-    let file = tokio::fs::File::from_std(file).take_async(count);
-    let body = Body::from_stream(ReaderStream::with_capacity(file, piece));
+    let mut data = file.map(|file| {
+        let file = tokio::fs::File::from_std(file).take_async(count);
+        ReaderStream::with_capacity(file, piece)
+    });
+    let body = Body::from_stream(poll_fn(move |cx| data.poll_next_unpin(cx)));
 
     let mut res = res
         .status(status)
@@ -509,7 +517,7 @@ pub async fn video_by_path(
             if kind_in(&path, &mut file).kind != "video" {
                 return Err(cannot());
             }
-            Ok((file, on_disk(prov, &path)?))
+            Ok((hold(file), on_disk(prov, &path)?))
         })
         .await?;
     let player = (p.user_id, q.player);
@@ -816,12 +824,19 @@ async fn media_thumb(
     cache: std::path::PathBuf,
 ) -> ApiResult<Vec<u8>> {
     let share = share.acquire_owned().await.map_err(Error::internal)?;
+    let program = Arc::new(disk.program().await?);
     let source = Arc::new((source, rules));
     // Before there is a place for the program: a disk that hangs must not take
     // it from others.
-    let (file, is_current, on_disk) = open_for_program(state, sid, &source).await?;
+    let mut opened = open_for_program(state, sid, &source).await?;
     let slot = state.media_slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
+    if cfg!(not(unix)) {
+        // There the program opens it again, by its path. That may lead
+        // elsewhere since.
+        opened = open_for_program(state, sid, &source).await?;
+    }
+    let (file, is_current, on_disk, _) = opened;
     // Somebody may have asked for the same one meanwhile.
     if let Ok(data) = tokio::fs::read(&cache).await {
         return Ok(kept(data)?);
@@ -832,14 +847,17 @@ async fn media_thumb(
         let _share = share;
         let picture = if thumb_rank(&source.0.path) == Some(PDF) {
             let itself = state.cfg.itself.as_ref().ok_or(Error::NotFound)?;
-            crate::pdf::first_page(itself, file, source.0.size, &disk).await
+            crate::pdf::first_page(itself, file, source.0.size, program).await
         } else {
-            crate::transcode::frame(&state.cfg.ffmpeg, file, &on_disk, &disk).await
+            crate::transcode::frame(&state.cfg.ffmpeg, file, &on_disk, program).await
         };
         drop(slot);
         if matches!(picture, Err(Error::Invalid(_))) {
             // Or was it the disk that failed the program, or kept it waiting?
-            open_for_program(&state, sid, &source).await?;
+            let (.., took) = open_for_program(&state, sid, &source).await?;
+            if took > STALL {
+                return Err(Error::NotAnswering.into());
+            }
         }
         let work = move || finish(picture, &cache, is_current);
         let thumb = tokio::task::spawn_blocking(work).await;
@@ -849,22 +867,24 @@ async fn media_thumb(
 }
 
 /// Opens a file for another program; also tells whether it is still the same,
-/// and where it is on systems where a program cannot be given an opened file.
-/// Reads from it, too: a disk that has been asleep starts now, not in the time
-/// the program has.
+/// where it is on systems where a program cannot be given an opened file, and
+/// how long the disk took. Reads from it, too: a disk that has been asleep
+/// starts now, not in the time the program has.
 async fn open_for_program(
     state: &AppState,
     sid: i64,
     source: &Arc<(FileInfo, Resolver)>,
-) -> ApiResult<(File, bool, std::path::PathBuf)> {
+) -> ApiResult<(Held<File>, bool, std::path::PathBuf, Duration)> {
     let source = source.clone();
     let open = move |prov: &dyn Provider| {
         let (source, rules) = &*source;
         let may = |fi: &_| rules.check_item(fi, Action::Read);
+        let start = Instant::now();
         let (mut file, fi) = open_permitted(prov, &source.path, may)?;
         file.by_ref().take(1).read_to_end(&mut Vec::new())?;
         file.rewind()?;
-        Ok((file, fi == *source, on_disk(prov, &source.path)?))
+        let on_disk = on_disk(prov, &source.path)?;
+        Ok((hold(file), fi == *source, on_disk, start.elapsed()))
     };
     state.files(sid, open).await
 }

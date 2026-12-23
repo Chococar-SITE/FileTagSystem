@@ -310,6 +310,8 @@ async fn programs_ended_by_others() {
         ("exit 255", 0),
         ("kill -ABRT $$", 1),
         ("exit 1", 1),
+        // Ended by us, each time: it takes too long.
+        ("exec sleep 60", 1),
     ] {
         let mut w = world(|c| c.ffmpeg = program(c, script)).await;
         w.put("a.mp4", "a video");
@@ -350,11 +352,16 @@ async fn a_disk_that_hangs_holds_up_no_others() {
     let mut w = world(|c| c.ffmpeg = program(c, "exit 1")).await;
     let other = w.env._dir.path().join("other");
     std::fs::create_dir(&other).unwrap();
-    std::fs::write(other.join("b.mp4"), "a video").unwrap();
+    for name in ["b.mp4", "c.mp4"] {
+        std::fs::write(other.join(name), "a video").unwrap();
+    }
     let other = json!({"name": "other", "type": "local", "root_path": other});
     let other = w.admin.post("/api/storages", other).await.json()["id"].clone();
 
-    for name in ["a.mp4", "a.pdf"] {
+    for (i, (name, healthy)) in [("a.mp4", "b.mp4"), ("a.pdf", "c.mp4")]
+        .into_iter()
+        .enumerate()
+    {
         w.put(name, "a file");
         let lease = lease(Path::new(&w.env.root).join(name));
         let mut viewers = tokio::task::JoinSet::new();
@@ -365,19 +372,20 @@ async fn a_disk_that_hangs_holds_up_no_others() {
         }
         tokio::time::sleep(MOMENT / 5).await;
         assert_eq!(w.env.state.media_slots.available_permits(), 2);
-        let healthy = format!("/api/storages/{other}/thumbnail?path=b.mp4");
+        let healthy = format!("/api/storages/{other}/thumbnail?path={healthy}");
         let healthy = tokio::time::timeout(2 * MOMENT, w.admin.get(&healthy)).await;
         assert_eq!(healthy.unwrap().status, StatusCode::NOT_FOUND);
         for status in viewers.join_all().await {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         }
-        assert_eq!(w.cached(), [0], "only that of the healthy disk");
+        assert_eq!(w.cached(), vec![0; i + 1], "only of the healthy disk");
         drop(lease);
         tokio::time::sleep(MOMENT / 5).await;
     }
 }
 
 /// The program fails because the disk does: that says nothing about the file.
+/// Nor does it if the disk answers again by the time we ask.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disk_that_fails_during_the_work() {
@@ -386,10 +394,46 @@ async fn a_disk_that_fails_during_the_work() {
     let mut w = world(|c| c.ffmpeg = program(c, script)).await;
     w.put("a.mp4", "a video");
     w.put("hangs", "a video");
-    let lease = lease(Path::new(&w.env.root).join("hangs"));
+    let hangs = Path::new(&w.env.root).join("hangs");
+    let first = lease(&hangs);
     assert_eq!(w.status("a.mp4").await, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(w.cached(), [0; 0]);
-    drop(lease);
+    drop(first);
+    tokio::time::sleep(MOMENT / 5).await;
+
+    w.put("a.mp4", "a video");
+    w.put("hangs", "a video");
+    let second = lease(&hangs);
+    std::thread::spawn(move || {
+        std::thread::sleep(2 * MOMENT);
+        drop(second);
+    });
+    assert_eq!(w.status("a.mp4").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(w.cached(), [0; 0]);
+}
+
+/// Starting the program can hang as well. Whoever asked does not wait for it,
+/// nor is the disk of the file to blame.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_program_that_cannot_start() {
+    use std::os::fd::AsRawFd;
+    let mut w = world(|c| c.ffmpeg = program(c, "exit 1")).await;
+    w.put("a.mp4", "a video");
+    let lease = lease(&w.env.state.cfg.ffmpeg);
+    let (url, mut c) = (w.url("a.mp4"), Client::new(&w.env));
+    c.cookies = w.admin.cookies.clone();
+    let viewer = tokio::spawn(async move { c.get(&url).await.status });
+    tokio::time::sleep(4 * MOMENT).await;
+    let folder = format!("/api/files?storage_id={}", w.sid);
+    let folder = tokio::time::timeout(MOMENT, w.admin.get(&folder)).await;
+    assert_eq!(folder.unwrap().status, StatusCode::OK);
+    assert_eq!(viewer.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(w.env.state.media_slots.available_permits(), 2);
+    assert_eq!(w.cached(), [0; 0]);
+    // The program waits with a copy of it: closing ours changes nothing.
+    // SAFETY: touches no memory.
+    unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
 }
 
 /// Without ffmpeg there is an icon, and thumbnails once it is installed.
