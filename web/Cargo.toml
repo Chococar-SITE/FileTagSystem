@@ -18,6 +18,8 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window", "Location", "History", "Document", "HtmlElement", "NodeList",
+    # preview.rs
+    "Touch", "TouchList", "VisualViewport",
     # player.rs
     "AbortController", "AbortSignal", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "MediaSource",
     "MediaSourceReadyState", "ReadableStream", "ReadableStreamDefaultReader", "SourceBuffer", "TimeRanges", "Url",
