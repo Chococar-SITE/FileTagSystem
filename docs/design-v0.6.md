@@ -297,7 +297,7 @@ Server 端的攝入與「外部刪除偵測」流程:
 1. 記下 scan_start 時間戳
 2. 逐筆接收記錄 → 批次 UPSERT 進 files(見 §7.1)
    - 命中既有列 → 更新 metadata,path_status = 'ok',last_scanned = scan_start
-   - 新項目     → 插入
+   - 新項目     → 插入,同一筆交易內套用自動貼標籤規則(§5.13)
 3. 走訪完成後,找出**本次掃描範圍內**(該 storage 且 path 落在掃描根前綴下)
    沒被碰到的列(last_scanned 為 NULL 或 <> scan_start;時鐘曾經超前時會比它晚),
    到磁碟確認:確實不在,才標記 path_status = 'missing';
@@ -431,10 +431,28 @@ CREATE TABLE file_fields (
   file_id         INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   field_type_id   INTEGER NOT NULL REFERENCES field_types(id) ON DELETE CASCADE,
   field_value_id  INTEGER NOT NULL REFERENCES field_values(id) ON DELETE CASCADE,
+  by_rule         BOOLEAN NOT NULL DEFAULT FALSE,   -- 由規則貼上,不是人貼的(§5.13)
   PRIMARY KEY (file_id, field_type_id, field_value_id)
 );
 
 CREATE INDEX idx_file_fields_value ON file_fields(field_value_id);
+```
+
+#### `tag_rules` — 自動貼標籤規則(見 §5.13)
+
+```sql
+CREATE TABLE tag_rules (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,   -- 不重用:舊頁面上的 id 不會指到別條規則
+  user_id        INTEGER REFERENCES users(id) ON DELETE SET NULL,              -- 建立者;NULL 時規則停擺
+  storage_id     INTEGER REFERENCES storage_providers(id) ON DELETE CASCADE,   -- NULL = 所有儲存空間
+  folder         TEXT NOT NULL,      -- 只限此資料夾底下;'' = 不限
+  on_files       BOOLEAN NOT NULL,
+  on_folders     BOOLEAN NOT NULL,
+  name_test      TEXT NOT NULL,      -- contains / starts_with / ends_with / extension
+  text           TEXT NOT NULL,
+  field_value_id INTEGER NOT NULL REFERENCES field_values(id) ON DELETE CASCADE,
+  created_at     DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
 #### `field_value_aliases` — 標籤別名
@@ -615,11 +633,12 @@ LIMIT 1;
 
 | 動作 | 行為 |
 |------|------|
-| 刪 `storage_providers` | cascade 刪該來源所有 `files`(連帶 `file_fields`)|
+| 刪 `storage_providers` | cascade 刪該來源所有 `files`(連帶 `file_fields`)與只限該來源的 `tag_rules` |
 | 刪 `files` | cascade 刪其 `file_fields`;底下項目的列不隨之刪除(清除遺失紀錄時,先把它們的 `parent_id` 清為 `NULL`;`below` 逐列檢查後才一併清除,§8.10)|
-| 刪 `field_types` | cascade 刪其 `field_values`、`file_fields` |
-| 刪 `field_values` | cascade 刪子孫、別名、`file_fields` |
-| 刪 user / group | cascade 刪其 oauth / 2fa / backup / token / 工作階段 / 群組關聯 |
+| 刪 `field_types` | cascade 刪其 `field_values`、`file_fields`、`tag_rules` |
+| 刪 `field_values` | cascade 刪子孫、別名、`file_fields`、`tag_rules` |
+| 刪 `tag_rules` | 只刪規則;它貼上的標籤保留 |
+| 刪 user / group | cascade 刪其 oauth / 2fa / backup / token / 工作階段 / 群組關聯;使用者建立的 `tag_rules` 留著但停擺(§5.13)|
 
 **刪標籤值的子樹走 `path`,不靠遞迴 cascade**(一句刪完,再由 cascade 清 `file_fields` 與別名):
 
@@ -918,6 +937,31 @@ ON CONFLICT DO NOTHING;
 
 > **繼承的語意**:對每個欄位,往上找到「最近一層有該欄位標籤」的節點就停,並取該層的**所有**值(多選欄位完整保留)。搜尋預設只回直接套用的節點(§5.7);勾選「包含繼承」才展開。
 
+### 5.13 自動貼標籤規則
+
+規則寫在分類管理頁:某個儲存空間(或全部)、某個資料夾底下(可不限)的檔案、資料夾或兩者,名稱**包含 / 開頭是 / 結尾是**某段文字,或**副檔名**是列出的其中之一(可多段,如 `tar.gz`),就貼上某個欄位值。不分大小寫,只看項目自己的名稱;沒有正規表示式或腳本。規則只能新增與刪除,最多 200 條;實作在 `tags/rules.rs`。
+
+**何時套用**
+
+- **掃描時,只對第一次出現的項目**:`Ingestor` 每批(1000 筆)寫入新列的同一筆交易內就套用,因此取消掃描立即生效,也不會留下「已經知道、卻沒套到規則」的項目。改名或搬動對掃描而言就是新項目。
+- **按下「套用到現有項目」時**,對那一條規則、所有已知且沒有遺失的項目,每 2000 筆一筆交易,不會長時間佔住寫入;同一時間全站只執行一個預覽或套用。瀏覽器斷線就停在那裡,已完成的部分保留。
+
+由此而來:
+
+- 人移除的標籤不會隨下次掃描回來,只有再按按鈕才會(介面會提醒)。
+- 規則建立之前就已掃描到的項目,要按按鈕才會套用。掃描前就因為貼標、設封面或指派權限而有 `files` 列的項目(§2.3),也不算新的。
+- 掃描器不跟隨符號連結,連結與其下的項目不會被規則貼標。
+
+**人貼的優先**:規則只新增,不取代也不移除。單選欄位只填空的;多選欄位加在項目自己的值旁邊。已從上層資料夾繼承到該欄位的一律略過:貼在項目上的值會蓋掉繼承來的(§4.2)。父資料夾先處理,所以同一次掃描中,資料夾剛貼上的標籤底下不會重複貼。兩條規則要填同一個單選欄位時,先建立的優先。
+
+`file_fields.by_rule` 記下哪些是規則貼的,只用於 `relink`:改名後新位置先被掃描、貼上規則的標籤,之後才有人把遺失的舊項目接過來;這時舊項目或它上層一起搬移的資料夾在該欄位記得的值優先,新位置上規則貼的同欄位標籤讓位。兩者在該欄位什麼都沒有時,無法分辨是移除了還是從未貼過,新位置的標籤會留著。`relink` 資料夾時,限定在它底下的規則一起改路徑。
+
+**權限**:規則以**建立者當下**的權限執行(每筆交易重新查一次,含 `REQUIRE_ADMIN_2FA`):帳號啟用中、有系統層 `manage`,且對項目有 `read` 與 `write_meta`。也要 `read`,是因為使用次數與預覽數量會透露讀不到的東西。建立者被停用、刪除或失去權限時規則停擺,清單上會註明;權限恢復就再度生效,帳號已刪除的則只能刪掉重建。按「套用到現有項目」的人,自己對每個項目也要有同樣的權限。看不到規則所指資料夾的人,看不到那條規則(刪除、套用一律 404)。預覽只計入呼叫者讀得到且可貼標的項目。
+
+**欄位值異動**:規則以 id 指向欄位值,移動與改名不受影響;合併時改指目標值;刪除時規則一起刪除,`?dry_run=1` 的 `rules` 會先列出條數。
+
+**稽核**:新增與刪除各記一筆(`tag_rule.create`、`tag_rule.delete`);貼上的標籤不逐筆記,每次掃描或套用只有一筆 `tag.rule`,含總數 `count` 與規則 id,每批在同一筆交易內更新,中途取消也正確。掃描的那筆記在儲存空間名下、沒有 `user_id`;按鈕套用的記在規則名下。
+
 ---
 
 ## 6. 驗證與權限系統
@@ -1166,7 +1210,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 登入:`login`、`login.pending`、`login.fail`、`login.locked`(§8.11)、`session.revoke`
   - 帳號:`user.create`、`user.update`、`user.password`、`user.delete`、`user.recover`、`2fa.change`、`group.change`
   - 權限:`perm.grant`、`perm.revoke`
-  - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`field_value.merge`、`field_value.delete`、`field_type.delete`
+  - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`tag.rule`、`tag_rule.create`、`tag_rule.delete`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
   - 資料庫:`database.move`
 - 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組、異動群組成員、合併標籤值(連同欄位)都記下名稱,授予與撤銷權限記下對象(含名稱)與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。`file.forget` 記下總數與前 10 個路徑,以及一併刪除的權限規則(總數 `rule_count`,與篇幅容許的前幾條)。
@@ -1346,6 +1390,15 @@ GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
 - `POST /api/permissions` 對資料夾 / 檔案可改傳 `storage_id` + `path`:於同一交易 materialize `files` 列後授予;授予被拒則一併回滾。授予前檢查主體存在。
 - 群組成員異動、使用者更新、密碼變更皆寫入 `audit_log`(`group.change` / `user.update` / `user.password`)。
 - 前端新增「我的帳號」(變更密碼、2FA 設定:QR code 以 SVG 元素繪製、備用碼僅顯示一次)與「管理」(使用者、群組、權限規則與有效權限檢查、稽核紀錄)頁面。
+
+```
+# 自動貼標籤規則(§5.13;都需要系統層 manage)
+GET    /api/tag-rules                     規則清單;`works` 為 false 表示目前停擺
+POST   /api/tag-rules                     新增    body: { storage_id?, folder?, files, folders, test, text, field_value_id };限定範圍時需該處的 read 與 write_meta
+POST   /api/tag-rules/preview             試算(同上的 body,不儲存)→ {count, new, first}
+DELETE /api/tag-rules/:id                 刪除規則,標籤保留
+POST   /api/tag-rules/:id/apply           套用到現有項目 → {count}
+```
 
 - `PUT /api/field-types/:id` 為**部分更新**(`name` / `allow_multi` / `description` 皆可省略)。
 - `GET /api/field-values/:id/aliases` 回傳 `[{id, alias}]`。
