@@ -2503,6 +2503,36 @@ impl Ui {
 
 const NONE: &str = "/^$/";
 
+/// A storage whose disk hangs says so, and is shown once that is over.
+#[test]
+fn a_disk_that_hangs() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.go("/browser");
+    ui.see("作品B");
+    let error = serde_json::json!({"error": filetag_shared::NOT_ANSWERING}).to_string();
+    ui.run(&format!(
+        "window.answer = fetch;
+         window.fetch = r => r.url.includes('/api/files')
+             ? Promise.resolve(new Response('{error}', {{ status: 503 }})) : answer(r)"
+    ));
+    ui.open("作品A");
+    ui.see("這個儲存空間的磁碟沒有回應");
+    ui.run("window.fetch = answer");
+    ui.click_text("button", "重試");
+    ui.see("角色甲");
+}
+
 /// What was in a folder is there as soon as the folder is relinked, though no
 /// scan has been at its new place; and a name may begin with a space.
 #[test]
