@@ -1386,7 +1386,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
 - **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`)。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
-- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,CI 必跑。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 以 PostgreSQL 14、18、19 各跑一次。
+- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 以 PostgreSQL 14、18、19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
 
 ### 8.12 資料庫的設定與搬移(§2.4)
 
