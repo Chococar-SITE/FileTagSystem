@@ -149,11 +149,17 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
+  # The browser tests run one after another, so they are shared out over
+  # several machines.
   web:
-    name: Web UI (trunk build, browser e2e)
+    name: Web UI (trunk build, browser e2e ${{ matrix.part }}/${{ strategy.job-total }})
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -163,7 +169,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # PRs restore main's cache but never save their own (no cache thrash).
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The parts share one cache; the first saves it.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
       - name: Install trunk
         run: |
           set -euo pipefail
@@ -178,10 +185,24 @@ jobs:
         env:
           E2E_REQUIRED: "1"
           CHROME: /usr/bin/google-chrome
+          PART: ${{ matrix.part }}
+          PARTS: ${{ strategy.job-total }}
         run: |
+          set -euo pipefail
           cargo build -p filetag-server
-          cargo test -p filetag-e2e -- --test-threads=1
+          # Every PARTS-th test of the program's own list, so a new test is in
+          # one of the parts by itself. An empty choice would run all of them.
+          cargo test -p filetag-e2e -- --list > "$RUNNER_TEMP/list"
+          awk -v part="$PART" -v parts="$PARTS" \
+            'sub(/: test$/, "") && n++ % parts == part - 1' "$RUNNER_TEMP/list" > "$RUNNER_TEMP/part"
+          mapfile -t tests < "$RUNNER_TEMP/part"
+          [ "${#tests[@]}" -gt 0 ] || { echo "::error::No tests for part $PART"; exit 1; }
+          cargo test -p filetag-e2e -- --test-threads=1 --exact "${tests[@]}" | tee "$RUNNER_TEMP/log"
+          # "test result: ok. 8 passed; ...", once for each test file.
+          passed=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' "$RUNNER_TEMP/log")
+          [ "$passed" -eq "${#tests[@]}" ] || { echo "::error::$passed tests ran, not ${#tests[@]}"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.part == 1
         with:
           name: web-dist
           path: web/dist
