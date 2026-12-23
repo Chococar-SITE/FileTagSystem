@@ -148,6 +148,7 @@ pub async fn update(
         .map(catalog::validate_scan_settings)
         .transpose()?;
     let uid = p.user_id;
+    let moved = root.is_some();
     let st = state
         .db
         .write_tx(move |c| {
@@ -166,6 +167,10 @@ pub async fn update(
             catalog::get_storage(c, id)
         })
         .await?;
+    if moved {
+        // One cancelled while it waits for the old disk is not in the way.
+        state.jobs.forget(id);
+    }
     Ok(axum::Json(st))
 }
 
@@ -198,6 +203,7 @@ pub async fn set_root(
             )
         })
         .await?;
+    state.jobs.forget(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
