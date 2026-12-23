@@ -2,12 +2,13 @@
 //! HTTP server; everything else lives here so it can be tested directly.
 //!
 //! Layering (no cycles): `models`/`error` → `crypto`/`tls`/`config` → `db` →
-//! `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` →
-//! `api`.
+//! `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode`/
+//! `bundle` → `api`.
 
 pub mod api;
 pub mod audit;
 pub mod auth;
+pub mod bundle;
 pub mod catalog;
 pub mod clock;
 pub mod config;
