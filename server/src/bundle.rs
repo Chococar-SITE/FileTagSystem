@@ -76,11 +76,12 @@ pub fn pack(
                 Ok((file, fi)) => {
                     let size = fi.size.max(0) as u64;
                     if !zip.file(&place, fi.modified, file, size)? {
+                        must_be_there(prov)?;
                         missed.add(&place, "讀取中斷，內容不完整");
                     }
                 }
                 Err(Error::Forbidden(_)) => {} // as in a listing
-                Err(e) => missed.add(&place, reason(e)?),
+                Err(e) => missed.add(&place, reason(prov, e)?),
             }
             continue;
         }
@@ -103,7 +104,7 @@ pub fn pack(
                     items: named(items, title).into_iter(),
                 });
             }
-            Err(e) => missed.add(&place, reason(e)?),
+            Err(e) => missed.add(&place, reason(prov, e)?),
         }
     }
     if let Some(text) = missed.text() {
@@ -153,11 +154,17 @@ fn safe(name: &str) -> String {
     kept.replace(odd, "_") + &"_".repeat(name.len() - kept.len())
 }
 
-/// Why an item is not in the archive. That the disk is gone is no reason for
-/// one item, but the end.
-fn reason(e: Error) -> Result<&'static str> {
+/// That the disk or the NAS is gone is no reason for one item to be missing,
+/// but the end of the archive.
+fn must_be_there(prov: &dyn Provider) -> Result<()> {
+    look(|| prov.stat("")).map(drop)
+}
+
+/// Why an item is not in the archive.
+fn reason(prov: &dyn Provider, e: Error) -> Result<&'static str> {
     match e {
-        Error::Conflict(_) => Err(e),
+        // Or a program on the NAS keeps this one file to itself.
+        Error::Conflict(_) => must_be_there(prov).map(|()| "無法讀取"),
         Error::NotFound => Ok("已經不在了"),
         Error::Io(e) if e.kind() == ErrorKind::PermissionDenied => Ok("伺服器程式沒有權限讀取"),
         _ => Ok("無法讀取"),

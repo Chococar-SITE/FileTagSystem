@@ -6,12 +6,14 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::*;
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smb_server::{
     Access, BackendCapabilities, Handle, LocalFsBackend, OpenAction, OpenOptions, Share,
-    ShareBackend, ShutdownHandle, SmbPath, SmbResult, SmbServer,
+    ShareBackend, ShutdownHandle, SmbError, SmbPath, SmbResult, SmbServer,
 };
 use std::collections::HashMap;
+use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -29,7 +31,7 @@ fn address() -> IpAddr {
 
 /// A folder that also answers to other spellings, as Windows and Samba do, and
 /// takes its time for whatever is called `slow…` once it has been looked at, and
-/// much more for `asleep…`.
+/// much more for `asleep…`. What is called `locked…` cannot be read then.
 struct Lenient(LocalFsBackend, Mutex<HashMap<String, u32>>);
 
 fn listed_name(asked: &SmbPath) -> SmbPath {
@@ -50,16 +52,20 @@ impl ShareBackend for Lenient {
         let secs = match () {
             _ if name.contains("slow") => 2,
             _ if name.contains("asleep") => 8,
+            _ if name.contains("locked") => 1,
             _ => 0,
         };
         if secs > 0 {
             // For its size and its name, then to be read.
             let opened = {
                 let mut opened = self.1.lock().unwrap();
-                let n = opened.entry(name).or_default();
+                let n = opened.entry(name.clone()).or_default();
                 *n += 1;
                 *n
             };
+            if opened == 3 && name.contains("locked") {
+                return Err(SmbError::Sharing);
+            }
             if opened == 3 {
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
@@ -214,6 +220,77 @@ async fn used_like_a_local_one() {
     let r = a.post(&url, forget).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
     nas.stop().await;
+}
+
+/// All of it as one archive (§9.10): right in content and time, without what
+/// one may not read, and with a word on a file that some program has locked. If
+/// the NAS goes away, be it in the last file, the download fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloaded_as_a_zip() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let root = PathBuf::from(&env.root);
+    let changed = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut readme = std::fs::File::options();
+    let readme = readme.write(true).open(root.join("GameA/readme.txt"));
+    readme.unwrap().set_modified(changed).unwrap();
+    std::fs::write(root.join("locked.txt"), b"in use").unwrap();
+    std::fs::write(root.join("large"), vec![7; 8 << 20]).unwrap();
+    let bob = json!({"username": "bob", "email": "", "password": "password-1"});
+    let bob = a.post("/api/users", bob).await.json()["id"].clone();
+    let all = json!({"principal_type": "user", "principal_id": bob, "grant": {"read": true},
+        "resource_type": "storage", "resource_id": id});
+    let but = json!({"principal_type": "user", "principal_id": bob, "grant": {"read": true},
+        "resource_type": "file", "storage_id": id, "path": "Secret/plan.txt", "is_deny": true});
+    for rule in [all, but] {
+        let r = a.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    }
+    let mut b = Client::new(&env);
+    b.login("bob", "password-1").await;
+    let mut ready = Vec::new();
+    for path in ["", "large"] {
+        let what = json!({"paths": [path], "utc_offset": 480});
+        let r = b.post(&format!("/api/storages/{id}/zip"), what).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        ready.push(r.json()["url"].as_str().unwrap().to_string());
+    }
+
+    let mut zip = zip::ZipArchive::new(Cursor::new(b.get(&ready[0]).await.body)).unwrap();
+    let mut names: Vec<_> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
+    names.sort();
+    let there = [
+        "nas/",
+        "nas/GameA/",
+        "nas/GameA/art/",
+        "nas/GameA/art/pic.png",
+        "nas/GameA/bundle.zip",
+        "nas/GameA/readme.txt",
+        "nas/GameB/",
+        "nas/GameB/「夜」 100%.txt",
+        "nas/Secret/",
+        "nas/large",
+        "沒有下載到的項目.txt",
+    ];
+    assert_eq!(names, there);
+    let mut content = |name: &str| {
+        let (mut data, mut file) = (Vec::new(), zip.by_name(name).unwrap());
+        file.read_to_end(&mut data).unwrap();
+        (data, file.last_modified().unwrap().to_string())
+    };
+    let readme = (b"hello world".to_vec(), "2023-11-15 06:13:20".to_string());
+    assert_eq!(content("nas/GameA/readme.txt"), readme);
+    assert_eq!(content("nas/GameA/art/pic.png").0, png(600, 300));
+    assert_eq!(content("nas/large").0, vec![7; 8 << 20]);
+    let note = String::from_utf8(content("沒有下載到的項目.txt").0).unwrap();
+    let missed: Vec<_> = note.lines().skip(2).collect();
+    assert_eq!(missed, ["nas/locked.txt：無法讀取"]);
+
+    let r = b.open(Method::GET, &ready[1], None, &[]).await;
+    let mut body = r.into_body();
+    body.frame().await.unwrap().unwrap();
+    nas.stop().await;
+    let rest = tokio::time::timeout(Duration::from_secs(30), body.collect()).await;
+    assert!(rest.expect("does not wait for ever").is_err());
 }
 
 /// Work on many items takes its time; the NAS answers all the while.
