@@ -43,6 +43,9 @@ pub struct AppState {
     /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
     /// (pixel-limited), so unbounded parallelism is a memory-exhaustion lever.
     pub thumb_slots: Arc<tokio::sync::Semaphore>,
+    /// The same for thumbnails of videos and PDFs, each made by a program of
+    /// its own, which may take seconds.
+    pub media_slots: Arc<tokio::sync::Semaphore>,
     /// Caps concurrent work on storages. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub io_slots: Arc<tokio::sync::Semaphore>,
@@ -103,6 +106,7 @@ impl AppState {
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
+            media_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             transcoder: Arc::default(),
         })

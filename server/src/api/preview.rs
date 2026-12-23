@@ -6,9 +6,10 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
-use crate::error::Error;
+use crate::error::{Error, Result};
 use crate::models::Action;
-use crate::storage::{open_permitted, FileInfo};
+use crate::perm::Resolver;
+use crate::storage::{open_permitted, FileInfo, Provider};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -499,12 +500,7 @@ pub async fn video_by_path(
             if kind_in(&path, &mut file).kind != "video" {
                 return Err(cannot());
             }
-            let on_disk = if cfg!(unix) {
-                Default::default() // the opened file is enough
-            } else {
-                prov.local_path(&path)?
-            };
-            Ok((file, on_disk))
+            Ok((file, on_disk(prov, &path)?))
         })
         .await?;
     let player = (p.user_id, q.player);
@@ -665,7 +661,7 @@ pub async fn thumbnail(
 }
 
 /// Thumbnail for any path (indexed or not). Folders use their chosen cover,
-/// else the first image directly inside (§5.7).
+/// else the first picture directly inside (§5.7).
 pub async fn thumbnail_by_path(
     State(state): State<AppState>,
     p: Principal,
@@ -686,8 +682,8 @@ async fn thumb_for(
     let fi = state.stat_for(p, sid, raw_path, Action::Read).await?;
     let source: FileInfo = if fi.is_dir {
         let dir = fi.path.clone();
-        // The chosen cover, else the first image in the folder that the
-        // caller may see.
+        // The chosen cover, else the first picture in the folder that the
+        // caller may see, else the first PDF or video.
         let d2 = dir.clone();
         let chosen: Option<String> = state
             .db
@@ -710,9 +706,13 @@ async fn thumb_for(
                 {
                     return Ok(Some(fi));
                 }
-                Ok(prov.list_dir(&dir)?.into_iter().find(|e| {
-                    !e.is_dir && has_thumbnail(&e.path) && rules.check_item(e, Action::Read)
-                }))
+                let visible = |e: &FileInfo| !e.is_dir && rules.check_item(e, Action::Read);
+                let items = prov.list_dir(&dir)?.into_iter();
+                Ok(items
+                    .filter_map(|e| Some((thumb_rank(&e.path)?, e)))
+                    .filter(|(_, e)| visible(e))
+                    .min_by_key(|(rank, _)| *rank)
+                    .map(|(_, e)| e))
             })
             .await?;
         let cover = cover.ok_or(Error::NotFound)?;
@@ -720,9 +720,9 @@ async fn thumb_for(
     } else {
         fi
     };
-    if !has_thumbnail(&source.path) {
+    let Some(rank) = thumb_rank(&source.path) else {
         return Err(ApiError(Error::NotFound));
-    }
+    };
     // Cache key covers path + mtime + size, so edits invalidate naturally;
     // and a version, for changes in how thumbnails are made. The path is where
     // the picture really is: a link may be replaced by something else.
@@ -744,6 +744,7 @@ async fn thumb_for(
         .join(&key[..2])
         .join(key);
     if let Ok(data) = tokio::fs::read(&cache).await {
+        let data = kept(data)?;
         // Refresh the entry's age so eviction is least-recently-used.
         let c2 = cache.clone();
         tokio::task::spawn_blocking(move || {
@@ -754,30 +755,103 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
-    let slot = state.thumb_slots.clone().acquire_owned().await;
+    let slots = match rank {
+        PICTURE => &state.thumb_slots,
+        _ => &state.media_slots,
+    };
+    let slot = slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
+    if rank != PICTURE {
+        let work = media_thumb(state.clone(), sid, source, rules, cache);
+        // A task: finished, and the place held, also if the viewer has gone.
+        let thumb = tokio::spawn(async move {
+            let _slot = slot;
+            work.await
+        });
+        let thumb = thumb.await.map_err(Error::internal)??;
+        return Ok(thumb_response(etag, thumb));
+    }
     let thumb = state
         .files(sid, move |prov| {
             // Held until the work is done, also if the viewer has gone.
             let _slot = slot;
             // Somebody may have asked for the same one meanwhile.
             if let Ok(data) = std::fs::read(&cache) {
-                return Ok(data);
+                return kept(data);
             }
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             let (file, fi) = open_permitted(prov, &source.path, may)?;
             let mut buf = Vec::new();
             file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
-            let thumb =
-                crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
-            // Not another picture that has taken its place just now.
-            if fi == source {
-                keep(&cache, &thumb);
-            }
-            Ok(thumb)
+            finish(Ok(buf), &cache, fi == source)
         })
         .await?;
     Ok(thumb_response(etag, thumb))
+}
+
+/// The thumbnail of a video or a PDF. Another program makes a picture of it.
+async fn media_thumb(
+    state: AppState,
+    sid: i64,
+    source: FileInfo,
+    rules: Resolver,
+    cache: std::path::PathBuf,
+) -> ApiResult<Vec<u8>> {
+    // Somebody may have asked for the same one meanwhile.
+    if let Ok(data) = tokio::fs::read(&cache).await {
+        return Ok(kept(data)?);
+    }
+    let path = source.path.clone();
+    let (file, fi, on_disk) = state
+        .files(sid, move |prov| {
+            let may = |fi: &_| rules.check_item(fi, Action::Read);
+            let (file, fi) = open_permitted(prov, &path, may)?;
+            Ok((file, fi, on_disk(prov, &path)?))
+        })
+        .await?;
+    let picture = if thumb_rank(&source.path) == Some(PDF) {
+        let itself = state.cfg.itself.as_ref().ok_or(Error::NotFound)?;
+        crate::pdf::first_page(itself, file).await
+    } else {
+        crate::transcode::frame(&state.cfg.ffmpeg, file, &on_disk).await
+    };
+    let work = move || finish(picture, &cache, fi == source);
+    let thumb = tokio::task::spawn_blocking(work).await;
+    Ok(thumb.map_err(Error::internal)??)
+}
+
+/// Where ffmpeg finds a file, on systems where it cannot be given the opened
+/// one.
+fn on_disk(prov: &dyn Provider, path: &str) -> Result<std::path::PathBuf> {
+    if cfg!(unix) {
+        Ok(Default::default())
+    } else {
+        prov.local_path(path)
+    }
+}
+
+/// Makes the thumbnail out of `picture`, and keeps it if that `is_current`. If
+/// there cannot be one, it keeps an empty file: finding out again each time
+/// somebody opens the folder would cost most for the worst files.
+fn finish(picture: Result<Vec<u8>>, cache: &std::path::Path, is_current: bool) -> Result<Vec<u8>> {
+    let thumb = picture.and_then(|p| crate::thumbnail::generate(&p, THUMB_MAX_DIM));
+    let thumb = match thumb {
+        Err(Error::Invalid(_)) => Vec::new(),
+        thumb => thumb?,
+    };
+    // Not of another file that has taken its place just now.
+    if is_current {
+        keep(cache, &thumb);
+    }
+    kept(thumb)
+}
+
+/// What [`finish`] kept.
+fn kept(thumb: Vec<u8>) -> Result<Vec<u8>> {
+    if thumb.is_empty() {
+        return Err(Error::NotFound);
+    }
+    Ok(thumb)
 }
 
 /// Puts a thumbnail in the cache, all of it at once: another request may be
@@ -794,10 +868,25 @@ fn keep(cache: &std::path::Path, thumb: &[u8]) {
     }
 }
 
-/// Images `thumbnail` can decode: all but AVIF, which only browsers show.
-fn has_thumbnail(path: &str) -> bool {
+const PICTURE: u8 = 0;
+const PDF: u8 = 1;
+const VIDEO: u8 = 2;
+
+/// Which files have thumbnails, and in which order a folder prefers them.
+/// Pictures are there to be looked at, and videos take ffmpeg. Not AVIF, which
+/// only browsers can decode.
+fn thumb_rank(path: &str) -> Option<u8> {
     let k = kind_for(path);
-    k.kind == "image" && k.mime != "image/avif"
+    match k.kind {
+        "image" if k.mime != "image/avif" => Some(PICTURE),
+        "pdf" => Some(PDF),
+        "video" => Some(VIDEO),
+        _ => None,
+    }
+}
+
+pub fn can_be_cover(fi: &FileInfo) -> bool {
+    !fi.is_dir && matches!(kind_for(&fi.path).kind, "image" | "pdf" | "video")
 }
 
 fn thumb_response(etag: String, data: Vec<u8>) -> Response {

@@ -118,6 +118,8 @@ pub struct Config {
     pub transcode_max: usize,
     /// The ffmpeg program; ffprobe is expected beside it.
     pub ffmpeg: PathBuf,
+    /// The `filetag-server` program, for [`crate::pdf`]; set when it starts.
+    pub itself: Option<PathBuf>,
 }
 
 impl Config {
@@ -167,6 +169,7 @@ impl Config {
                 v.parse().ok().filter(|n| (1..=100).contains(n))
             }),
             ffmpeg: PathBuf::from(env_or("FFMPEG", "ffmpeg")),
+            itself: None,
         };
         if e.errors.is_empty() {
             Ok(cfg)
@@ -207,6 +210,7 @@ impl Config {
             transcode: Transcode::Off,
             transcode_max: 2,
             ffmpeg: "ffmpeg".into(),
+            itself: None,
         }
     }
 }

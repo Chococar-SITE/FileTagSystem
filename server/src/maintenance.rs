@@ -161,6 +161,7 @@ pub fn purge(
 
 /// Keeps the thumbnail cache under `cap` bytes by deleting the least recently
 /// used files (oldest mtime; cache hits refresh it) down to 80 % of the cap.
+/// Empty ones say that there is no thumbnail; after a day it is tried again.
 pub fn evict_thumbnails(dir: &Path, cap: u64) -> usize {
     let mut files: Vec<(SystemTime, u64, std::path::PathBuf)> = Vec::new();
     let Ok(shards) = std::fs::read_dir(dir) else {
@@ -172,12 +173,13 @@ pub fn evict_thumbnails(dir: &Path, cap: u64) -> usize {
         };
         for e in entries.flatten() {
             if let Ok(m) = e.metadata() {
-                if m.is_file() {
-                    files.push((
-                        m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        m.len(),
-                        e.path(),
-                    ));
+                let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if m.is_file() && m.len() == 0 {
+                    if modified.elapsed().is_ok_and(|age| age > 24 * HOUR) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                } else if m.is_file() {
+                    files.push((modified, m.len(), e.path()));
                 }
             }
         }
@@ -260,6 +262,13 @@ mod tests {
             !shard.join("0.png").exists() && shard.join("9.png").exists(),
             "oldest go first"
         );
+        // Empty: there is no thumbnail. For a day.
+        for (name, hours) in [("new", 23), ("old", 25)] {
+            let f = std::fs::File::create(shard.join(name)).unwrap();
+            f.set_modified(SystemTime::now() - hours * HOUR).unwrap();
+        }
+        assert_eq!(evict_thumbnails(d.path(), 2000), 0);
+        assert!(shard.join("new").exists() && !shard.join("old").exists());
     }
 
     #[test]

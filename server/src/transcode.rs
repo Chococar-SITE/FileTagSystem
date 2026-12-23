@@ -9,6 +9,7 @@
 
 use crate::config::{Config, Transcode, SECRETS};
 use crate::error::{Error, Result};
+use crate::thumbnail::MAX_PIXELS;
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -35,6 +36,13 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// one they are just leaving.
 const QUEUE: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
+/// Pixels on the longer side of a [`frame`]: twice those of the thumbnail made
+/// of it, which is as good as from the whole picture.
+pub const FRAME: u32 = 512;
+/// For a [`picture`], from the start of the program to its end.
+pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(10);
+/// Bytes of a [`picture`]: more than any of that size takes.
+const PICTURE_LIMIT: u64 = 4 << 20;
 /// Seconds looked ahead for sound, see [`Sound::Silence`].
 const AHEAD: f64 = 10.0;
 /// Bytes of what ffprobe writes about that. Ten seconds of a film with several
@@ -221,7 +229,7 @@ pub struct Transcoder {
 }
 
 /// The program, without our secrets, and gone when we lose interest.
-fn command(program: &Path) -> Command {
+pub(crate) fn command(program: &Path) -> Command {
     let mut c = Command::new(program);
     for k in SECRETS {
         c.env_remove(k);
@@ -250,6 +258,64 @@ async fn drain(mut r: impl AsyncRead + Unpin) -> String {
     let _ = (&mut r).take(2048).read_to_end(&mut head).await;
     let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
     String::from_utf8_lossy(&head).trim().replace('\n', "; ")
+}
+
+/// The picture `c` writes, `None` if there is none. The program is gone when
+/// this returns, and gives way to others: somebody may be watching a video.
+pub(crate) async fn picture(
+    #[cfg_attr(not(windows), allow(unused_mut))] mut c: Command,
+) -> Result<Option<Vec<u8>>> {
+    #[cfg(windows)]
+    c.creation_flags(0x4000); // BELOW_NORMAL_PRIORITY_CLASS
+    let (mut child, out, complaints) = run(c)?;
+    // Not the lowest: on a busy machine nothing would be done in time.
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        let _ = rustix::process::setpriority_process(rustix::process::Pid::from_raw(pid), 10);
+    }
+    let mut data = Vec::new();
+    let ended = async {
+        out.take(PICTURE_LIMIT).read_to_end(&mut data).await?;
+        child.wait().await
+    };
+    let Ok(status) = timeout(PICTURE_TIME, ended).await else {
+        child.kill().await?;
+        return Err(Error::invalid("the picture takes too long"));
+    };
+    if status?.success() && !data.is_empty() {
+        return Ok(Some(data));
+    }
+    tracing::debug!("no picture: {}", complaints.await.unwrap_or_default());
+    Ok(None)
+}
+
+/// A picture of the video `file`, for its thumbnail (§9.8). `path` as in
+/// [`Transcoder::start`].
+///
+/// Films begin in the dark, and with somebody's logo: it is one from after the
+/// first minute. Shorter videos are looked at from the beginning, some more of
+/// it. Of the pictures there that do not build on others, ffmpeg chooses the
+/// one most like the rest, which a black one is not.
+pub async fn frame(ffmpeg: &Path, mut file: File, path: &Path) -> Result<Vec<u8>> {
+    for (start, among) in [("60", 3), ("0", 10)] {
+        let mut c = command(ffmpeg);
+        c.args(["-nostdin", "-v", "error", "-threads", "1"])
+            .args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS])
+            .args(["-max_pixels", &MAX_PIXELS.to_string()])
+            .args(["-discard:V", "nokey", "-skip_frame", "nokey", "-ss", start])
+            .args(["-i", &input(path), "-map", "0:V:0", "-vf"])
+            .arg(format!(
+                "scale=w='if(gt(dar,1),{FRAME},ceil({FRAME}*dar))'\
+                 :h='if(gt(dar,1),ceil({FRAME}/dar),{FRAME})',thumbnail={among}"
+            ))
+            .args(["-frames:v", "1", "-c:v", "bmp"])
+            .args(["-f", "image2pipe", "pipe:1"])
+            .stdin(stdin_of(&mut file)?);
+        if let Some(frame) = picture(c).await? {
+            return Ok(frame);
+        }
+    }
+    Err(Error::invalid("the video has no picture"))
 }
 
 impl Transcoder {

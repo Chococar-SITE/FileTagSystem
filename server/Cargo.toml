@@ -41,6 +41,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 webpki-roots = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+hayro = "0.10"
 zip = { version = "9", default-features = false }
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
@@ -48,6 +49,9 @@ futures-util = { version = "0.3", default-features = false }
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false }
 postgres-protocol = "0.6.13"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 # What we release for Linux is linked with musl, whose memory allocator has one
 # lock for all threads: more cores do not answer more requests. jemalloc scales
