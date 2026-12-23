@@ -204,7 +204,8 @@ pub fn evict_thumbnails(dir: &Path, cap: u64) -> usize {
 }
 
 /// Starts a full scan for every storage whose interval has elapsed since its
-/// last completed full scan (or that was never scanned). Returns how many.
+/// last completed full scan (or that was never scanned, or only while the clock
+/// was ahead). Returns how many.
 pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::error::Result<usize> {
     let storages = db.read_sync(catalog::list_storages)?;
     let mut started = 0;
@@ -213,7 +214,7 @@ pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::erro
             continue;
         };
         let due = match st.last_scan_at.as_deref().and_then(clock::parse) {
-            Some(last) => now - last >= clock::Duration::hours(i64::from(hours)),
+            Some(last) => last > now || now - last >= clock::Duration::hours(i64::from(hours)),
             None => true,
         };
         // A failed or cancelled scan waits for its next turn; without this it
@@ -433,5 +434,14 @@ mod tests {
         }
         assert_eq!(jobs.status(2).state, "error");
         assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 0);
+
+        // A scan recorded while the clock was ahead does not put off the next.
+        let ahead = clock::rfc3339(clock::now() + clock::Duration::hours(8));
+        db.write_sync(|c| Ok(c.execute("UPDATE storage_providers SET last_scan_at=?", [ahead])?))
+            .unwrap();
+        assert_eq!(
+            start_due_scans(&db, &Jobs::default(), clock::now()).unwrap(),
+            2
+        );
     }
 }

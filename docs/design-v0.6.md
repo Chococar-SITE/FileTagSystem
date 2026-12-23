@@ -296,10 +296,10 @@ Server 端的攝入與「外部刪除偵測」流程:
 ```
 1. 記下 scan_start 時間戳
 2. 逐筆接收記錄 → 批次 UPSERT 進 files(見 §7.1)
-   - 命中既有列 → 更新 metadata,path_status = 'ok',last_scanned = now
+   - 命中既有列 → 更新 metadata,path_status = 'ok',last_scanned = scan_start
    - 新項目     → 插入
 3. 走訪完成後,找出**本次掃描範圍內**(該 storage 且 path 落在掃描根前綴下)
-   沒被碰到的列(last_scanned 為 NULL 或 < scan_start),
+   沒被碰到的列(last_scanned 為 NULL 或 <> scan_start;時鐘曾經超前時會比它晚),
    到磁碟確認:確實不在,才標記 path_status = 'missing';
    原為 missing 而其實在的,恢復為 'ok'
 ```
@@ -1359,7 +1359,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 
 - **權限規則不隨管理權限搬移**:`relink` / `forget` 需要儲存空間與該項目(relink 另含目的地)的 `manage`;清除帶有權限規則的項目還需要能撤銷其中每一條規則(該處的 `admin`;deny 另有 §6.3.1 的限制)。`below` 先到磁碟確認 `ids` 確實不在(已回到原位或無法確認時一律不清除),底下只清除仍為 missing、看得到(`read`)且逐列符合上述條件者,其餘留在清單上。`relink` 時,每一條隨之搬移的權限規則,都要在該規則原本與新的位置有 `admin`,且比照撤銷與授予的限制:deny 不得超出自己在原處的權限,grant 不得超出自己在新處的權限(§6.3.1,系統管理員的例外亦同)——否則只有 `manage` 的人就能把 deny 搬離原資料夾,或把 grant 接到別的資料夾。
 - **改名或搬走後,規則要對應才會跟過去**:規則指向 `files` 列的路徑。被拒絕的資料夾在磁碟上改名後,新路徑沒有規則,原本看不到的人立即看得到,直到有人在遺失項目頁 `relink`。因此帶有規則的遺失項目排在最前面並特別標示,權限說明也有提醒。
-- **掃描設定**存於 `storage_providers.config` 的 `"scan"`:`skip_hidden`、`exclude`(名稱,預設含 `.git`、`node_modules`、`@eaDir`、`Thumbs.db` 等)、`max_depth`、`rescan_hours`(背景每 5 分鐘檢查,依 `last_scan_at` 到期即重掃)。
+- **掃描設定**存於 `storage_providers.config` 的 `"scan"`:`skip_hidden`、`exclude`(名稱,預設含 `.git`、`node_modules`、`@eaDir`、`Thumbs.db` 等)、`max_depth`、`rescan_hours`(背景每 5 分鐘檢查,依 `last_scan_at` 到期即重掃;時間在未來也算到期)。
 - **掃描串流化**:掃描器以 visitor 逐筆交出記錄,Server 每 1000 筆提交一次,記憶體不隨檔案數成長;取消會立即生效,**取消或中斷的掃描不做 missing 清掃**。讀不到的地方(權限、網路磁碟斷線)由掃描器列入 `WalkReport.unread`,其下的既有紀錄維持原狀;整個根目錄是空的(磁碟沒掛載)而資料庫裡有它的項目(包括只貼過標籤的)時,掃描以錯誤結束,同樣不標記。失敗或被取消的排程掃描等到下一個間隔才重試。走訪使用明確的堆疊而非遞迴,極深的目錄樹不會讓程序崩潰。被排除設定涵蓋的既有紀錄也不會被標為 missing。
 - **遺失項目的建議位置**:檔案為同名同大小的現存項目,有多個時先取遺失項目最後一次被看到之後才出現的(一直都在的多半是舊備份),再取路徑結尾相同最多者。資料夾先以「底下檔案出現在哪裡」投票;沒有結果時,只有唯一一個同名、且比遺失項目更晚出現的資料夾才會建議。
 - **連線**:閒置 5 分鐘的連線會向對方確認(TCP keepalive),離線的裝置不會一直佔用開啟檔案數。
