@@ -46,6 +46,7 @@
 
 ## 開發慣例
 
+- **PR 要小**:一個功能一個分支、一個 PR,不要把不相干的修正累積在同一個 PR。多個功能同時做時,一個 agent 負責一個功能與分支,最後各由一人 review、一人做安全稽核。
 - **Cargo workspace**(根目錄 `Cargo.toml`;成員 `scanner` / `shared` / `server` / `web` / `e2e`,`default-members` 只含前三者)。CI 檢查:
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
