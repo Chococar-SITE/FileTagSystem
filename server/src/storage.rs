@@ -184,6 +184,15 @@ impl Place {
             Place::Smb(share) => Some(share.slots()),
         }
     }
+
+    /// For the pictures thumbnails are made of, if they come from another
+    /// machine: fewer than [`Place::slots`], to leave some for browsing.
+    pub fn thumb_slots(&self) -> Option<Arc<Semaphore>> {
+        match self {
+            Place::Local(_) => None,
+            Place::Smb(share) => Some(share.thumb_slots.clone()),
+        }
+    }
 }
 
 /// The connections to other machines, by storage.

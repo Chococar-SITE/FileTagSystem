@@ -790,29 +790,44 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
-    let slot = state.thumb_slots.clone().acquire_owned().await;
-    let slot = slot.map_err(Error::internal)?;
-    let thumb = state
+    // One slot for the picture in memory. Another machine may not answer, and
+    // the other storages must not wait for that: its pictures have slots of
+    // their own, and take one of those for all only to be decoded.
+    let own = state.place(sid).await?.thumb_slots();
+    let remote = own.is_some();
+    let slot = own.unwrap_or(state.thumb_slots.clone()).acquire_owned();
+    let slot = slot.await.map_err(Error::internal)?;
+    let (buf, unchanged, slot) = state
         .files(sid, move |prov| {
-            // Held until the work is done, also if the viewer has gone.
-            let _slot = slot;
-            // Somebody may have asked for the same one meanwhile.
-            if let Ok(data) = std::fs::read(&cache) {
-                return Ok(data);
-            }
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             let (file, fi) = open_permitted(prov, &source.path, may)?;
             let mut buf = Vec::new();
             file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
-            let thumb =
-                crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
-            // Not another picture that has taken its place just now.
-            if fi == source {
-                keep(&cache, &thumb);
-            }
-            Ok(thumb)
+            Ok((buf, fi == source, slot))
         })
         .await?;
+    let decoding = match remote {
+        true => {
+            let slot = state.thumb_slots.clone().acquire_owned().await;
+            Some(slot.map_err(Error::internal)?)
+        }
+        false => None,
+    };
+    let thumb = tokio::task::spawn_blocking(move || {
+        // Held until the work is done, also if the viewer has gone.
+        let _slots = (slot, decoding);
+        // Somebody may have asked for the same one meanwhile.
+        if let Ok(data) = std::fs::read(&cache) {
+            return Ok(data);
+        }
+        let thumb = crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
+        // Not another picture that has taken its place just now.
+        if unchanged {
+            keep(&cache, &thumb);
+        }
+        Ok::<_, Error>(thumb)
+    });
+    let thumb = thumb.await.map_err(Error::internal)??;
     Ok(thumb_response(etag, thumb))
 }
 

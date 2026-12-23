@@ -11,8 +11,10 @@ use smb_server::{
     Access, BackendCapabilities, Handle, LocalFsBackend, OpenAction, OpenOptions, Share,
     ShareBackend, ShutdownHandle, SmbPath, SmbResult, SmbServer,
 };
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
@@ -25,8 +27,9 @@ fn address() -> IpAddr {
     s.local_addr().unwrap().ip()
 }
 
-/// A folder that also answers to other spellings, as Windows and Samba do.
-struct Lenient(LocalFsBackend);
+/// A folder that also answers to other spellings, as Windows and Samba do, and
+/// takes its time for whatever is called `slow…` once it has been looked at.
+struct Lenient(LocalFsBackend, Mutex<HashMap<String, u32>>);
 
 fn listed_name(asked: &SmbPath) -> SmbPath {
     let text = asked.display_backslash().replace("SECRET~1", "Secret");
@@ -42,6 +45,19 @@ impl ShareBackend for Lenient {
         path: &SmbPath,
         opts: OpenOptions,
     ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        let name = path.display_backslash();
+        if name.contains("slow") {
+            // For its size and its name, then to be read.
+            let opened = {
+                let mut opened = self.1.lock().unwrap();
+                let n = opened.entry(name).or_default();
+                *n += 1;
+                *n
+            };
+            if opened == 3 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
         self.0.open(&listed_name(path), opts).await
     }
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
@@ -63,7 +79,7 @@ struct Nas {
 
 impl Nas {
     async fn start(root: &str, port: u16) -> Self {
-        let folder = Lenient(LocalFsBackend::new(root).unwrap());
+        let folder = Lenient(LocalFsBackend::new(root).unwrap(), Default::default());
         // As the account's rights are, so nothing depends on them.
         let share = Share::new("media", folder).user("tags", Access::ReadWrite);
         let server = SmbServer::builder()
@@ -349,6 +365,31 @@ async fn addresses_that_are_no_nas() {
         assert_eq!(e, "this address may not be used for a storage", "{host}");
     }
     assert_eq!(a.get("/api/storages").await.json(), json!([]));
+}
+
+/// Pictures the NAS is slow to hand over do not keep those of others waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn thumbnails_wait_for_their_own_storage_only() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let local = storage(&mut a, &env.root).await;
+    let slow: Vec<_> = (0..4)
+        .map(|i| {
+            std::fs::write(format!("{}/slow{i}.png", env.root), png(60, 30)).unwrap();
+            let url = format!("/api/storages/{id}/thumbnail?path=slow{i}.png");
+            let mut c = Client::new(&env);
+            c.cookies = a.cookies.clone();
+            tokio::spawn(async move { c.get(&url).await.status })
+        })
+        .collect();
+    // They are being read by now.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let r = format!("/api/storages/{local}/thumbnail?path=GameA/art/pic.png");
+    assert_eq!(a.get(&r).await.status, StatusCode::OK);
+    assert!(!slow.iter().any(|t| t.is_finished()));
+    for t in slow {
+        assert_eq!(t.await.unwrap(), StatusCode::OK);
+    }
+    nas.stop().await;
 }
 
 /// It fails at once, or in time, and only for those who need that storage.
