@@ -1,8 +1,9 @@
-//! In-memory limiters (§7.4): a token bucket for the general API throttle and
-//! a failure counter with lockout for logins / 2FA. Single-instance only.
+//! In-memory limiters (§7.4): a token bucket for the general API throttle, a
+//! failure counter with lockout for logins / 2FA, and a count of what goes on
+//! at the same time. Single-instance only.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Who a rate limit applies to: an IPv4 address, or an IPv6 /64 — one
@@ -142,9 +143,69 @@ impl Lockout {
     }
 }
 
+/// Lets each key have up to `max` places at the same time.
+pub struct AtOnce {
+    taken: Taken,
+    max: usize,
+}
+
+type Taken = Arc<Mutex<HashMap<String, usize>>>;
+
+/// Free again when dropped.
+pub struct Place {
+    taken: Taken,
+    key: String,
+}
+
+impl AtOnce {
+    pub fn new(max: usize) -> Self {
+        AtOnce {
+            taken: Taken::default(),
+            max,
+        }
+    }
+
+    pub fn enter(&self, key: &str) -> Option<Place> {
+        let mut g = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = g.get(key).copied().unwrap_or(0);
+        if n >= self.max {
+            return None;
+        }
+        g.insert(key.to_string(), n + 1);
+        Some(Place {
+            taken: self.taken.clone(),
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut g = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        match g.get_mut(&self.key) {
+            Some(n) if *n > 1 => *n -= 1,
+            _ => drop(g.remove(&self.key)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_are_counted_per_key() {
+        let l = AtOnce::new(2);
+        let (one, two) = (l.enter("a"), l.enter("a"));
+        assert!(one.is_some() && two.is_some());
+        assert!(l.enter("a").is_none());
+        assert!(l.enter("b").is_some(), "keys are independent");
+        drop(one);
+        let again = l.enter("a");
+        assert!(again.is_some() && l.enter("a").is_none());
+        drop((two, again));
+        assert!(l.taken.lock().unwrap().is_empty(), "nothing is left behind");
+    }
 
     #[test]
     fn ipv6_is_limited_per_subnet() {
