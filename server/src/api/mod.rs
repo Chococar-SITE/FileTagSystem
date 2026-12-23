@@ -322,7 +322,7 @@ pub fn router(state: AppState) -> Router {
         .route("/field-values/{id}/usage", get(tags::usage))
         .route(
             "/tags/batch",
-            post(files::batch).layer(DefaultBodyLimit::max(10 << 20)),
+            post(files::batch).layer(DefaultBodyLimit::max(2 << 20)),
         )
         // search
         .route("/search", get(tags::search))

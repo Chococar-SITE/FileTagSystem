@@ -122,9 +122,9 @@ async fn a_full_batch_of_long_paths() {
         let targets = vec![json!({"storage_id": sid, "path": path}); n];
         json!({"targets": targets, "apply": [{"field_type_id": 1, "field_value_id": 1}]})
     };
-    let r = a.post("/api/tags/batch", batch(2000, 1300)).await;
+    let r = a.post("/api/tags/batch", batch(2000, 300)).await;
     assert_ne!(r.json()["error"], "too much at once");
-    let r = a.post("/api/tags/batch", batch(2000, 3000)).await;
+    let r = a.post("/api/tags/batch", batch(2000, 1300)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"], "too much at once");
     let nonsense = json!({"targets": vec![json!({"a": 0}); 1000], "apply": []});
