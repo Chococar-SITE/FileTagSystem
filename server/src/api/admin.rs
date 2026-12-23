@@ -70,7 +70,9 @@ async fn hash_new_password(pw: String) -> ApiResult<String> {
 }
 
 /// Activate/deactivate, reset a password, and/or remove a lost second factor.
-/// Each of these (except activating) ends the user's existing sessions.
+/// Each of these (except activating) ends the user's existing sessions, and the
+/// resets remove all passkeys: whoever had the account may have added one, and
+/// those of a lost phone are lost, or in the wrong hands.
 pub async fn update_user(
     State(state): State<AppState>,
     p: Principal,
@@ -86,7 +88,7 @@ pub async fn update_user(
         None => None,
     };
     let uid = p.user_id;
-    let unlock = hash.is_some() || req.reset_2fa;
+    let reset = hash.is_some() || req.reset_2fa;
     let user = state
         .db
         .write_tx(move |c| {
@@ -100,6 +102,10 @@ pub async fn update_user(
             if req.reset_2fa {
                 auth::clear_twofa(c, id)?;
             }
+            let passkeys = match reset {
+                true => auth::clear_passkeys(c, id)?,
+                false => 0,
+            };
             if hash.is_some() || req.reset_2fa || req.is_active == Some(false) {
                 auth::revoke_sessions(c, id)?;
             }
@@ -111,13 +117,13 @@ pub async fn update_user(
                 Some(id),
                 Some(
                     json!({"is_active": req.is_active, "password_reset": hash.is_some(),
-                    "2fa_reset": req.reset_2fa}),
+                    "2fa_reset": req.reset_2fa, "passkeys_removed": passkeys}),
                 ),
             )?;
             Ok(user)
         })
         .await?;
-    if unlock {
+    if reset {
         state.auth.unlock(id, &user.username);
     }
     Ok(StatusCode::NO_CONTENT)

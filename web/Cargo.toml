@@ -8,6 +8,7 @@ description = "FileTagSystem web UI (Leptos, client-side rendered WebAssembly)"
 
 [dependencies]
 filetag-shared.workspace = true
+base64 = "0.23"
 serde.workspace = true
 serde_json.workspace = true
 leptos = { version = "0.8", features = ["csr"] }
@@ -18,6 +19,10 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window", "Location", "History", "Document", "HtmlElement", "NodeList", "HtmlDetailsElement",
+    # passkey.rs
+    "AuthenticatorAssertionResponse", "AuthenticatorAttestationResponse", "AuthenticatorResponse",
+    "Credential", "CredentialCreationOptions", "CredentialRequestOptions", "CredentialsContainer", "DomException",
+    "Navigator", "PublicKeyCredential", "PublicKeyCredentialCreationOptions", "PublicKeyCredentialRequestOptions",
     # preview.rs
     "Touch", "TouchList", "VisualViewport",
     # player.rs

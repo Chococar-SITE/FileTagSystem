@@ -1,11 +1,13 @@
-//! The signed-in user's own account: password, two-step verification and
-//! signed-in devices.
+//! The signed-in user's own account: password, two-step verification, passkeys
+//! and signed-in devices.
 
 use crate::api;
 use crate::app::{notice, Session};
+use crate::focus::{focus_in, pass_focus};
 use crate::latest::latest;
-use filetag_shared::{SessionInfo, TwoFaSetup};
-use leptos::ev::SubmitEvent;
+use crate::passkey::{self, Failed, WhileHere};
+use filetag_shared::{PasskeyInfo, PasskeyStart, SessionInfo, TwoFaSetup};
+use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
@@ -25,6 +27,7 @@ pub fn AccountPage() -> impl IntoView {
             })}
             <PasswordCard devices=devices/>
             <TwoFaCard/>
+            <PasskeysCard devices=devices/>
             <SessionsCard devices=devices/>
         </div>
     }
@@ -200,6 +203,193 @@ fn QrCode(data: String) -> impl IntoView {
     .into_any()
 }
 
+#[component]
+fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let notice = notice();
+    let version = RwSignal::new(0u32);
+    let answer = latest(
+        || (),
+        version,
+        move |()| async move { api::passkeys().await.map_err(|e| notice.err(e)) },
+    );
+    let list = Memo::new(move |old: Option<&Vec<PasskeyInfo>>| match answer.get() {
+        Some(Ok(new)) => new,
+        _ => old.cloned().unwrap_or_default(),
+    });
+    let device = window().navigator().user_agent().ok();
+    let name = RwSignal::new(device_label(device.as_deref()));
+    let password = RwSignal::new(String::new());
+    let code = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let here = WhileHere::new();
+    let add = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        busy.set(true);
+        let who = PasskeyStart {
+            password: password.get_untracked(),
+            code: code.get_untracked().trim().into(),
+        };
+        let (name, signal) = (name.get_untracked(), here.with_value(WhileHere::signal));
+        spawn_local(async move {
+            let done = async {
+                let question = api::ask_for_new_passkey(&who).await?;
+                // Used up, whatever comes now.
+                let _ = code.try_set(String::new());
+                Ok(match passkey::make(&question, name, signal).await {
+                    Ok(new) => Ok(api::add_passkey(&new).await?),
+                    Err(failed) => Err(failed),
+                })
+            };
+            let done: api::ApiResult<_> = done.await;
+            let _ = busy.try_set(false);
+            match done {
+                Ok(Ok(())) => {
+                    notice.ok("已新增 Passkey，下次可以用它登入");
+                    let _ = password.try_set(String::new());
+                    version.try_update(|v| *v += 1);
+                }
+                Ok(Err(Failed::Cancelled)) => {}
+                Ok(Err(Failed::Because(why))) => notice.err(why),
+                Err(e) => notice.err(e),
+            }
+        });
+    };
+    let form = move || {
+        view! {
+            <form class="stack narrow" on:submit=add>
+                <label>"名稱（方便之後辨認）"<input required maxlength="200"
+                    prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
+                <label>"目前密碼"<input type="password" autocomplete="current-password" required
+                    prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
+                {move || session.twofa.get().then(|| view! {
+                    <label>"兩步驟驗證碼（或備用碼）"<input autocomplete="one-time-code" autocapitalize="none" required
+                        prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/></label>
+                })}
+                <p class="hint">"以第三方登入建立、沒有密碼的帳號，要先請管理員設定密碼。"</p>
+                <div><button class="btn primary" type="submit" disabled=move || busy.get()>
+                    {move || if busy.get() { "請依瀏覽器的指示操作…" } else { "新增 Passkey" }}
+                </button></div>
+            </form>
+        }
+    };
+    view! {
+        <div class="card stack passkeys">
+            <h3 tabindex="-1">"Passkey"</h3>
+            <p class="hint">"用手機、電腦或密碼管理器裡的 Passkey 登入，以指紋、臉部或 PIN 確認是您本人，"
+                "不必輸入密碼與驗證碼；密碼仍然可以登入。"</p>
+            <p class="hint">"看到不認得的 Passkey，請變更密碼並移除它（移除時會登出其他裝置）；只變更密碼或登出其他裝置，它仍然能登入。"</p>
+            <Show when=move || !list.with(Vec::is_empty)>
+                <table class="table">
+                    <thead><tr><th>"名稱"</th><th>"適用網址"</th><th>"新增（UTC）"</th><th>"最後使用（UTC）"</th><th></th></tr></thead>
+                    <tbody>
+                        <For each=move || list.get() key=|p| p.id let(p)>
+                            <PasskeyRow p=p version=version devices=devices/>
+                        </For>
+                    </tbody>
+                </table>
+            </Show>
+            {match passkey::unavailable() {
+                Some(why) => view! { <p>{why}</p> }.into_any(),
+                None => form().into_any(),
+            }}
+        </div>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    Name,
+    Remove,
+}
+
+#[component]
+fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>, devices: RwSignal<u32>) -> impl IntoView {
+    let notice = notice();
+    let id = p.id;
+    let name = RwSignal::new(p.name.clone());
+    let typed = RwSignal::new(p.name);
+    let asking = RwSignal::new(None::<Ask>);
+    // As in the list of users: each question takes the button pressed away.
+    let cell = NodeRef::<leptos::html::Td>::new();
+    Effect::new(move |before: Option<Option<Ask>>| {
+        let now = asking.get();
+        let css = match (now, before.flatten()) {
+            (Some(Ask::Name), _) => "input",
+            (Some(Ask::Remove), _) => ".ghost",
+            (None, Some(Ask::Name)) => "button",
+            (None, Some(Ask::Remove)) => ".danger",
+            (None, None) => return now,
+        };
+        request_animation_frame(move || {
+            if let Some(cell) = cell.try_get_untracked().flatten() {
+                focus_in(&cell, css);
+            }
+        });
+        now
+    });
+    let rename = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let new = typed.get_untracked().trim().to_string();
+        spawn_local(async move {
+            match api::rename_passkey(id, &new).await {
+                Ok(()) => {
+                    let _ = name.try_set(new);
+                    let _ = asking.try_set(None);
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let remove = move |ev: MouseEvent| {
+        pass_focus(&ev, ".passkeys .danger", ".passkeys h3");
+        spawn_local(async move {
+            match api::remove_passkey(id).await {
+                Ok(()) => {
+                    notice.ok("已移除 Passkey，並登出其他裝置");
+                    version.try_update(|v| *v += 1);
+                    devices.try_update(|v| *v += 1);
+                }
+                Err(e) => notice.err(e),
+            }
+        })
+    };
+    let ask_name = move |_| {
+        typed.set(name.get_untracked());
+        asking.set(Some(Ask::Name));
+    };
+    view! {
+        <tr>
+            <td>{name}</td>
+            <td class="small">{p.origin}</td>
+            <td class="small">{p.created_at}</td>
+            <td class="small">{p.last_used_at.unwrap_or_else(|| "尚未使用".into())}</td>
+            <td class="actions" node_ref=cell>
+                {move || match asking.get() {
+                    Some(Ask::Name) => view! {
+                        <form class="row" on:submit=rename>
+                            <input aria-label="新名稱" required maxlength="200"
+                                prop:value=move || typed.get() on:input=move |ev| typed.set(event_target_value(&ev))/>
+                            <button class="btn small primary" type="submit">"確定"</button>
+                            <button class="btn small ghost" type="button" on:click=move |_| asking.set(None)>"取消"</button>
+                        </form>
+                    }.into_any(),
+                    Some(Ask::Remove) => view! {
+                        <span class="row">"不能再用它登入，其他裝置也會登出。"
+                            <button class="btn small danger" on:click=remove>"確定移除"</button>
+                            <button class="btn small ghost" on:click=move |_| asking.set(None)>"取消"</button></span>
+                    }.into_any(),
+                    None => view! {
+                        <button class="btn small" aria-label=move || format!("重新命名：{}", name.get()) on:click=ask_name>"重新命名"</button>
+                        <button class="btn small danger" aria-label=move || format!("移除：{}", name.get())
+                            on:click=move |_| asking.set(Some(Ask::Remove))>"移除"</button>
+                    }.into_any(),
+                }}
+            </td>
+        </tr>
+    }
+}
+
 /// "Chrome · Windows" from a User-Agent string (best effort, display only).
 fn device_label(ua: Option<&str>) -> String {
     let ua = ua.unwrap_or("");
@@ -274,7 +464,7 @@ fn SessionsCard(devices: RwSignal<u32>) -> impl IntoView {
     view! {
         <div class="card stack">
             <h3>"已登入的裝置"</h3>
-            <p class="hint">"列出目前仍能使用的登入（時間為 UTC）。看到不認得的裝置就登出它，並變更密碼。"</p>
+            <p class="hint">"列出目前仍能使用的登入（時間為 UTC）。看到不認得的裝置，請變更密碼（會登出其他所有裝置），並移除上面不認得的 Passkey。"</p>
             <table class="table">
                 <thead><tr><th>"裝置"</th><th>"IP"</th><th>"最後使用"</th><th>"登入時間"</th><th></th></tr></thead>
                 <tbody>

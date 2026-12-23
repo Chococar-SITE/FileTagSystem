@@ -1371,6 +1371,7 @@ version = "0.2.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "axum-extra",
  "base64 0.23.1",
@@ -1430,6 +1431,7 @@ dependencies = [
 name = "filetag-web"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "console_error_panic_hook",
  "filetag-shared",
  "gloo-net 0.8.0",

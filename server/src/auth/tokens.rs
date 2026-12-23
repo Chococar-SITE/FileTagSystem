@@ -8,7 +8,7 @@
 //! and sign out individually.
 
 use super::users::is_current;
-use super::Auth;
+use super::{Auth, Claims};
 use crate::clock;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
@@ -54,6 +54,18 @@ pub fn session_of_refresh(c: &Connection, refresh: &str) -> Result<Option<String
         |r| r.get(0),
     )
     .optional()?)
+}
+
+/// Is the session that `by` came with still signed in? For what gives a way in:
+/// the check when a request starts is not enough, as whoever sends it can take
+/// their time with the rest of it, until after their session was ended.
+pub(super) fn is_signed_in(c: &Connection, by: &Claims) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM user_sessions
+                              WHERE id=? AND user_id=? AND revoked_at IS NULL)";
+    Ok(
+        is_current(c, by.uid, by.sep)?
+            && c.query_row(sql, params![by.sid, by.uid], |r| r.get(0))?,
+    )
 }
 
 /// Records where a freshly signed-in session comes from (shown to its owner).
@@ -121,6 +133,18 @@ pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<()> {
     revoke_family(c, sid)
 }
 
+/// Signs out all of the user's sessions but `keep`. Returns how many.
+pub fn revoke_other_sessions(c: &Connection, uid: i64, keep: Option<&str>) -> Result<i64> {
+    let mut n = 0;
+    for s in list_sessions(c, uid, None)? {
+        if Some(s.id.as_str()) != keep {
+            revoke_family(c, &s.id)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 pub(crate) fn hash_token(t: &str) -> String {
     hex::encode(Sha256::digest(t.as_bytes()))
 }
@@ -160,8 +184,14 @@ impl Auth {
 
     /// A fresh access + refresh pair in a new family, for somebody whose
     /// password or code was checked in session epoch `epoch`. If their
-    /// sessions were ended meanwhile, that one must not outlive them.
-    pub async fn issue_tokens(&self, uid: i64, epoch: i64) -> Result<(String, String)> {
+    /// sessions were ended meanwhile, that one must not outlive them; nor the
+    /// passkey (its credential id) it comes from, if that was removed.
+    pub async fn issue_tokens(
+        &self,
+        uid: i64,
+        epoch: i64,
+        passkey: Option<String>,
+    ) -> Result<(String, String)> {
         let family = random_token();
         let refresh = random_token();
         let hash = hash_token(&refresh);
@@ -174,6 +204,13 @@ impl Auth {
             .write_tx(move |c| {
                 if !is_current(c, uid, epoch)? {
                     return Err(Error::InvalidCredentials);
+                }
+                if let Some(id) = passkey {
+                    let sql = "SELECT EXISTS (SELECT 1 FROM user_passkeys
+                                              WHERE credential_id=? AND user_id=?)";
+                    if !c.query_row(sql, params![id, uid], |r| r.get(0))? {
+                        return Err(Error::InvalidCredentials);
+                    }
                 }
                 c.execute(
                     "INSERT INTO user_sessions(id, user_id) VALUES (?,?)",

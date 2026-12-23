@@ -6,7 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
-use headless_chrome::protocol::cdp::{Emulation, Input};
+use headless_chrome::protocol::cdp::{Emulation, Input, WebAuthn};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -3059,6 +3059,129 @@ fn the_audit_log_in_words() {
     ui.see("角色：甲 → 乙");
     ui.see("1 項：作品B/");
     ui.see("連同 1 條權限規則：作品B/：拒絕 eve 讀取");
+}
+
+/// Adding a passkey, signing in with it, and removing it, with Chrome's
+/// virtual device. Chrome takes `localhost` for secure, 127.0.0.1 has no name.
+#[test]
+fn signing_in_with_a_passkey() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let mut ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.wait_count("input[autocomplete=username]", 1);
+    assert_eq!(ui.count(".login .passkey"), 0, "not at an IP address");
+    ui.login();
+    ui.go("/account");
+    ui.see("目前的網址不能使用 Passkey");
+    assert_eq!(ui.count(".passkeys form"), 0);
+
+    ui.base = server.base.replace("127.0.0.1", "localhost");
+    ui.tab
+        .call_method(WebAuthn::Enable { enable_ui: None })
+        .unwrap();
+    let options = serde_json::json!({"options": {"protocol": "ctap2", "transport": "internal",
+        "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true,
+        "automaticPresenceSimulation": true}});
+    let device: WebAuthn::AddVirtualAuthenticator = serde_json::from_value(options).unwrap();
+    let device = ui.tab.call_method(device).unwrap().authenticator_id;
+    let finger = |right: bool| {
+        ui.tab
+            .call_method(WebAuthn::SetUserVerified {
+                authenticator_id: device.clone(),
+                is_user_verified: right,
+            })
+            .unwrap();
+    };
+    let there = |there: bool| {
+        ui.tab
+            .call_method(WebAuthn::SetAutomaticPresenceSimulation {
+                authenticator_id: device.clone(),
+                enabled: there,
+            })
+            .unwrap();
+    };
+
+    // None yet: not an error, and the button keeps the keyboard.
+    ui.go("/");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.see("沒有用 Passkey 登入");
+    assert_eq!(ui.count(".error"), 0);
+    let focus = "document.activeElement.innerText";
+    ui.wait_text(focus, "使用 Passkey 登入");
+    ui.login();
+    ui.go("/account");
+    ui.fill(".passkeys input[type=password]", "wrong-pass-1");
+    ui.click_text("button", "新增 Passkey");
+    ui.see("目前的密碼不正確");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+
+    // Leaving takes the browser's question back.
+    there(false);
+    ui.click_text("button", "新增 Passkey");
+    ui.see("請依瀏覽器的指示操作");
+    ui.nav("/tags");
+    ui.see("還沒有欄位");
+    there(true);
+    ui.nav("/account");
+    ui.see("看到不認得的 Passkey");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ui.count(".passkeys tbody tr"), 0);
+
+    // The wrong finger is no error either.
+    finger(false);
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.xpath("//button[contains(., '新增 Passkey') and not(@disabled)]");
+    assert_eq!(ui.count(".toast-err, .passkeys tbody tr"), 0);
+    finger(true);
+    ui.fill(".passkeys form label:first-child input", "我的手機");
+    ui.click_text("button", "新增 Passkey");
+    ui.see("已新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.see("尚未使用");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.see("已經有這個帳號的 Passkey");
+
+    ui.click_text("button", "登出");
+    // As if the browser had refused the cookies.
+    ui.wait_count(".login .passkey", 1);
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('/auth/me')
+           ? Promise.resolve(new Response('{}', {status: 401})) : answer(r)",
+    );
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//*[@role='alert'][contains(., 'https://')]");
+    ui.wait_text(focus, "使用 Passkey 登入");
+    ui.run("window.fetch = answer");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+
+    ui.go("/account");
+    ui.xpath("//button[@aria-label='重新命名：我的手機']")
+        .click()
+        .unwrap();
+    ui.fill(".passkeys td input", "舊手機");
+    ui.click_text("button", "確定");
+    ui.xpath("//button[@aria-label='移除：舊手機']")
+        .click()
+        .unwrap();
+    ui.wait_text(focus, "取消");
+    ui.click_text("button", "確定移除");
+    ui.see("已移除 Passkey");
+    ui.wait_count(".passkeys tbody tr", 0);
+    ui.wait_text(focus, "Passkey");
+    ui.go("/admin?tab=audit");
+    ui.see(&format!("我的手機（{}）", ui.base));
+
+    // The device does not know that it was removed.
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.see("這個 Passkey 無法登入");
 }
 
 impl Ui {
