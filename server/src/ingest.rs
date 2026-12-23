@@ -451,6 +451,13 @@ struct Job {
     finished: Option<Instant>,
 }
 
+impl Job {
+    /// Cancelled, but its thread is still there: it may wait for a dead disk.
+    fn hangs(&self) -> bool {
+        self.status.state == "cancelled" && Arc::strong_count(&self.cancel) > 1
+    }
+}
+
 /// At most one running scan per storage.
 #[derive(Default, Clone)]
 pub struct Jobs {
@@ -485,7 +492,7 @@ impl Jobs {
                     return Err(Error::conflict("a scan is already running"));
                 }
                 // Each that waits for a dead disk keeps a thread.
-                Some(j) if j.status.state == "cancelled" && Arc::strong_count(&j.cancel) > 1 => {
+                Some(j) if j.hangs() => {
                     return Err(Error::conflict("the cancelled scan has not ended yet"));
                 }
                 _ => {}
@@ -586,6 +593,11 @@ impl Jobs {
         self.jobs()
             .get(&id)
             .is_some_and(|j| j.status.state == "scanning")
+    }
+
+    /// Does the thread of a cancelled scan still wait, perhaps for a dead disk?
+    pub fn hangs(&self, id: i64) -> bool {
+        self.jobs().get(&id).is_some_and(Job::hangs)
     }
 
     pub fn any_running(&self) -> bool {
@@ -825,7 +837,7 @@ mod tests {
                 assert!(jobs.cancel(1));
                 assert_eq!(jobs.status(1).state, "cancelled");
                 assert!(!jobs.is_running(1) && !jobs.any_running());
-                assert!(jobs.gave_up_within(1, Duration::from_secs(60)));
+                assert!(jobs.hangs(1) && jobs.gave_up_within(1, Duration::from_secs(60)));
                 assert!(!jobs.cancel(1), "there is nothing left to cancel");
                 // Its thread is still there, and must not get company...
                 assert!(start(&old).is_err());
@@ -839,6 +851,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(jobs.status(1).state, "done");
+        assert!(!jobs.hangs(1));
         let paths: Vec<String> = db
             .read_sync(|c| {
                 let mut st = c.prepare("SELECT path FROM files")?;
