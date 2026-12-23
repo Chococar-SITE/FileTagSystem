@@ -6,7 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
-use headless_chrome::protocol::cdp::Emulation;
+use headless_chrome::protocol::cdp::{Emulation, Input};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -1581,7 +1581,7 @@ fn back_closes_the_preview() {
     ui.open("角色甲");
     for close in [
         "history.back()",
-        "document.querySelector('.drawer-head button').click()",
+        "document.querySelector('.drawer [aria-label=關閉]').click()",
         "document.querySelector('.drawer').click()",
     ] {
         ui.row_button("01.png", "預覽").click().unwrap();
@@ -1622,7 +1622,7 @@ fn back_closes_the_preview() {
         .unwrap();
     for close in [
         "history.back()",
-        "document.querySelector('.drawer-head button').click()",
+        "document.querySelector('.drawer [aria-label=關閉]').click()",
     ] {
         ui.click_text("button", "預覽");
         shown("cover.png");
@@ -2992,4 +2992,270 @@ fn the_audit_log_in_words() {
     ui.see("角色：甲 → 乙");
     ui.see("1 項：作品B/");
     ui.see("連同 1 條權限規則：作品B/：拒絕 eve 讀取");
+}
+
+impl Ui {
+    /// What the open preview shows, and where in the list that is.
+    fn wait_preview(&self, name: &str, position: &str) {
+        let shown = "['h2', '.drawer-title span'].map(
+            css => document.querySelector('.drawer[open] ' + css)?.textContent).join()";
+        self.wait_text(shown, &format!("{name},{position}"));
+    }
+
+    fn wait_ends(&self, first: bool, last: bool) {
+        let ends = "['上一個檔案', '下一個檔案'].map(
+            l => document.querySelector(`[aria-label=${l}]`).ariaDisabled).join()";
+        self.wait_text(ends, &format!("{first},{last}"));
+    }
+
+    /// The list shows this row or card, whose button has the focus.
+    fn wait_followed(&self, list: &str, name: &str) {
+        let js = format!(
+            "(() => {{
+                const e = document.activeElement, list = document.querySelector('{list}');
+                const [a, b] = [e, list].map(e => e.getBoundingClientRect());
+                return a.top >= b.top && a.bottom <= b.bottom && !document.querySelector('.drawer')
+                    && e.closest('.row-item, .result')?.querySelector('.name, .card-name').textContent;
+            }})() || ''"
+        );
+        self.wait_text(&js, name);
+    }
+}
+
+/// From one file to the next without closing the preview, in the order of the
+/// list behind it, which goes along.
+#[test]
+fn previous_and_next() {
+    let Some(server) = start_server() else { return };
+    let many = server.library.join("Many");
+    std::fs::create_dir_all(many.join("folder")).unwrap();
+    for i in 0..310 {
+        std::fs::write(many.join(format!("f{i:03}.txt")), b"x").unwrap();
+    }
+    let mix = server.library.join("Mix");
+    std::fs::create_dir_all(mix.join("folder")).unwrap();
+    for name in ["1.png", "2.png", "3.png", "6.jpg"] {
+        std::fs::write(mix.join(name), png()).unwrap();
+    }
+    std::fs::write(mix.join("folder/7.png"), png()).unwrap();
+    let mut big = png();
+    big.resize((50 << 20) + 1, 0);
+    std::fs::write(mix.join("folder/8.png"), big).unwrap();
+    std::fs::write(mix.join("4.mp3"), b"no sound").unwrap();
+    std::fs::write(mix.join("5.txt"), "text\n".repeat(200)).unwrap();
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let key = |key: &str| {
+        ui.tab.press_key(key).unwrap();
+    };
+    ui.go("/browser");
+    ui.open("Mix");
+    ui.row_button("1.png", "預覽").click().unwrap();
+    ui.wait_preview("1.png", "1 / 6");
+    ui.wait_ends(true, false);
+    ui.wait_text(FOCUS, "關閉");
+    ui.run("window.steps = history.length");
+
+    // One picture ahead, and only one; it is not fetched again.
+    let fetched = "performance.getEntriesByType('resource').map(e => e.name)
+        .filter(n => n.includes('/raw')).map(n => n.slice(-5)).join()";
+    ui.wait_text(fetched, "1.png,2.png");
+    ui.run("window.first = document.querySelector('.pv-media')");
+    key("ArrowRight");
+    ui.wait_preview("2.png", "2 / 6");
+    ui.wait_text(fetched, "1.png,2.png,3.png");
+    ui.wait_text("String(first.hasAttribute('src'))", "false");
+    key("ArrowLeft");
+    ui.wait_preview("1.png", "1 / 6");
+    key("ArrowLeft");
+    ui.wait_preview("1.png", "1 / 6");
+    ui.click_text("button", "›");
+    ui.click_text("button", "›");
+    ui.wait_preview("3.png", "3 / 6");
+    ui.wait_text(FOCUS, "下一個檔案（→）");
+
+    // Players and texts keep the keys, and "back" is still "back".
+    let press = |css: &str, init: &str| {
+        ui.run(&format!(
+            "document.querySelector('{css}').dispatchEvent(new KeyboardEvent('keydown',
+                {{ key: 'ArrowRight', bubbles: true, {init} }}))"
+        ));
+    };
+    ui.wait_count(".drawer img:not([hidden])", 1);
+    press(".drawer img", "altKey: true");
+    press(".drawer img", "repeat: true");
+    ui.wait_preview("3.png", "3 / 6");
+    press(".drawer img", "");
+    ui.wait_preview("4.mp3", "4 / 6");
+    ui.xpath("//audio").focus().unwrap();
+    key("ArrowRight");
+    ui.wait_preview("4.mp3", "4 / 6");
+    // What had the focus goes away.
+    ui.click_text("button", "›");
+    ui.wait_preview("5.txt", "5 / 6");
+    ui.wait_count(".pv-text", 1);
+    press(".pv-text", "");
+    ui.wait_preview("5.txt", "5 / 6");
+    ui.xpath("//a[.='下載']").focus().unwrap();
+    key("ArrowRight");
+    ui.wait_preview("6.jpg", "6 / 6");
+    ui.wait_text(FOCUS, "關閉");
+    ui.wait_ends(false, true);
+    key("ArrowRight");
+    ui.wait_preview("6.jpg", "6 / 6");
+
+    // Still one step in the history.
+    ui.wait_text("String(history.length === steps)", "true");
+    ui.run("history.back()");
+    ui.wait_followed(".listing", "6.jpg");
+    ui.run("history.forward()");
+    ui.wait_preview("6.jpg", "6 / 6");
+    key("Escape");
+    ui.wait_followed(".listing", "6.jpg");
+
+    // A huge picture is not fetched before it is asked for.
+    ui.open("folder");
+    ui.row_button("7.png", "預覽").click().unwrap();
+    ui.wait_preview("7.png", "1 / 2");
+    let asked = "String(performance.getEntriesByType('resource')
+        .some(e => e.name.includes('/preview') && e.name.endsWith('8.png')))";
+    ui.wait_text(asked, "true");
+    std::thread::sleep(Duration::from_millis(300));
+    ui.wait_count(".drawer img", 1);
+    ui.wait_text(&format!("String({fetched}.includes('8.png'))"), "false");
+    key("ArrowRight");
+    ui.wait_preview("8.png", "2 / 2");
+    ui.wait_text(&format!("String({fetched}.includes('8.png'))"), "true");
+    key("Escape");
+    ui.wait_followed(".listing", "8.png");
+    ui.run("history.go(-2)");
+    ui.wait_count(".row-item", 4);
+
+    // As sorted and filtered; also beyond the rows shown.
+    ui.open("Many");
+    ui.wait_count(".row-item", 300);
+    ui.row_button("f298.txt", "預覽").click().unwrap();
+    ui.wait_preview("f298.txt", "299 / 310");
+    for i in 299..302 {
+        key("ArrowRight");
+        ui.wait_preview(&format!("f{i}.txt"), &format!("{} / 310", i + 1));
+    }
+    key("Escape");
+    ui.wait_count(".row-item", 311);
+    ui.wait_followed(".listing", "f301.txt");
+    ui.fill(".list-filter", "5");
+    ui.wait_count(".row-item", 58);
+    ui.row_button("f015.txt", "預覽").click().unwrap();
+    ui.wait_preview("f015.txt", "2 / 58");
+    key("ArrowRight");
+    ui.wait_preview("f025.txt", "3 / 58");
+}
+
+/// The results of a search come in pages: going on loads the next one. On a
+/// phone by swiping.
+#[test]
+fn next_results_and_swiping() {
+    let Some(server) = start_server() else { return };
+    let many = server.library.join("Many");
+    // More than a page of nothing to preview.
+    for i in 0..130 {
+        std::fs::create_dir_all(many.join(format!("b{i:03}"))).unwrap();
+    }
+    for name in ["a.txt", "c.txt", "d.txt"] {
+        std::fs::write(many.join(name), "text\n".repeat(200)).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.field("k", &["v"]);
+    let folders = (0..130).map(|i| format!("b{i:03}/"));
+    let paths = std::iter::once("a.txt".to_string())
+        .chain(folders)
+        .chain(["c.txt", "d.txt"].map(String::from));
+    let targets: Vec<_> = paths
+        .map(|p| serde_json::json!({"storage_id": st["id"], "path": format!("Many/{p}")}))
+        .collect();
+    let apply = serde_json::json!([{"field_type_id": ft, "field_value_id": 1}]);
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": targets, "apply": apply}),
+    );
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 390, "height": 844, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    let touch = |kind: &str, points: Value| {
+        let event: Input::DispatchTouchEvent =
+            serde_json::from_value(serde_json::json!({"type": kind, "touchPoints": points}))
+                .unwrap();
+        ui.tab.call_method(event).unwrap();
+    };
+    let swipe = |from: (i32, i32), to: (i32, i32)| {
+        touch(
+            "touchStart",
+            serde_json::json!([{"x": from.0, "y": from.1}]),
+        );
+        touch("touchMove", serde_json::json!([{"x": to.0, "y": to.1}]));
+        touch("touchEnd", serde_json::json!([]));
+    };
+
+    ui.go(&format!(
+        "/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]=1"
+    ));
+    ui.wait_count(".result", 60);
+    ui.click_text("button", "預覽");
+    ui.wait_preview("a.txt", "1 / 1+");
+    ui.wait_ends(true, false);
+    ui.wait_count(".pv-text", 1);
+    ui.fail("/search/");
+    swipe((300, 400), (100, 410));
+    ui.wait_preview("a.txt", "1 / 1+，無法載入更多，請再試一次");
+    ui.fail(NONE);
+    swipe((300, 400), (100, 410));
+    ui.wait_preview("c.txt", "2 / 3");
+    ui.wait_count(".pv-text", 1);
+    // Not a scroll, two fingers, or a little shake.
+    swipe((300, 600), (200, 300));
+    swipe((200, 400), (180, 400));
+    touch(
+        "touchStart",
+        serde_json::json!([{"x": 300, "y": 400, "id": 0}]),
+    );
+    touch(
+        "touchStart",
+        serde_json::json!([{"x": 300, "y": 400, "id": 0}, {"x": 200, "y": 500, "id": 1}]),
+    );
+    touch(
+        "touchEnd",
+        serde_json::json!([{"x": 100, "y": 400, "id": 0}]),
+    );
+    touch("touchEnd", serde_json::json!([]));
+    ui.wait_preview("c.txt", "2 / 3");
+    swipe((300, 400), (100, 390));
+    ui.wait_preview("d.txt", "3 / 3");
+    ui.wait_ends(false, true);
+    swipe((300, 400), (100, 400));
+    swipe((100, 400), (300, 400));
+    ui.wait_preview("c.txt", "2 / 3");
+    ui.xpath("//button[@aria-label='關閉']").click().unwrap();
+    ui.wait_followed(".search", "c.txt");
 }

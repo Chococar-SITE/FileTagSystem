@@ -3,8 +3,8 @@
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
-use crate::components::{more_hits, ChipList, PreviewDrawer, StorageSelect, Thumb};
-use crate::focus::{focus_on, pass_focus};
+use crate::components::{more_hits, ChipList, More, PreviewDrawer, StorageSelect, Thumb};
+use crate::focus::{focus_nth, focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
 use crate::util::{browse_href, build_qs, crumb_label, search_query_from};
@@ -204,6 +204,25 @@ pub fn SearchPage() -> impl IntoView {
         },
     );
     let preview = RwSignal::new(None::<(i64, String)>);
+    let files = Memo::new(move |_| {
+        results.with(|rs| {
+            let files = rs.iter().filter(|r| previewable(r));
+            files
+                .map(|r| (r.storage_id, r.path.clone()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let more = More {
+        from: next,
+        loading,
+        load: Callback::new(move |from| load(Some(from))),
+    };
+    // The list goes to the file seen last, in the preview.
+    let follow = Callback::new(move |seen| {
+        if let Some(at) = files.with_untracked(|f| f.iter().position(|f| *f == seen)) {
+            focus_nth(".result .preview-btn", at);
+        }
+    });
 
     // Looked for when it is sent: every search is a step in the history.
     let name = RwSignal::new(String::new());
@@ -440,9 +459,13 @@ pub fn SearchPage() -> impl IntoView {
                     }.into_any()
                 }}
             </section>
-            <PreviewDrawer target=preview/>
+            <PreviewDrawer target=preview files=files on_close=follow more=more/>
         </div>
     }
+}
+
+fn previewable(r: &SearchResult) -> bool {
+    !r.is_dir && !r.missing
 }
 
 #[component]
@@ -471,7 +494,7 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
                 })}
                 {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{if v.is_empty() { "/".into() } else { v }}</p> })}
                 <ChipList chips=r.tags.clone() compact=true/>
-                {(!is_dir && !r.missing).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
+                {previewable(&r).then(|| view! { <button class="btn small preview-btn" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
             </div>
         </div>
     }

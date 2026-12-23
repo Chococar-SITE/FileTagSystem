@@ -50,6 +50,13 @@ pub fn query_param(qs: &str, key: &str) -> Option<String> {
     pairs.find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
+pub fn is_image(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif"]
+        .iter()
+        .any(|e| l.ends_with(e))
+}
+
 pub fn build_qs(pairs: &[(String, String)]) -> String {
     pairs
         .iter()
