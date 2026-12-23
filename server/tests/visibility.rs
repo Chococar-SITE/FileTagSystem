@@ -340,7 +340,6 @@ async fn scans_are_shown_and_stopped_by_who_may_see_and_manage_the_folder() {
     assert_eq!(w.bob.get(&status).await.json()["path"], "GameB/");
     let r = w.bob.post(&cancel, json!({})).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    finished().await;
     assert_eq!(w.bob.get(&status).await.json()["state"], "cancelled");
 }
 
