@@ -43,8 +43,8 @@ This project is in early development; only the latest `main` is supported.
 
 - A passkey signs in without password and code, so adding one takes the current password, and a code if two-step verification is on. It is an extra way in: the password still works. `REQUIRE_ADMIN_2FA` therefore still asks for the authenticator app.
   Passkey 登入時不需要密碼與驗證碼,因此新增時要輸入目前的密碼(與兩步驟驗證碼)。它是另外的登入方式,密碼照常可用,所以 `REQUIRE_ADMIN_2FA` 仍然要求驗證器 App。
-- If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys; look through the list under 我的帳號 (My account).
-  帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey,請到「我的帳號」檢查清單。
+- If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys. To get an account back by yourself, change the password **and** remove every passkey you do not know under 我的帳號 (My account); removing one also signs out all other devices.
+  帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey。要自己收回帳號,請變更密碼,**並**到「我的帳號」移除不認得的 Passkey;移除時也會登出其他所有裝置。
 
 ## Video Conversion · 影片轉檔
 

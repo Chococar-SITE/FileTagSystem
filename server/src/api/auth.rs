@@ -558,13 +558,7 @@ pub async fn revoke_other_sessions(
                 Some(r) => crate::auth::session_of_refresh(c, r)?,
                 None => None,
             };
-            let mut n: i64 = 0;
-            for s in crate::auth::list_sessions(c, uid, None)? {
-                if Some(&s.id) != keep.as_ref() {
-                    crate::auth::revoke_session(c, uid, &s.id)?;
-                    n += 1;
-                }
-            }
+            let n = crate::auth::revoke_other_sessions(c, uid, keep.as_deref())?;
             audit::log(
                 c,
                 Some(uid),

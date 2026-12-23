@@ -8,7 +8,9 @@ mod oauth;
 mod passkey;
 pub use passkey::{clear_passkeys, list_passkeys, remove_passkey, rename_passkey};
 mod tokens;
-pub use tokens::{describe_session, list_sessions, revoke_session, session_of_refresh};
+pub use tokens::{
+    describe_session, list_sessions, revoke_other_sessions, revoke_session, session_of_refresh,
+};
 mod twofa;
 mod users;
 mod webauthn;

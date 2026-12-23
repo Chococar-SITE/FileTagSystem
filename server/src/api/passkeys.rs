@@ -125,13 +125,14 @@ pub async fn rename(
 
 pub async fn remove(
     State(state): State<AppState>,
-    p: Principal,
+    _: Principal,
+    jar: CookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    let uid = p.user_id;
+    let by = session(&state, &jar)?;
     state
         .db
-        .write_tx(move |c| auth::remove_passkey(c, uid, id))
+        .write_tx(move |c| auth::remove_passkey(c, &by, id))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

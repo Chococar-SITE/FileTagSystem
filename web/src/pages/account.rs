@@ -27,7 +27,7 @@ pub fn AccountPage() -> impl IntoView {
             })}
             <PasswordCard devices=devices/>
             <TwoFaCard/>
-            <PasskeysCard/>
+            <PasskeysCard devices=devices/>
             <SessionsCard devices=devices/>
         </div>
     }
@@ -204,7 +204,7 @@ fn QrCode(data: String) -> impl IntoView {
 }
 
 #[component]
-fn PasskeysCard() -> impl IntoView {
+fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
     let session = expect_context::<Session>();
     let notice = notice();
     let version = RwSignal::new(0u32);
@@ -278,13 +278,13 @@ fn PasskeysCard() -> impl IntoView {
             <h3 tabindex="-1">"Passkey"</h3>
             <p class="hint">"用手機、電腦或密碼管理器裡的 Passkey 登入，以指紋、臉部或 PIN 確認是您本人，"
                 "不必輸入密碼與驗證碼；密碼仍然可以登入。"</p>
-            <p class="hint">"看到不認得的 Passkey，請立即移除並變更密碼：只變更密碼或登出其他裝置，Passkey 仍然有效。"</p>
+            <p class="hint">"看到不認得的 Passkey，請變更密碼並移除它（移除時會登出其他裝置）；只變更密碼或登出其他裝置，它仍然能登入。"</p>
             <Show when=move || !list.with(Vec::is_empty)>
                 <table class="table">
                     <thead><tr><th>"名稱"</th><th>"適用網址"</th><th>"新增（UTC）"</th><th>"最後使用（UTC）"</th><th></th></tr></thead>
                     <tbody>
                         <For each=move || list.get() key=|p| p.id let(p)>
-                            <PasskeyRow p=p version=version/>
+                            <PasskeyRow p=p version=version devices=devices/>
                         </For>
                     </tbody>
                 </table>
@@ -304,7 +304,7 @@ enum Ask {
 }
 
 #[component]
-fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>) -> impl IntoView {
+fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>, devices: RwSignal<u32>) -> impl IntoView {
     let notice = notice();
     let id = p.id;
     let name = RwSignal::new(p.name.clone());
@@ -346,8 +346,9 @@ fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>) -> impl IntoView {
         spawn_local(async move {
             match api::remove_passkey(id).await {
                 Ok(()) => {
-                    notice.ok("已移除 Passkey，它不能再用來登入");
+                    notice.ok("已移除 Passkey，並登出其他裝置");
                     version.try_update(|v| *v += 1);
+                    devices.try_update(|v| *v += 1);
                 }
                 Err(e) => notice.err(e),
             }
@@ -374,7 +375,7 @@ fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>) -> impl IntoView {
                         </form>
                     }.into_any(),
                     Some(Ask::Remove) => view! {
-                        <span class="row">"移除後不能再用它登入。"
+                        <span class="row">"不能再用它登入，其他裝置也會登出。"
                             <button class="btn small danger" on:click=remove>"確定移除"</button>
                             <button class="btn small ghost" on:click=move |_| asking.set(None)>"取消"</button></span>
                     }.into_any(),
@@ -463,7 +464,7 @@ fn SessionsCard(devices: RwSignal<u32>) -> impl IntoView {
     view! {
         <div class="card stack">
             <h3>"已登入的裝置"</h3>
-            <p class="hint">"列出目前仍能使用的登入（時間為 UTC）。看到不認得的裝置就登出它，變更密碼，並檢查上面的 Passkey。"</p>
+            <p class="hint">"列出目前仍能使用的登入（時間為 UTC）。看到不認得的裝置，請變更密碼（會登出其他所有裝置），並移除上面不認得的 Passkey。"</p>
             <table class="table">
                 <thead><tr><th>"裝置"</th><th>"IP"</th><th>"最後使用"</th><th>"登入時間"</th><th></th></tr></thead>
                 <tbody>

@@ -2,7 +2,7 @@
 //! it takes to add one. What the browser sends is checked in `webauthn`.
 
 use super::cbor::Checked;
-use super::tokens::hash_token;
+use super::tokens::{hash_token, revoke_other_sessions};
 use super::webauthn::{self, Credential, ALGORITHMS};
 use super::{users, Auth, Claims, LoginOutcome};
 use crate::db::{params, Connection, Row};
@@ -178,10 +178,14 @@ pub fn rename_passkey(c: &Connection, uid: i64, id: i64, name: &str) -> Result<(
     }
 }
 
-pub fn remove_passkey(c: &Connection, uid: i64, id: i64) -> Result<()> {
+/// Signs out the other devices too: if the passkey was somebody else's, they may
+/// be signed in with it.
+pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
+    let uid = by.uid;
     let sql = "SELECT name FROM user_passkeys WHERE id=? AND user_id=?";
     let name: String = c.query_row(sql, [id, uid], |r| r.get(0))?;
     c.execute("DELETE FROM user_passkeys WHERE id=?", [id])?;
+    revoke_other_sessions(c, uid, Some(&by.sid))?;
     let detail = Some(json!({ "name": name }));
     audit::log(
         c,

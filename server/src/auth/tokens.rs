@@ -121,6 +121,18 @@ pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<()> {
     revoke_family(c, sid)
 }
 
+/// Signs out all of the user's sessions but `keep`. Returns how many.
+pub fn revoke_other_sessions(c: &Connection, uid: i64, keep: Option<&str>) -> Result<i64> {
+    let mut n = 0;
+    for s in list_sessions(c, uid, None)? {
+        if Some(s.id.as_str()) != keep {
+            revoke_family(c, &s.id)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 pub(crate) fn hash_token(t: &str) -> String {
     hex::encode(Sha256::digest(t.as_bytes()))
 }

@@ -423,6 +423,39 @@ async fn who_gets_an_account_back_gets_it_alone() {
     assert_eq!(login_status(&env, &device).await, refused);
 }
 
+/// Without an administrator: whoever knew the password and added a passkey has
+/// no way in left, though they signed in again after the password was changed.
+#[tokio::test]
+async fn removing_one_signs_out_the_other_devices() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let (_, mut bob, device) = user_with(&env, &mut a, "bob").await;
+    let change = json!({"current": "password-1", "new": "password-2"});
+    let r = bob.post("/api/auth/password", change).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let mut thief = Client::new(&env);
+    let r = passkey_login(&mut thief, &device).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let id = bob.get(LIST).await.json()[0]["id"].clone();
+    let r = bob.delete(&format!("{LIST}/{id}")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for uri in ["/api/auth/me", "/api/auth/sessions"] {
+        assert_eq!(thief.get(uri).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = thief.post("/api/auth/refresh", json!({})).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(login_status(&env, &device).await, StatusCode::UNAUTHORIZED);
+    // This one stays signed in, now and later.
+    for _ in 0..2 {
+        let list = bob.get("/api/auth/sessions").await.json();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["current"], true);
+        let r = bob.post("/api/auth/refresh", json!({})).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+}
+
 #[tokio::test]
 async fn failures_lock_like_those_of_passwords() {
     let env = setup_with(|c| c.login_max_fails = 2);
