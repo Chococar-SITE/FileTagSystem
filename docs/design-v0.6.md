@@ -197,7 +197,7 @@ PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫�
 
 現成的資料庫請以該帳號為擁有者(`CREATE DATABASE … OWNER …`;PostgreSQL 15 起,其他帳號預設不能在 `public` 建立資料表)。裡面已有別的程式的資料表時會拒絕使用。
 
-**之後搬移**(管理 → 資料庫,系統管理員,需再次輸入密碼):SQLite ↔ PostgreSQL,或搬到另一個 PostgreSQL。
+**之後搬移**(管理 → 資料庫,系統管理員,需再次輸入密碼;只能用 Passkey 登入時改為以 Passkey 確認,§6.4):SQLite ↔ PostgreSQL,或搬到另一個 PostgreSQL。
 
 1. 有掃描在執行時拒絕,請先取消。
 2. 先試連新的資料庫,再鎖住寫入(讀取照常;需要寫入的請求立刻回 `503`,不等待),在同一個時間點的快照上把所有資料表複製到空的新資料庫(`transfer.rs`),一筆交易,並核對每張表的筆數。
@@ -1121,6 +1121,17 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **前端核對登入狀態**:登入成功(含第二步、Passkey 與首次設定)後,前端先讀一次 `/api/auth/me` 才進入畫面;得到 401 表示瀏覽器沒有收下 cookie(以 `http://` 開啟,但 cookie 帶 `Secure`,或瀏覽器存有同主機的 `Secure` cookie),留在表單上說明原因,其他錯誤不算。各分頁共用 cookie,因此分頁重新顯示時與主動換新 token 後也會再讀一次,使用者已不同就重新載入頁面。
 - **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔,以及直接放在 `DATA_DIR` 裡的所有檔案(先前的資料庫、匯出檔等,不論名稱;其中的其他資料夾不在此限)即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
+- **重要操作要剛證明過 Passkey**(`Principal::require_fresh`):沒有登出的瀏覽器或被偷走的 cookie,不應足以更改權限、使用者或儲存空間。系統管理員只能用 Passkey 登入時(§6.5),若上次證明(`user_sessions.passkey_at`:以 Passkey 登入、建立 Passkey 或確認)不在最近 5 分鐘內,下列操作回 403 `confirm with your passkey`(`filetag_shared::CONFIRM`),什麼都不做;網頁詢問一次後重送同一個請求。以伺服器的時鐘為準,時間在未來(時鐘被調回)不算;期限不因操作而延長,換新 token 與變更密碼都保留原來的時間。
+
+  | 會問 | |
+  |---|---|
+  | 使用者、群組、權限 | 新增、更改、刪除,群組成員的加入與移出 |
+  | 儲存空間 | 新增、更改(含根目錄)、刪除 |
+  | 遺失項目 | 清除、重新連結:權限規則會一起搬走,而且不檢查原位置的項目是否真的不在,所以能把拒絕規則移離資料夾 |
+  | 資料庫 | 搬移(取代再次輸入密碼) |
+  | 自己的 Passkey | 移除 |
+
+  不問:讀取與試算(`dry_run`)、標籤、欄位、標籤值、自動貼標籤規則、封面、掃描、試連資料庫、自己的密碼、裝置與兩步驟驗證。未啟用時,以及不是系統管理員的人(包括有系統層 `manage` 或在儲存空間有 `admin` 的),一律不問。先檢查權限才問,所以沒有權限的人得到的仍是 `forbidden`。每個會更改資料的端點都列在 `server/tests/admin_passkey.rs` 的表裡;該測試從 `api/mod.rs` 讀出所有路由,新端點沒有列入就會失敗。
 - **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。只能用 Passkey 登入時,只算有 Passkey 的,所以移除 Passkey 的重設也一樣。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`(密碼、一次性代碼或兩者,§6.5);它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
 - **id 重用**:SQLite 會重用已刪除使用者的 id,因此 access token 必須對應到**該使用者**仍有效的 `user_sessions` 列才算數。
 - **cookie 的 `Secure`**:`COOKIE_SECURE=true` 時一律帶上。常有人忘了設,所以以 Passkey 證明過的登入,只要請求的 `Origin` 是 https 就帶。其他登入不會:同一個名稱也用 http 開啟的家庭,在那裡會變成無法登入。
@@ -1161,11 +1172,12 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **登入**:有 Passkey 的系統管理員,正確的密碼與錯誤的得到同樣的回答,也同樣計入失敗次數,否則看得出密碼是對的。GitHub 與 Google 同樣拒絕;建立工作階段的交易再檢查一次,所以之前停在第二步的登入也不行。登入頁固定說明管理員要怎麼登入。
 - **沒有證明過 Passkey 的工作階段**(啟用前就登入的、之後才成為管理員的)仍可做一般的事,`admin` 不算數。只由 `Principal::admin_needs` 決定。查詢別人的有效權限與執行標籤規則時,有 Passkey 就算證明過。
 - **新增 Passkey** 只憑密碼不行,否則偷到密碼就能成為管理員:要以現有的 Passkey 簽章(每次都要),還沒有的用一次性代碼。存入時再檢查一次,所以啟用前開始、之後才完成的也會拒絕。最後一個 Passkey 不能移除。
-- **變更密碼**保留工作階段的證明,不會產生新的。
+- **變更密碼**保留工作階段的證明與它的時間,不會產生新的。
+- **重要操作**前,證明超過 5 分鐘就要再以 Passkey 確認一次(§6.4)。
 - **回到密碼**只有終端機的 `recover-admin --password`,沒有開關或環境變數。
 - 已知的限制:一般帳號在成為管理員**之前**被別人加上的 Passkey,之後也算數。「系統管理員的 Passkey」列出每個人全部的 Passkey;一次性代碼會移除原有的。
 
-**管理自己的 Passkey**:每個帳號最多 20 個。除了上述的系統管理員,新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
+**管理自己的 Passkey**:每個帳號最多 20 個。除了上述的系統管理員,新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼(系統管理員移除時要剛證明過 Passkey,§6.4)。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
 
 **一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法,目前只由 `filetag-server recover-admin [帳號] [網址]` 發出。拿到代碼就等於拿到帳號,所以:
 
@@ -1345,6 +1357,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 - **分頁**:只有搜尋(`?limit=&cursor=`,§8.7)與稽核紀錄(`?limit=&before=`,§8.11)分頁,兩者都以 id 為游標。其他列表一次回傳全部,由前端分批呈現;遺失清單最多 500 項,`total` 為總數。沒有 `sort` 參數,排序在前端進行。
 - **搜尋 filter**:多個 filter 之間為 **AND**(全部條件需同時滿足)。
 - 除了登入流程(`login`、`2fa/verify`、`refresh`、`logout`、`providers`、`oauth`、`passkey/start`、`passkey/login`、`passkey/code/start`、`passkey/code`)、`/api/health` 與首次設定(§8.12),所有端點都需要登入,未登入回 `401`;無權者回 `403`(§6.3)。
+- `403` 且 `error` 為 `confirm with your passkey`:有權限,但要先以 Passkey 確認(`POST /api/auth/passkey/confirm`),再送一次同樣的請求(§6.4)。
 - 欄位與標籤值登入即可讀取;新增、修改、刪除、合併與使用次數需系統層 `manage`。
 - `GET /api/health` 供健康檢查使用(§8.11)。
 
@@ -1372,6 +1385,7 @@ POST /api/auth/2fa/disable              停用 2FA
 
 POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.credentials.get` 的選項）
 POST   /api/auth/passkey/login          以 Passkey 登入
+POST   /api/auth/passkey/confirm        重要操作前以自己的 Passkey 確認（§6.4），5 分鐘內有效
 POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
 POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
 GET    /api/auth/passkeys               列出自己的 Passkey
@@ -1582,7 +1596,7 @@ POST   /api/setup              首次設定     {code, database, admin?}
 POST   /api/setup/check        試連,不改動  {code, database}
 GET    /api/database           使用中的資料庫、是否加密、搬移進度(系統管理員,下同)
 POST   /api/database/check     試連,不改動  {kind, …}
-POST   /api/database/move      開始搬移     {password, database}
+POST   /api/database/move      開始搬移     {password?, database};只能用 Passkey 登入時不看密碼,要剛證明過 Passkey(§6.4)
 ```
 
 - `database` 為 `{"kind":"sqlite"}`,或 `{"kind":"postgres", host, port, database, user, password, tls, ca, admin?}`;`tls` 為 `off`、`public`、`ca`。給了 `admin`(`{username, password}`)就由系統建立資料庫與帳號。

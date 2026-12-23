@@ -42,6 +42,7 @@
 - **JWT / Token**:鎖定演算法(拒 `alg=none`、RS256→HS256 降級);token 放 **httpOnly + SameSite cookie**(非 `localStorage`)+ `Origin` 檢查防 CSRF;OAuth 驗 `state`、PKCE、`redirect_uri` 白名單,帳號連結要 `email_verified`;refresh 每次輪替 + 重放偵測。(§6.4)
 - **預覽內容一律當不可信**:`X-Content-Type-Options: nosniff`、嚴格 CSP(raw 端點帶 `sandbox`;HTML/SVG 以 `text/plain` 送出);前端文字只以**文字節點**呈現,**絕不**用 `inner_html`;防 zip-slip、解壓 / 解碼炸彈(尺寸 / 像素上限)、文字與列目錄大小上限;`Content-Disposition` 過濾 CRLF。(§9.5)
 - **外部程式(ffmpeg)**:只經 `transcode.rs` 的 `command()` 執行(移除 `config::SECRETS`、離開即終止);輸入一律是已開啟並驗證過的檔案,加 `-protocol_whitelist file` + `-format_whitelist`,否則 HLS / concat「影片」可讀取伺服器上的其他檔案。新增機密設定時要加進 `SECRETS`。用 GPU 需 `transcode` 權限,瀏覽器能播的不需要。(§9.9)
+- **重要操作前以 Passkey 確認**:新增會更改資料的端點時,列入 `server/tests/admin_passkey.rs` 的表:更改使用者、權限、儲存空間這類的,在檢查權限之後、做任何事之前呼叫 `p.require_fresh(&state)`;日常的(標籤、掃描等)不呼叫。(§6.4)
 - **其他**:登入限流 + 鎖定、登入失敗訊息不可列舉;敏感操作寫 `audit_log`(與操作**同交易**:用 `db.write_tx(|c| ..)`,在同一個閉包內呼叫 `audit::log`);對外**通用錯誤碼**(`api/error.rs` 只把 `Error::Invalid/Conflict/Forbidden` 的訊息給使用者,`Db/Io/Internal` 一律 500 "internal error";例外:寫入時所指的對象剛被別人刪除(外鍵違反)回 404),不外洩 SQL / stack / 檔案路徑。(§7.4, §7.5, §7.2)
 
 ## 開發慣例
