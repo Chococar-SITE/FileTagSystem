@@ -117,6 +117,8 @@ async fn require_root_change(state: &AppState, p: &Principal, id: i64) -> ApiRes
     if state.jobs.is_running(id) {
         return Err(Error::conflict("a scan is running; cancel it first").into());
     }
+    // A cancelled one that still waits for the old disk is not in the way.
+    state.jobs.forget(id);
     Ok(())
 }
 

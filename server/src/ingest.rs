@@ -42,6 +42,7 @@ pub struct Ingestor<'a> {
     /// Of these, how many could not be stored.
     left_out: usize,
     settings: ScanSettings,
+    cancel: &'a AtomicBool,
 }
 
 /// Whether the settings keep `path` (storage-relative) out of scans — such
@@ -64,6 +65,7 @@ pub fn excluded_by(settings: &ScanSettings, path: &str) -> bool {
 
 impl<'a> Ingestor<'a> {
     pub fn new(db: &'a Db, storage_id: i64, prefix: &str) -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
         Self::with_settings(
             db,
             storage_id,
@@ -72,6 +74,7 @@ impl<'a> Ingestor<'a> {
                 exclude: Vec::new(),
                 ..ScanSettings::default()
             },
+            &NEVER,
         )
     }
 
@@ -80,6 +83,7 @@ impl<'a> Ingestor<'a> {
         storage_id: i64,
         prefix: &str,
         settings: ScanSettings,
+        cancel: &'a AtomicBool,
     ) -> Self {
         Ingestor {
             db,
@@ -90,7 +94,19 @@ impl<'a> Ingestor<'a> {
             done: 0,
             left_out: 0,
             settings,
+            cancel,
         }
+    }
+
+    /// One transaction, unless the scan was cancelled: by the time it is its
+    /// turn to write, the storage may have another folder, or be gone.
+    fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.db.write_tx_sync(|tx| {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(Error::conflict("cancelled"));
+            }
+            f(tx)
+        })
     }
 
     pub fn processed(&self) -> i64 {
@@ -113,7 +129,7 @@ impl<'a> Ingestor<'a> {
         }
         let (sid, prefix, start) = (self.storage_id, &self.prefix, &self.scan_start);
         let batch = &self.buf;
-        let left_out = self.db.write_tx_sync(|tx| {
+        let left_out = self.write(|tx| {
             let paths = batch.iter().map(|r| (r, format!("{prefix}{}", r.path)));
             let (fits, too_long): (Vec<_>, Vec<_>) = paths.partition(|(_, path)| tx.fits(path));
             for (_, path) in &too_long {
@@ -193,7 +209,7 @@ impl<'a> Ingestor<'a> {
         rows.retain(|r| r.missing || !(excluded_by(&settings, &r.path) || unknown(&r.path)));
         // This touches the disk, so not while holding a connection.
         let wrong: HashSet<Known> = wrong(rows)?.into_iter().collect();
-        self.db.write_tx_sync(|tx| {
+        self.write(|tx| {
             if !wrong.is_empty() {
                 correct(tx, unseen(tx)?, &wrong)?;
             }
@@ -386,7 +402,7 @@ pub fn run_scan(
         ));
     }
 
-    let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone());
+    let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone(), cancel);
     let mut failure: Option<Error> = None;
     let report = walk(&opts, |r| {
         if cancel.load(Ordering::Relaxed) {
@@ -412,8 +428,7 @@ pub fn run_scan(
         return Err(e);
     }
     if !report.completed || cancel.load(Ordering::Relaxed) {
-        // Keep what was ingested, but never sweep after a partial walk.
-        ing.flush()?;
+        // Keep what was saved, but never sweep after a partial walk.
         return Err(Error::conflict("cancelled"));
     }
     if report.unread.iter().any(String::is_empty) {
@@ -465,10 +480,15 @@ impl Jobs {
         let progress = Arc::new(AtomicI64::new(0));
         {
             let mut g = self.jobs();
-            if g.get(&storage_id)
-                .is_some_and(|j| j.status.state == "scanning")
-            {
-                return Err(Error::conflict("a scan is already running"));
+            match g.get(&storage_id) {
+                Some(j) if j.status.state == "scanning" => {
+                    return Err(Error::conflict("a scan is already running"));
+                }
+                // Each that waits for a dead disk keeps a thread.
+                Some(j) if j.status.state == "cancelled" && Arc::strong_count(&j.cancel) > 1 => {
+                    return Err(Error::conflict("the cancelled scan has not ended yet"));
+                }
+                _ => {}
             }
             g.insert(
                 storage_id,
@@ -504,19 +524,24 @@ impl Jobs {
                     tracing::warn!("PostgreSQL cannot look at its data: {e}");
                 }
             }
-            jobs.finish(storage_id, result, cancel.load(Ordering::Relaxed));
+            jobs.finish(storage_id, result, &cancel);
         });
         Ok(())
     }
 
-    fn finish(&self, id: i64, result: Result<Scanned>, cancelled: bool) {
+    /// Records how the scan with this `cancel` flag ended, unless it no longer
+    /// counts: it was cancelled, or its storage forgotten.
+    fn finish(&self, id: i64, result: Result<Scanned>, cancel: &Arc<AtomicBool>) {
         {
             let mut g = self.jobs();
-            if let Some(j) = g.get_mut(&id) {
+            let current =
+                |j: &&mut Job| j.status.state == "scanning" && Arc::ptr_eq(&j.cancel, cancel);
+            if let Some(j) = g.get_mut(&id).filter(current) {
                 j.finished = Some(Instant::now());
                 j.status.processed = j.progress.load(Ordering::Relaxed);
                 match result {
-                    _ if cancelled => {
+                    // The server is stopping.
+                    _ if cancel.load(Ordering::Relaxed) => {
                         j.status.state = "cancelled".into();
                         j.status.phase = "cancelled".into();
                     }
@@ -577,16 +602,25 @@ impl Jobs {
         })
     }
 
-    /// Drops what is known about scans of a deleted storage.
+    /// Drops what is known about scans of a storage that is deleted, or gets
+    /// another folder. One that has only just begun ends, too.
     pub fn forget(&self, id: i64) {
-        self.jobs().remove(&id);
+        if let Some(j) = self.jobs().remove(&id) {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
+    /// The scan is over at once: its thread may wait for a dead network disk
+    /// forever, and changes nothing should it wake up.
     pub fn cancel(&self, id: i64) -> bool {
-        let g = self.jobs();
-        match g.get(&id) {
+        let mut g = self.jobs();
+        match g.get_mut(&id) {
             Some(j) if j.status.state == "scanning" => {
                 j.cancel.store(true, Ordering::Relaxed);
+                j.finished = Some(Instant::now());
+                j.status.processed = j.progress.load(Ordering::Relaxed);
+                j.status.state = "cancelled".into();
+                j.status.phase = "cancelled".into();
                 true
             }
             _ => false,
@@ -757,5 +791,61 @@ mod tests {
             ..ScanSettings::default()
         };
         assert!(run_scan(&db, 1, root.join("A/deep"), "A/deep/", &shallow, &no, &p).is_err());
+    }
+
+    /// A scan that waits (here for the database, elsewhere for a dead network
+    /// disk) is over as soon as it is cancelled, and changes nothing later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_scan_that_hangs_is_over() {
+        let (dir, db) = test_db();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        for (root, files) in [(&old, 0..1500), (&new, 2000..2001)] {
+            std::fs::create_dir(root).unwrap();
+            for i in files {
+                std::fs::write(root.join(i.to_string()), b"").unwrap();
+            }
+        }
+        db.write_sync(|c| {
+            Ok(c.execute(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r')",
+                [],
+            )?)
+        })
+        .unwrap();
+        let jobs = Jobs::default();
+        let start =
+            |root: &PathBuf| jobs.start(db.clone(), 1, root.clone(), "".into(), Default::default());
+        let flag = db
+            .write_sync(|_| {
+                start(&old)?;
+                while jobs.status(1).processed < BATCH as i64 - 1 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let flag = jobs.jobs()[&1].cancel.clone();
+                assert!(jobs.cancel(1));
+                assert_eq!(jobs.status(1).state, "cancelled");
+                assert!(!jobs.is_running(1) && !jobs.any_running());
+                assert!(jobs.gave_up_within(1, Duration::from_secs(60)));
+                assert!(!jobs.cancel(1), "there is nothing left to cancel");
+                // Its thread is still there, and must not get company...
+                assert!(start(&old).is_err());
+                // ...except when the storage gets another folder.
+                jobs.forget(1);
+                start(&new)?;
+                Ok(flag)
+            })
+            .unwrap();
+        while jobs.is_running(1) || Arc::strong_count(&flag) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs.status(1).state, "done");
+        let paths: Vec<String> = db
+            .read_sync(|c| {
+                let mut st = c.prepare("SELECT path FROM files")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(paths, ["2000"]);
     }
 }
