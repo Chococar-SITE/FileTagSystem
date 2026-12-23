@@ -1048,7 +1048,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
-- **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)與變更密碼在寫入前會核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。
+- **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。變更密碼與新增 Passkey 在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`):請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完。
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
 - **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。只有 Passkey 不算數:那個帳號仍可單憑密碼登入(§6.5)。
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
@@ -1078,7 +1078,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 **與兩步驟驗證**:Passkey 要有裝置,又要指紋或 PIN,等於兩個要素,所以略過驗證碼。但 `REQUIRE_ADMIN_2FA` 看的仍是帳號**有沒有啟用驗證器 App**,與這次用什麼登入無關:只加了 Passkey 的帳號還是能單憑密碼登入。
 
-**管理自己的 Passkey**:每個帳號最多 20 個。新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。
+**管理自己的 Passkey**:每個帳號最多 20 個。新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
 
 **收回帳號時**:
 

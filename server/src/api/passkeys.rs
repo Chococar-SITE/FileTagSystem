@@ -25,7 +25,7 @@ fn origin(headers: &HeaderMap) -> Result<&str> {
 }
 
 /// The session a request comes from. [`Principal`] has checked it.
-fn session(state: &AppState, jar: &CookieJar) -> Result<Claims> {
+pub(super) fn session(state: &AppState, jar: &CookieJar) -> Result<Claims> {
     let token = jar.get(COOKIE_ACCESS).ok_or(Error::Unauthorized)?;
     state.auth.jwt().verify(token.value())
 }

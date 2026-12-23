@@ -1,6 +1,7 @@
 use super::error::ApiResult;
 use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFRESH};
 use super::middleware::client_ip;
+use super::passkeys::session;
 use super::AppState;
 use crate::audit;
 use crate::auth::{LoginOutcome, WRONG_PASSWORD};
@@ -316,10 +317,8 @@ pub async fn change_password(
     jar: CookieJar,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
-    let changed = state
-        .auth
-        .change_password(p.user_id, &req.current, &req.new)
-        .await;
+    let by = session(&state, &jar)?;
+    let changed = state.auth.change_password(by, &req.current, &req.new).await;
     if matches!(&changed, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
         let (uid, detail) = (Some(p.user_id), json!({"password_change": true}));
         record(&state, uid, audit::LOGIN_FAIL, detail, (&headers, peer)).await?;

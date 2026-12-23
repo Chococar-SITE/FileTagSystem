@@ -4,10 +4,12 @@
 
 mod common;
 
+use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use common::authenticator::Authenticator;
 use common::*;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 
 const HERE: &str = "https://files.example";
 const LOGIN: &str = "/api/auth/passkey/login";
@@ -454,6 +456,51 @@ async fn removing_one_signs_out_the_other_devices() {
         let r = bob.post("/api/auth/refresh", json!({})).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT);
     }
+}
+
+/// Who sends a request is checked before all of it has arrived. Held back until
+/// the passkey behind that session was removed, it must not lead to a way back in.
+#[tokio::test]
+async fn a_request_held_back_does_not_outlive_its_session() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let (_, mut bob, _) = user_with(&env, &mut a, "bob").await;
+    let mut thief = Client::new(&env);
+    let mut another = phone();
+    let change = json!({"current": "password-1", "new": "password-2"});
+    for (uri, mut body) in [(LIST, Value::Null), ("/api/auth/password", change)] {
+        let mut device = phone();
+        add_passkey(&mut bob, "password-1", &mut device).await;
+        let id = bob.get(LIST).await.json()[1]["id"].clone();
+        let r = passkey_login(&mut thief, &device).await;
+        assert_eq!(r.status, StatusCode::OK);
+        if uri == LIST {
+            let with = json!({"password": "password-1"});
+            let options = post_from(&mut thief, HERE, START, with).await;
+            body = another.create(&options.json());
+        }
+        let access = &thief.cookies["ft_access"];
+        let (app, cookies) = (bob.app.clone(), bob.cookies.clone());
+        let rest = async move {
+            let mut bob = Client { app, cookies };
+            let r = bob.delete(&format!("{LIST}/{id}")).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT);
+            Ok::<_, std::convert::Infallible>(body.to_string())
+        };
+        let request = axum::http::Request::post(uri)
+            .header("host", "files.example")
+            .header("origin", HERE)
+            .header("cookie", format!("ft_access={access}"))
+            .header("content-type", "application/json")
+            .body(Body::from_stream(futures_util::stream::once(rest)))
+            .unwrap();
+        let r = env.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(!r.headers().contains_key("set-cookie"), "{uri}");
+    }
+    assert_eq!(login_status(&env, &another).await, StatusCode::UNAUTHORIZED);
+    let r = Client::new(&env).login("bob", "password-1").await;
+    assert_eq!(r.status, StatusCode::OK);
 }
 
 #[tokio::test]

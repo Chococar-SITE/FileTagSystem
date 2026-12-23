@@ -2,9 +2,9 @@
 //! it takes to add one. What the browser sends is checked in `webauthn`.
 
 use super::cbor::Checked;
-use super::tokens::{hash_token, revoke_other_sessions};
+use super::tokens::{hash_token, is_signed_in, revoke_other_sessions};
 use super::webauthn::{self, Credential, ALGORITHMS};
-use super::{users, Auth, Claims, LoginOutcome};
+use super::{Auth, Claims, LoginOutcome};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::{audit, crypto};
@@ -231,7 +231,7 @@ impl Auth {
             return Err(Error::Locked);
         }
         let done = match self.check_passkey(origin, signed).await? {
-            Ok((uid, epoch)) => self.signed_in(uid, epoch).await,
+            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Some(id)).await,
             Err(why) => {
                 tracing::info!("passkey refused: {why}");
                 Err(Error::InvalidCredentials)
@@ -247,12 +247,12 @@ impl Auth {
         done
     }
 
-    /// Whose it is, and in which session epoch.
+    /// Whose it is, in which session epoch, and its credential id.
     async fn check_passkey(
         &self,
         origin: &str,
         signed: PasskeyAssertion,
-    ) -> Result<Checked<(i64, i64)>> {
+    ) -> Result<Checked<(i64, i64, String)>> {
         let id = signed.id.clone();
         let Some(k) = self.db.read(move |c| known(c, &id)).await? else {
             return Ok(Err("not known, or the account is deactivated"));
@@ -280,7 +280,7 @@ impl Auth {
             .await?;
         Ok(match used {
             0 => Err("used or removed meanwhile"),
-            _ => Ok((k.uid, k.epoch)),
+            _ => Ok((k.uid, k.epoch, k.credential.id)),
         })
     }
 
@@ -351,13 +351,15 @@ impl Auth {
         {
             return Err(refused("challenge: too old, used before, or not ours"));
         }
-        let (uid, epoch, key) = (by.uid, by.sep, answer.about);
+        let (by, key) = (by.clone(), answer.about);
         self.db
             .write_tx(move |c| {
-                // The password was reset, or the account deactivated, just now.
-                if !users::is_current(c, uid, epoch)? {
+                // The password was reset, the account deactivated, or this
+                // device signed out, just now.
+                if !is_signed_in(c, &by)? {
                     return Err(Error::Unauthorized);
                 }
+                let uid = by.uid;
                 has_room(c, uid)?;
                 c.insert(
                     "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
@@ -411,7 +413,10 @@ fn has_room(c: &Connection, uid: i64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::webauthn::authenticator::Authenticator;
     use super::*;
+    use crate::auth::{create_user, test_auth};
+    use crate::db::test_db;
 
     #[test]
     fn a_challenge_works_once_in_time_and_for_its_purpose() {
@@ -443,5 +448,43 @@ mod tests {
         assert_eq!(h, user_handle(1, "2026-01-01 00:00:00"));
         assert_ne!(h, user_handle(1, "2026-01-01 00:00:01"));
         assert_ne!(h, user_handle(2, "2026-01-01 00:00:00"));
+    }
+
+    /// Of a passkey removed while somebody signs in with it, no session is left.
+    #[tokio::test]
+    async fn one_checked_before_it_was_removed_no_longer_counts() {
+        const HERE: &str = "https://files.example";
+        let (_d, db) = test_db();
+        let auth = test_auth(&db);
+        let uid = db
+            .write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
+            .unwrap();
+        let (access, _) = auth.issue_tokens(uid, 0, None).await.unwrap();
+        let by = auth.jwt.verify(&access).unwrap();
+        let with = PasskeyStart {
+            password: "owner-pass-1".into(),
+            ..Default::default()
+        };
+        let mut device = Authenticator::new(HERE, -7);
+        for removed in [false, true] {
+            let options = auth.ask_for_new_passkey(HERE, &by, &with).await.unwrap();
+            device.id[0] ^= 1;
+            let new = serde_json::from_value(device.create(&options)).unwrap();
+            auth.add_passkey(HERE, &by, &new).await.unwrap();
+            let signed = device.get(&auth.ask_for_passkey(HERE).unwrap());
+            let signed = serde_json::from_value(signed).unwrap();
+            let checked = auth.check_passkey(HERE, signed).await.unwrap();
+            let (uid, epoch, id) = checked.unwrap();
+            if removed {
+                let last = |c: &Connection| Ok(list_passkeys(c, uid)?.pop().unwrap().id);
+                let id = db.read_sync(last).unwrap();
+                db.write_tx_sync(|c| remove_passkey(c, &by, id)).unwrap();
+            }
+            let out = auth.signed_in(uid, epoch, Some(id)).await;
+            let refused = matches!(out, Err(Error::InvalidCredentials));
+            assert_eq!(refused, removed);
+        }
+        let left = db.read_sync(|c| crate::auth::list_sessions(c, uid, None));
+        assert_eq!(left.unwrap().len(), 1, "the one that removed it");
     }
 }

@@ -278,7 +278,7 @@ pub fn assertion(
 
 #[cfg(test)]
 #[path = "../../tests/common/authenticator.rs"]
-mod authenticator;
+pub(super) mod authenticator;
 
 #[cfg(test)]
 mod tests {
