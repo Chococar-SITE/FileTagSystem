@@ -3,6 +3,7 @@ use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
 use crate::catalog;
+use crate::disk::finished;
 use crate::error::Error;
 use crate::models::Action;
 use crate::storage::{clean_rel, stat_permitted};
@@ -59,6 +60,7 @@ pub async fn list(
         .files(sid, move |prov| {
             let at = stat_permitted(prov, &dir, |fi| rules.can_see_item(fi))?;
             let mut found = prov.list_dir(&dir)?;
+            finished();
             // Only what the caller may know about: a denied folder is not even named.
             found.retain(|e| rules.can_see_item(e));
             let rights: Vec<_> = found.iter().map(|e| rules.effective_item(e)).collect();

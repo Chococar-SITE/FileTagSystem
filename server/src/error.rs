@@ -31,6 +31,9 @@ pub enum Error {
     /// Everything is being moved to another database (§2.4).
     #[error("{}", filetag_shared::MOVING)]
     Moving,
+    /// The disk of a storage hangs (see [`crate::disk`]).
+    #[error("{}", filetag_shared::NOT_ANSWERING)]
+    NotAnswering,
     #[error("path escapes root")]
     PathEscape,
     #[error("is a directory")]
