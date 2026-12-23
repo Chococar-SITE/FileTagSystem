@@ -130,6 +130,9 @@ pub fn zh_error(msg: &str) -> String {
         "2FA is already enabled; disable it first" => "兩步驟驗證已經啟用，請先停用",
         "a field type with this name already exists" => "已經有同名的欄位",
         "a scan is already running" => "已有掃描在進行中",
+        "the cancelled scan has not ended yet" => {
+            "剛才取消的掃描還在等磁碟回應，請稍後再試；若磁碟已經無法使用，請更改根目錄或重新啟動伺服器"
+        }
         "a scan is running; cancel it first" => "掃描進行中，請先取消掃描",
         "a value with this name already exists at the destination" => "目的地已經有同名的值",
         "a value with this name already exists here" => "這一層已經有同名的值",

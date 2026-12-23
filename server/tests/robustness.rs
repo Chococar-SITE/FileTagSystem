@@ -618,6 +618,50 @@ fn an_unmounted_disk_loses_no_tagged_items() {
     assert_eq!(missing(&db), Vec::<String>::new());
 }
 
+/// Nor does one that is unmounted while it is being scanned. (Windows lists a
+/// folder with all that a scan asks for, so none of this one would be missed.)
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_goes_away_during_a_scan_loses_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    // More than are saved at a time.
+    for i in 0..1500 {
+        std::fs::write(root.join(i.to_string()), b"").unwrap();
+    }
+    let db = open(d.path());
+    assert_eq!(scan(&db, &root).unwrap(), 1500);
+    let jobs = Jobs::default();
+    db.write_sync(|_| {
+        // Halfway, it waits for its turn to write.
+        let settings = ScanSettings::default();
+        jobs.start(db.clone(), 1, root.clone(), String::new(), settings)?;
+        while jobs.status(1).processed < 999 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&root)?;
+        std::fs::create_dir(&root)?;
+        Ok(())
+    })
+    .unwrap();
+    while jobs.is_running(1) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let st = jobs.status(1);
+    let why = "the storage folder is empty; nothing was marked missing";
+    assert_eq!(
+        (st.state.as_str(), st.error.as_deref()),
+        ("error", Some(why))
+    );
+    assert_eq!(missing(&db), Vec::<String>::new());
+
+    // With nothing left to lose, an empty folder is just that.
+    db.write_sync(|c| Ok(c.execute("UPDATE files SET path_status='missing'", [])?))
+        .unwrap();
+    assert_eq!(scan(&db, &root).unwrap(), 0);
+}
+
 /// What is scanned, tagged or lies above it exists, whatever was the case before.
 #[tokio::test]
 async fn returned_items_are_no_longer_missing() {
