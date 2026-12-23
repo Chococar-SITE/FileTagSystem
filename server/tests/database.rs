@@ -140,6 +140,10 @@ async fn a_new_server_asks_for_everything() {
 
     let sqlite = json!({"kind": "sqlite"});
     // Only with the code from the log, and not with an account that is no use.
+    let mut long = new.request(&sqlite);
+    long["code"] = "0".repeat(65 << 10).into();
+    let r = c.post("/api/setup", long).await;
+    assert_eq!(r.json()["error"], "too much at once");
     let mut wrong = new.request(&sqlite);
     wrong["code"] = "0".repeat(16).into();
     for path in ["/api/setup", "/api/setup/check"] {

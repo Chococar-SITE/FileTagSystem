@@ -308,9 +308,10 @@ pub async fn change_password(
     jar: CookieJar,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
     let changed = state
         .auth
-        .change_password(p.user_id, &req.current, &req.new)
+        .change_password(p.user_id, &req.current, &req.new, &ip)
         .await;
     if matches!(&changed, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
         let (uid, detail) = (Some(p.user_id), json!({"password_change": true}));
