@@ -6,11 +6,11 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
-use crate::disk::{answers, finished};
+use crate::disk::{answers, finished, Disk};
 use crate::error::Error;
 use crate::models::Action;
-use crate::storage::{open_permitted, FileInfo};
-use axum::body::Body;
+use crate::storage::{open_permitted, Content, FileInfo, Remote};
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -19,9 +19,9 @@ use filetag_shared::{ArchiveEntry, ArchiveListing, PreviewInfo, Transcode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
+use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
 const THUMB_MAX_DIM: u32 = 256;
@@ -190,7 +190,7 @@ pub fn kind_for(path: &str) -> Kind {
 
 /// [`kind_for`], with a look at the content of a `.ts`: that is TypeScript, or a
 /// recorded video (MPEG-TS), whose packets of 188 bytes all begin with a `G`.
-fn kind_in(path: &str, file: &mut File) -> Kind {
+fn kind_in(path: &str, file: &mut Content) -> Kind {
     let mut head = Vec::new();
     if is_ts(path) && file.take(377).read_to_end(&mut head).is_ok() {
         let packet_at = |i: usize| head.get(i) == Some(&b'G');
@@ -259,16 +259,19 @@ async fn info_at(
 ) -> ApiResult<axum::Json<PreviewInfo>> {
     let p2 = path.clone();
     let rules = state.resolver(p, sid).await?;
-    let (size, k) = state
+    let (size, k, local) = state
         .files(sid, move |prov| {
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             // Also tells whether the server itself may read it.
             let (mut file, fi) = open_permitted(prov, &p2, may)?;
-            Ok((fi.size, kind_in(&p2, &mut file)))
+            let kind = kind_in(&p2, &mut file);
+            Ok((fi.size, kind, matches!(file, Content::Local(_))))
         })
         .await?;
     let transcode = if k.kind != "video" || state.transcoder().await.is_none() {
         Transcode::Unavailable
+    } else if !local {
+        Transcode::Remote
     } else if state
         .stat_for(p, sid, &path, Action::Transcode)
         .await
@@ -440,8 +443,16 @@ async fn raw_at(
     file.seek(SeekFrom::Start(start))?;
     // Each piece is a trip to another thread; by default they have only 4 KiB.
     let piece = count.clamp(1, 256 << 10) as usize;
-    let file = tokio::fs::File::from_std(file).take_async(count);
-    let body = Body::from_stream(ReaderStream::with_capacity(file, piece));
+    let body = match file {
+        Content::Local(file) => {
+            let file = tokio::fs::File::from_std(file).take_async(count);
+            Body::from_stream(ReaderStream::with_capacity(file, piece))
+        }
+        Content::Remote(file) => {
+            let (_, disk) = state.place(sid).await?;
+            Body::from_stream(pieces(disk, file, count, piece))
+        }
+    };
 
     let mut res = res
         .status(status)
@@ -456,6 +467,32 @@ async fn raw_at(
         );
     }
     Ok(res)
+}
+
+/// The next `left` bytes of a file on another machine.
+fn pieces(
+    disk: Arc<Disk>,
+    file: Box<dyn Remote>,
+    left: u64,
+    piece: usize,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    futures_util::stream::try_unfold((disk, file, left), move |(disk, file, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let mut file = file;
+        let read = disk.run(move || {
+            let mut buf = vec![0; left.min(piece as u64) as usize];
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                return Err(Error::internal("the file ended early"));
+            }
+            buf.truncate(n);
+            Ok((Bytes::from(buf), file, left - n as u64))
+        });
+        let (bytes, file, left) = read.await.map_err(std::io::Error::other)?;
+        Ok(Some((bytes, (disk, file, left))))
+    })
 }
 
 #[derive(Deserialize)]
@@ -501,10 +538,14 @@ pub async fn video_by_path(
             if kind_in(&path, &mut file).kind != "video" {
                 return Err(cannot());
             }
+            // ffmpeg gets an open file, and must be able to jump about in it.
+            let Content::Local(file) = file else {
+                return Err(Error::invalid("videos on this storage cannot be converted"));
+            };
             let on_disk = if cfg!(unix) {
                 Default::default() // the opened file is enough
             } else {
-                prov.local_path(&path)?
+                prov.local_path(&path)?.ok_or_else(cannot)?
             };
             Ok((file, on_disk))
         })
@@ -757,9 +798,9 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
-    let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
+    let (_, disk) = state.place(sid).await?;
     let size = (source.size.max(0) as u64).min(THUMB_INPUT_LIMIT);
-    let picture = state.disks.at(&st.root_path).picture(size).await?;
+    let picture = disk.picture(size).await?;
     let (buf, same, picture) = state
         .files(sid, move |prov| {
             let may = |fi: &_| rules.check_item(fi, Action::Read);

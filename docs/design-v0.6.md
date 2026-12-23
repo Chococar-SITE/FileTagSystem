@@ -123,7 +123,7 @@
 │         └────────┬────────┘         │
 │  ┌──────────────▼───────────────┐   │
 │  │   Storage Provider 抽象層    │   │
-│  │  Local(SMB / FTP / S3 預留)  │   │
+│  │  Local、SMB(FTP / S3 預留)   │   │
 │  └──────────────────────────────┘   │
 └─────────────┬───────────────────────┘
               │  Server = 資料庫唯一寫者
@@ -143,9 +143,10 @@
 trait Provider {
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>>;    // 即時列目錄
     fn stat(&self, rel: &str) -> Result<FileInfo>;
-    fn open(&self, rel: &str) -> Result<(File, FileInfo)>;     // 可 seek,供 Range 使用
+    fn open(&self, rel: &str) -> Result<(Content, FileInfo)>;  // 可 seek,供 Range 使用;本機檔案或遠端的 Read + Seek
     fn link(&self, rel: &str) -> Result<Option<String>>;       // 雲端直連(302);None = 由 Server 代理
-    fn local_path(&self, rel: &str) -> Result<PathBuf>;        // 供掃描器走訪本地磁碟
+    fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>>; // 名稱與是否為資料夾,供確認遺失
+    fn local_path(&self, rel: &str) -> Result<Option<PathBuf>>;            // 供掃描器走訪本地磁碟;None = 改用 list_dir
 }
 ```
 
@@ -153,10 +154,20 @@ trait Provider {
 
 | 類型 | 說明 |
 |------|------|
-| `local` | 本地磁碟;目前唯一已實作的類型 |
-| `smb` | SMB / NAS 網路儲存（預留）|
+| `local` | 本地磁碟 |
+| `smb` | NAS 的網路分享（SMB 2 / 3），見下 |
 | `ftp` | FTP 伺服器（預留）|
 | `s3` | S3 相容物件儲存（預留）|
+
+`storage::Place` 描述一個儲存空間在哪裡(本機的資料夾,或 `Shares` 保管的連線),`open()` 由它建立 provider;新的類型加在這裡。
+
+**`smb`**(`storage/smb.rs`,純 Rust 的 `smb2` crate):
+
+- 設定(位址、連接埠、分享、資料夾、帳號、網域)只有系統層級的 `manage` 能新增、修改與查看;`root_path` 存成 `smb://位址/分享/資料夾` 供顯示,不含帳號。密碼加密存放(§7.2),不會由 API 傳回;換了位址、連接埠、帳號或網域就必須重新輸入,否則能改設定的人可以讓伺服器把密碼用在自己的機器上。
+- **只讀取**,沒有任何寫入的呼叫。以 NTLM 登入;NAS 支援 SMB 3 加密就全程加密,否則至少簽章。拒絕 SMB 1 與訪客連線,不跟隨 DFS 轉介。
+- 每個儲存空間一條連線,用到時才建立,斷了就重連一次。讀取的名額與縮圖的上限和本機磁碟是同一套(`disk.rs`,§7.4),所以連不上的 NAS 不會占住其他儲存空間要用的執行緒。連線最多等 5 秒(建立完成最多 20 秒)、每個回應 15 秒(NAS 同時還在回應別的要求,或一直說「處理中」,也不延長),都短於 §7.4 的 30 秒,而且每一步結束(得到回應或放棄)就重新起算,因此使用者看到的是連不上 NAS 的原因,而不是「磁碟沒有回應」。等不到一個回應時,無法分辨是整台 NAS 還是只有那個檔案卡住,一律視為連不上,其他檔案也要等下面的 10 秒。失敗後 10 秒內(帳號或密碼被拒絕則 5 分鐘,以免帳號被 NAS 鎖定)直接回覆原因,不再嘗試。修改設定會立即重試。
+- 掃描改以 `list_dir` 逐層走訪。連不上、分享不見了,或分享變成空的(NAS 的磁碟沒掛載)時,整個掃描失敗、不標記遺失,和本機磁碟一樣(§8.10);個別資料夾讀不到則列為「無法讀取」(§3.4)。
+- **影片不能由伺服器轉檔**(§9.9):ffmpeg 只接受已開啟的本機檔案。瀏覽器能播的影片不受影響,其他的只能下載。
 
 ### 2.3 混合儲存模式
 
@@ -349,9 +360,9 @@ Server 端的攝入與「外部刪除偵測」流程:
 CREATE TABLE storage_providers (
   id           INTEGER PRIMARY KEY,
   name         TEXT NOT NULL,
-  type         TEXT NOT NULL,   -- 'local'('smb'、'ftp'、's3' 預留)
+  type         TEXT NOT NULL,   -- 'local'、'smb'('ftp'、's3' 預留)
   root_path    TEXT NOT NULL,   -- 根路徑,換碟時只改這裡
-  config       TEXT,            -- JSON:掃描設定(§8.10);遠端來源的憑證(預留)需加密存(§7.2)
+  config       TEXT,            -- JSON:掃描設定(§8.10);smb 的連線設定,密碼加密(§7.2)
   created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
   last_scan_at TEXT             -- 上次完成全掃的時間(遷移 0004)
 );
@@ -1189,7 +1200,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 **主金鑰(KEK)由環境變數注入,絕不與資料庫放在一起。**
 
 - `APP_MASTER_KEY`:32 bytes,base64 編碼,經環境變數提供。未設定時使用 `APP_KEYFILE` 指定的 keyfile,不存在則產生一把(權限 `0600`);它應放在**資料目錄之外**。
-- **以 AES-256-GCM 加密的內容**:`user_2fa.totp_secret`,以及 `database.json` 裡的 PostgreSQL 密碼(§2.4)。遠端儲存來源的憑證(`storage_providers.config`)屬預留,隨 M9 加入。
+- **以 AES-256-GCM 加密的內容**:`user_2fa.totp_secret`,`database.json` 裡的 PostgreSQL 密碼(§2.4),以及 `storage_providers.config` 裡 NAS 帳號的密碼(§2.2)。換了主金鑰後,NAS 的密碼要在儲存空間的設定重新輸入。
 - **不儲存**:OAuth client secret 只從環境變數讀取,不寫入資料庫或檔案。
 - 換了主金鑰就讀不出 `database.json`,伺服器會拒絕啟動並說明原因。改用 `DATABASE_URL` 指定同一個資料庫即可(由系統建立的帳號,先以 `ALTER ROLE … PASSWORD` 設定新密碼)。
 - **不加密**(以單向 hash 處理):`users.password_hash`(bcrypt)、`user_backup_codes.code_hash`。
@@ -1243,9 +1254,10 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 - **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀;同一次查詢或列目錄中,每個資料夾最多讀一次)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
 - **儲存空間內的符號連結**:可以使用,權限由連結所在的路徑決定,但實際位置的規則若明確拒絕,仍然拒絕(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`、`storage::open_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。「明確拒絕」是指那裡的規則對該動作的判定為 deny,或沒提到該動作而 `admin` 的判定為 deny(§6.3.4)。實際位置的規則沒有提到時不算拒絕,因此可以用連結集合一份選集,只授權連結所在的資料夾;換句話說,授權一個資料夾,也就開放了其中連結所指的內容。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
 - **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
-- 雲端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
+- **NAS(`smb`)** 套用相同的 `clean_rel` 與逐層比對名稱。連結(符號連結、junction)一律不列出、不跟隨。開檔後再找一次,途中的項目編號(index number)要相同,否則重來。Samba 預設會自己跟隨符號連結,在協定裡看起來像一般項目。**指向資料夾的**認得出來:底下的項目,NAS 回報的名稱(`Share::named`)不在這個資料夾裡,一律視為不存在(連結本身仍會列出,掃描時算作「無法讀取」)。**認不出來的**是指向單一檔案的連結(NAS 回報的就是連結的名稱),以及伺服器不回報名稱時的資料夾連結(指回上層的除外);這些內容適用連結所在位置的規則,可以繞過對原位置的 deny。要避免就在 NAS 關閉跟隨(`follow symlinks = no`),新增儲存空間的表單也有提醒。
+- 其他遠端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
 - **路徑防護與授權是兩層,都要做**:resolve 通過後,仍須跑 §6.3 的 `read` 權限檢查;絕不把使用者傳入的 path 直接拿去開檔或交給遠端 client。
-- **遠端來源的 SSRF 防護**(未實作,隨 SMB / FTP / S3 加入):provider host 由使用者指定,連線前須**封鎖私網段與雲端 metadata 端點**(127.0.0.0/8、10/8、172.16/12、192.168/16、169.254.169.254 等),DNS 解析後再驗 IP(防 rebinding);並驗證 `link()` 302 / 預簽名 URL 的目標主機,避免被導向內網。
+- **遠端來源的 SSRF 防護**(`storage/smb.rs` 的 `refused`):位址只有系統管理員能設定。NAS 就在私有網路裡,所以**允許私網段**;拒絕的是伺服器自己(loopback、`0.0.0.0/8`)、link-local(含 `169.254.169.254`)、群播,以及其他雲端 metadata 位址(`100.100.100.200`、`192.0.0.192`、`168.63.129.16`、`fd00:ec2::254`、`fd20:ce::254`)。先解析名稱、逐一檢查 IP(IPv4-mapped 的 IPv6 也換回 IPv4),再連到**檢查過的那個 IP**,不重新解析(防 rebinding)。日後 S3 等以 `link()` 302 / 預簽名 URL 轉址時,還須驗證目標主機。
 
 ### 7.4 登入與端點防護
 
@@ -1264,7 +1276,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - **回應沒有時限**:暫停的影片與下載可能好幾分鐘不讀取。
   - 啟動時把可開啟的檔案數提高到系統允許的上限(Unix;常見的預設只有 1024,而每條連線都算一個)。
 - **單一請求的上限**:少數幾個請求不可讓其他人等。搜尋與分面最多 20 個標籤條件,要找的檔名最多 100 字(超過回 400);批次貼標最多 2000 個項目、50 個變更(套用與移除合計),重複的條件與變更不計,超過回 400。路徑超過 32767 個 UTF-16 單位(Windows 的上限,其他系統更短)一律「找不到」。名稱(欄位、值、別名、群組)最多 200 字、帳號 64 字、Email 254 字;找值的關鍵字比名稱的上限長時,直接沒有結果。請求本體最多 1 MiB(批次貼標 2 MiB,路徑可能很長;`/api/auth/*` 16 KiB、首次設定 64 KiB,因為不必登入就能送)。
-- **不回應的磁碟**(`disk.rs`):網路磁碟斷線時,對它的檔案操作可能一直不返回,也無法中止。每個儲存空間(以根目錄區分)各有 16 個名額,名額留到操作真正返回為止,所以一個卡住的磁碟不會用掉別人的;全部合計最多 256 個,許多儲存空間在同一個斷線的掛載上時,資料庫與登入仍有執行緒可用。操作超過 30 秒沒有進展,就視為磁碟沒有回應:等著它的請求與之後的請求立刻回 503,不再占用瀏覽器的連線;那個操作返回後自動恢復,不必重新啟動。30 秒足以讓休眠的硬碟轉起來;要看很多次磁碟的工作(列大資料夾、批次貼標、讀大檔)每得到一次回應就重新起算,可以做很久;讀完之後的計算不算磁碟沒有回應。權限仍在這之前檢查,沒有權限的人看不出磁碟是否卡住。限制:已經開始傳送的檔案內容不在此列;至少 16 個儲存空間同時卡住、用完合計的名額時,其他儲存空間的檔案仍要等;排程掃描到期時遇到卡住的磁碟,其他到期的排程掃描、快取清理、每日資料庫備份與過期紀錄的清理會一起等它(已有掃描,包括取消了的,在等同一個磁碟時會跳過,不受影響;手動掃描其他儲存空間也不受影響);只用 `umount -l` 換掉掛載時,舊的操作永遠不會返回,必須重新啟動伺服器;`umount -f` 則會結束它們。
+- **不回應的磁碟**(`disk.rs`,NAS 也適用,見 §2.2):網路磁碟斷線時,對它的檔案操作可能一直不返回,也無法中止。每個儲存空間(以根目錄區分)各有 16 個名額,名額留到操作真正返回為止,所以一個卡住的磁碟不會用掉別人的;全部合計最多 256 個,許多儲存空間在同一個斷線的掛載上時,資料庫與登入仍有執行緒可用。操作超過 30 秒沒有進展,就視為磁碟沒有回應:等著它的請求與之後的請求立刻回 503,不再占用瀏覽器的連線;那個操作返回後自動恢復,不必重新啟動。30 秒足以讓休眠的硬碟轉起來;要看很多次磁碟的工作(列大資料夾、批次貼標、讀大檔)每得到一次回應就重新起算,可以做很久;讀完之後的計算不算磁碟沒有回應。權限仍在這之前檢查,沒有權限的人看不出磁碟是否卡住。到期的排程掃描在自己的執行緒才碰磁碟,不會擋住備份與其他清理工作。限制:本機磁碟上已經開始傳送的檔案內容不在此列;至少 16 個儲存空間同時卡住、用完合計的名額時,其他儲存空間的檔案仍要等;只用 `umount -l` 換掉掛載時,舊的操作永遠不會返回,必須重新啟動伺服器;`umount -f` 則會結束它們。
 - 失敗計數、鎖定與限流狀態存於記憶體,重新啟動即歸零;鎖定與失敗的登入寫入 §7.5 稽核紀錄。
 
 ### 7.5 稽核紀錄
@@ -1484,8 +1496,8 @@ POST   /api/tag-rules/:id/apply           套用到現有項目 → {count}
 ### 8.10 儲存空間、掃描與遺失項目(v0.6 後續)
 
 ```
-POST   /api/storages                      新增;root_path 必須是伺服器上既有的絕對路徑資料夾;可帶 scan 設定
-PUT    /api/storages/:id                  部分更新 name / root_path / scan
+POST   /api/storages                      新增;`type` 為 `local`(預設)時 root_path 必須是伺服器上既有的絕對路徑資料夾,為 `smb` 時改帶 smb {host, port, share, folder?, username, domain?} 與 password,連得上才會新增;可帶 scan 設定
+PUT    /api/storages/:id                  部分更新 name / root_path(限 local)/ smb、password(限 smb)/ scan;host、port、username、domain 有變就必須附 password。類型不能改。smb 只出現在列表,且只給系統層級的 manage;password 一律不傳回
 DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permissions}(不刪)
 POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
 GET    /api/storages/:id/missing          {total, can_manage, items:[{file, tags, permissions, only_below, candidate}]},依序為本身帶有權限規則、本身或其下帶有標籤 / 封面 / 權限、其餘
@@ -1652,7 +1664,7 @@ GET /api/storages/:id/video?path=&start=&player=
 
 **原則:瀏覽器能播的就由瀏覽器播,不需要任何額外權限;播不了的才由伺服器轉檔,而且只給有 `transcode` 權限的人。**
 
-- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
+- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`remote`(在 NAS 上,不能轉檔)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
 - **何時用**:前端先讓 `<video>` 直接播放原檔。`error` 事件,或載入後 `videoWidth` 為 0(有聲無畫,例如 HEVC)即視為播不了,顯示「由伺服器轉檔播放」;沒有權限者看到的是原因。音訊編碼不支援(AC-3、DTS)時瀏覽器只會靜音而不報錯,所以有權限的人一律看得到這個按鈕。**要按下才開始轉檔**:瀏覽預覽不應佔用 GPU。
 - **編碼器**(`TRANSCODE`,預設 `auto`):啟動時實際編碼一小段來挑選第一個可用的 NVENC → QSV → VA-API(每個 `/dev/dri/renderD*`)→ AMF → VideoToolbox;光看 ffmpeg 支援清單無法得知硬體與驅動能不能用。全部失敗就是不可用——**不會自動退回 CPU**,那要明確設 `cpu`。
 - **輸出**:H.264 + AAC 的 fragmented MP4,最高 1080p,HDR 轉為 SDR(ffmpeg 需有 `zscale`),最多每秒 60 格,去交錯、依旋轉資訊轉正。邊轉邊送,不落地、不快取。回應帶 `Content-Type`(含 codecs)與 `X-Duration`。
@@ -1675,7 +1687,7 @@ GET /api/storages/:id/video?path=&start=&player=
 | M6 — 驗證與權限 | 多人登入與完整授權 | JWT（演算法鎖定 / 金鑰管理）、OAuth（state / PKCE / 連結政策）、2FA、refresh 輪替、群組、權限解析、提權防護、登入限流 / 鎖定、稽核紀錄、有效權限解釋 |
 | M7 — 前端 | Web UI 完成(v0.6 起為 Leptos) | 檔案瀏覽、標籤管理、批次貼標、標籤治理（合併 / 使用統計）、破壞性操作防呆、搜尋介面 |
 | M8 — 檔案檢視 | 線上預覽常見格式 | 預覽類型判定、Range 串流、各格式 viewer、壓縮檔列目錄、縮圖產生（影片 / PDF 縮圖未實作）、預覽安全（CSP / sandbox / zip-slip / 解碼上限）|
-| M9 — 擴充 | 多 Provider 支援 | SMB / FTP / S3 Provider 實作（憑證加密儲存）|
+| M9 — 擴充 | 多 Provider 支援 | SMB（已實作,憑證加密儲存）;FTP / S3（未實作）|
 
 > **排序說明**:安全與並發的基礎工作(WAL、外鍵與串聯刪除、密鑰、路徑穿越)刻意前移至 **M2–M3**,並把權限中介層骨架提早到 M3,讓後續所有端點一開始就建立在正確的基礎上,而非最後(原 M6)才回頭替每個端點補檢查——後者極易遺漏。
 

@@ -23,11 +23,11 @@ use crate::auth::{Auth, OAuthProvider};
 use crate::config::Config;
 use crate::crypto::KeyRing;
 use crate::db::Db;
-use crate::disk::Disks;
+use crate::disk::{Disk, Disks};
 use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
-use crate::storage::{stat_permitted, FileInfo, Provider};
+use crate::storage::{stat_permitted, FileInfo, Place, Provider, Shares};
 use crate::transcode::Transcoder;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
@@ -41,6 +41,7 @@ pub struct AppState {
     pub db: Db,
     pub auth: Arc<Auth>,
     pub jobs: Jobs,
+    pub shares: Arc<Shares>,
     /// The program around this state, except in tests.
     site: Option<Arc<Site>>,
     /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
@@ -57,6 +58,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: Config, db: Db, keys: KeyRing, jwt_key: &[u8]) -> Result<Self> {
+        let shares = Arc::new(Shares::new(keys.clone()));
         let mut auth = Auth::new(
             db.clone(),
             keys,
@@ -105,6 +107,7 @@ impl AppState {
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),
+            shares,
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
@@ -114,22 +117,24 @@ impl AppState {
         })
     }
 
+    /// Where storage `sid` is, and the disk that is.
+    pub async fn place(&self, sid: i64) -> ApiResult<(Place, Arc<Disk>)> {
+        let source = self.db.read(move |c| crate::catalog::get_source(c, sid));
+        let source = source.await?;
+        let disk = self.disks.at(&source.root_path);
+        Ok((self.shares.place(sid, &source)?, disk))
+    }
+
     /// Runs file work on storage `sid` on a blocking thread, holding no
-    /// database connection (see [`crate::catalog::provider`]). Fails while the
-    /// disk of that storage hangs (see [`crate::disk`]).
+    /// database connection (see [`Place::open`]). Fails while the disk of that
+    /// storage hangs (see [`crate::disk`]).
     pub async fn files<T, F>(&self, sid: i64, f: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&dyn Provider) -> Result<T> + Send + 'static,
     {
-        let st = self
-            .db
-            .read(move |c| crate::catalog::get_storage(c, sid))
-            .await?;
-        let disk = self.disks.at(&st.root_path);
-        Ok(disk
-            .run(move || f(crate::catalog::provider(&st)?.as_ref()))
-            .await?)
+        let (place, disk) = self.place(sid).await?;
+        Ok(disk.run(move || f(place.open()?.as_ref())).await?)
     }
 
     /// What converts videos on this machine, if anything can. The first call
