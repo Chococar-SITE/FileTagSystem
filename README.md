@@ -128,7 +128,7 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # 首次設定要用的設定碼
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 Debian slim 為基底,內含 ffmpeg 與 GPU 驅動(約 500 MB、壓縮後約 200 MB,估計值),非 root 執行;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 Debian slim 為基底,內含 ffmpeg 與 GPU 驅動(約 600 MB、壓縮後約 215 MB),非 root 執行;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
 
 **請定期更新映像**:ffmpeg 與其他 Debian 套件的安全性更新只隨新的映像而來。使用發佈的映像時執行 `docker compose pull && docker compose up -d`;自己建置時執行 `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`。ffmpeg 是獨立的 GPL 程式,未經修改,授權條款在映像的 `/usr/share/doc`,原始碼由 Debian 提供。
 
@@ -327,7 +327,7 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # the code for the first setup
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is based on Debian slim, contains ffmpeg and GPU drivers (roughly 500 MB, 200 MB compressed; estimates) and runs as non-root; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is based on Debian slim, contains ffmpeg and GPU drivers (~600 MB, ~215 MB compressed) and runs as non-root; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
 
 **Update the image regularly**: security updates of ffmpeg and the other Debian packages only come with a new image. With a released image, run `docker compose pull && docker compose up -d`; if you build it yourself, `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`. ffmpeg is a separate program under the GPL, unmodified; its licence is in `/usr/share/doc` in the image, its source code is available from Debian.
 
