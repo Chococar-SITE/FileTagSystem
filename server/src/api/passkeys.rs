@@ -7,7 +7,7 @@ use super::extract::{Json, Principal, COOKIE_ACCESS};
 use super::middleware::client_ip;
 use super::AppState;
 use crate::audit;
-use crate::auth::{self, Claims, LoginOutcome, WRONG_PASSWORD};
+use crate::auth::{self, policy, Claims, LoginOutcome, WRONG_PASSWORD};
 use crate::error::{Error, Result};
 use crate::perm;
 use axum::extract::{ConnectInfo, Path, State};
@@ -139,13 +139,13 @@ pub async fn make_code(
 }
 
 /// The passkeys of all system administrators, so that they see one that does
-/// not belong there, and who has none.
+/// not belong there, and who has none; and whether they need one.
 pub async fn of_admins(
     State(state): State<AppState>,
     p: Principal,
 ) -> ApiResult<axum::Json<AdminPasskeys>> {
     sys_admin(&state, &p).await?;
-    let admins = state.db.read(|c| {
+    let answer = state.db.read(|c| {
         let mut ids = perm::system_admins(c)?;
         ids.sort_unstable();
         let one = |id| {
@@ -155,10 +155,28 @@ pub async fn of_admins(
                 passkeys: auth::list_passkeys(c, id)?,
             })
         };
-        ids.into_iter().map(one).collect::<Result<_>>()
+        Ok(AdminPasskeys {
+            state: policy::state(c)?,
+            admins: ids.into_iter().map(one).collect::<Result<_>>()?,
+        })
     });
-    let admins = admins.await?;
-    Ok(axum::Json(AdminPasskeys { admins }))
+    Ok(axum::Json(answer.await?))
+}
+
+/// They sign in only with a passkey from now on. There is no way back here:
+/// that is `recover-admin --password`.
+pub async fn turn_on(
+    State(state): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(signed): Json<PasskeyAssertion>,
+) -> ApiResult<StatusCode> {
+    sys_admin(&state, &p).await?;
+    let by = session(&state, &jar)?;
+    let origin = origin(&headers)?;
+    state.auth.turn_on_policy(origin, &by, signed).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn list(

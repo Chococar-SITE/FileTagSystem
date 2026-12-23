@@ -300,7 +300,7 @@ fn recovering_where_administrators_need_a_passkey() {
     let hash = auth::hash_password("password-1").unwrap();
     let set_up = |c: &db::Connection| {
         policy::set_state(c, policy::State::On)?;
-        for (name, admin) in [("ben", true), ("eve", false)] {
+        for (name, admin) in [("ann", true), ("ben", true), ("eve", false)] {
             let id = auth::insert_user(c, name, "", &hash)?;
             if admin {
                 let rule = "INSERT INTO permissions(principal_type, principal_id, resource_type,
@@ -308,6 +308,7 @@ fn recovering_where_administrators_need_a_passkey() {
                             VALUES ('user', ?, 'system', TRUE, FALSE)";
                 c.execute(rule, [id])?;
             }
+            auth::set_active(c, id, name != "ann")?;
         }
         let passkey = "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
                          origin, backup_eligible, sign_count, name)
@@ -350,6 +351,11 @@ fn recovering_where_administrators_need_a_passkey() {
     assert_eq!(db.read_sync(policy::state).unwrap(), policy::State::Off);
     let lines: Vec<&str> = first.lines().map(str::trim).collect();
     assert!(lines.contains(&"ben") && !lines.contains(&"eve"), "{first}");
+    // Also of one who is deactivated, and may not stay so.
+    assert!(lines.contains(&"ann"), "{first}");
+    db.write_sync(|c| Ok(c.execute("UPDATE users SET is_active=TRUE", [])?))
+        .unwrap();
+    assert_eq!(server.sign_in_as("ann", "password-1").0, 401);
     assert!(!first.contains("One-time code"), "{first}");
     assert_eq!(server.sign_in(PASSWORD).0, 401);
     let (status, cookies) = server.sign_in(new_password(&first).expect("a password"));

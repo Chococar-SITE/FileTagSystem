@@ -14,6 +14,8 @@ const HERE: &str = "https://files.example";
 const LOCAL: &str = "http://localhost:8080";
 const LIST: &str = "/api/auth/passkeys";
 const START: &str = "/api/auth/passkeys/start";
+const SIGN: &str = "/api/auth/passkey/sign/start";
+const POLICY: &str = "/api/admin-passkey";
 const PASS: &str = "password-1";
 
 fn state(env: &Env) -> policy::State {
@@ -52,6 +54,18 @@ async fn by_password(env: &Env, name: &str, password: &str) -> Client {
     let mut c = Client::new(env);
     assert_eq!(c.login(name, password).await.status, StatusCode::OK);
     c
+}
+
+/// Signs for `what`, asked for in the session of `c`.
+async fn sign_for(c: &mut Client, device: &Authenticator, what: &str) -> Value {
+    let r = post_from(c, &device.origin, SIGN, json!({ "for": what })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    device.get(&r.json())
+}
+
+/// Asks for a further passkey, with what has signed for that.
+async fn start_signed(c: &mut Client, signed: Value) -> Resp {
+    post_from(c, HERE, START, json!({ "signed": signed })).await
 }
 
 /// `admin_passkey` and `is_admin` in what the page hears about the user.
@@ -325,6 +339,184 @@ async fn a_passkey_begun_before_is_refused_after() {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(passkeys(&env, "ben"), 0);
     assert_eq!(me(&mut c).await, told("needed", false));
+}
+
+const NOT_CHECKED: &str = "the passkey could not be checked; try again";
+
+/// In force, a further passkey takes one that is there, every time, and the
+/// password does not help.
+#[tokio::test]
+async fn a_further_passkey_takes_one_there_is() {
+    let env = setup_with(|c| c.login_max_fails = 1000);
+    let mut old = admin(&env).await;
+    let (mut a, device) = admin_by_passkey(&env).await;
+    let ben = new_user(&mut a, "ben").await;
+    let mut b = by_password(&env, "ben", PASS).await;
+    let mut bens = Authenticator::new(HERE, -7);
+    add_passkey(&mut b, PASS, &mut bens).await;
+    grant_admin(&mut a, ("user", ben), ("system", None)).await;
+
+    let r = post_from(&mut a, HERE, START, json!({ "password": ADMIN_PASS })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "even in a proven session");
+    let r = post_from(&mut a, HERE, START, json!({})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let to_sign_in = post_from(&mut a, HERE, "/api/auth/passkey/start", json!({})).await;
+    let code = json!({ "for": "code", "user": 1 });
+    let for_code = post_from(&mut a, HERE, SIGN, code).await;
+    let elsewhere = sign_for(&mut old, &device, "add").await;
+    let question = json!({ "for": "add" });
+    let his = bens.get(&post_from(&mut a, HERE, SIGN, question).await.json());
+    for (what, signed) in [
+        ("to sign in", device.get(&to_sign_in.json())),
+        ("for a code", device.get(&for_code.json())),
+        ("to turn it on", sign_for(&mut a, &device, "turnon").await),
+        ("in another session", elsewhere),
+        ("somebody else's", his),
+        ("asked by him", sign_for(&mut b, &bens, "add").await),
+    ] {
+        let mut with = json!({ "signed": signed });
+        with["password"] = ADMIN_PASS.into();
+        let r = post_from(&mut a, HERE, START, with).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(r.json()["error"], NOT_CHECKED, "{what}");
+    }
+
+    let signed = sign_for(&mut a, &device, "add").await;
+    let options = start_signed(&mut a, signed.clone()).await;
+    assert_eq!(options.status, StatusCode::OK, "{}", options.json());
+    assert_eq!(options.json()["excludeCredentials"][0]["id"], signed["id"]);
+    let r = start_signed(&mut a, signed).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "once");
+    let mut second = Authenticator::new(HERE, -7);
+    let made = second.create(&options.json());
+    let r = post_from(&mut b, HERE, LIST, made.clone()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "of another account");
+    let r = post_from(&mut a, HERE, LIST, made).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    assert_eq!(passkeys(&env, "admin"), 2);
+    let mut c = Client::new(&env);
+    assert_eq!(passkey_login(&mut c, &second).await.status, StatusCode::OK);
+    assert_eq!(me(&mut c).await, told("yes", true));
+
+    // One from before that has proven nothing does so in this way.
+    assert_eq!(me(&mut old).await, told("needed", false));
+    let signed = sign_for(&mut old, &device, "add").await;
+    let options = start_signed(&mut old, signed).await.json();
+    assert_eq!(me(&mut old).await, told("needed", false), "not yet");
+    let made = Authenticator::new(HERE, -7).create(&options);
+    post_from(&mut old, HERE, LIST, made).await;
+    assert_eq!(me(&mut old).await, told("yes", true));
+}
+
+/// Allowed by a passkey while the password would have been enough: that is as
+/// good when it no longer is.
+#[tokio::test]
+async fn one_begun_with_a_signature_is_not_refused_after() {
+    let env = setup();
+    passkeys_optional(&env);
+    let mut a = admin(&env).await;
+    let mut device = Authenticator::new(HERE, -7);
+    add_passkey(&mut a, ADMIN_PASS, &mut device).await;
+    let signed = sign_for(&mut a, &device, "add").await;
+    let options = start_signed(&mut a, signed).await.json();
+    set_state(&env, policy::State::On);
+    let made = Authenticator::new(HERE, -7).create(&options);
+    let r = post_from(&mut a, HERE, LIST, made).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+}
+
+/// The button: takes a system administrator, and their own passkey for this.
+#[tokio::test]
+async fn turning_it_on_takes_a_signature() {
+    let env = setup_with(|c| c.login_max_fails = 1000);
+    passkeys_optional(&env);
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let mut device = Authenticator::new(HERE, -7);
+    let (ben, bob) = (new_user(&mut a, "ben").await, new_user(&mut a, "bob").await);
+    grant_admin(&mut a, ("user", ben), ("system", None)).await;
+    grant_admin(&mut a, ("user", bob), ("storage", Some(sid))).await;
+
+    let r = post_from(&mut a, HERE, SIGN, json!({ "for": "turnon" })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "no passkey yet");
+    add_passkey(&mut a, ADMIN_PASS, &mut device).await;
+    let mut unproven = by_password(&env, "admin", ADMIN_PASS).await;
+    let (mut b, mut bens) = (
+        by_password(&env, "ben", PASS).await,
+        Authenticator::new(HERE, -7),
+    );
+    add_passkey(&mut b, PASS, &mut bens).await;
+    let (mut bobs, mut o) = (
+        Authenticator::new(HERE, -7),
+        by_password(&env, "bob", PASS).await,
+    );
+    add_passkey(&mut o, PASS, &mut bobs).await;
+
+    for body in [json!({}), json!({ "password": ADMIN_PASS })] {
+        let r = post_from(&mut a, HERE, POLICY, body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    }
+    let question = json!({ "for": "turnon" });
+    let his = bens.get(&post_from(&mut a, HERE, SIGN, question).await.json());
+    for (what, signed) in [
+        (
+            "for another passkey",
+            sign_for(&mut a, &device, "add").await,
+        ),
+        (
+            "in another session",
+            sign_for(&mut unproven, &device, "turnon").await,
+        ),
+        ("somebody else's", his),
+        ("asked by him", sign_for(&mut b, &bens, "turnon").await),
+    ] {
+        let r = post_from(&mut a, HERE, POLICY, signed).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(r.json()["error"], NOT_CHECKED, "{what}");
+    }
+    let signed = sign_for(&mut o, &bobs, "turnon").await;
+    let r = post_from(&mut o, HERE, POLICY, signed).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "of a storage only");
+    let signed = sign_for(&mut a, &device, "turnon").await;
+    let r = post_from(&mut Client::new(&env), HERE, POLICY, signed).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(a.get(POLICY).await.json()["state"], "off");
+    assert_eq!(state(&env), policy::State::Off);
+
+    // Any session will do, as the passkey signs; and that one is proven then.
+    let signed = sign_for(&mut unproven, &device, "turnon").await;
+    let r = post_from(&mut unproven, HERE, POLICY, signed).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(state(&env), policy::State::On);
+    assert_eq!(me(&mut unproven).await, told("yes", true));
+    assert_eq!(unproven.get(POLICY).await.json()["state"], "on");
+    let log = &unproven.get("/api/audit?limit=1").await.json()[0];
+    let entry = (&log["action"], &log["user_id"]);
+    assert_eq!(entry, (&json!("admin.passkey"), &json!(1)));
+    let r = Client::new(&env).login("admin", ADMIN_PASS).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+/// What counted when the request was let in no longer does when it is written.
+#[tokio::test]
+async fn turning_it_on_too_late() {
+    for sql in [
+        "DELETE FROM permissions WHERE principal_id=?",
+        "UPDATE user_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=?",
+    ] {
+        let env = setup();
+        passkeys_optional(&env);
+        let mut a = admin(&env).await;
+        let mut device = Authenticator::new(HERE, -7);
+        add_passkey(&mut a, ADMIN_PASS, &mut device).await;
+        let signed = sign_for(&mut a, &device, "turnon").await;
+        let signed = serde_json::from_value(signed).unwrap();
+        let auth = &env.state.auth;
+        let by = auth.jwt().verify(&a.cookies["ft_access"]).unwrap();
+        env.db.write_sync(|c| Ok(c.execute(sql, [1i64])?)).unwrap();
+        assert!(auth.turn_on_policy(HERE, &by, signed).await.is_err());
+        assert_eq!(state(&env), policy::State::Off, "{sql}");
+    }
 }
 
 /// Ordinary users, also those with `admin` on a storage, notice nothing.

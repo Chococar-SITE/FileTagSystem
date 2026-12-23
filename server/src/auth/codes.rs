@@ -126,7 +126,7 @@ impl Auth {
         let asked = hash.clone();
         self.if_valid(ip, self.db.read(move |c| find(c, &asked)))
             .await?;
-        let key = self.check_new_passkey(origin, &with.new, &to_use(&hash, origin))?;
+        let (key, _) = self.check_new_passkey(origin, &with.new, &[to_use(&hash, origin)])?;
         let (id, from) = (key.id.clone(), ip.to_string());
         let stored = self.db.write_tx(move |c| {
             let (uid, adds) = find(c, &hash)?;

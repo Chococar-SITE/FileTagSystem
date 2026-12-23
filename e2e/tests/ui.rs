@@ -3274,6 +3274,96 @@ fn one_time_codes_from_the_page() {
     ui.wait_count(".one-time", 1);
 }
 
+/// Administrators sign in only with a passkey: turned on with the button, and a
+/// second one made with the first.
+#[test]
+fn administrators_only_with_a_passkey() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let mut ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.login();
+    ui.go("/admin");
+    ui.see("要保護管理權限，請啟用兩步驟驗證。");
+    ui.base = server.base.replace("127.0.0.1", "localhost");
+    let device = ui.device();
+    ui.go("/");
+    ui.login();
+    assert_eq!(ui.count(".wizard"), 0, "not asked for one at localhost");
+    let user = serde_json::json!({"username": "ann", "password": "password-1"});
+    let ann = ui.api("POST", "/api/users", user)["id"].clone();
+    let rule = serde_json::json!({"principal_type": "user", "principal_id": ann,
+        "resource_type": "system", "grant": {"admin": true}});
+    ui.api("POST", "/api/permissions", rule);
+    ui.go("/admin");
+    ui.see("要啟用或發出一次性代碼，請先到「我的帳號」");
+    ui.see("之後需要您給一次性代碼的管理員：ann。");
+    let button = ".turn-on";
+    assert_eq!(ui.count(button), 0);
+    ui.nav("/account");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+
+    let focus = "document.activeElement.innerText";
+    ui.nav("/admin");
+    ui.finger(&device, false);
+    ui.click_text("button", "啟用");
+    ui.see("也沒有啟用");
+    ui.wait_text(focus, "啟用");
+    ui.finger(&device, true);
+    ui.click_text("button", "啟用");
+    ui.see("已啟用：系統管理員只能用 Passkey 登入");
+    ui.wait_count(button, 0);
+    ui.wait_text(focus, "系統管理員的 Passkey");
+
+    // The password no longer does; the passkey does.
+    ui.click_text("button", "登出");
+    ui.see("系統管理員請用 Passkey 登入。");
+    ui.fill("input[autocomplete=username]", "admin");
+    ui.fill("input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "登入");
+    ui.see("帳號或密碼錯誤");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., '管理')]");
+    ui.go("/admin?tab=audit");
+    ui.see("系統管理員只能用 Passkey 登入");
+
+    // This device has one already: another is used, but only for the new one.
+    ui.go("/account");
+    ui.see("只有一個 Passkey");
+    assert_eq!(ui.count(".passkeys input[type=password]"), 0);
+    ui.click_text("button", "以 Passkey 確認");
+    ui.see("已確認。");
+    ui.wait_text(focus, "建立新的 Passkey");
+    ui.click_text("button", "建立新的 Passkey");
+    ui.see("已經有這個帳號的 Passkey");
+    let remove = WebAuthn::RemoveVirtualAuthenticator {
+        authenticator_id: device,
+    };
+    ui.tab.call_method(remove).unwrap();
+    ui.device();
+    ui.fill(".passkeys form label:first-child input", "第二個");
+    ui.click_text("button", "建立新的 Passkey");
+    ui.wait_count(".passkeys tbody tr", 2);
+    ui.xpath("//button[contains(., '以 Passkey 確認')]");
+    let text = ui.text_of("document.body.innerText");
+    assert!(!text.contains("只有一個 Passkey"), "{text}");
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., '管理')]");
+
+    // Signed in before with the password, at the other address.
+    ui.base = server.base.clone();
+    ui.go("/");
+    ui.see("系統管理員要用 Passkey 才能管理。");
+    ui.click_text("button", "登出");
+    ui.see("這個網址不行");
+}
+
 impl Ui {
     /// Adds a device for passkeys to the browser, in use and unlocked.
     fn device(&self) -> String {

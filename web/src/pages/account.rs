@@ -3,13 +3,16 @@
 
 use crate::api;
 use crate::app::{notice, Session};
-use crate::focus::{focus_in, pass_focus};
+use crate::focus::{focus_in, focus_lost, focus_on, pass_focus};
 use crate::latest::latest;
+use crate::pages::admin_passkey::works_here;
+use crate::pages::sleep;
 use crate::passkey::{self, Failed, WhileHere};
-use filetag_shared::{AdminProof, PasskeyInfo, PasskeyStart, SessionInfo, TwoFaSetup};
+use filetag_shared::{AdminProof, PasskeyInfo, PasskeyStart, SessionInfo, SignFor, TwoFaSetup};
 use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use serde_json::Value;
 
 #[component]
 pub fn AccountPage() -> impl IntoView {
@@ -205,6 +208,8 @@ fn QrCode(data: String) -> impl IntoView {
 
 /// Makes a passkey for the account that is signed in; then `made`. `failed`
 /// hears of an attempt that led to none, and whether that was in the browser.
+/// Where administrators need a passkey, one they have takes the place of the
+/// password. That is a step of its own: browsers may want a click for each.
 #[component]
 pub(super) fn PasskeyForm(made: Callback<()>, failed: Callback<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
@@ -213,19 +218,66 @@ pub(super) fn PasskeyForm(made: Callback<()>, failed: Callback<bool>) -> impl In
     let name = RwSignal::new(device_label(device.as_deref()));
     let password = RwSignal::new(String::new());
     let code = RwSignal::new(String::new());
+    let with_passkey = move || session.admin_passkey.get() == AdminProof::Yes;
+    // What to ask the browser for, once that has been confirmed.
+    let confirmed = RwSignal::new(None::<Value>);
     let busy = RwSignal::new(false);
     let here = WhileHere::new();
+    let confirm = move || {
+        busy.set(true);
+        let signal = here.with_value(WhileHere::signal);
+        spawn_local(async move {
+            let done = async {
+                let question = api::ask_to_sign(&SignFor::Add).await?;
+                Ok(match passkey::sign(&question, signal).await {
+                    Ok(signed) => {
+                        let signed = Some(signed);
+                        let who = PasskeyStart {
+                            signed,
+                            ..Default::default()
+                        };
+                        Ok(api::ask_for_new_passkey(&who).await?)
+                    }
+                    Err(failed) => Err(failed),
+                })
+            };
+            let done: api::ApiResult<_> = done.await;
+            // The page is gone.
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match done {
+                Ok(Ok(question)) => confirmed.set(Some(question)),
+                Ok(Err(Failed::Because(why))) => notice.err(why),
+                Ok(Err(Failed::Cancelled)) => {}
+                Err(e) => notice.err(e),
+            }
+            // The button could not keep the focus while it was off.
+            sleep(0).await;
+            if focus_lost() {
+                focus_on(".passkeys .narrow .primary");
+            }
+        });
+    };
     let add = move |ev: SubmitEvent| {
         ev.prevent_default();
+        let ready = confirmed.get_untracked();
+        if untrack(with_passkey) && ready.is_none() {
+            return confirm();
+        }
         busy.set(true);
         let who = PasskeyStart {
             password: password.get_untracked(),
             code: code.get_untracked().trim().into(),
+            signed: None,
         };
         let (name, signal) = (name.get_untracked(), here.with_value(WhileHere::signal));
         spawn_local(async move {
             let done = async {
-                let question = api::ask_for_new_passkey(&who).await?;
+                let question = match ready {
+                    Some(question) => question,
+                    None => api::ask_for_new_passkey(&who).await?,
+                };
                 // Used up, whatever comes now.
                 let _ = code.try_set(String::new());
                 Ok(match passkey::make(&question, name, signal).await {
@@ -235,6 +287,10 @@ pub(super) fn PasskeyForm(made: Callback<()>, failed: Callback<bool>) -> impl In
             };
             let done: api::ApiResult<_> = done.await;
             let _ = busy.try_set(false);
+            // Still good after an attempt that ended in the browser.
+            if !matches!(done, Ok(Err(_))) {
+                let _ = confirmed.try_set(None);
+            }
             match done {
                 Ok(Ok(())) => {
                     notice.ok("已新增 Passkey，下次可以用它登入");
@@ -260,15 +316,24 @@ pub(super) fn PasskeyForm(made: Callback<()>, failed: Callback<bool>) -> impl In
         <form class="stack narrow" on:submit=add>
             <label>"名稱（方便之後辨認）"<input required maxlength="200"
                 prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
-            <label>"目前密碼"<input type="password" autocomplete="current-password" required
-                prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
-            {move || session.twofa.get().then(|| view! {
-                <label>"兩步驟驗證碼（或備用碼）"<input autocomplete="one-time-code" autocapitalize="none" required
-                    prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/></label>
-            })}
-            <p class="hint">"以第三方登入建立、沒有密碼的帳號，要先請管理員設定密碼。"</p>
+            <Show when=move || !with_passkey()>
+                <label>"目前密碼"<input type="password" autocomplete="current-password" required
+                    prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
+                {move || session.twofa.get().then(|| view! {
+                    <label>"兩步驟驗證碼（或備用碼）"<input autocomplete="one-time-code" autocapitalize="none" required
+                        prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/></label>
+                })}
+                <p class="hint">"以第三方登入建立、沒有密碼的帳號，要先請管理員設定密碼。"</p>
+            </Show>
+            <p class="hint" role="status">{move || confirmed.with(Option::is_some).then_some(
+                "已確認。現在建立新的 Passkey，瀏覽器會問要放在哪個裝置。")}</p>
             <div><button class="btn primary" type="submit" disabled=move || busy.get()>
-                {move || if busy.get() { "請依瀏覽器的指示操作…" } else { "新增 Passkey" }}
+                {move || match (busy.get(), with_passkey(), confirmed.with(Option::is_some)) {
+                    (true, ..) => "請依瀏覽器的指示操作…",
+                    (_, false, _) => "新增 Passkey",
+                    (_, true, false) => "以 Passkey 確認",
+                    (_, true, true) => "建立新的 Passkey",
+                }}
             </button></div>
         </form>
     }
@@ -288,6 +353,11 @@ fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
         Some(Ok(new)) => new,
         _ => old.cloned().unwrap_or_default(),
     });
+    // There is none here to confirm a further one with.
+    let not_from_here = move || {
+        session.admin_passkey.get() == AdminProof::Yes
+            && list.with(|l| !l.is_empty() && !works_here(l))
+    };
     view! {
         <div class="card stack passkeys">
             <h3 tabindex="-1">"Passkey"</h3>
@@ -315,8 +385,11 @@ fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
             {match passkey::unavailable() {
                 Some(why) => view! { <p>{why}</p> }.into_any(),
                 None => view! {
+                    <Show when=not_from_here>
+                        <p>"要新增這個網址的 Passkey，請在您已經有 Passkey 的網址，到「管理 → 使用者」為自己發出一次性代碼。"</p>
+                    </Show>
                     // The banner says what to do instead.
-                    <Show when=move || session.admin_passkey.get() != AdminProof::Needed>
+                    <Show when=move || session.admin_passkey.get() != AdminProof::Needed && !not_from_here()>
                         <PasskeyForm made=Callback::new(move |()| { version.try_update(|v| *v += 1); }) failed=Callback::new(|_| ())/>
                     </Show>
                 }.into_any(),

@@ -3,19 +3,33 @@
 //! there is one the password is as good as ever, so nothing is lost by passing.
 
 use super::account::PasskeyForm;
+use super::admin_passkey::{here, works_here};
+use crate::api;
 use crate::app::{notice, Session};
+use filetag_shared::AdminPasskey;
 use leptos::prelude::*;
+use leptos::task::spawn_local;
 use leptos_router::hooks::use_navigate;
 
 /// What it means that administrators sign in only with a passkey, for whoever
-/// is about to bring that into force from this address.
+/// is about to bring that into force from this address. `admins`: all there are.
 #[component]
-pub fn WhatChanges() -> impl IntoView {
-    let here = window().location().origin().unwrap_or_default();
+pub fn WhatChanges(#[prop(into)] admins: Signal<Vec<AdminPasskey>>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let without = move || {
+        let me = session.user.with(|u| u.as_ref().map(|u| u.id));
+        let mut names = admins.get();
+        names.retain(|a| Some(a.id) != me && !works_here(&a.passkeys));
+        let names: Vec<_> = names.into_iter().map(|a| a.username).collect();
+        (!names.is_empty()).then(|| names.join("、"))
+    };
     view! {
-        <p>"從現在起，系統管理員只能用 Passkey 登入，也才能管理本站。您的帳號只能在 "<b>{here}</b>
+        <p>"從現在起，系統管理員只能用 Passkey 登入，也才能管理本站。您的帳號只能在 "<b>{here()}</b>
             " 用 Passkey 登入；密碼、GitHub、Google，以及用 http 或 IP 位址開啟時都不行。\
              電視、舊平板等不能用 Passkey 的裝置，請另外建立一個一般帳號。"</p>
+        {move || without().map(|names| view! {
+            <p>"還沒有這個網址的 Passkey，之後需要您給一次性代碼的管理員："<b>{names}</b>"。"</p>
+        })}
     }
 }
 
@@ -26,6 +40,13 @@ pub fn FirstPasskeyPage(skipped: RwSignal<bool>) -> impl IntoView {
     let navigate = use_navigate();
     // Whether the last attempt failed, and in the browser.
     let failed = RwSignal::new(None::<bool>);
+    let admins = RwSignal::new(Vec::new());
+    spawn_local(async move {
+        // Without an answer it stays with the rest of the text.
+        if let Ok(answer) = api::admin_passkeys().await {
+            let _ = admins.try_set(answer.admins);
+        }
+    });
     let made = Callback::new(move |()| {
         navigate("/account", Default::default());
         skipped.set(true);
@@ -34,7 +55,7 @@ pub fn FirstPasskeyPage(skipped: RwSignal<bool>) -> impl IntoView {
         <main class="wizard-wrap">
             <div class="card wizard">
                 <h1>"先建立您的 Passkey"</h1>
-                <WhatChanges/>
+                <WhatChanges admins=admins/>
                 <PasskeyForm made=made failed=Callback::new(move |browser| failed.set(Some(browser)))/>
                 <div role="status">
                     {move || (failed.get() == Some(true)).then_some(

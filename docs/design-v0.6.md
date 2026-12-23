@@ -1135,7 +1135,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 **驗證**(任何一步不符就拒絕;原因只寫進伺服器的 log):
 
 - `type`、`origin` 完全相同、不在其他網站的框架內、`rpIdHash`、使用者在場(UP)**且已驗證身分(UV)**、備份旗標一致且與新增時相同。
-- 挑戰值:128 位元亂數與到期時間(5 分鐘),加上綁定用途的 HMAC。登入用的綁定網址;新增用的另綁定帳號、工作階段與 session epoch;已登入者以 Passkey 同意某件事時(`SignFor`),再綁定是哪一件事與對象。伺服器只記住「已用過」的,所以大量索取挑戰值不會佔用記憶體;每個只能成功一次,伺服器重新啟動後全部失效。
+- 挑戰值:128 位元亂數與到期時間(5 分鐘),加上綁定用途的 HMAC。登入用的綁定網址;新增用的另綁定帳號、工作階段與 session epoch,以及憑什麼獲准(密碼或 Passkey);已登入者以 Passkey 同意某件事時(`SignFor`),再綁定是哪一件事與對象。伺服器只記住「已用過」的,所以大量索取挑戰值不會佔用記憶體;每個只能成功一次,伺服器重新啟動後全部失效。
 - 新增:演算法必須是我們提供的(依序為 ML-DSA-44 / -65 / -87、EdDSA(Ed25519)、ES256(P-256),沒有 RSA)、公開金鑰有效、credential id 為 16–1023 位元組且不重複。Attestation 為 `none`,不看也不評斷裝置種類。
 - 登入:user handle 屬於該帳號(已登入者的簽章可以沒有:那時指定了 credential id,有些裝置就不回傳,但 Passkey 必須是他自己的)、簽章正確、簽章計數比上次大(一直是 0 的除外)。
 - CBOR 只接受 WebAuthn 用到的部分:長度固定、最短編碼、沒有重複的鍵、最多 4 層。
@@ -1157,10 +1157,10 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 - **只有 `new` → `on` 看網址**:README 請大家先開啟 `http://localhost:8080`,那裡建立的 Passkey 在別處無效,之後的 https 網址卻會拒絕密碼。假稱是別的網址沒有好處,因為那仍然需要密碼。
 - **先建立 Passkey 的頁面**只由網頁要求(伺服器上密碼還有效,沒有損失)。失敗或取消後說明可能的原因,並可「這次先略過」,直到重新載入;否則憑證不受信任的網站會走不下去。
-- **啟用的按鈕**每次都要以自己的 Passkey 簽章,並在寫入 `on` 的同一筆交易再確認仍是系統管理員。
+- **啟用的按鈕**每次都要以自己的 Passkey 簽章,並在寫入 `on` 的同一筆交易再確認仍登入、仍是系統管理員。啟用前,按鈕與先建立 Passkey 的頁面都以同一段文字說明會改變什麼,並列出還沒有這個網址的 Passkey、之後需要一次性代碼的管理員。
 - **登入**:有 Passkey 的系統管理員,正確的密碼與錯誤的得到同樣的回答,也同樣計入失敗次數,否則看得出密碼是對的。GitHub 與 Google 同樣拒絕;建立工作階段的交易再檢查一次,所以之前停在第二步的登入也不行。登入頁固定說明管理員要怎麼登入。
 - **沒有證明過 Passkey 的工作階段**(啟用前就登入的、之後才成為管理員的)仍可做一般的事,`admin` 不算數。只由 `Principal::admin_needs` 決定。查詢別人的有效權限與執行標籤規則時,有 Passkey 就算證明過。
-- **新增 Passkey** 只憑密碼不行,否則偷到密碼就能成為管理員:要以現有的 Passkey 簽章(每次都要),還沒有的用一次性代碼。存入時再檢查一次,所以啟用前開始、之後才完成的也會拒絕。最後一個 Passkey 不能移除。
+- **新增 Passkey** 只憑密碼不行,否則偷到密碼就能成為管理員:要以現有的 Passkey 簽章(每次都要),還沒有的用一次性代碼。存入時再檢查一次,所以啟用前以密碼開始、之後才完成的也會拒絕。網頁上是兩個步驟,各按一次:先確認,再建立。最後一個 Passkey 不能移除。
 - **變更密碼**保留工作階段的證明,不會產生新的。
 - **回到密碼**只有終端機的 `recover-admin --password`,沒有開關或環境變數。
 - 已知的限制:一般帳號在成為管理員**之前**被別人加上的 Passkey,之後也算數。「系統管理員的 Passkey」列出每個人全部的 Passkey;一次性代碼會移除原有的。
@@ -1186,7 +1186,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 |---|---|---|
 | `recover-admin [帳號]` | 新密碼 | 一次性代碼,在網站的 `/passkey` 輸入;密碼不變,它本來就不能用來管理 |
 | `recover-admin [帳號] [網址]` | 新密碼與代碼,附連結與 QR code | 代碼,附連結與 QR code |
-| `recover-admin --password [帳號]` | 新密碼 | 新密碼,並回到未啟用。**其他**系統管理員的密碼換成沒有人知道的、登出並列出名稱:很久沒有用的密碼可能早已外流 |
+| `recover-admin --password [帳號]` | 新密碼 | 新密碼,並回到未啟用。**其他**系統管理員(包括停用的)的密碼換成沒有人知道的、登出並列出名稱:很久沒有用的密碼可能早已外流 |
 
 **第二個網址或換網域**:Passkey 只在建立時的網址有效。搬走之前,先在原本的網址為自己發一個一次性代碼,到新的網址使用,兩邊的 Passkey 都保留。沒有事先準備時用終端機,再為其他管理員發代碼。電視、舊平板與區域網路裡的 http 請用另一個一般帳號。
 
@@ -1376,9 +1376,9 @@ POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.crede
 POST   /api/auth/passkey/login          以 Passkey 登入
 POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
 POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
-POST   /api/auth/passkey/sign/start     已登入者以 Passkey 同意一件事的第一步    body: { for: "code", user }（給 `user` 的一次性代碼）;回傳 `navigator.credentials.get` 的選項,限自己在這個網址的 Passkey,沒有時回 409
+POST   /api/auth/passkey/sign/start     已登入者以 Passkey 同意一件事的第一步    body: { for: "code", user }（給 `user` 的一次性代碼）、{ for: "add" }（新增自己的 Passkey）或 { for: "turnon" }（啟用「系統管理員只能用 Passkey 登入」）;回傳 `navigator.credentials.get` 的選項,限自己在這個網址的 Passkey,沒有時回 409
 GET    /api/auth/passkeys               列出自己的 Passkey
-POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附簽章 `signed`（§6.5），否則 403
+POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附 `for: "add"` 的簽章 `signed`（§6.5），否則 403
 POST   /api/auth/passkeys               新增（名稱與瀏覽器的回答）
 PUT    /api/auth/passkeys/:id           改名
 DELETE /api/auth/passkeys/:id           移除，並登出其他裝置
@@ -1514,11 +1514,11 @@ GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位�
 GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章用)
 PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者;兩種重設也移除其 Passkey)
 POST   /api/users/:id/passkey-code        發出一次性代碼(§6.5)→ 201 {code};body 為上述 `for: "code"` 的簽章;雙方都須是啟用中的系統管理員
-GET    /api/admin-passkey                 啟用中的系統管理員與其 Passkey(系統管理員)
+GET    /api/admin-passkey                 { state: `off`、`new` 或 `on`, admins: 啟用中的系統管理員與其 Passkey }(系統管理員)
+POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入(§6.5)→ 204;body 為上述 `for: "turnon"` 的簽章(系統管理員)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
 GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
-POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入;附呼叫者的簽章(§6.5)。`GET` 另回傳 `state`:`off`、`new` 或 `on`
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
 GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=

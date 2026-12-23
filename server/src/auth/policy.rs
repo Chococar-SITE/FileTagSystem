@@ -4,24 +4,15 @@
 //! `Origin` and `Host` are whatever a client likes to send. `admin` on a
 //! storage or folder has nothing to do with it.
 
-use super::{get_user, revoke_sessions, set_password_hash};
+use super::{list_users, revoke_sessions, set_password_hash};
 use crate::audit;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
-use crate::perm::{is_system_admin, system_admins};
+use crate::perm::is_system_admin;
 use rusqlite::OptionalExtension;
 
-/// `settings.admin_passkey`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    /// No row: installations from before there was this.
-    Off,
-    /// A new installation: as `Off`, but the page asks for the passkey first,
-    /// and the first one turns it on (see [`passkey_stored`]).
-    New,
-    /// In force.
-    On,
-}
+/// `settings.admin_passkey`; no row is `Off`. For `New` see [`passkey_stored`].
+pub use filetag_shared::AdminPolicy as State;
 
 /// [`in_force`] as part of a statement.
 pub(crate) const IN_FORCE: &str =
@@ -68,7 +59,7 @@ pub fn turn_on(c: &Connection, by: i64) -> Result<()> {
 /// The way back, from the terminal only: administrators sign in with their
 /// passwords again. If it was in force, only `keep` can. A password that has
 /// opened nothing for long may have leaked long ago, so the others get one that
-/// nobody knows (`hash`). Returns their names.
+/// nobody knows (`hash`), also those who are deactivated now. Returns their names.
 pub fn turn_off(c: &Connection, keep: i64, hash: &str) -> Result<Vec<String>> {
     let before = state(c)?;
     if before == State::Off {
@@ -79,10 +70,12 @@ pub fn turn_off(c: &Connection, keep: i64, hash: &str) -> Result<Vec<String>> {
     audit::log(c, None, audit::ADMIN_PASSKEY, None, None, detail)?;
     let mut names = Vec::new();
     if before == State::On {
-        for uid in system_admins(c)?.into_iter().filter(|uid| *uid != keep) {
-            set_password_hash(c, uid, hash)?;
-            revoke_sessions(c, uid)?;
-            names.push(get_user(c, uid)?.username);
+        for user in list_users(c)?.into_iter().filter(|u| u.id != keep) {
+            if is_system_admin(c, user.id)? {
+                set_password_hash(c, user.id, hash)?;
+                revoke_sessions(c, user.id)?;
+                names.push(user.username);
+            }
         }
     }
     Ok(names)

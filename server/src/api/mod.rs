@@ -364,7 +364,10 @@ pub fn router(state: AppState) -> Router {
             delete(admin::delete_user).put(admin::update_user),
         )
         .route("/users/{id}/passkey-code", post(passkeys::make_code))
-        .route("/admin-passkey", get(passkeys::of_admins))
+        .route(
+            "/admin-passkey",
+            get(passkeys::of_admins).post(passkeys::turn_on),
+        )
         .route("/groups", get(admin::list_groups).post(admin::create_group))
         .route("/groups/{id}", delete(admin::delete_group))
         .route(

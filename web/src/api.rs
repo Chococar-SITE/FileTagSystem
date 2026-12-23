@@ -279,6 +279,11 @@ pub async fn admin_passkeys() -> ApiResult<AdminPasskeys> {
     json(M::Get, "/api/admin-passkey", None).await
 }
 
+/// Administrators sign in only with a passkey from now on.
+pub async fn need_admin_passkey(signed: &PasskeyAssertion) -> ApiResult<()> {
+    empty(M::Post, "/api/admin-passkey", to_value(signed)).await
+}
+
 pub async fn passkeys() -> ApiResult<Vec<PasskeyInfo>> {
     json(M::Get, "/api/auth/passkeys", None).await
 }
