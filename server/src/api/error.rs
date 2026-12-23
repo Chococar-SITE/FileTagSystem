@@ -39,6 +39,7 @@ impl IntoResponse for ApiError {
             Error::Locked => {
                 error_response(S::TOO_MANY_REQUESTS, "too many attempts, try again later")
             }
+            Error::Busy => error_response(S::TOO_MANY_REQUESTS, "rate limit exceeded"),
             Error::Moving => error_response(S::SERVICE_UNAVAILABLE, filetag_shared::MOVING),
             Error::NotAnswering => {
                 error_response(S::SERVICE_UNAVAILABLE, filetag_shared::NOT_ANSWERING)
