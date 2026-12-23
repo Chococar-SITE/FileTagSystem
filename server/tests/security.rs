@@ -1591,7 +1591,11 @@ async fn one_client_cannot_fill_the_queue_for_signing_in() {
         let mut c = Client::new(&env);
         c.cookies = signed_in.cookies.clone();
         tries.spawn(async move {
-            let from = [("x-forwarded-for", ip)];
+            let from = [
+                ("x-forwarded-for", ip),
+                ("host", "files.example"),
+                ("origin", "https://files.example"),
+            ];
             (ip, c.req(Method::POST, uri, Some(body), &from).await.status)
         });
     };
@@ -1602,8 +1606,10 @@ async fn one_client_cannot_fill_the_queue_for_signing_in() {
     start("/api/auth/login", right, "10.0.0.2");
     // The same queue.
     let change = json!({"current": "wrong", "new": "password-1"});
-    for _ in 0..6 {
+    let add = json!({"password": "wrong"});
+    for _ in 0..3 {
         start("/api/auth/password", change.clone(), "10.0.0.3");
+        start("/api/auth/passkeys/start", add.clone(), "10.0.0.3");
     }
     let done = tries.join_all().await;
     let count = |ip, status| done.iter().filter(|d| **d == (ip, status)).count();

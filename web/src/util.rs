@@ -150,6 +150,15 @@ pub fn zh_error(msg: &str) -> String {
             "至少要保留一位啟用中的系統管理員"
         }
         "at least one filter is required" => "請至少選一個條件",
+        "at most 20 passkeys per account" => {
+            "一個帳號最多 20 個 Passkey，請先移除不再使用的"
+        }
+        "passkeys need https and a name instead of an IP address" => {
+            "Passkey 需要以 https 與網域名稱開啟本站，不能用 IP 位址"
+        }
+        "the passkey could not be checked; try again" => "無法確認這個 Passkey，請再試一次",
+        "this passkey exists already" => "這個 Passkey 已經登記過了",
+        "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
         "at most 200 excluded names" => "略過的名稱最多 200 個",
         "at most 20 filters" => "條件最多 20 個，請先移除幾個",
         "at most 50 changes per batch" => "一次最多套用或移除 50 個標籤",
@@ -252,6 +261,27 @@ pub fn zh_error(msg: &str) -> String {
         "the storage's folder is not available" => {
             "找不到這個儲存空間的根目錄（磁碟沒有掛載，或資料夾已被移走？）"
         }
+        "the NAS cannot be reached" => "目前連不上 NAS（可能關機、休眠或網路不通），請稍後再試",
+        "the NAS refused the account or its password" => {
+            "NAS 不接受這個帳號或密碼。請管理員到「管理 → 儲存空間」檢查設定"
+        }
+        "the NAS's name cannot be found" => "找不到這個名稱的 NAS，可以改填它的 IP 位址",
+        "the NAS's address is missing or invalid" => "請檢查 NAS 的位址與連接埠",
+        "this address may not be used for a storage" => {
+            "不能使用這個位址：它指向伺服器自己，或雲端主機的內部服務"
+        }
+        "no protected connection to the NAS is possible (SMB 2 or later)" => {
+            "無法與 NAS 建立受保護的連線，請確認它開啟了 SMB 2 以上的版本"
+        }
+        "the NAS has no share of this name" => "NAS 上沒有這個名稱的分享",
+        "the account may not open this share" => "這個帳號沒有開啟這個分享的權限",
+        "the share's name is missing or invalid" => "請檢查分享的名稱",
+        "the NAS account is missing or invalid" => "請檢查 NAS 的帳號與網域",
+        "enter the password of the NAS account" => "請輸入 NAS 帳號的密碼",
+        "another program is using this file" => "別的程式正在使用這個檔案，請稍後再試",
+        "this folder has too many items" => "這個資料夾的項目太多，無法顯示",
+        "the type of a storage cannot be changed" => "儲存空間的類型不能變更",
+        "videos on this storage cannot be converted" => "NAS 上的影片無法由伺服器轉檔",
         "the storage folder is empty; nothing was marked missing" => {
             "根目錄是空的（磁碟沒有掛載？），因此沒有把任何項目標為遺失"
         }

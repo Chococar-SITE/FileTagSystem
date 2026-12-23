@@ -23,6 +23,7 @@ tower-http = { version = "0.7", features = ["fs", "catch-panic", "compression-br
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 socket2 = "0.6"
+smb2 = "0.45"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -41,6 +42,8 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider"] }
 # AWS-LC, for the post-quantum key exchange (`tls.rs`); `ring` has none.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The same library, for the signatures of passkeys (`auth/webauthn.rs`).
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 webpki-roots = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 hayro = "0.10"
@@ -65,6 +68,9 @@ tikv-jemallocator = "0.7"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
+# A NAS for the tests: another implementation than `smb2` above.
+smb-server = "0.12"
+async-trait = "0.1"
 http-body-util = "0.1"
 libc = "0.2"
 tokio = { version = "1", features = ["test-util"] }

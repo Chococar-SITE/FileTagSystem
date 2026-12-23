@@ -99,6 +99,61 @@ pub struct PasswordChange {
     pub new: String,
 }
 
+/// A passkey of the current user (§6.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    pub id: i64,
+    pub name: String,
+    /// The only address it works at, like `https://files.example`.
+    pub origin: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+/// Before a passkey is added: who is asking?
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PasskeyStart {
+    pub password: String,
+    /// Of the second factor, if that is on.
+    #[serde(default)]
+    pub code: String,
+}
+
+/// What the browser made. The binary parts are base64url without padding, here
+/// and in [`PasskeyAssertion`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewPasskey {
+    pub name: String,
+    pub client_data: String,
+    pub attestation: String,
+}
+
+/// What a passkey has signed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PasskeyAssertion {
+    pub id: String,
+    pub client_data: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: String,
+}
+
+/// The name that passkeys made at `origin` belong to (the relying party id).
+/// `None` where browsers allow none: with http, except on this very computer,
+/// and with an IP address instead of a name.
+pub fn passkey_domain(origin: &str) -> Option<&str> {
+    let (scheme, address) = origin.split_once("://")?;
+    let host = match address.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => address,
+    };
+    let secure = scheme == "https" || (scheme, host) == ("http", "localhost");
+    // One in brackets is IPv6.
+    let ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
+    (secure && !ip && !host.is_empty()).then_some(host)
+}
+
 // ── administration (§6.3, §7.5, §8.8) ────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -203,6 +258,25 @@ pub struct Storage {
     /// When the last full scan completed (RFC 3339), if ever.
     #[serde(default)]
     pub last_scan_at: Option<String>,
+    /// For type `smb`; only system administrators get it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<SmbSettings>,
+}
+
+/// A folder in a share of a NAS, and the account that may read it. Its password
+/// is only ever sent to the server ([`StorageInput::password`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SmbSettings {
+    /// Name or address.
+    pub host: String,
+    pub port: u16,
+    pub share: String,
+    /// In the share; empty for all of it.
+    #[serde(default)]
+    pub folder: String,
+    pub username: String,
+    #[serde(default)]
+    pub domain: String,
 }
 
 /// Per-storage scan settings (§3.1).
@@ -257,6 +331,11 @@ pub struct StorageInput {
     pub root_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<SmbSettings>,
+    /// Of the NAS account in `smb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 /// Starts a scan; `path` limits it to one folder (and below).
@@ -752,6 +831,8 @@ pub struct Facets {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchQuery {
     pub storage_id: Option<i64>,
+    /// Words that must all be in the name of the file or folder.
+    pub name: String,
     pub filters: Vec<SearchFilter>,
     pub inherit: bool,
     pub limit: Option<i64>,
@@ -759,11 +840,22 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
+    /// The most characters of a name to look for.
+    pub const MAX_NAME: usize = 100;
+
+    /// Without any condition there is nothing to search for.
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty() && self.name.is_empty()
+    }
+
     /// Encodes as `filters[i][field_type_id]=…` query pairs (§8.7).
     pub fn to_pairs(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         if let Some(s) = self.storage_id {
             out.push(("storage_id".into(), s.to_string()));
+        }
+        if !self.name.is_empty() {
+            out.push(("name".into(), self.name.clone()));
         }
         if let Some(l) = self.limit {
             out.push(("limit".into(), l.to_string()));
@@ -802,6 +894,7 @@ impl SearchQuery {
         };
         let mut q = SearchQuery {
             storage_id: num("storage_id"),
+            name: map.get("name").map_or("", |n| n.trim()).to_string(),
             limit: num("limit"),
             cursor: num("cursor"),
             inherit: matches!(map.get("inherit"), Some(&"1") | Some(&"true")),
@@ -852,6 +945,8 @@ pub enum Transcode {
     /// It has no (working) GPU or ffmpeg.
     #[default]
     Unavailable,
+    /// It can, but only from a storage on its own disks.
+    Remote,
     /// It can, but the caller lacks the right.
     Denied,
     Allowed,
@@ -991,6 +1086,7 @@ mod tests {
     fn search_query_round_trip() {
         let q = SearchQuery {
             storage_id: Some(2),
+            name: "50%_ 舟".into(),
             filters: vec![
                 SearchFilter {
                     field_type_id: 1,
@@ -1029,6 +1125,7 @@ mod tests {
             created_at: "t".into(),
             scan: ScanSettings::default(),
             last_scan_at: None,
+            smb: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["type"], "local");
@@ -1057,5 +1154,27 @@ mod tests {
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["id"], 1);
         assert_eq!(v["field_type_name"], "t");
+    }
+
+    #[test]
+    fn where_passkeys_work() {
+        for (origin, want) in [
+            ("https://files.example", Some("files.example")),
+            ("https://files.example:8443", Some("files.example")),
+            ("https://nas", Some("nas")),
+            ("http://localhost:8080", Some("localhost")),
+            ("https://localhost", Some("localhost")),
+            ("http://files.example", None),
+            ("http://localhost.example", None),
+            ("http://127.0.0.1:8080", None),
+            ("https://192.168.1.5", None),
+            ("https://192.168.1.5:8443", None),
+            ("https://[::1]:8443", None),
+            ("https://[2001:db8::1]", None),
+            ("https://", None),
+            ("null", None),
+        ] {
+            assert_eq!(passkey_domain(origin), want, "{origin}");
+        }
     }
 }

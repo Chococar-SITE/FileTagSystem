@@ -358,6 +358,12 @@ fn parse_search(pairs: &[(String, String)]) -> Result<SearchQuery> {
     if q.filters.len() > MAX_FILTERS {
         return Err(Error::invalid(format!("at most {MAX_FILTERS} filters")));
     }
+    // Each word may cost a look at every file.
+    let most = SearchQuery::MAX_NAME;
+    if q.name.chars().count() > most {
+        let what = format!("search for a name of at most {most} characters");
+        return Err(Error::invalid(what));
+    }
     Ok(q)
 }
 
@@ -398,22 +404,14 @@ pub async fn search(
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> ApiResult<axum::Json<SearchResponse>> {
     let q = parse_search(&pairs)?;
-    if q.filters.is_empty() {
+    if q.is_empty() {
         return Err(Error::invalid("at least one filter is required").into());
     }
     search_scope(&state, &p, &q).await?;
     let resp = state
         .db
         .read(move |c| {
-            let (hits, next) = search::search(
-                c,
-                q.storage_id,
-                &q.filters,
-                q.inherit,
-                q.limit.unwrap_or(50),
-                q.cursor.unwrap_or(0),
-                &mut readable(c, &p, q.storage_id)?,
-            )?;
+            let (hits, next) = search::search(c, &q, &mut readable(c, &p, q.storage_id)?)?;
             let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
             let mut chips = tags::direct_chips(c, &ids)?;
             let results = hits
@@ -450,16 +448,7 @@ pub async fn facets(
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;
     let facets = state
         .db
-        .read(move |c| {
-            search::facets(
-                c,
-                q.storage_id,
-                &q.filters,
-                q.inherit,
-                per_field,
-                &mut readable(c, &p, q.storage_id)?,
-            )
-        })
+        .read(move |c| search::facets(c, &q, per_field, &mut readable(c, &p, q.storage_id)?))
         .await?;
     Ok(axum::Json(facets))
 }

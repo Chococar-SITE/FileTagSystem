@@ -8,6 +8,7 @@ use crate::clock::{self, OffsetDateTime};
 use crate::config::Config;
 use crate::db::Db;
 use crate::ingest::Jobs;
+use crate::storage::Shares;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,15 +18,15 @@ const TICK: Duration = Duration::from_secs(5 * 60);
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// Runs forever; spawn it once.
-pub async fn run(db: Db, jobs: Jobs, cfg: Arc<Config>) {
+pub async fn run(db: Db, jobs: Jobs, shares: Arc<Shares>, cfg: Arc<Config>) {
     let mut tick = tokio::time::interval(TICK);
     let (mut last_evict, mut last_purge, mut last_backup) =
         (None::<Instant>, None::<Instant>, None::<Instant>);
     loop {
         tick.tick().await;
-        let (db2, jobs2) = (db.clone(), jobs.clone());
-        match tokio::task::spawn_blocking(move || start_due_scans(&db2, &jobs2, clock::now())).await
-        {
+        let (db2, jobs2, shares2) = (db.clone(), jobs.clone(), shares.clone());
+        let start = move || start_due_scans(&db2, &jobs2, &shares2, clock::now());
+        match tokio::task::spawn_blocking(start).await {
             Ok(Ok(n)) if n > 0 => tracing::info!("scheduled rescans started: {n}"),
             Ok(Err(e)) => tracing::warn!("scheduled rescans: {e}"),
             Err(e) => tracing::warn!("scheduled rescans task: {e}"),
@@ -208,7 +209,12 @@ pub fn evict_thumbnails(dir: &Path, cap: u64) -> usize {
 /// Starts a full scan for every storage whose interval has elapsed since its
 /// last completed full scan (or that was never scanned, or only while the clock
 /// was ahead). Returns how many.
-pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::error::Result<usize> {
+pub fn start_due_scans(
+    db: &Db,
+    jobs: &Jobs,
+    shares: &Shares,
+    now: OffsetDateTime,
+) -> crate::error::Result<usize> {
     let storages = db.read_sync(catalog::list_storages)?;
     let mut started = 0;
     for st in storages {
@@ -225,17 +231,16 @@ pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::erro
         if !due || jobs.is_running(st.id) || jobs.gave_up_within(st.id, interval) {
             continue;
         }
-        // Looking at a dead disk would stop all upkeep, of other storages too.
-        if jobs.hangs(st.id) {
-            continue;
-        }
-        // Not checked here: if the folder is gone, the scan reports it, where
-        // people look, and is not tried again on every tick.
-        let root = catalog::provider(&st).map(|p| p.root().to_path_buf());
-        match root {
-            Ok(root) => {
+        // Not looked at here: if the folder is gone, the scan reports it, where
+        // people look, and is not tried again on every tick; and a dead disk
+        // would stop all upkeep, of other storages too.
+        let place = db
+            .read_sync(|c| catalog::get_source(c, st.id))
+            .and_then(|source| shares.place(st.id, &source));
+        match place {
+            Ok(place) => {
                 if jobs
-                    .start(db.clone(), st.id, root, String::new(), st.scan.clone())
+                    .start(db.clone(), st.id, place, String::new(), st.scan.clone())
                     .is_ok()
                 {
                     started += 1;
@@ -250,6 +255,7 @@ pub fn start_due_scans(db: &Db, jobs: &Jobs, now: OffsetDateTime) -> crate::erro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::{generate_key, KeyRing};
 
     #[test]
     fn eviction_drops_least_recently_used_to_80_percent() {
@@ -430,8 +436,12 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let shares = Shares::new(KeyRing::new(&generate_key(), &[]).unwrap());
         let jobs = Jobs::default();
-        assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 1); // only "hourly"
+        assert_eq!(
+            start_due_scans(&db, &jobs, &shares, clock::now()).unwrap(),
+            1
+        ); // only "hourly"
         assert!(jobs.is_running(2) || jobs.status(2).state == "done");
         assert_eq!(jobs.status(1).state, "idle");
         assert_eq!(jobs.status(3).state, "idle");
@@ -441,19 +451,25 @@ mod tests {
         let jobs = Jobs::default();
         db.write_sync(|c| Ok(c.execute("UPDATE storage_providers SET last_scan_at=NULL", [])?))
             .unwrap();
-        assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 2);
+        assert_eq!(
+            start_due_scans(&db, &jobs, &shares, clock::now()).unwrap(),
+            2
+        );
         while jobs.is_running(2) || jobs.is_running(3) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(jobs.status(2).state, "error");
-        assert_eq!(start_due_scans(&db, &jobs, clock::now()).unwrap(), 0);
+        assert_eq!(
+            start_due_scans(&db, &jobs, &shares, clock::now()).unwrap(),
+            0
+        );
 
         // A scan recorded while the clock was ahead does not put off the next.
         let ahead = clock::rfc3339(clock::now() + clock::Duration::hours(8));
         db.write_sync(|c| Ok(c.execute("UPDATE storage_providers SET last_scan_at=?", [ahead])?))
             .unwrap();
         assert_eq!(
-            start_due_scans(&db, &Jobs::default(), clock::now()).unwrap(),
+            start_due_scans(&db, &Jobs::default(), &shares, clock::now()).unwrap(),
             2
         );
     }

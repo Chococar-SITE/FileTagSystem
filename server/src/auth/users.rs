@@ -184,8 +184,8 @@ pub fn clear_twofa(c: &Connection, id: i64) -> Result<()> {
 }
 
 /// Gets an operator back in (`filetag-server recover-admin`): sets the
-/// password, removes 2FA, reactivates the account, ends its sessions, and makes
-/// sure it has system admin rights again. Returns its id and the groups it had
+/// password, removes 2FA and passkeys, reactivates the account, ends its
+/// sessions, and makes sure it has system admin rights again. Returns its id and the groups it had
 /// to leave for that.
 pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<(i64, Vec<String>)> {
     let id: i64 = c.query_row("SELECT id FROM users WHERE username=?", [username], |r| {
@@ -193,6 +193,7 @@ pub fn recover_admin(c: &Connection, username: &str, hash: &str) -> Result<(i64,
     })?;
     set_password_hash(c, id, hash)?;
     clear_twofa(c, id)?;
+    super::clear_passkeys(c, id)?;
     set_active(c, id, true)?;
     revoke_sessions(c, id)?;
     use crate::models::{Action, PermSet, Permission, ResourceType};

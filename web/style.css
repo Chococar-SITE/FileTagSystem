@@ -72,6 +72,10 @@ td.path { min-width: 160px; }
 .login-wrap { flex: 1; display: grid; place-items: center; }
 .login { width: 320px; display: flex; flex-direction: column; gap: 10px; }
 .login label, .setup label, .search-side label { display: flex; flex-direction: column; gap: 4px; font-size: .9rem; }
+.login [role=status] { margin: 0; }
+.login [role=status]:empty { margin-top: -10px; } /* takes no room, but is there to be read out */
+.passkeys td:first-child { min-width: 7em; }
+.passkeys { overflow-x: auto; } /* for a very long address */
 .login .oauth { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 

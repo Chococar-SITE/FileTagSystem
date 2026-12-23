@@ -558,7 +558,7 @@ async fn names_in_a_denied_folder_cannot_be_probed() {
 #[test]
 fn large_vocabularies_can_be_searched() {
     use filetag_server::{search, tags};
-    use filetag_shared::SearchFilter;
+    use filetag_shared::{SearchFilter, SearchQuery};
     let d = tempfile::tempdir().unwrap();
     let db = open(d.path());
     let n = 33_000i64;
@@ -588,10 +588,15 @@ fn large_vocabularies_can_be_searched() {
             strict: false,
         }];
         for inherit in [false, true] {
-            let (found, _) = search::search(c, None, &f, inherit, 50, 0, &mut |_, _| true)?;
+            let q = SearchQuery {
+                filters: f.to_vec(),
+                inherit,
+                ..Default::default()
+            };
+            let (found, _) = search::search(c, &q, &mut |_, _| true)?;
             assert_eq!(found.len(), 1);
         }
-        let facets = search::facets(c, None, &[], false, 5, &mut |_, _| true)?;
+        let facets = search::facets(c, &SearchQuery::default(), 5, &mut |_, _| true)?;
         assert_eq!(facets.fields[0].values[0].count, 1);
         assert_eq!(tags::unused_values(c, 1)?.len() as i64, (n - 2) / 2);
         Ok(())
@@ -929,16 +934,13 @@ fn what_a_scan_passes_over_is_found_again() {
 #[test]
 fn a_deep_path_that_leads_nowhere_costs_little() {
     use filetag_server::error::{Error, Result};
-    use filetag_server::storage::{stat_permitted, FileInfo, LocalProvider, Provider};
+    use filetag_server::storage::{stat_permitted, Content, FileInfo, LocalProvider, Provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Counting(LocalProvider, AtomicUsize);
     impl Provider for Counting {
         fn kind(&self) -> &'static str {
             self.0.kind()
-        }
-        fn root(&self) -> &Path {
-            self.0.root()
         }
         fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
             self.0.list_dir(rel)
@@ -947,7 +949,7 @@ fn a_deep_path_that_leads_nowhere_costs_little() {
             self.1.fetch_add(1, Ordering::Relaxed);
             self.0.stat(rel)
         }
-        fn open(&self, rel: &str) -> Result<(std::fs::File, FileInfo)> {
+        fn open(&self, rel: &str) -> Result<(Content, FileInfo)> {
             self.0.open(rel)
         }
         fn link(&self, rel: &str) -> Result<Option<String>> {

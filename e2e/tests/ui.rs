@@ -6,7 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
-use headless_chrome::protocol::cdp::{Emulation, Input};
+use headless_chrome::protocol::cdp::{Emulation, Input, WebAuthn};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -1503,7 +1503,7 @@ fn search_on_a_phone() {
     ui.go("/search");
     ui.wait_count(".facet-item", 30);
     ui.see("還有 3 個");
-    ui.fill(".search-side input[type=search]", "nowhere");
+    ui.fill("input[aria-label=找標籤]", "nowhere");
     ui.see("沒有符合的標籤");
 
     // Choosing one folds the facets, also when they were opened by hand.
@@ -1528,6 +1528,80 @@ fn search_on_a_phone() {
     ui.click_text("a", "⚠ 遺失");
     ui.see("遺失的項目");
     ui.see("作品B/");
+}
+
+/// Untagged files are found by a part of their name, with the keyboard, alone
+/// or together with a tag; and the page says what it cannot find.
+#[test]
+fn search_by_name() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.field("角色", &["a"]);
+    ui.api(
+        "POST",
+        &format!("/api/storages/{}/tags", st["id"]),
+        serde_json::json!({"path": "作品A/角色甲/01.png", "field_type_id": ft, "field_value_id": 1}),
+    );
+
+    const FIELD: &str = "input[aria-label=找檔名]";
+    let search = |words: &str| {
+        ui.tab.wait_for_element(FIELD).unwrap().focus().unwrap();
+        ui.run("document.activeElement.select()");
+        ui.tab.type_str(words).unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    ui.go("/search");
+    ui.see("「lib」還沒有完整掃描過");
+    search("PNG");
+    ui.wait_count(".result", 1);
+    ui.api(
+        "POST",
+        &format!("/api/storages/{}/scan", st["id"]),
+        serde_json::json!({}),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ui.api("GET", "/api/storages", Value::Null)[0]["last_scan_at"].is_null() {
+        assert!(Instant::now() < deadline, "the scan does not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ui.tab.reload(false, None).unwrap();
+    ui.wait_count(".result", 4);
+    assert!(!ui.text_of("document.body.innerText").contains("掃描過，"));
+    let typed = format!("document.querySelector('{FIELD}').value");
+    ui.wait_text(&typed, "PNG");
+
+    // All words, and in the name itself: not 作品B/cover.png.
+    search("0 .png");
+    ui.wait_count(".result", 3);
+    search("品");
+    ui.wait_count(".result", 2);
+    ui.run("history.back()");
+    ui.wait_count(".result", 3);
+    ui.wait_text(&typed, "0 .png");
+    ui.xpath("//button[contains(@class,'facet-item')]")
+        .click()
+        .unwrap();
+    ui.wait_count(".result", 1);
+    ui.wait_count(".filter", 2);
+
+    ui.xpath("//button[@aria-label='移除條件 檔名：0 .png']")
+        .click()
+        .unwrap();
+    ui.wait_count(".filter", 1);
+    ui.wait_text(&typed, "");
+    ui.wait_text("document.activeElement.className", "chip-x");
+    search("nowhere");
+    ui.see("沒有符合的項目");
 }
 
 /// An open preview is a step of its own in the browser's history: "back" closes
@@ -1980,6 +2054,73 @@ fn storage_settings_survive_a_scan() {
     ui.click_text("button", "＋ 新增儲存空間");
     ui.wait_text(typed, ",");
     assert_eq!(ui.text_of("document.querySelector('form input').value"), "");
+}
+
+/// A share of a NAS is added, looked at and changed, also on a phone. What
+/// goes wrong is said in the form, which stays as it is.
+#[test]
+fn storage_on_a_nas() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    // The server refuses to look for a NAS on its own loopback address.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").expect("no network");
+    let host = probe.local_addr().unwrap().ip();
+    let folder = smb_server::LocalFsBackend::new(&server.library).unwrap();
+    let share = smb_server::Share::new("media", folder).user("tags", smb_server::Access::Read);
+    let nas = smb_server::SmbServer::builder()
+        .listen((host, 0).into())
+        .user("tags", "nas-pass")
+        .share(share)
+        .build()
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let port = runtime.block_on(nas.bind()).unwrap().port();
+    runtime.spawn(nas.serve());
+
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 360, "height": 740, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/admin?tab=storages");
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.answer("名稱", "NAS 影片");
+    ui.click_text("label", "NAS 的網路分享");
+    for (label, value) in [
+        ("NAS 的位址", "127.0.0.1"),
+        ("連接埠", &port.to_string()),
+        ("分享的名稱", "media"),
+        ("NAS 的帳號", "tags"),
+        ("密碼", "nas-pass"),
+    ] {
+        ui.answer(label, value);
+    }
+    ui.click_text("button", "新增並掃描");
+    ui.see("不能使用這個位址");
+    let fits = "String(document.documentElement.scrollWidth <= innerWidth)";
+    assert_eq!(ui.text_of(fits), "true");
+    ui.answer("NAS 的位址", &host.to_string());
+    ui.click_text("button", "新增並掃描");
+    ui.xpath("//h2[contains(., 'NAS 影片')]");
+    ui.wait_count("form", 0);
+    ui.see(&format!("smb://{host}:{port}/media"));
+
+    // The password is not shown again, and does not have to be typed again.
+    ui.card_button("NAS 影片", "設定").click().unwrap();
+    let typed =
+        "[...document.querySelectorAll('form label.grow > input')].map(e => e.value).join()";
+    ui.wait_text(typed, &format!("{host},media,,tags,,"));
+    ui.answer("分享裡的資料夾", "作品A");
+    ui.card_button("NAS 影片", "儲存").click().unwrap();
+    ui.see(&format!("smb://{host}:{port}/media/作品A"));
+    ui.click_text("a", "瀏覽");
+    ui.see("readme.txt");
 }
 
 /// Clearing one missing item keeps the path being typed for another.
@@ -2970,6 +3111,129 @@ fn the_audit_log_in_words() {
     ui.see("角色：甲 → 乙");
     ui.see("1 項：作品B/");
     ui.see("連同 1 條權限規則：作品B/：拒絕 eve 讀取");
+}
+
+/// Adding a passkey, signing in with it, and removing it, with Chrome's
+/// virtual device. Chrome takes `localhost` for secure, 127.0.0.1 has no name.
+#[test]
+fn signing_in_with_a_passkey() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let mut ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.wait_count("input[autocomplete=username]", 1);
+    assert_eq!(ui.count(".login .passkey"), 0, "not at an IP address");
+    ui.login();
+    ui.go("/account");
+    ui.see("目前的網址不能使用 Passkey");
+    assert_eq!(ui.count(".passkeys form"), 0);
+
+    ui.base = server.base.replace("127.0.0.1", "localhost");
+    ui.tab
+        .call_method(WebAuthn::Enable { enable_ui: None })
+        .unwrap();
+    let options = serde_json::json!({"options": {"protocol": "ctap2", "transport": "internal",
+        "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true,
+        "automaticPresenceSimulation": true}});
+    let device: WebAuthn::AddVirtualAuthenticator = serde_json::from_value(options).unwrap();
+    let device = ui.tab.call_method(device).unwrap().authenticator_id;
+    let finger = |right: bool| {
+        ui.tab
+            .call_method(WebAuthn::SetUserVerified {
+                authenticator_id: device.clone(),
+                is_user_verified: right,
+            })
+            .unwrap();
+    };
+    let there = |there: bool| {
+        ui.tab
+            .call_method(WebAuthn::SetAutomaticPresenceSimulation {
+                authenticator_id: device.clone(),
+                enabled: there,
+            })
+            .unwrap();
+    };
+
+    // None yet: not an error, and the button keeps the keyboard.
+    ui.go("/");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.see("沒有用 Passkey 登入");
+    assert_eq!(ui.count(".error"), 0);
+    let focus = "document.activeElement.innerText";
+    ui.wait_text(focus, "使用 Passkey 登入");
+    ui.login();
+    ui.go("/account");
+    ui.fill(".passkeys input[type=password]", "wrong-pass-1");
+    ui.click_text("button", "新增 Passkey");
+    ui.see("目前的密碼不正確");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+
+    // Leaving takes the browser's question back.
+    there(false);
+    ui.click_text("button", "新增 Passkey");
+    ui.see("請依瀏覽器的指示操作");
+    ui.nav("/tags");
+    ui.see("還沒有欄位");
+    there(true);
+    ui.nav("/account");
+    ui.see("看到不認得的 Passkey");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(ui.count(".passkeys tbody tr"), 0);
+
+    // The wrong finger is no error either.
+    finger(false);
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.xpath("//button[contains(., '新增 Passkey') and not(@disabled)]");
+    assert_eq!(ui.count(".toast-err, .passkeys tbody tr"), 0);
+    finger(true);
+    ui.fill(".passkeys form label:first-child input", "我的手機");
+    ui.click_text("button", "新增 Passkey");
+    ui.see("已新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.see("尚未使用");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.see("已經有這個帳號的 Passkey");
+
+    ui.click_text("button", "登出");
+    // As if the browser had refused the cookies.
+    ui.wait_count(".login .passkey", 1);
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('/auth/me')
+           ? Promise.resolve(new Response('{}', {status: 401})) : answer(r)",
+    );
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//*[@role='alert'][contains(., 'https://')]");
+    ui.wait_text(focus, "使用 Passkey 登入");
+    ui.run("window.fetch = answer");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+
+    ui.go("/account");
+    ui.xpath("//button[@aria-label='重新命名：我的手機']")
+        .click()
+        .unwrap();
+    ui.fill(".passkeys td input", "舊手機");
+    ui.click_text("button", "確定");
+    ui.xpath("//button[@aria-label='移除：舊手機']")
+        .click()
+        .unwrap();
+    ui.wait_text(focus, "取消");
+    ui.click_text("button", "確定移除");
+    ui.see("已移除 Passkey");
+    ui.wait_count(".passkeys tbody tr", 0);
+    ui.wait_text(focus, "Passkey");
+    ui.go("/admin?tab=audit");
+    ui.see(&format!("我的手機（{}）", ui.base));
+
+    // The device does not know that it was removed.
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.see("這個 Passkey 無法登入");
 }
 
 impl Ui {

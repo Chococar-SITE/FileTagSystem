@@ -96,8 +96,8 @@ pub fn finished() {
     note(None);
 }
 
-/// A file, or what reads from one, that outlives the call that opened it.
-/// Closing it is one more call, as that may hang, too.
+/// A file, or what reads from one. It may outlive the call that opened it: then
+/// closing it is one more call, as that may hang, too.
 pub struct Held<T: Send + 'static> {
     /// Taken only when it is given up.
     value: Option<T>,
@@ -135,6 +135,9 @@ impl<T: Send + 'static> DerefMut for Held<T> {
 
 impl<T: Send + 'static> Drop for Held<T> {
     fn drop(&mut self) {
+        if CALL.with_borrow(Option::is_some) {
+            return; // The file is closed here.
+        }
         let (value, disk) = (self.value.take(), self.disk.take());
         let (Some(value), Some(disk), Ok(runtime)) = (value, disk, Handle::try_current()) else {
             return;

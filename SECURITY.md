@@ -19,12 +19,14 @@ This project is in early development; only the latest `main` is supported.
 
 - The master key comes from the environment (`APP_MASTER_KEY`) or, if that is unset, from a generated 0600 key file **outside the data directory** (`APP_KEYFILE`) — never stored in the database or committed to the repository. Back the key file up separately.
   主金鑰由環境變數 `APP_MASTER_KEY` 提供;未設定時自動產生 0600 金鑰檔,放在**資料目錄之外**(`APP_KEYFILE`)。不入庫、不進 repo;金鑰檔請另外備份。
-- Two-step verification secrets and the password of a PostgreSQL database chosen in the web UI are encrypted with **AES-256-GCM** (credentials of remote storages will be, once those exist: M9); passwords use bcrypt; backup codes are hashed.
-  兩步驟驗證的密鑰與在網頁上選擇的 PostgreSQL 的密碼以 **AES-256-GCM** 加密(遠端儲存來源的憑證也會,屆時隨 M9 加入);密碼用 bcrypt;備用碼以 hash 儲存。
+- Two-step verification secrets, the password of a PostgreSQL database chosen in the web UI and those of NAS accounts are encrypted with **AES-256-GCM**; passwords use bcrypt; backup codes are hashed.
+  兩步驟驗證的密鑰、在網頁上選擇的 PostgreSQL 的密碼與 NAS 帳號的密碼以 **AES-256-GCM** 加密;密碼用 bcrypt;備用碼以 hash 儲存。
 - OAuth client secrets and `DATABASE_URL` are only read from the environment and never stored by the server. They are in plain text in `.env`: let nobody else read it (`chmod 600 .env`).
   OAuth client secret 與 `DATABASE_URL` 只從環境變數讀取,伺服器不會另外儲存。它們在 `.env` 裡是明文,請不要讓其他人讀取(`chmod 600 .env`)。
 - **Post-quantum**: data at rest and session tokens (HMAC-SHA256) use 256-bit symmetric keys; outgoing TLS (OAuth, PostgreSQL) agrees on keys with X25519MLKEM768, TLS 1.3 only. A PostgreSQL server only does that with `ssl_groups = 'X25519MLKEM768:X25519'` (version 18 or later, OpenSSL 3.5 or later); by default it uses X25519. HTTPS to the browser depends on your reverse proxy, see the README. Certificates are still signed with ECDSA/RSA, as public authorities issue no others yet.
   **抗量子**:儲存的資料與登入憑證(HMAC-SHA256)使用 256 位元對稱金鑰;對外 TLS(OAuth、PostgreSQL)以 X25519MLKEM768 協商金鑰、只用 TLS 1.3。PostgreSQL 伺服器要設 `ssl_groups = 'X25519MLKEM768:X25519'`(18 以上,搭配 OpenSSL 3.5 以上)才會使用它,預設只用 X25519。瀏覽器端的 HTTPS 取決於您的反向代理(見 README)。憑證本身仍以 ECDSA/RSA 簽署,因為公開憑證機構尚未簽發其他種類。
+- **Passkeys** are the one exception: the signature of a device is checked with ML-DSA if the device has it, else with Ed25519 or P-256. It only counts at the moment of signing in, so breaking a recording later gains nothing. Public keys of passkeys are stored as they are; they are no secrets.
+  **Passkey** 是唯一的例外:裝置支援時以 ML-DSA 驗證簽章,否則用 Ed25519 或 P-256。簽章只在登入的當下有效,事後破解錄下的內容沒有用處。Passkey 的公開金鑰不是機密,直接儲存。
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.
   `.env`、`*.db`、key 檔與本地 `config.toml` 均已被 git 忽略,提交前請再次確認。
 
@@ -36,6 +38,13 @@ This project is in early development; only the latest `main` is supported.
   請給伺服器一個只擁有自己資料庫的帳號。在網頁上提供管理者帳號時,會自動建立這樣的帳號;管理者密碼只用一次,不會儲存。
 - A new server can only be set up with the code it prints to its terminal or log.
   全新的伺服器只有輸入它印在終端機(或紀錄)的設定碼才能設定。
+
+## Passkeys · Passkey 登入
+
+- A passkey signs in without password and code, so adding one takes the current password, and a code if two-step verification is on. It is an extra way in: the password still works. `REQUIRE_ADMIN_2FA` therefore still asks for the authenticator app.
+  Passkey 登入時不需要密碼與驗證碼,因此新增時要輸入目前的密碼(與兩步驟驗證碼)。它是另外的登入方式,密碼照常可用,所以 `REQUIRE_ADMIN_2FA` 仍然要求驗證器 App。
+- If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys. To get an account back by yourself, change the password **and** remove every passkey you do not know under 我的帳號 (My account); removing one also signs out all other devices.
+  帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey。要自己收回帳號,請變更密碼,**並**到「我的帳號」移除不認得的 Passkey;移除時也會登出其他所有裝置。
 
 ## Thumbnails and Video Conversion · 縮圖與影片轉檔
 
@@ -49,6 +58,6 @@ PDF 的縮圖是它的第一頁,同樣為所有能讀取的人產生,不需要 f
 
 ## Scope Highlights · 設計中的防護重點
 
-Path-traversal guards (a symlink inside a storage opens nothing that the rules for its target explicitly deny; where they say nothing, the rules for the link decide), JWT algorithm pinning + httpOnly/SameSite cookies + an Origin check against CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. SSRF guards come with remote storages (M9). See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
+Path-traversal guards (a symlink inside a storage opens nothing that the rules for its target explicitly deny; where they say nothing, the rules for the link decide), JWT algorithm pinning + httpOnly/SameSite cookies + an Origin check against CSRF, OAuth `state`/PKCE/`email_verified` account linking, passkeys with user verification and single-use challenges, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. A NAS (SMB) is read with an account of its own, encrypted if it can (SMB 3) and otherwise signed; its address may be in a private network, but not this machine or a cloud metadata service. Symlinks that the NAS follows itself cannot all be recognised, so switch that off there (`follow symlinks = no` in Samba) if you deny access to some of its folders. See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
 
-路徑穿越防護(儲存空間內的符號連結不會打開其目標規則明確拒絕的內容;目標的規則沒有提到時,由連結所在位置的規則決定)、JWT 演算法鎖定 + httpOnly/SameSite cookie + 防 CSRF 的 Origin 檢查、OAuth `state`/PKCE/`email_verified` 帳號連結、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。SSRF 防護隨遠端儲存來源(M9)加入。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。
+路徑穿越防護(儲存空間內的符號連結不會打開其目標規則明確拒絕的內容;目標的規則沒有提到時,由連結所在位置的規則決定)、JWT 演算法鎖定 + httpOnly/SameSite cookie + 防 CSRF 的 Origin 檢查、OAuth `state`/PKCE/`email_verified` 帳號連結、要求驗證使用者且挑戰值只能用一次的 Passkey、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。NAS(SMB)以專用帳號讀取,支援時加密(SMB 3),否則簽章;位址可以在私有網路,但不能是伺服器自己或雲端 metadata 服務。NAS 自己跟隨的符號連結無法全部辨識,若要拒絕存取其中某些資料夾,請在 NAS 關閉跟隨(Samba 的 `follow symlinks = no`)。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。

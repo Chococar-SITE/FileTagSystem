@@ -1,5 +1,8 @@
 use crate::api;
 use crate::app::Session;
+use crate::focus::{focus_lost, focus_on};
+use crate::pages::sleep;
+use crate::passkey::{self, Failed, WhileHere};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -62,6 +65,45 @@ pub fn LoginPage() -> impl IntoView {
         });
     };
 
+    let passkey_note = RwSignal::new(false);
+    let here = WhileHere::new();
+    let with_passkey = move |_| {
+        busy.set(true);
+        error.set(None);
+        passkey_note.set(false);
+        let signal = here.with_value(WhileHere::signal);
+        spawn_local(async move {
+            let done = async {
+                let question = api::ask_for_passkey().await?;
+                let signed = match passkey::sign(&question, signal).await {
+                    Ok(signed) => signed,
+                    Err(failed) => return Ok(Err(failed)),
+                };
+                let user = api::login_with_passkey(&signed).await?.user;
+                Ok(session.signed_in(user).await.map_err(Failed::Because))
+            };
+            let done: api::ApiResult<_> = done.await;
+            // The page is gone.
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match done {
+                Ok(Ok(())) => return,
+                Ok(Err(Failed::Cancelled)) => passkey_note.set(true),
+                Ok(Err(Failed::Because(why))) => error.set(Some(why.into())),
+                Err(e) if e.status == 401 => error.set(Some(
+                    "這個 Passkey 無法登入，可能已經移除或失效。請改用密碼登入。".into(),
+                )),
+                Err(e) => error.set(Some(e.to_string())),
+            }
+            // It could not keep the focus while it was off.
+            sleep(0).await;
+            if focus_lost() {
+                focus_on(".login .passkey");
+            }
+        });
+    };
+
     let start_over = move |_| {
         twofa.set(false);
         code.set(String::new());
@@ -99,6 +141,11 @@ pub fn LoginPage() -> impl IntoView {
                 <button class="btn primary" type="submit" disabled=move || busy.get()>
                     {move || if busy.get() { "登入中…" } else { "登入" }}
                 </button>
+                {move || (passkey::unavailable().is_none() && !twofa.get()).then(|| view! {
+                    <button class="btn passkey" type="button" disabled=move || busy.get() on:click=with_passkey>"使用 Passkey 登入"</button>
+                    <p class="muted small" role="status">{move || passkey_note.get().then_some(
+                        "沒有用 Passkey 登入。還沒有新增過的話，請用密碼登入，再到「我的帳號」新增。")}</p>
+                })}
                 {
                     let start_over = start_over.clone();
                     move || twofa.get().then(|| view! {

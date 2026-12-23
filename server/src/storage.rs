@@ -2,7 +2,10 @@
 //! single `resolve()` choke point (§7.3); callers must STILL enforce `read`
 //! (or stronger) permission on top (§6.3).
 
-use crate::disk::answers;
+pub mod smb;
+
+use crate::crypto::KeyRing;
+use crate::disk::{answers, hold, Held};
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
 use std::cell::RefCell;
@@ -10,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -91,20 +95,141 @@ pub fn is_private(p: &Path) -> bool {
 
 pub trait Provider: Send + Sync {
     fn kind(&self) -> &'static str;
-    fn root(&self) -> &Path;
     /// Immediate children of a directory, directories first, then by name
     /// with numbers in numeric order.
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>>;
     fn stat(&self, rel: &str) -> Result<FileInfo>;
     /// Opens a regular file for reading (seekable, so HTTP Range works).
-    fn open(&self, rel: &str) -> Result<(File, FileInfo)>;
+    fn open(&self, rel: &str) -> Result<(Content, FileInfo)>;
     /// `Some(url)` for sources that redirect (cloud 302); `None` to proxy.
     fn link(&self, rel: &str) -> Result<Option<String>>;
-    /// The validated on-disk path, for sources the local scanner can walk.
-    fn local_path(&self, _rel: &str) -> Result<PathBuf> {
-        Err(Error::invalid(
-            "this storage type cannot be scanned locally",
-        ))
+    /// The names in a folder, as they are shown, and whether each is a folder;
+    /// `None` if only [`stat`](Self::stat) can tell.
+    fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>> {
+        let items = self.list_dir(rel)?.into_iter();
+        Ok(items
+            .map(|fi| (file_name(&fi.path).to_string(), Some(fi.is_dir)))
+            .collect())
+    }
+    /// The validated on-disk path, if it is on this machine.
+    fn local_path(&self, _rel: &str) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+}
+
+/// An opened file.
+pub enum Content {
+    Local(Held<File>),
+    Remote(Box<dyn Remote>),
+}
+
+/// An open file on another machine. Each read may wait for the network, so it
+/// belongs on a blocking thread (see [`crate::disk::Disk::run`]).
+pub trait Remote: Read + Seek + Send {}
+
+impl Read for Content {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Content::Local(f) => f.read(buf),
+            Content::Remote(f) => f.read(buf),
+        }
+    }
+}
+
+impl Seek for Content {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Content::Local(f) => f.seek(pos),
+            Content::Remote(f) => f.seek(pos),
+        }
+    }
+}
+
+/// How to get at the files of a storage.
+pub struct Source {
+    pub kind: String,
+    pub root_path: String,
+    pub smb: Option<smb::Stored>,
+}
+
+/// Where a storage is.
+#[derive(Clone)]
+pub enum Place {
+    /// A folder on this machine.
+    Local(PathBuf),
+    Smb(Arc<smb::Share>),
+}
+
+impl From<PathBuf> for Place {
+    fn from(root: PathBuf) -> Self {
+        Place::Local(root)
+    }
+}
+
+impl Place {
+    /// Everything a provider does — even creating it — may wait for a disk or
+    /// the network, so use it on a blocking thread (see [`crate::disk`]), and
+    /// never while holding a database connection: one hung mount would tie up
+    /// the whole server.
+    pub fn open(&self) -> Result<Box<dyn Provider>> {
+        Ok(match self {
+            Place::Local(root) => Box::new(LocalProvider::new(root)?),
+            Place::Smb(share) => Box::new(smb::SmbProvider {
+                share: share.clone(),
+            }),
+        })
+    }
+}
+
+/// The connections to other machines, by storage.
+pub struct Shares {
+    keys: KeyRing,
+    open: Mutex<HashMap<i64, (smb::Stored, Place)>>,
+}
+
+impl Shares {
+    pub fn new(keys: KeyRing) -> Self {
+        Shares {
+            keys,
+            open: Default::default(),
+        }
+    }
+
+    /// Where the storage `id` is, as described by its `source`. Connects to
+    /// nothing yet.
+    pub fn place(&self, id: i64, source: &Source) -> Result<Place> {
+        match (source.kind.as_str(), &source.smb) {
+            ("local", _) => Ok(PathBuf::from(&source.root_path).into()),
+            ("smb", Some(stored)) => {
+                let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some((_, place)) = open.get(&id).filter(|(s, _)| s == stored) {
+                    return Ok(place.clone());
+                }
+                let place = self.unsaved(stored)?;
+                open.insert(id, (stored.clone(), place.clone()));
+                Ok(place)
+            }
+            _ => Err(Error::invalid("unsupported storage type")),
+        }
+    }
+
+    /// The same for settings that are only being tried.
+    pub fn unsaved(&self, stored: &smb::Stored) -> Result<Place> {
+        // Not with this master key: it must have been replaced.
+        let password = (self.keys.decrypt_str(&stored.password))
+            .map_err(|_| Error::conflict("enter the password of the NAS account"))?;
+        let share = smb::Share::new(stored.settings.clone(), password);
+        Ok(Place::Smb(Arc::new(share)))
+    }
+
+    pub fn encrypt(&self, password: &str) -> Result<String> {
+        self.keys.encrypt_str(password)
+    }
+
+    /// Drops the connection of a deleted storage.
+    pub fn forget(&self, id: i64) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.remove(&id);
     }
 }
 
@@ -153,7 +278,7 @@ pub fn open_permitted(
     prov: &dyn Provider,
     rel: &str,
     may: impl Fn(&FileInfo) -> bool,
-) -> Result<(File, FileInfo)> {
+) -> Result<(Content, FileInfo)> {
     let (file, fi) = prov.open(rel)?;
     if may(&fi) {
         Ok((file, fi))
@@ -192,6 +317,10 @@ impl LocalProvider {
             root: abs,
             real_root,
         })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Validates a relative path and returns the absolute on-disk path of an
@@ -243,24 +372,6 @@ impl LocalProvider {
             return Err(Error::NotFound);
         }
         Ok(link)
-    }
-
-    /// The names in a folder, as they are shown, and whether each is a folder;
-    /// `None` if only [`Provider::stat`] can tell, as with symlinks. The rest
-    /// need no look of their own: that adds up for tens of thousands.
-    pub fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>> {
-        let dir = self.locate(rel, &Seen::default())?;
-        let entry = |e: std::io::Result<std::fs::DirEntry>| {
-            let e = e?;
-            answers();
-            let name = e.file_name();
-            let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
-            let plain =
-                |t: &std::fs::FileType| !t.is_symlink() && !is_private(&dir.canonical.join(&name));
-            let is_dir = kind.filter(plain).map(|t| t.is_dir());
-            Ok((name.to_string_lossy().into_owned(), is_dir))
-        };
-        std::fs::read_dir(&dir.abs)?.map(entry).collect()
     }
 
     /// The canonical path `real` relative to the root. A link may spell the
@@ -332,6 +443,10 @@ struct NameCache {
     tick: u64,
 }
 
+/// A folder changed just now may change again within the same tick of its clock
+/// (2 s on FAT), which nobody could tell from its time.
+const SETTLED: Duration = Duration::from_secs(3);
+
 /// Folders kept, and names kept in all of them together.
 const CACHED_DIRS: usize = 256;
 const CACHED_NAMES: usize = 500_000;
@@ -385,9 +500,7 @@ fn entry_named(dir: &Path, name: &str, seen: &Seen) -> Result<OsString> {
     // Not remembered, changed since, or new to it: look.
     let names = Arc::new(Names::read(dir, hasher)?);
     if let Some(m) = modified {
-        // A folder changed just now may change again within the same tick of
-        // its clock (2 s on FAT), which nobody could tell from its time.
-        if m.elapsed().is_ok_and(|age| age > Duration::from_secs(3)) {
+        if m.elapsed().is_ok_and(|age| age > SETTLED) {
             cache().put(dir, m, names.clone());
         }
     }
@@ -630,22 +743,31 @@ fn to_info(rel: String, real: Option<String>, meta: &std::fs::Metadata) -> FileI
         real: real.map(shown),
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
-        modified: meta
-            .modified()
-            .ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|d| i128::try_from(d.as_nanos()).ok())
-            .and_then(|n| time::OffsetDateTime::from_unix_timestamp_nanos(n).ok()),
+        modified: time_of(meta.modified().ok()),
     }
+}
+
+fn time_of(t: Option<SystemTime>) -> Option<time::OffsetDateTime> {
+    t.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i128::try_from(d.as_nanos()).ok())
+        .and_then(|n| time::OffsetDateTime::from_unix_timestamp_nanos(n).ok())
+}
+
+/// For [`Provider::list_dir`].
+fn in_order(mut items: Vec<FileInfo>) -> Vec<FileInfo> {
+    items.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| natural_cmp(file_name(&a.path), file_name(&b.path)))
+    });
+    // Names that are not valid Unicode may look the same.
+    items.dedup_by(|a, b| a.path == b.path);
+    items
 }
 
 impl Provider for LocalProvider {
     fn kind(&self) -> &'static str {
         "local"
-    }
-
-    fn root(&self) -> &Path {
-        &self.root
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
@@ -696,14 +818,7 @@ impl Provider for LocalProvider {
         if let Some(e) = denied.filter(|_| out.is_empty()) {
             return Err(e.into());
         }
-        out.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| natural_cmp(file_name(&a.path), file_name(&b.path)))
-        });
-        // Names that are not valid Unicode may look the same.
-        out.dedup_by(|a, b| a.path == b.path);
-        Ok(out)
+        Ok(in_order(out))
     }
 
     fn stat(&self, rel: &str) -> Result<FileInfo> {
@@ -713,8 +828,9 @@ impl Provider for LocalProvider {
         })
     }
 
-    fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
-        Self::retry(|| self.try_open(rel))
+    fn open(&self, rel: &str) -> Result<(Content, FileInfo)> {
+        let (file, fi) = Self::retry(|| self.try_open(rel))?;
+        Ok((Content::Local(hold(file)), fi))
     }
 
     fn link(&self, rel: &str) -> Result<Option<String>> {
@@ -722,18 +838,25 @@ impl Provider for LocalProvider {
         Ok(None)
     }
 
-    fn local_path(&self, rel: &str) -> Result<PathBuf> {
-        self.resolve(rel)
+    /// `None` for symlinks. The rest need no look of their own: that adds up
+    /// for tens of thousands.
+    fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>> {
+        let dir = self.locate(rel, &Seen::default())?;
+        let entry = |e: std::io::Result<std::fs::DirEntry>| {
+            let e = e?;
+            answers();
+            let name = e.file_name();
+            let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
+            let plain =
+                |t: &std::fs::FileType| !t.is_symlink() && !is_private(&dir.canonical.join(&name));
+            let is_dir = kind.filter(plain).map(|t| t.is_dir());
+            Ok((name.to_string_lossy().into_owned(), is_dir))
+        };
+        std::fs::read_dir(&dir.abs)?.map(entry).collect()
     }
-}
 
-/// Builds a provider for a storage row.
-pub fn build_provider(kind: &str, root: &str) -> Result<Box<dyn Provider>> {
-    match kind {
-        "local" => Ok(Box::new(LocalProvider::new(root)?)),
-        other => Err(Error::invalid(format!(
-            "unsupported storage type {other:?}"
-        ))),
+    fn local_path(&self, rel: &str) -> Result<Option<PathBuf>> {
+        self.resolve(rel).map(Some)
     }
 }
 
