@@ -50,10 +50,10 @@
 - **Cargo workspace**(根目錄 `Cargo.toml`;成員 `scanner` / `shared` / `server` / `web` / `e2e`,`default-members` 只含前三者)。CI 檢查:
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
-  - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。影片轉檔的測試需要 `ffmpeg`(以 `TRANSCODE=cpu` 執行,不需 GPU),同樣會略過;`FFMPEG_REQUIRED=1` 改為失敗。
+  - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。CI 依測試程式自己列出的清單分成 4 份同時跑,新測試不必登記。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。影片轉檔的測試需要 `ffmpeg`(以 `TRANSCODE=cpu` 執行,不需 GPU),同樣會略過;`FFMPEG_REQUIRED=1` 改為失敗。
   - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。CI 跑 14、18、19。動到 SQL 時請在本機跑一次最舊的版本。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
-  - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
+  - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作,此外只改 `web/`、`e2e/`(`Cargo.toml` 除外)的略過 PostgreSQL、Windows 與 Docker;其餘與不認得的路徑一律全跑。唯一的必要檢查是 `ci`:新增工作要列入它的 `needs`,可略過時也要加進它的 `may_skip`。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **檔案 I/O 不可佔用資料庫連線**:`catalog::provider` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
 - **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`tls`/`config` → `db` → `database` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/`(tower `oneshot`,不開 port);指令與正常停止的測試在 `commands.rs`(真正的執行檔)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。

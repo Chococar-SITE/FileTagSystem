@@ -15,7 +15,7 @@ pub use users::*;
 use crate::crypto::KeyRing;
 use crate::db::Db;
 use crate::error::{Error, Result};
-use crate::ratelimit::Lockout;
+use crate::ratelimit::{limit_key, AtOnce, Lockout, Place};
 use filetag_shared::User;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -28,6 +28,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const BCRYPT_COST: u32 = bcrypt::DEFAULT_COST;
 #[cfg(test)]
 const BCRYPT_COST: u32 = 4;
+
+/// Password checks one client may have waiting or running (see
+/// `password_turn`). Several people may share an address.
+const CHECKS_PER_CLIENT: usize = 5;
 
 /// What somebody who is signed in hears about a wrong password.
 pub const WRONG_PASSWORD: &str = "current password is incorrect";
@@ -45,9 +49,12 @@ pub fn verify_password(hash: &str, pw: &str) -> bool {
     bcrypt::verify(pw, hash).unwrap_or(false)
 }
 
+/// A place in the queue for comparing passwords.
+type Turn = (Place, OwnedSemaphorePermit);
+
 /// [`verify_password`] on a thread of its own, which keeps `turn` until it is
 /// done, even if the client does not wait for it.
-async fn is_password(turn: OwnedSemaphorePermit, hash: String, pw: &str) -> Result<bool> {
+async fn is_password(turn: Turn, hash: String, pw: &str) -> Result<bool> {
     let pw = pw.to_string();
     let check = move || {
         let _turn = turn;
@@ -87,6 +94,7 @@ pub struct Auth {
     account_limiter: Lockout,
     /// Passwords compared at the same time (see `password_turn`).
     password_slots: Arc<Semaphore>,
+    password_clients: AtOnce,
     issuer: String,
     oauth: BTreeMap<String, OAuthProvider>,
     http: reqwest::Client,
@@ -116,6 +124,7 @@ impl Auth {
             password_slots: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
             )),
+            password_clients: AtOnce::new(CHECKS_PER_CLIENT),
             issuer: "FileTagSystem".into(),
             oauth: BTreeMap::new(),
             http: reqwest::Client::builder()
@@ -135,7 +144,7 @@ impl Auth {
     /// Password login with per-account and per-IP throttling (§7.4). Failures
     /// are generic. bcrypt runs off the write lock.
     pub async fn login(&self, username: &str, password: &str, ip: &str) -> Result<LoginOutcome> {
-        let ip = &crate::ratelimit::limit_key(ip);
+        let ip = &limit_key(ip);
         // No account has such a name; refuse before it becomes a map key.
         if username.chars().count() > MAX_USERNAME {
             if !self.ip_limiter.allowed(ip) {
@@ -151,7 +160,7 @@ impl Auth {
                 || !self.ip_limiter.allowed(ip)
                 || !self.account_limiter.allowed(username)
         };
-        let turn = self.password_turn().await?;
+        let turn = self.password_turn(ip).await?;
         if locked() {
             return Err(Error::Locked);
         }
@@ -213,10 +222,12 @@ impl Auth {
     }
 
     /// Comparing a password takes long on purpose. Only a few at once, or many
-    /// attempts would leave the server no time for anybody else.
-    async fn password_turn(&self) -> Result<OwnedSemaphorePermit> {
+    /// attempts would leave the server no time for anybody else; and only a few
+    /// of each client in the queue, or the others would wait behind them all.
+    async fn password_turn(&self, ip: &str) -> Result<Turn> {
+        let place = self.password_clients.enter(ip).ok_or(Error::Busy)?;
         let slots = self.password_slots.clone();
-        slots.acquire_owned().await.map_err(Error::internal)
+        Ok((place, slots.acquire_owned().await.map_err(Error::internal)?))
     }
 
     /// Runs `check` of a user's password (`what` = "password") or code
@@ -292,13 +303,14 @@ impl Auth {
 impl Auth {
     /// Has somebody who is signed in enter their password again (throttled like
     /// a login). Returns the session epoch the password was checked in.
-    pub async fn confirm_password(&self, uid: i64, password: &str) -> Result<i64> {
+    pub async fn confirm_password(&self, uid: i64, password: &str, ip: &str) -> Result<i64> {
         let sql = "SELECT password_hash, session_epoch FROM users WHERE id=?";
         let (hash, epoch): (String, i64) = self
             .db
             .read(move |c| Ok(c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?))
             .await?;
-        let check = async { is_password(self.password_turn().await?, hash, password).await };
+        let ip = &limit_key(ip);
+        let check = async { is_password(self.password_turn(ip).await?, hash, password).await };
         if !self.throttled("password", uid, check).await? {
             return Err(Error::invalid(WRONG_PASSWORD));
         }
@@ -313,9 +325,10 @@ impl Auth {
         uid: i64,
         current: &str,
         new: &str,
+        ip: &str,
     ) -> Result<(String, String)> {
         validate_password(new)?;
-        let epoch = self.confirm_password(uid, current).await?;
+        let epoch = self.confirm_password(uid, current, ip).await?;
         let new = new.to_string();
         let new_hash = tokio::task::spawn_blocking(move || hash_password(&new))
             .await

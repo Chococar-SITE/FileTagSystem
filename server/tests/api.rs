@@ -989,6 +989,36 @@ async fn wait_scan(c: &mut Client, sid: i64) -> Value {
     panic!("scan did not finish");
 }
 
+/// What is known about the last scan (and whether a cancelled one still waits
+/// for a dead disk) holds until there really is another root.
+#[tokio::test]
+async fn only_another_root_makes_the_last_scan_forgotten() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("a"), b"").unwrap();
+    let nowhere = json!({"root_path": other.path().join("no")});
+    let other = json!({"root_path": other.path()});
+    let (st, root) = (
+        format!("/api/storages/{sid}"),
+        format!("/api/storages/{sid}/root"),
+    );
+    for (url, there) in [(&st, other), (&root, json!({"root_path": env.root}))] {
+        let r = a.post(&format!("{st}/scan"), json!({})).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+        assert_eq!(wait_scan(&mut a, sid).await["state"], "done");
+        for url in [&st, &root] {
+            let r = a.put(url, nowhere.clone()).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        }
+        a.put(&st, json!({"name": "renamed"})).await;
+        assert_eq!(wait_scan(&mut a, sid).await["state"], "done");
+        assert!(a.put(url, there).await.status.is_success());
+        assert_eq!(wait_scan(&mut a, sid).await["state"], "idle");
+    }
+}
+
 #[tokio::test]
 async fn storage_lifecycle_scan_missing_relink_cover() {
     let env = setup();
@@ -1631,6 +1661,11 @@ async fn forgetting_a_folder_with_what_is_below() {
     std::fs::rename(lib, &away).unwrap();
     let r = a.post(&forget, all.clone()).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
+    // Where it was mounted there is an empty folder.
+    std::fs::create_dir(lib).unwrap();
+    let r = a.post(&forget, all.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    std::fs::remove_dir(lib).unwrap();
     std::fs::rename(&away, lib).unwrap();
     let count = format!("/api/storages/{sid}/missing?count=1");
     assert_eq!(a.get(&count).await.json()["total"], 8);
