@@ -91,6 +91,15 @@ pub fn answers() {
     note(Some(Instant::now()));
 }
 
+/// One look at the disk by work that otherwise does not count (see
+/// [`Disk::run_beside`]).
+pub fn look<T>(work: impl FnOnce() -> T) -> T {
+    answers();
+    let found = work();
+    finished();
+    found
+}
+
 /// The rest of this call is only computing, for which no disk is to blame.
 pub fn finished() {
     note(None);
@@ -146,7 +155,8 @@ impl<T: Send + 'static> Drop for Held<T> {
             // However long that takes: giving up would close it here.
             let place = disk.places.take(1).await;
             spawn_blocking(move || {
-                let _running = place.map(|place| Running::start(disk, place));
+                let _running = Running::start(disk, Call::default(), place.ok());
+                answers();
                 drop(value);
             });
         });
@@ -209,19 +219,40 @@ impl Disk {
             let (disk, place) = (self.clone(), self.places.take(1).await?);
             spawn_blocking(move || {
                 // Until it really returns, also if nobody waits for it any more.
-                let _running = Running::start(disk, place);
+                let _running = Running::start(disk, Call::default(), Some(place));
+                answers();
                 work()
             })
             .await
             .map_err(Error::internal)?
         };
-        self.wait(done).await?
+        self.wait(done, || self.silence()).await?
+    }
+
+    /// Runs `work` that may take hours, since it waits for somebody who takes
+    /// what it makes. It has none of the places: the caller lets only a few run.
+    /// Only while it takes a [`look`] is the disk to blame for its silence, and
+    /// only its own silence ends the wait for it, as for a file being sent.
+    pub async fn run_beside<T, F>(self: &Arc<Self>, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let (disk, call) = (self.clone(), Call::default());
+        let own = call.clone();
+        let done = spawn_blocking(move || {
+            let _running = Running::start(disk, own, None);
+            work()
+        });
+        let done = self.wait(done, || silence(&call)).await?;
+        done.map_err(Error::internal)?
     }
 
     /// Leave to have one more picture from this disk, of `size` bytes, in memory.
     pub async fn picture(&self, size: u64) -> Result<Taken> {
         let mib = u32::try_from(size.div_ceil(1 << 20)).map_err(Error::internal)?;
-        self.wait(self.pictures.take(mib)).await?
+        self.wait(self.pictures.take(mib), || self.silence())
+            .await?
     }
 
     /// Leave to have one more program make a thumbnail of a file on this disk.
@@ -230,19 +261,24 @@ impl Disk {
         if self.hanging.load(SeqCst) >= PROGRAMS {
             return Err(Error::NotAnswering);
         }
+        let place = self.wait(self.programs.take(1), || self.silence()).await?;
         Ok(Program {
-            _place: self.wait(self.programs.take(1)).await??,
+            _place: place?,
             hangs: AtomicBool::new(false),
             disk: self.clone(),
         })
     }
 
-    /// Waits for `done`, which takes this disk, unless a call hangs there: then
-    /// it fails at once, until that call returns.
-    async fn wait<T>(&self, done: impl Future<Output = T>) -> Result<T> {
+    /// Waits for `done`, which takes this disk, unless a call hangs there, by
+    /// its `silence`: then it fails at once, until that call returns.
+    async fn wait<T>(
+        &self,
+        done: impl Future<Output = T>,
+        silence: impl Fn() -> Duration,
+    ) -> Result<T> {
         let mut done = pin!(done);
         loop {
-            let left = self.patience.saturating_sub(self.silence());
+            let left = self.patience.saturating_sub(silence());
             if left.is_zero() {
                 tracing::warn!("the disk of the storage at {} does not answer", self.root);
                 return Err(Error::NotAnswering);
@@ -256,10 +292,7 @@ impl Disk {
     /// For how long the slowest call has got nowhere.
     fn silence(&self) -> Duration {
         let running = lock(&self.running);
-        let silences = running
-            .iter()
-            .filter_map(|call| Some((*lock(call))?.elapsed()));
-        silences.max().unwrap_or_default()
+        running.iter().map(silence).max().unwrap_or_default()
     }
 }
 
@@ -288,16 +321,20 @@ impl Drop for Program {
     }
 }
 
+/// For how long a call has got nowhere.
+fn silence(call: &Call) -> Duration {
+    lock(call).map_or(Duration::ZERO, |at| at.elapsed())
+}
+
 /// Counts a call as running, on the thread it runs on.
 struct Running {
     disk: Arc<Disk>,
     call: Call,
-    _place: Taken,
+    _place: Option<Taken>,
 }
 
 impl Running {
-    fn start(disk: Arc<Disk>, place: Taken) -> Self {
-        let call = Arc::new(Mutex::new(Some(Instant::now())));
+    fn start(disk: Arc<Disk>, call: Call, place: Option<Taken>) -> Self {
         lock(&disk.running).push(call.clone());
         CALL.set(Some((disk.clone(), call.clone())));
         Running {

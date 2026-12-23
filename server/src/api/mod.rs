@@ -3,6 +3,7 @@
 
 mod admin;
 mod auth;
+mod bundle;
 mod error;
 mod extract;
 mod files;
@@ -62,6 +63,8 @@ pub struct AppState {
     /// Caps concurrent work on each storage. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub disks: Arc<Disks>,
+    /// ZIP downloads.
+    bundles: bundle::Bundles,
     /// Going through everything known for a tagging rule: one at a time.
     rule_slot: Arc<tokio::sync::Semaphore>,
     /// See [`AppState::transcoder`].
@@ -126,6 +129,7 @@ impl AppState {
             media_slots: Arc::new(tokio::sync::Semaphore::new(MEDIA_SLOTS)),
             media_shares: Arc::default(),
             disks: Arc::new(Disks::new(crate::disk::PATIENCE)),
+            bundles: Default::default(),
             rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             transcoder: Arc::default(),
         })
@@ -318,6 +322,11 @@ pub fn router(state: AppState) -> Router {
             post(storages::forget_missing),
         )
         .route("/storages/{id}/cover", put(storages::set_cover))
+        .route(
+            "/storages/{id}/zip",
+            post(bundle::prepare).layer(DefaultBodyLimit::max(2 << 20)),
+        )
+        .route("/zip/{id}", get(bundle::send))
         .route("/files/{id}/relink", post(storages::relink_file))
         .route(
             "/storages/{id}/permissions",

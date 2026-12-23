@@ -1474,6 +1474,7 @@ dependencies = [
  "base64 0.23.1",
  "bcrypt",
  "chardetng",
+ "crc32fast",
  "encoding_rs",
  "filetag-scanner",
  "filetag-shared",

@@ -229,10 +229,11 @@ fn is_known(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-/// `inline` with the name to save under. The plain form is for old clients:
-/// headers are ASCII, so everything else is replaced there — as is whatever
-/// could end the quoted text. The other form carries the real name.
-fn content_disposition(name: &str) -> String {
+/// `how` (`inline` or `attachment`) with the name to save under. The plain form
+/// is for old clients: headers are ASCII, so everything else is replaced there —
+/// as is whatever could end the quoted text. The other form carries the real
+/// name.
+pub fn content_disposition(how: &str, name: &str) -> String {
     let plain: String = name
         .chars()
         .map(|c| match c {
@@ -242,7 +243,7 @@ fn content_disposition(name: &str) -> String {
         })
         .collect();
     let full = filetag_shared::enc(name);
-    format!("inline; filename=\"{plain}\"; filename*=UTF-8''{full}")
+    format!("{how}; filename=\"{plain}\"; filename*=UTF-8''{full}")
 }
 
 #[derive(Deserialize)]
@@ -411,7 +412,7 @@ async fn raw_at(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(
             header::CONTENT_DISPOSITION,
-            content_disposition(file_name(&fpath)),
+            content_disposition("inline", file_name(&fpath)),
         )
         .header(header::CACHE_CONTROL, "private, no-cache")
         // Frameable only by our own UI (preview drawer); PDFs need the browser
@@ -1066,7 +1067,7 @@ mod tests {
         assert_eq!(kind_for("v1.2/README").kind, "text");
         assert_eq!(kind_for("v1.mp4/data").kind, "unknown");
         assert_eq!(
-            content_disposition("第 1\"話\r\n\\.txt"),
+            content_disposition("inline", "第 1\"話\r\n\\.txt"),
             "inline; filename=\"_ 1_____.txt\"; \
              filename*=UTF-8''%E7%AC%AC%201%22%E8%A9%B1%0D%0A%5C.txt"
         );

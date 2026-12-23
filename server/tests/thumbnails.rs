@@ -363,7 +363,7 @@ async fn a_disk_that_hangs_holds_up_no_others() {
         .enumerate()
     {
         w.put(name, "a file");
-        let lease = lease(Path::new(&w.env.root).join(name));
+        let lease = hold_up(&Path::new(&w.env.root).join(name));
         let mut viewers = tokio::task::JoinSet::new();
         for _ in 0..4 {
             let (url, mut c) = (w.url(name), Client::new(&w.env));
@@ -395,7 +395,7 @@ async fn a_disk_that_fails_during_the_work() {
     w.put("a.mp4", "a video");
     w.put("hangs", "a video");
     let hangs = Path::new(&w.env.root).join("hangs");
-    let first = lease(&hangs);
+    let first = hold_up(&hangs);
     assert_eq!(w.status("a.mp4").await, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(w.cached(), [0; 0]);
     drop(first);
@@ -403,7 +403,7 @@ async fn a_disk_that_fails_during_the_work() {
 
     w.put("a.mp4", "a video");
     w.put("hangs", "a video");
-    let second = lease(&hangs);
+    let second = hold_up(&hangs);
     std::thread::spawn(move || {
         std::thread::sleep(2 * MOMENT);
         drop(second);
@@ -420,7 +420,7 @@ async fn a_program_that_cannot_start() {
     use std::os::fd::AsRawFd;
     let mut w = world(|c| c.ffmpeg = program(c, "exit 1")).await;
     w.put("a.mp4", "a video");
-    let lease = lease(&w.env.state.cfg.ffmpeg);
+    let lease = hold_up(&w.env.state.cfg.ffmpeg);
     let (url, mut c) = (w.url("a.mp4"), Client::new(&w.env));
     c.cookies = w.admin.cookies.clone();
     let viewer = tokio::spawn(async move { c.get(&url).await.status });
