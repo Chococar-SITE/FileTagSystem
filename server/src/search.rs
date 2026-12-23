@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::tags::{
     breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT, MAX_NAME,
 };
-use filetag_shared::paths::parse_path_ids;
+use filetag_shared::paths::{file_name, parse_path_ids};
 use filetag_shared::{
     EffectiveField, Facet, FacetValue, Facets, SearchFilter, SearchQuery, ValueHit,
 };
@@ -63,40 +63,32 @@ fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> &'static str {
     "SELECT value FROM json_each(?)"
 }
 
-/// Selects the items whose name (the last part of the path) contains every word
-/// of `q.name`, without regard to case.
-fn named(q: &SearchQuery, args: &mut Vec<Value>) -> String {
-    // The databases know the two cases of ASCII letters only. Of the others,
-    // those that occur in the name are made capitals on both sides.
-    let mut letters = BTreeSet::new();
-    for c in q.name.chars().filter(|c| !c.is_ascii()) {
-        let small: Vec<char> = c.to_lowercase().collect();
-        let capital: Vec<char> = c.to_uppercase().collect();
-        if small != capital && (small.len(), capital.len()) == (1, 1) {
-            letters.insert((small[0], capital[0].to_string()));
-        }
-    }
-    let (mut name, mut path) = (q.name.clone(), "f.path".to_string());
-    for (small, capital) in letters {
-        name = name.replace(small, &capital);
-        path = format!("replace({path}, ?, ?)");
-        args.extend([small.to_string(), capital].map(Value::Text));
-    }
-    let within = q.storage_id.map_or("", |_| "WHERE f.storage_id = ?");
-    args.extend(q.storage_id.map(Value::Integer));
-    // Cutting off the folders above takes the most time: only where it matters.
-    const LAST: &str =
-        "substr(n.path, length(rtrim(rtrim(n.path, '/'), replace(n.path, '/', ''))) + 1)";
+/// The ids of the items that are `visible` and whose name (the last part of the
+/// path) contains every word of `q.name`, without regard to case.
+///
+/// Compared here, since the databases know the two cases of ASCII letters only.
+/// What is not visible is left out at once: whoever asks chooses the words, so
+/// not even how many there are may show.
+fn named(
+    c: &Connection,
+    q: &SearchQuery,
+    visible: &mut dyn FnMut(i64, &str) -> bool,
+) -> Result<Vec<i64>> {
+    let name = q.name.to_uppercase();
     let words: BTreeSet<&str> = name.split_whitespace().collect();
-    let mut has = Vec::new();
-    for text in ["n.path", LAST] {
-        for word in &words {
-            has.push(format!("{text} LIKE ? ESCAPE '\\'"));
-            args.push(Value::Text(format!("%{}%", escape_like(word))));
+    let within = q.storage_id.map_or("", |_| "WHERE storage_id = ?");
+    let sql = format!("SELECT id, storage_id, path FROM files {within}");
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params_from_iter(q.storage_id))?;
+    let mut ids = Vec::new();
+    while let Some(r) = rows.next()? {
+        let path: String = r.get(2)?;
+        let last = file_name(&path).to_uppercase();
+        if words.iter().all(|w| last.contains(w)) && visible(r.get(1)?, &path) {
+            ids.push(r.get(0)?);
         }
     }
-    let has = has.join(" AND ");
-    format!("SELECT n.id FROM (SELECT f.id, {path} AS path FROM files f {within}) AS n WHERE {has}")
+    Ok(ids)
 }
 
 /// The ids of the items that may match, in order: those after `cursor`, at most
@@ -111,6 +103,7 @@ fn candidates(
     c: &Connection,
     q: &SearchQuery,
     sets: &[Vec<i64>],
+    visible: &mut dyn FnMut(i64, &str) -> bool,
     limit: Option<i64>,
     cursor: i64,
 ) -> Result<Vec<i64>> {
@@ -150,7 +143,8 @@ fn candidates(
         })
         .collect();
     if !q.name.is_empty() {
-        subs.push(named(q, &mut args));
+        let ids = in_clause(&named(c, q, visible)?, &mut args);
+        subs.push(format!("SELECT f.id FROM files f WHERE f.id IN ({ids})"));
     }
     let mut sql = format!(
         "SELECT DISTINCT m.id FROM ({}) AS m WHERE m.id > ? ORDER BY m.id",
@@ -199,7 +193,7 @@ pub fn search(
     let limit = limit.unwrap_or(50);
     let sets = expand_all(c, &q.filters)?;
     let most = (MAX_HIDDEN + LARGEST_PAGE) as i64;
-    let ids = candidates(c, q, &sets, Some(most), q.cursor.unwrap_or(0))?;
+    let ids = candidates(c, q, &sets, visible, Some(most), q.cursor.unwrap_or(0))?;
     // Any of them may be not visible (or excluded by an override); go on until
     // the page is full and one more is found. Saying that there may be more
     // when it is not visible would tell what is called so.
@@ -319,7 +313,7 @@ pub fn facets(
         };
         let mut subs: Vec<String> = sets.iter().map(having).collect();
         if !q.name.is_empty() {
-            subs.push(named(q, &mut args));
+            subs.push(in_clause(&named(c, q, visible)?, &mut args).into());
         }
         within.push(format!("ff.file_id IN ({})", subs.join(" INTERSECT ")));
     }
@@ -378,7 +372,7 @@ fn facets_inherited(
     let sets = expand_all(c, &q.filters)?;
     let mut hits = Vec::new();
     // One more than are counted, to know whether that is all of them.
-    for ids in candidates(c, q, &sets, None, 0)?.chunks(INHERIT_FACET_CAP + 1) {
+    for ids in candidates(c, q, &sets, visible, None, 0)?.chunks(INHERIT_FACET_CAP + 1) {
         hits.extend(matches(c, ids, &sets, true, visible)?);
         if hits.len() > INHERIT_FACET_CAP {
             break;

@@ -926,7 +926,6 @@ fn random_searches_agree_with_a_simple_model() {
                 };
                 let named = |path: &str| {
                     let last = path.trim_end_matches('/').rsplit('/').next().unwrap();
-                    let last = format!("{last}{}", if path.ends_with('/') { "/" } else { "" });
                     let mut words = name.split(' ');
                     words.all(|w| last.to_lowercase().contains(&w.to_lowercase()))
                 };

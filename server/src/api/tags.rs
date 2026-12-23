@@ -358,10 +358,9 @@ fn parse_search(pairs: &[(String, String)]) -> Result<SearchQuery> {
     if q.filters.len() > MAX_FILTERS {
         return Err(Error::invalid(format!("at most {MAX_FILTERS} filters")));
     }
-    // Each letter may cost a look at every file. No name has a NUL in it, and
-    // the database would call that an error.
+    // Each word may cost a look at every file.
     let most = SearchQuery::MAX_NAME;
-    if q.name.chars().count() > most || q.name.contains('\0') {
+    if q.name.chars().count() > most {
         let what = format!("search for a name of at most {most} characters");
         return Err(Error::invalid(what));
     }

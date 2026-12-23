@@ -264,6 +264,7 @@ async fn names_are_found_by_who_may_read_them() {
         "GameB/plan/",
         "GameB/plan/notes.txt",
         "GameC/plan secret.txt",
+        "GameB/σας.txt",
     ];
     let insert = "INSERT INTO files(storage_id,path,is_dir) VALUES (?,?,?)";
     w.env
@@ -275,6 +276,11 @@ async fn names_are_found_by_who_may_read_them() {
                     filetag_server::db::params![sid, p, p.ends_with('/')],
                 )?;
             }
+            // More than a search skips when they turn out to be hidden.
+            c.execute_many(
+                &format!("INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},?,FALSE)"),
+                (0..11_000).map(|i| [format!("GameA/{i}.png")]),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -290,6 +296,7 @@ async fn names_are_found_by_who_may_read_them() {
         ("_", vec![3], vec![3]),
         ("\"\\'", vec![], vec![]),
         ("GameA", vec![], vec![]),
+        ("ΣΑΣ σασ", vec![7], vec![7]),
     ] {
         for (who, want) in [(&mut w.admin, all), (&mut w.bob, readable)] {
             for more in ["", "&inherit=1", &format!("&storage_id={sid}")] {
@@ -302,6 +309,10 @@ async fn names_are_found_by_who_may_read_them() {
     let r = w.bob.get(&url("secret plan", "&limit=1")).await.json();
     assert_eq!(names(&r["results"]), [paths[1]]);
     assert_eq!(r["next_cursor"], Value::Null, "GameC/ is not for bob");
+    for more in ["", "&inherit=1"] {
+        let r = w.bob.get(&url("png", more)).await.json();
+        assert_eq!(r, json!({"results": [], "next_cursor": null}));
+    }
 
     // Together with tags, which are counted for what bob may read.
     for path in &paths[..4] {
@@ -327,12 +338,14 @@ async fn names_are_found_by_who_may_read_them() {
         assert_eq!(r["fields"][0]["values"][0]["count"], 2, "{r}");
     }
 
-    for name in [&*"a".repeat(101), "a\0b", " "] {
+    for name in [&*"a".repeat(101), " "] {
         let r = w.bob.get(&url(name, "")).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name:?}");
     }
-    let r = w.bob.get(&url(&"舟".repeat(100), "")).await;
-    assert_eq!(names(&r.json()["results"]), [""; 0]);
+    for name in [&*"舟".repeat(100), "a\0b"] {
+        let r = w.bob.get(&url(name, "")).await;
+        assert_eq!(names(&r.json()["results"]), [""; 0]);
+    }
 }
 
 /// When everything on a page of hits is off limits, the search goes on to the
