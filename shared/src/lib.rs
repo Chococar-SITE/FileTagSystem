@@ -49,7 +49,7 @@ pub struct LoginResponse {
 /// current user in this session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum AdminPasskey {
+pub enum AdminProof {
     /// Nothing: no system administrator, or not in force.
     #[default]
     No,
@@ -75,7 +75,7 @@ pub struct MeResponse {
     #[serde(default)]
     pub admin_needs_2fa: bool,
     #[serde(default)]
-    pub admin_passkey: AdminPasskey,
+    pub admin_passkey: AdminProof,
     /// System-level `manage`: may edit the vocabulary and add storages.
     #[serde(default)]
     pub can_manage: bool,
@@ -118,7 +118,7 @@ pub struct PasswordChange {
 }
 
 /// A passkey of the current user (§6.5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PasskeyInfo {
     pub id: i64,
     pub name: String,
@@ -155,6 +155,33 @@ pub struct PasskeyAssertion {
     pub authenticator_data: String,
     pub signature: String,
     pub user_handle: String,
+}
+
+/// What the user agrees to with a passkey, although signed in already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "for", rename_all = "lowercase")]
+pub enum SignFor {
+    /// A one-time code for the account `user`.
+    Code { user: i64 },
+}
+
+/// A new one-time code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyCode {
+    pub code: String,
+}
+
+/// The system administrators, for the page where they give each other codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPasskeys {
+    pub admins: Vec<AdminPasskey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPasskey {
+    pub id: i64,
+    pub username: String,
+    pub passkeys: Vec<PasskeyInfo>,
 }
 
 /// What a one-time code is good for, asked before it is used.

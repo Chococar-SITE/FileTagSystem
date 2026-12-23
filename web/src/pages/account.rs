@@ -6,7 +6,7 @@ use crate::app::{notice, Session};
 use crate::focus::{focus_in, pass_focus};
 use crate::latest::latest;
 use crate::passkey::{self, Failed, WhileHere};
-use filetag_shared::{AdminPasskey, PasskeyInfo, PasskeyStart, SessionInfo, TwoFaSetup};
+use filetag_shared::{AdminProof, PasskeyInfo, PasskeyStart, SessionInfo, TwoFaSetup};
 use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -293,7 +293,7 @@ fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
             <h3 tabindex="-1">"Passkey"</h3>
             <p class="hint">"用手機、電腦或密碼管理器裡的 Passkey 登入，以指紋、臉部或 PIN 確認是您本人，"
                 "不必輸入密碼與驗證碼；"
-                {move || if session.admin_passkey.get() == AdminPasskey::Yes {
+                {move || if session.admin_passkey.get() == AdminProof::Yes {
                     "系統管理員只能這樣登入，密碼不行。"
                 } else {
                     "密碼仍然可以登入。"
@@ -309,14 +309,14 @@ fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
                     </tbody>
                 </table>
             </Show>
-            {move || (session.admin_passkey.get() == AdminPasskey::Yes && list.with(Vec::len) == 1).then(|| view! {
+            {move || (session.admin_passkey.get() == AdminProof::Yes && list.with(Vec::len) == 1).then(|| view! {
                 <p><b>"只有一個 Passkey，裝置遺失就進不來了。請在另一個裝置再新增一個。"</b></p>
             })}
             {match passkey::unavailable() {
                 Some(why) => view! { <p>{why}</p> }.into_any(),
                 None => view! {
                     // The banner says what to do instead.
-                    <Show when=move || session.admin_passkey.get() != AdminPasskey::Needed>
+                    <Show when=move || session.admin_passkey.get() != AdminProof::Needed>
                         <PasskeyForm made=Callback::new(move |()| { version.try_update(|v| *v += 1); }) failed=Callback::new(|_| ())/>
                     </Show>
                 }.into_any(),

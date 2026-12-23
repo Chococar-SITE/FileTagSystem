@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
-    AdminPasskey, CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse,
+    AdminProof, CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse,
     PasswordChange, ProvidersResponse, SessionInfo, User,
 };
 use serde::Deserialize;
@@ -311,11 +311,11 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
                 && crate::perm::admin_somewhere(c, uid, &p.groups)?;
             let proven = p.passkey_at.is_some();
             let passkey = match policy::state(c)? {
-                _ if !system_admin => AdminPasskey::No,
-                _ if needs == Some(AdminNeeds::Passkey) => AdminPasskey::Needed,
-                policy::State::On if proven => AdminPasskey::Yes,
-                policy::State::New if !proven => AdminPasskey::First,
-                _ => AdminPasskey::No,
+                _ if !system_admin => AdminProof::No,
+                _ if needs == Some(AdminNeeds::Passkey) => AdminProof::Needed,
+                policy::State::On if proven => AdminProof::Yes,
+                policy::State::New if !proven => AdminProof::First,
+                _ => AdminProof::No,
             };
             Ok((user, needs_2fa, passkey))
         })

@@ -6,13 +6,14 @@ use crate::app::{notice, Session};
 use crate::components::{ScanControl, StorageSelect};
 use crate::focus::{focus_in, when_gone};
 use crate::latest::latest;
+use crate::pages::admin_passkey::AdminPasskeysCard;
 use crate::pages::database::DatabaseTab;
 use crate::pages::rules::describe;
 use crate::util::clear_sent;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
-    AdminPasskey, AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage,
-    StorageImpact, StorageInput, UpdateUserRequest, User,
+    AdminProof, AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact,
+    StorageInput, UpdateUserRequest, User,
 };
 use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
@@ -208,6 +209,7 @@ fn UsersTab(ctx: AdminCtx) -> impl IntoView {
                 </For>
             </tbody>
         </table>
+        <AdminPasskeysCard version=ctx.version/>
     }
 }
 
@@ -288,6 +290,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                     if pw.try_with_untracked(String::is_empty) == Some(true) {
                         answered(Ask::Password);
                     }
+                    ctx.bump();
                 }
                 Err(e) => notice.err(e),
             }
@@ -303,6 +306,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                 Ok(()) => {
                     notice.ok("已移除該使用者的兩步驟驗證與 Passkey，並登出所有裝置");
                     answered(Ask::Reset2fa);
+                    ctx.bump();
                 }
                 Err(e) => notice.err(e),
             }
@@ -656,7 +660,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                 }).collect_view()}
             </div>
             // Whoever sees this page while it is in force has proven a passkey.
-            {move || (session.admin_passkey.get() == AdminPasskey::Yes
+            {move || (session.admin_passkey.get() == AdminProof::Yes
                 && scope.get() == Scope::System && grant.get().admin && !deny.get()).then(|| view! {
                 <p class="hint">"對方要用一次性代碼建立 Passkey 後才能管理：到「使用者」分頁發給他。"</p>
             })}

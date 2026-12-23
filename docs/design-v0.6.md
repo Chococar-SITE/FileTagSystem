@@ -1135,9 +1135,9 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 **驗證**(任何一步不符就拒絕;原因只寫進伺服器的 log):
 
 - `type`、`origin` 完全相同、不在其他網站的框架內、`rpIdHash`、使用者在場(UP)**且已驗證身分(UV)**、備份旗標一致且與新增時相同。
-- 挑戰值:128 位元亂數與到期時間(5 分鐘),加上綁定用途的 HMAC。登入用的綁定網址;新增用的另綁定帳號、工作階段與 session epoch。伺服器只記住「已用過」的,所以大量索取挑戰值不會佔用記憶體;每個只能成功一次,伺服器重新啟動後全部失效。
+- 挑戰值:128 位元亂數與到期時間(5 分鐘),加上綁定用途的 HMAC。登入用的綁定網址;新增用的另綁定帳號、工作階段與 session epoch;已登入者以 Passkey 同意某件事時(`SignFor`),再綁定是哪一件事與對象。伺服器只記住「已用過」的,所以大量索取挑戰值不會佔用記憶體;每個只能成功一次,伺服器重新啟動後全部失效。
 - 新增:演算法必須是我們提供的(依序為 ML-DSA-44 / -65 / -87、EdDSA(Ed25519)、ES256(P-256),沒有 RSA)、公開金鑰有效、credential id 為 16–1023 位元組且不重複。Attestation 為 `none`,不看也不評斷裝置種類。
-- 登入:user handle 屬於該帳號、簽章正確、簽章計數比上次大(一直是 0 的除外)。
+- 登入:user handle 屬於該帳號(已登入者的簽章可以沒有:那時指定了 credential id,有些裝置就不回傳,但 Passkey 必須是他自己的)、簽章正確、簽章計數比上次大(一直是 0 的除外)。
 - CBOR 只接受 WebAuthn 用到的部分:長度固定、最短編碼、沒有重複的鍵、最多 4 層。
 - 請求和其他登入請求一樣最多 16 KiB(§7.4):最長的金鑰、簽章與 credential id 都放得下。
 
@@ -1167,12 +1167,14 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 **管理自己的 Passkey**:每個帳號最多 20 個。除了上述的系統管理員,新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
 
-**一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法,目前只由 `filetag-server recover-admin [帳號] [網址]` 發出。拿到代碼就等於拿到帳號,所以:
+**一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法。由 `filetag-server recover-admin [帳號] [網址]`,或系統管理員在「管理 → 使用者」發出,給另一位系統管理員或自己。拿到代碼就等於拿到帳號,所以:
 
 - 80 位元亂數,30 分鐘內有效,只能用一次;只存 SHA-256。每個帳號最多一個,新的取代舊的。
 - 網頁 `/passkey` 不必登入,由連結(代碼在 `#` 之後,瀏覽器不會送出,頁面一開啟就從網址列移除)或手動輸入取得代碼,說明會發生什麼事,按下按鈕才送出。挑戰值綁定代碼的雜湊與網址。
 - 使用時在同一筆交易:再確認代碼有效、帳號仍是啟用中的系統管理員,刪除代碼,移除原有的 Passkey 並登出所有裝置,存入新的 Passkey。同時使用兩次只有一次成功。
-- 資料表另記發出的人(`issued_by`,終端機為 `NULL`),供之後由管理員在網頁上發出;規則已經實作,但還沒有這樣的端點或畫面。為自己發出的代碼只新增 Passkey,什麼都不移除。發出的人在使用當下也必須仍是啟用中的系統管理員;他的工作階段全部撤銷時(停用、重設、救援、變更密碼),他發出的代碼失效。
+- 在網頁上發出,每次都要用發出者自己的 Passkey 簽章,只對這一個對象、這個工作階段有效,用一次;所以偷到的工作階段(cookie)本身拿不到代碼。發出的交易內再確認他仍登入、兩人都是啟用中的系統管理員。簽章不對的回答一律相同,次數以帳號計算(§7.4)。
+- 資料表記下發出的人(`issued_by`,終端機為 `NULL`)。為自己發出的代碼只新增 Passkey,什麼都不移除:用於第二個網址或裝置,以及換網域之前。發出的人在使用當下也必須仍是啟用中的系統管理員;他的工作階段全部撤銷(停用、重設、救援、變更密碼)或他移除自己的 Passkey 時,他發出的代碼失效:可能是用那個 Passkey 的別人發出的。
+- 「系統管理員的 Passkey」卡片列出每一位系統管理員的所有 Passkey(名稱、網址、新增與最後使用的時間),讓人看出不認得的,以及誰還沒有這個網址的。這裡不能使用 Passkey,或自己沒有這個網址的 Passkey 時,以原因取代按鈕。
 - 帳號被停用、其 Passkey 被全部移除(下表第一列)時,給它的代碼失效。帳號**自己**變更密碼時不會,否則知道密碼的人能取消本人的代碼。
 - 無效的代碼一律是同一個回答,不分打錯、過期或用過;失敗只計入來源 IP(§7.4)。
 - **網址只取自命令列**,不取自 `user_passkeys.origin`:那是用戶端聲稱的,連結可能因此指向攻擊者的網站。它必須是能使用 Passkey 的網址,而且之後沒有別的內容,否則在更改任何東西之前就結束。輸出到終端機時另外印出 QR code。
@@ -1196,7 +1198,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 | 停用帳號 | 不能登入;重新啟用後恢復 |
 | 刪除帳號 | 一併刪除 |
 | 自己變更密碼、登出其他裝置 | 保留;「我的帳號」提醒變更密碼並移除不認得的 |
-| 自己移除 | 移除那一個並登出其他裝置。先變更密碼再移除,對方就無法再加一個 |
+| 自己移除 | 移除那一個並登出其他裝置,自己發出的一次性代碼失效。先變更密碼再移除,對方就無法再加一個 |
 
 ---
 
@@ -1306,7 +1308,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **登入速率限制**:密碼與驗證碼連續失敗達 `LOGIN_MAX_FAILS`(預設 5)次,鎖定 `LOGIN_LOCKOUT`(預設 15 分鐘);以「帳號 + IP」、IP、帳號三種門檻計算(§8.11)。超過長度上限的帳號名稱同樣計入 IP 的失敗次數。
 - **Passkey**:沒有帳號名稱,改以該 Passkey 計算;同一 IP 的失敗與密碼合併計算(§6.5)。
-- **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。
+- **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。發出代碼時的簽章則以發出者的帳號計算,和驗證碼一樣;鎖定時只是暫時不能發出代碼,不影響登入。
 - **解除鎖定**:管理員重設密碼或 2FA 時,一併解除該帳號的鎖定(IP 的鎖定除外)。`recover-admin` 是另一個程序,無法解除執行中伺服器的鎖定,需等鎖定時間過去或重新啟動。
 - **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」,OAuth 與 Passkey 同理。系統管理員只能用 Passkey 時,正確的密碼也得到同樣的回答與計數(§6.5)。
 - **一般限流**:所有 API 以 IP 為單位限流(`API_RATE_PER_SEC`、`API_RATE_BURST`,§8.10)。
@@ -1374,6 +1376,7 @@ POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.crede
 POST   /api/auth/passkey/login          以 Passkey 登入
 POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
 POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
+POST   /api/auth/passkey/sign/start     已登入者以 Passkey 同意一件事的第一步    body: { for: "code", user }（給 `user` 的一次性代碼）;回傳 `navigator.credentials.get` 的選項,限自己在這個網址的 Passkey,沒有時回 409
 GET    /api/auth/passkeys               列出自己的 Passkey
 POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附簽章 `signed`（§6.5），否則 403
 POST   /api/auth/passkeys               新增（名稱與瀏覽器的回答）
@@ -1510,6 +1513,8 @@ GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
 GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON;自動判斷 UTF-8 / UTF-16 / Big5 / GBK / Shift_JIS 等編碼;UTF-8 檔案夾雜少數壞位元組時仍視為 UTF-8,壞的位置顯示 �)
 GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章用)
 PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者;兩種重設也移除其 Passkey)
+POST   /api/users/:id/passkey-code        發出一次性代碼(§6.5)→ 201 {code};body 為上述 `for: "code"` 的簽章;雙方都須是啟用中的系統管理員
+GET    /api/admin-passkey                 啟用中的系統管理員與其 Passkey(系統管理員)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
 GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
@@ -1572,7 +1577,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型資料夾**:前端每次呈現 300 列(「顯示更多」)、可依名稱篩選、可全選目前顯示的項目。
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
-- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 時亦同(附 `passkey_add`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
+- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼 / Passkey 確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 時亦同(附 `passkey_add`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
 - **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 以 PostgreSQL 14、18、19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
 
 ### 8.12 資料庫的設定與搬移(§2.4)

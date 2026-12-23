@@ -3,15 +3,15 @@
 //! good for a short time and once, and only its hash is kept.
 
 use super::passkey::{insert_passkey, new_options, valid_name};
-use super::tokens::hash_token;
+use super::tokens::{hash_token, is_signed_in};
 use super::twofa::{in_groups, plain_code, random_backup_code};
 use super::users::session_epoch;
-use super::{clear_passkeys, get_user, revoke_sessions, Auth, LoginOutcome, Proof};
+use super::{clear_passkeys, get_user, revoke_sessions, Auth, Claims, LoginOutcome, Proof};
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use crate::ratelimit::limit_key;
 use crate::{audit, clock, perm};
-use filetag_shared::{PasskeyCodeStart, PasskeyCodeUse};
+use filetag_shared::{PasskeyAssertion, PasskeyCodeStart, PasskeyCodeUse, SignFor};
 use rusqlite::OptionalExtension;
 use serde_json::json;
 
@@ -62,6 +62,37 @@ fn to_use(hash: &str, origin: &str) -> String {
 }
 
 impl Auth {
+    /// Makes a code for `uid`, asked for by the administrator `by`, whose own
+    /// passkey has to have signed for this very account. All that may have
+    /// changed since the request began is asked again.
+    pub async fn code_for(
+        &self,
+        origin: &str,
+        by: &Claims,
+        uid: i64,
+        signed: PasskeyAssertion,
+    ) -> Result<String> {
+        let what = SignFor::Code { user: uid };
+        self.agreed(origin, by, what, signed).await?;
+        let by = by.clone();
+        self.db
+            .write_tx(move |c| {
+                if !is_signed_in(c, &by)? {
+                    return Err(Error::Unauthorized);
+                }
+                let admins = perm::system_admins(c)?;
+                if !admins.contains(&by.uid) {
+                    return Err(Error::forbidden());
+                }
+                if !admins.contains(&uid) {
+                    let why = "one-time codes are for active system administrators";
+                    return Err(Error::invalid(why));
+                }
+                issue_code(c, uid, Some(by.uid))
+            })
+            .await
+    }
+
     /// Whose passkey the code is for, and what to ask the browser.
     pub async fn ask_with_code(
         &self,
