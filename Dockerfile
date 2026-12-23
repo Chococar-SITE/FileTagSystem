@@ -69,14 +69,18 @@ RUN --mount=type=cache,id=cargo-registry-web,target=/usr/local/cargo/registry \
 
 # ── base: ffmpeg, VA-API drivers for Intel and AMD ────────────────────────────
 # NVIDIA's are added by its container toolkit, which this variable speaks to.
-# The drivers add little: ffmpeg itself depends on Mesa and LLVM.
+# The drivers add little: ffmpeg itself depends on Mesa and LLVM. Intel's exists
+# for x86 only.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS ffmpeg
 # Any new value installs the packages again. Without one, a build cache may hold
 # old ones for as long as the digest above stays the same.
 ARG APT_STAMP=
-RUN apt-get update \
+# Error-Mode: a package list that cannot be fetched must fail the build. By
+# default it is skipped with a warning, and the security updates with it.
+RUN apt-get update -o APT::Update::Error-Mode=any \
  && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends ffmpeg intel-media-va-driver mesa-va-drivers \
+ && apt-get install -y --no-install-recommends ffmpeg mesa-va-drivers \
+      $([ "$(uname -m)" != x86_64 ] || echo intel-media-va-driver) \
  && rm -rf /var/lib/apt/lists/*
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
