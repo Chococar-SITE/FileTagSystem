@@ -37,6 +37,8 @@ const PAGE: usize = 1000;
 pub struct Target {
     pub config: Config,
     tls: Option<rustls::ClientConfig>,
+    /// For a server that lets us connect but then does not answer.
+    answer_within: Duration,
 }
 
 /// Is the connection encrypted, and who vouches for the server?
@@ -62,7 +64,11 @@ impl Target {
             Some(_) => SslMode::Require,
             None => SslMode::Disable,
         });
-        Ok(Target { config, tls })
+        Ok(Target {
+            config,
+            tls,
+            answer_within: Duration::from_secs(15),
+        })
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -261,9 +267,6 @@ const READER: &str = "SET default_transaction_read_only = on;
     SET statement_timeout = '60s';
     SET plan_cache_mode = force_custom_plan;";
 
-/// For a server that lets us connect but then does not answer.
-const ANSWER_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
-
 impl Session {
     pub fn new(target: Arc<Target>, role: Role) -> Self {
         Session {
@@ -426,7 +429,8 @@ async fn connect(target: Arc<Target>, role: Role, patience: Duration) -> Result<
         .keepalives_interval(Duration::from_secs(10))
         .keepalives_retries(3);
     let tls = target.tls.clone();
-    let client = timely(async move {
+    let within = target.answer_within;
+    let client = timely(within, async move {
         // The connection is driven by a task of its own, until it ends.
         let client = match tls {
             Some(tls) => {
@@ -449,16 +453,16 @@ async fn connect(target: Arc<Target>, role: Role, patience: Duration) -> Result<
     })
     .await?;
     if role == Role::SoleWriter {
-        lock(&client, patience).await?;
+        lock(&client, patience, within).await?;
     }
     Ok(client)
 }
 
-async fn lock(client: &Client, patience: Duration) -> Result<()> {
+async fn lock(client: &Client, patience: Duration, within: Duration) -> Result<()> {
     let start = tokio::time::Instant::now();
     loop {
         let sql = "SELECT pg_try_advisory_lock(7311584027363911)";
-        if timely(client.query_one(sql, &[])).await?.get(0) {
+        if timely(within, client.query_one(sql, &[])).await?.get(0) {
             return Ok(());
         }
         if start.elapsed() > patience {
@@ -472,9 +476,10 @@ async fn lock(client: &Client, patience: Duration) -> Result<()> {
 }
 
 async fn timely<T>(
+    within: Duration,
     work: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
 ) -> Result<T> {
-    match tokio::time::timeout(ANSWER_WITHIN, work).await {
+    match tokio::time::timeout(within, work).await {
         Ok(done) => done.map_err(error),
         Err(_) => Err(failure(
             ErrorCode::SystemIoFailure,
@@ -652,8 +657,9 @@ mod tests {
         let port = silent.local_addr().unwrap().port();
         for tls in ["disable", "require"] {
             let url = format!("postgres://me:x@127.0.0.1:{port}/db?sslmode={tls}");
-            let target = Arc::new(Target::parse(&url).unwrap());
-            let e = Session::new(target, Role::Reader).batch("SELECT 1");
+            let mut target = Target::parse(&url).unwrap();
+            target.answer_within = Duration::from_secs(1);
+            let e = Session::new(Arc::new(target), Role::Reader).batch("SELECT 1");
             let e = e.unwrap_err().to_string();
             assert!(e.contains("timed out"), "{e}");
         }

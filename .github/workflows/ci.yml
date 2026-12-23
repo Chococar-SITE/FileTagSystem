@@ -14,13 +14,16 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
-  # A new push supersedes a PR's running checks; every main commit is kept.
+  # A new push supersedes a PR's running checks. On main they are finished;
+  # of the commits that wait meanwhile, only the newest is checked.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: v0.22.2
 
+# Without a limit of its own a job that hangs would go on for six hours, and
+# the checks of the next commits on main would wait for it.
 jobs:
   # What a pull request has to run. `run` is one of
   #   none: only documents changed,
@@ -29,6 +32,7 @@ jobs:
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       run: ${{ steps.diff.outputs.run }}
       dockerfile: ${{ steps.diff.outputs.dockerfile }}
@@ -73,6 +77,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'all' || needs.changes.outputs.run == 'web'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -89,7 +94,7 @@ jobs:
       - name: clippy (web, wasm32)
         run: cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings
       - name: Install ffmpeg (video conversion tests)
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+        run: bash .github/install-ffmpeg.sh
       - run: cargo test --workspace
         env:
           FFMPEG_REQUIRED: "1"
@@ -101,6 +106,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -167,6 +173,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'all' || needs.changes.outputs.run == 'web'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -191,7 +198,7 @@ jobs:
         working-directory: web
         run: trunk build --release
       - name: Install ffmpeg (video conversion test)
-        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+        run: bash .github/install-ffmpeg.sh
       - name: Browser end-to-end tests (real server + headless Chrome)
         env:
           E2E_REQUIRED: "1"
@@ -226,6 +233,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'all'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -243,6 +251,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'all'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -301,6 +310,7 @@ jobs:
     # passed, so this one has to run, and fail, in a cancelled run too.
     if: ${{ always() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Verify every job passed or did not have to run
         env:
