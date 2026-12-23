@@ -81,7 +81,14 @@ pub fn give_up(reason: &str, detail: &str) -> ! {
     };
     system::message(
         TITLE,
-        &format!("{reason}{detail}\n\n細節在程式旁邊的 FileTag-log.txt。"),
+        &format!(
+            "{reason}{detail}{}",
+            if lock(&OUT).is_some() {
+                "\n\n細節在程式旁邊的 FileTag-log.txt。"
+            } else {
+                ""
+            }
+        ),
     );
     std::process::exit(1)
 }

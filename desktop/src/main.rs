@@ -37,7 +37,7 @@ fn data_folder(beside: &Path) -> (PathBuf, File) {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => report::give_up("這個程式已經開著了。", ""),
         // Some network folders know no locks.
-        Err(TryLockError::Error(e)) => report::line(&format!("這裡無法鎖定檔案：{e}")),
+        Err(TryLockError::Error(_)) => {}
     }
     (data, lock)
 }
@@ -45,8 +45,9 @@ fn data_folder(beside: &Path) -> (PathBuf, File) {
 fn main() {
     let program = std::env::current_exe().unwrap_or_default();
     let beside = program.parent().unwrap_or(Path::new(".")).to_path_buf();
-    report::start(&beside);
+    // First the lock: a second start must leave the log of the first alone.
     let (data, _lock) = data_folder(&beside);
+    report::start(&beside);
     // For the test in GitHub Actions: a folder without the dialog.
     let mut args = std::env::args_os().skip(1);
     let folder = args.next().filter(|a| a == "--test-open");

@@ -22,6 +22,12 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e);
   [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint n, INPUT[] i, int size);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadKeyboardLayoutW(string id, uint f);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static long Layout(IntPtr h) { return GetKeyboardLayout(GetWindowThreadProcessId(h, IntPtr.Zero)).ToInt64(); }
+  public static void Ask(IntPtr h, string id) { PostMessageW(h, 0x50, IntPtr.Zero, LoadKeyboardLayoutW(id, 1)); }
   public static uint Type(string s) {
     var all = new INPUT[s.Length * 2];
     for (int i = 0; i < s.Length; i++) for (int up = 0; up < 2; up++) {
@@ -41,8 +47,6 @@ function Check($ok, $what) {
 "--- the machine"
 Get-CimInstance Win32_VideoController | ForEach-Object { "display adapter: $($_.Name), driver $($_.DriverVersion)" }
 "session: $((Get-Process -Id $PID).SessionId), interactive: $([Environment]::UserInteractive)"
-try { Set-DisplayResolution -Width 1600 -Height 1000 -Force } catch { "resolution not changed: $_" }
-Start-Sleep 2
 "screen: $([Windows.Forms.Screen]::PrimaryScreen.Bounds)"
 $fonts = (New-Object Drawing.Text.InstalledFontCollection).Families.Name
 "fonts for Chinese: $(($fonts -match 'JhengHei|MingLiU|YaHei|SimSun') -join ', ')"
@@ -56,15 +60,16 @@ foreach ($n in '會議記錄（十二月）.txt', '購物清單.txt', 'かな �
   Set-Content (Join-Path $library $n) ('內容' * 200)
 }
 $font = New-Object Drawing.Font('Arial', 90)
-foreach ($i in 1..60) {
-  $bmp = New-Object Drawing.Bitmap(1600, 1200)
-  $g = [Drawing.Graphics]::FromImage($bmp)
+foreach ($i in 1..200) {
+  $k = if ($i % 10) { 1 } else { 2.5 } # some as large as from a camera
+  $bmp = New-Object Drawing.Bitmap([int](1600 * $k), [int](1200 * $k))
+  $g = [Drawing.Graphics]::FromImage($bmp); $g.ScaleTransform($k, $k)
   $a = [Drawing.Color]::FromArgb(($i * 47) % 256, ($i * 91) % 256, ($i * 29) % 256)
   $b = [Drawing.Color]::FromArgb(($i * 13 + 120) % 256, ($i * 57 + 60) % 256, ($i * 83 + 30) % 256)
   $all = New-Object Drawing.Rectangle(0, 0, 1600, 1200)
   $g.FillRectangle((New-Object Drawing.Drawing2D.LinearGradientBrush($all, $a, $b, 45)), $all)
   $g.DrawString("$i", $font, [Drawing.Brushes]::White, 640, 520)
-  $bmp.Save((Join-Path $photos ('相片 {0:00}.jpg' -f $i)), [Drawing.Imaging.ImageFormat]::Jpeg)
+  $bmp.Save((Join-Path $photos ('相片 {0:000}.jpg' -f $i)), [Drawing.Imaging.ImageFormat]::Jpeg)
   $g.Dispose(); $bmp.Dispose()
 }
 function Contents { Get-ChildItem $library -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.FullName) $($_.LastWriteTimeUtc.Ticks) $((Get-FileHash $_.FullName).Hash)" } }
@@ -146,6 +151,15 @@ function Memory($when) {
   'NUMBER {0}: working set {1:N1} MB, private {2:N1} MB, peak {3:N1} MB, threads {4}, handles {5}' -f $when,
     ($script:p.WorkingSet64 / 1MB), ($script:p.PrivateMemorySize64 / 1MB), ($script:p.PeakWorkingSet64 / 1MB), $script:p.Threads.Count, $script:p.HandleCount
 }
+function Key([uint16] $vk, [uint16] $scan) {
+  $i = New-Object 'Win+INPUT[]' 2
+  foreach ($up in 0, 1) {
+    $one = New-Object Win+INPUT; $one.type = 1
+    $k = New-Object Win+KEY; $k.vk = $vk; $k.scan = $scan; $k.flags = 2 * $up
+    $one.key = $k; $i[$up] = $one
+  }
+  [void][Win]::SendInput(2, $i, [Runtime.InteropServices.Marshal]::SizeOf([type][Win+INPUT])); Start-Sleep -Milliseconds 250
+}
 function Close-It($what) {
   $t = Get-Date
   [void]$script:p.CloseMainWindow()
@@ -165,18 +179,27 @@ try {
   if (-not $seen -or $script:p.HasExited) { throw 'no window' }
   Memory 'start page'
   Check ($script:colours -gt 20) "the picture is not one colour ($($script:colours))"
-  # The system's own dialog, then away again.
-  Front
-  $r = New-Object Win+RECT; [void][Win]::GetClientRect($script:p.MainWindowHandle, [ref]$r)
-  "client area: $($r.R) x $($r.B), dpi $([Win]::GetDpiForWindow($script:p.MainWindowHandle))"
+  $h = $script:p.MainWindowHandle
+  $r = New-Object Win+RECT; [void][Win]::GetClientRect($h, [ref]$r)
+  "client area: $($r.R) x $($r.B), dpi $([Win]::GetDpiForWindow($h))"
   "the second program:"
   $two = Start-It
   Start-Sleep 4; $two.Refresh()
   Check (-not $two.HasExited -and $two.MainWindowTitle -match '檔案標籤') "a second start on the same data says why it does not open: '$($two.MainWindowTitle)'"
   Shot 'second-start' 800
   if (-not $two.HasExited) { $two.Kill(); [void]$two.WaitForExit(5000) }
+  # The button, the system's own dialog, a folder: as a person would.
+  Front
+  $k = [Win]::GetDpiForWindow($h) / 96
+  Click ($r.R / $k / 2) (($r.B / $k - 26) / 2 + 6)
+  Start-Sleep 4; Shot 'dialog'
+  [void][Win]::Type($library); Start-Sleep 1
+  Key 0x0D 0x1C
+  $chosen = Wait-Log '資料夾已開啟' 15
+  Start-Sleep 1; Shot 'chosen'
+  Check $chosen 'a folder chosen with the button and the dialog of the system'
   Get-Content $log -Encoding utf8
-  Close-It 'the start page'
+  Close-It 'the program'
 
   "--- second start: a folder"
   $script:p = Start-It @('--test-open', "`"$library`"")
@@ -184,10 +207,8 @@ try {
   Start-Sleep 3; $script:p.Refresh(); Front
   Shot 'list'
   Memory 'list'
-  # 照片 is the third row after 文件 and 音樂, or wherever Windows sorts it: by the tree's place.
-  $folders = (Get-ChildItem $library -Directory).Name
-  "folders: $($folders -join ', ')"
-  Click 500 (48 + 32 + 28 * 2 + 14)
+  # The second row, after 文件.
+  Click 500 (48 + 32 + 28 + 14)
   Start-Sleep 1; Shot 'list-of-folder'
   Click 426 24
   Start-Sleep 5; Shot 'thumbnails'
@@ -195,7 +216,9 @@ try {
   Check ($many -gt 1000) "thumbnails are drawn ($many colours)"
   Memory 'thumbnails'
   # Wheel to the end and back.
-  foreach ($d in -1200, -1200, -1200, -1200, 1200, 1200, 1200, 1200, 1200) { [Win]::mouse_event(0x800, 0, 0, $d, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700 }
+  Click 700 85
+  foreach ($d in (@(-360) * 40) + (@(360) * 40)) { [Win]::mouse_event(0x800, 0, 0, $d, [UIntPtr]::Zero); Start-Sleep -Milliseconds 250 }
+  Start-Sleep 2; Shot 'scrolled'
   Memory 'thumbnails, scrolled through'
   Click 505 24
   Start-Sleep 1; Shot 'thumbnails-dark'

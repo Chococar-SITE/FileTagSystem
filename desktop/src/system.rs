@@ -12,13 +12,14 @@ pub struct Memory {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::{
         ProcessStatus::{
             GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
         },
         SystemInformation::OSVERSIONINFOW,
         Threading::{GetCurrentProcess, GetProcessTimes},
+        Time::SystemTimeToTzSpecificLocalTime,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
@@ -63,6 +64,26 @@ mod imp {
         )
     }
 
+    /// The server says when in UTC, as "2026-12-23T06:33:00Z".
+    pub fn local_time(utc: &str) -> Option<String> {
+        let part = |a, b| utc.get(a..b)?.parse::<u16>().ok();
+        let utc = SYSTEMTIME {
+            wYear: part(0, 4)?,
+            wMonth: part(5, 7)?,
+            wDay: part(8, 10)?,
+            wHour: part(11, 13)?,
+            wMinute: part(14, 16)?,
+            ..Default::default()
+        };
+        let mut t = SYSTEMTIME::default();
+        // SAFETY: two valid pointers for the length of the call.
+        unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut t) }.ok()?;
+        Some(format!(
+            "{}-{:02}-{:02} {:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
+        ))
+    }
+
     pub fn message(title: &str, text: &str) {
         let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
         // SAFETY: no owner window, and two strings that live long enough.
@@ -99,9 +120,14 @@ mod imp {
         std::env::consts::OS.into()
     }
 
+    /// Only Windows matters here: this stays UTC.
+    pub fn local_time(utc: &str) -> Option<String> {
+        Some(utc.get(..16)?.replace('T', " "))
+    }
+
     pub fn message(title: &str, text: &str) {
         eprintln!("{title}: {text}");
     }
 }
 
-pub use imp::{age, memory, message, name};
+pub use imp::{age, local_time, memory, message, name};

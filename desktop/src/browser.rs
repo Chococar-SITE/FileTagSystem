@@ -3,7 +3,7 @@ use crate::{
     input::{Changed, TextInput},
     local::Client,
     look::{Palette, button, choose, palette},
-    report,
+    report, system,
     thumbs::Thumbs,
 };
 use filetag_shared::{FileEntry, Storage, paths};
@@ -182,8 +182,7 @@ impl Browser {
     fn row(&self, ix: usize, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let e = &self.entries[self.shown[ix]];
         let size = e.size_bytes.filter(|_| !e.is_dir).map(paths::format_size);
-        let when = e.modified_at_fs.as_deref().unwrap_or_default();
-        let when: String = when.chars().take(16).collect();
+        let when = e.modified_at_fs.as_deref().and_then(system::local_time);
         div()
             .id(ix)
             .h(px(28.))
@@ -214,7 +213,7 @@ impl Browser {
                 div()
                     .w(px(140.))
                     .text_color(rgb(p.dim))
-                    .child(when.replace('T', " ")),
+                    .child(when.unwrap_or_default()),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_entry(ix, cx)))
     }

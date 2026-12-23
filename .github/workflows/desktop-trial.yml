@@ -59,6 +59,18 @@ jobs:
           # With a mark at the front and CRLF, which every Notepad understands.
           $text = (Get-Content README.txt -Raw) -replace "`r?`n", "`r`n"
           [IO.File]::WriteAllText("$PWD\dist\README.txt", $text, [Text.UTF8Encoding]::new($true))
+      # Microsoft Bopomofo, to see where its list of candidates appears. The
+      # program itself does not need it, so the test goes on without.
+      - name: Input method of Taiwan
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          Get-WindowsCapability -Online -Name 'Language.*zh-TW*' | Format-Table Name, State -AutoSize
+          Add-WindowsCapability -Online -Name 'Language.Basic~~~zh-TW~0.0.1.0' | Format-List
+          $list = Get-WinUserLanguageList
+          $list.Add('zh-Hant-TW')
+          Set-WinUserLanguageList $list -Force
+          Get-WinUserLanguageList | Format-List LanguageTag, InputMethodTips
       - name: Open the window and look
         timeout-minutes: 12
         run: ./test/window.ps1 -Program dist\FileTag.exe -Pictures pictures

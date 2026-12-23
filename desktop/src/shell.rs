@@ -80,7 +80,10 @@ impl Shell {
         report::SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
         let took = system::age().unwrap_or_default().as_secs_f64();
         let card = match window.gpu_specs() {
-            Some(g) if g.is_software_emulated => format!("{}（軟體模擬）", g.device_name),
+            // Where there is no other, Windows does not mark it as software.
+            Some(g) if g.is_software_emulated || g.device_name.contains("Basic Render") => {
+                format!("{}（軟體模擬）", g.device_name)
+            }
             Some(g) => g.device_name,
             None => "不明".into(),
         };
