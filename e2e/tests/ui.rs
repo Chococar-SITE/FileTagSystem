@@ -209,6 +209,8 @@ fn browser() -> Option<Browser> {
             std::ffi::OsStr::new("--disable-features=OptimizationHints,MediaRouter,Translate,AutofillServerCommunication,NetworkTimeServiceQuerying"),
             std::ffi::OsStr::new("--disable-default-apps"),
             std::ffi::OsStr::new("--no-default-browser-check"),
+            // A name to which, unlike 127.0.0.1, the rules for plain http apply.
+            std::ffi::OsStr::new("--host-resolver-rules=MAP nas.test 127.0.0.1"),
             // The first tab must not load the (remote) New Tab Page.
             std::ffi::OsStr::new("about:blank"),
         ])
@@ -493,6 +495,84 @@ fn expired_access_token_does_not_sign_out() {
         ui.see("依分類瀏覽");
     }
     assert_eq!(ui.count("input[autocomplete=current-password]"), 0);
+}
+
+/// The right password, but the browser refuses the cookies: the form says so
+/// instead of coming back empty. A network error is no reason to.
+#[test]
+fn cookies_refused_over_http() {
+    let Some(server) = start_server_with(&[("COOKIE_SECURE", "true")]) else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let open = |base: String| {
+        let tab = browser.new_tab().unwrap();
+        let ui = Ui { tab, base };
+        ui.go("/");
+        ui.wait_count("form.login", 1);
+        ui
+    };
+    let sign_in = |ui: &Ui| {
+        ui.fill("input[autocomplete=username]", "admin");
+        ui.fill("input[autocomplete=current-password]", ADMIN_PASS);
+        ui.click_text("button", "登入");
+    };
+    let refused = open(server.base.replace("127.0.0.1", "nas.test"));
+    sign_in(&refused);
+    refused.xpath("//*[@role='alert'][contains(., 'https://')]");
+    refused.wait_count("button[type=submit]:enabled", 1);
+
+    let kept = open(server.base.clone());
+    kept.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('/auth/me')
+           ? Promise.reject(new TypeError('offline')) : answer(r)",
+    );
+    sign_in(&kept);
+    kept.xpath("//nav//a[contains(., 'admin')]");
+}
+
+/// Somebody else signs in in another tab: this one notices when it is shown
+/// again, or else when it renews its token. Otherwise it is left alone.
+#[test]
+fn somebody_else_in_another_tab() {
+    for (ttl, shown_again) in [("15m", true), ("6s", false)] {
+        let Some(server) = start_server_with(&[("ACCESS_TTL", ttl)]) else {
+            return;
+        };
+        let Some(browser) = browser() else { return };
+        let ui = || Ui {
+            tab: browser.new_tab().unwrap(),
+            base: server.base.clone(),
+        };
+        let old = ui();
+        old.login();
+        let bob = serde_json::json!({"username": "bob", "password": "bob-pass-1"});
+        old.api("POST", "/api/users", bob.clone());
+        old.go("/account");
+        old.see("系統管理員");
+        old.run("window.kept = 'kept'");
+        let new = ui(); // in front from here on
+        if shown_again {
+            old.tab.bring_to_front().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            assert_eq!(old.text_of("window.kept"), "kept");
+            new.tab.bring_to_front().unwrap();
+        }
+
+        // No page of the app, and not signed out first: were `old` to renew its
+        // token with nobody signed in, the login page would be right.
+        new.go("/api/auth/providers");
+        new.api("POST", "/api/auth/login", bob);
+        if shown_again {
+            old.tab.bring_to_front().unwrap();
+        }
+        old.xpath("//nav//a[contains(., 'bob')]");
+        old.see("兩步驟驗證");
+        assert!(!old
+            .text_of("document.body.innerText")
+            .contains("系統管理員"));
+        assert_eq!(old.count("nav a[href='/admin']"), 0);
+    }
 }
 
 /// The second step takes a backup code however it is typed, and leads back to
@@ -1219,6 +1299,95 @@ fn classification_forms_keep_the_focus() {
     ui.click_text("button", "確定刪除");
     ui.wait_count(".tree-row", 4);
     ui.wait_text("document.activeElement.className", "tree");
+}
+
+/// A rule is tried out before it can be saved, and takes only changes that are
+/// tried out as well. It can be used from the keyboard and on a phone.
+#[test]
+fn tagging_rules() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let long = format!("作品A/{}.png", "x".repeat(200));
+    std::fs::write(server.library.join(&long), png()).unwrap();
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.field("種類", &["圖片", "文字"]);
+    ui.go("/admin?tab=storages");
+    ui.card_button("lib", "⟳ 掃描").click().unwrap();
+    ui.see("掃描完成");
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 390, "height": 844, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go(&format!("/tags?ft={ft}"));
+    let press = |xpath: &str| {
+        ui.xpath(xpath).focus().unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    press("//summary[contains(., '自動貼標籤')]");
+    ui.see("還沒有規則");
+    press("//button[.='＋ 新增規則']");
+    let focus = "document.activeElement.ariaLabel || document.activeElement.textContent";
+    ui.wait_text(focus, "儲存空間");
+    ui.select(".rule-form select", st["id"].as_i64().unwrap());
+    ui.fill(".rule-form input[aria-label=資料夾]", "作品A");
+    ui.run("(e => { e.value = 'extension'; e.dispatchEvent(new Event('change', { bubbles: true })) })(document.querySelector('.rule-form select[aria-label=條件]'))");
+    ui.fill(".rule-form input[aria-label=文字]", "txt");
+    ui.click("//button[.='預覽']");
+    ui.see("請先選擇要貼上的標籤");
+    ui.fill(".rule-form input[type=search]", "圖片");
+    ui.click("//button[contains(@class,'pick-item')][contains(., '圖片')]");
+    ui.click("//button[.='預覽']");
+    ui.see("已知的項目中有 1 個符合");
+    ui.see("lib：作品A/readme.txt");
+    ui.xpath("//button[.='建立規則']");
+    ui.fill(".rule-form input[aria-label=文字]", "PNG");
+    ui.wait_count(".rule-matches", 0);
+    assert_eq!(ui.count(".rule-form .btn.primary"), 1, "only the preview");
+    ui.click("//button[.='預覽']");
+    ui.see("已知的項目中有 4 個符合，套用時會貼上其中 4 個");
+    ui.see(&long);
+    let wide = "(e => String(e.scrollWidth > e.clientWidth))(document.querySelector('.tags-page'))";
+    assert_eq!(ui.text_of(wide), "false", "fits on a phone");
+    ui.click("//button[.='建立規則']");
+    let what = "「lib」的「作品A/」裡副檔名是「PNG」的檔案";
+    ui.see(&format!("{what} → 種類：圖片"));
+    ui.wait_text(focus, "＋ 新增規則");
+
+    press(&format!("//button[@aria-label='套用到現有項目：{what}']"));
+    press("//button[.='確定套用']");
+    ui.see("已貼上 4 個標籤");
+    ui.wait_text(focus, &format!("套用到現有項目：{what}"));
+    assert_eq!(ui.text_of(wide), "false", "fits on a phone");
+
+    // Deleting the value would take the rule along; deleting the rule leaves
+    // the tags.
+    ui.click("//button[@aria-label='刪除：圖片']");
+    ui.see("用到它的 1 條自動貼標籤規則也會一起刪除");
+    ui.click("//form[contains(@class,'node-action')]//button[.='取消']");
+    press(&format!("//button[@aria-label='刪除：{what}']"));
+    press("//li//button[.='取消']");
+    ui.wait_text(focus, &format!("刪除：{what}"));
+    press(&format!("//button[@aria-label='刪除：{what}']"));
+    ui.see("已經貼上的標籤會保留");
+    press("//li//button[.='確定刪除']");
+    ui.see("還沒有規則");
+    ui.wait_text(focus, "＋ 新增規則");
+    ui.go("/admin?tab=audit");
+    ui.see("規則 #1 貼上 4 個標籤");
+    ui.see(&format!("{what} → 種類：圖片"));
+    ui.go(&format!("/browser?s={}&p=作品A/角色甲/", st["id"]));
+    ui.xpath("//span[contains(@class,'chip')][contains(., '圖片')]");
 }
 
 /// On a phone a search shows its results at once, with a hint at what is gone

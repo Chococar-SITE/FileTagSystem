@@ -26,6 +26,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 - **路徑式繼承**:標籤只存直接套用的節點,子內容查詢時動態繼承(不寫死、不膨脹)。
 - **強大搜尋**:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
 - **分類管理**:整棵標籤樹、使用次數(給管理分類的人)、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
+- **自動貼標籤規則**:依名稱或副檔名,為掃描到的新項目貼上標籤;手動貼的標籤永遠優先。
 - **多儲存來源抽象**:`local` 首發;`SMB` / `FTP` / `S3` 預留擴充。
 - **多人 + 細粒度權限**:user / group 主體,6 種 action,「最具體優先 + deny 優先」逐 action 判定。
 - **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP,含 QR code 設定)、備用碼;自助變更密碼。
@@ -128,9 +129,13 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # 首次設定要用的設定碼
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 20 MB、壓縮後約 9 MB)、非 root 執行、不含 shell 與 libc;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 Debian slim 為基底,內含 ffmpeg 與 GPU 驅動(約 600 MB、壓縮後約 215 MB),非 root 執行;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
 
-**還原備份**:映像裡沒有 shell,所以借用 `busybox` 複製檔案。先從清單選一個快照,再把它複製成資料庫檔案:
+**請定期更新映像**:ffmpeg 與其他 Debian 套件的安全性更新只隨新的映像而來。使用發佈的映像時執行 `docker compose pull && docker compose up -d`;自己建置時執行 `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`。ffmpeg 是獨立的 GPL 程式,未經修改,授權條款在映像的 `/usr/share/doc`,原始碼由 Debian 提供。
+
+不需要轉檔的話,`docker build --build-arg BASE=scratch -t filetag:small .` 會建置只有靜態執行檔的小映像(約 20 MB、壓縮後約 9 MB),不含 ffmpeg、shell 與 libc。
+
+**還原備份**:借用 `busybox` 複製檔案(小映像裡沒有 shell)。先從清單選一個快照,再把它複製成資料庫檔案:
 
 ```bash
 docker compose stop filetag
@@ -174,7 +179,7 @@ video conversion: h264_nvenc
 然後在「管理 → 權限」把**影片轉檔**授予使用者或群組(可以只限某個儲存空間或資料夾);系統管理員預設就有。沒有這項權限的人仍可播放瀏覽器支援的影片,其他的只能下載。
 
 - 直接執行:安裝 ffmpeg 並放在 `PATH`(或設 `FFMPEG=/path/to/ffmpeg`)。
-- Docker:預設映像不含 ffmpeg;以 `docker build --build-arg BASE=ffmpeg -t filetag:gpu .` 建置,並把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
+- Docker:映像已內含 ffmpeg,只要把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
 - `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
 
 ### 放在反向代理後面
@@ -234,6 +239,7 @@ Unlike a plain file browser, this system lets users **define their own field typ
 - **Path-based inheritance** — tags live only on the node they're applied to; descendants inherit dynamically at query time (no write amplification).
 - **Powerful search** — fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
 - **Classification management** — full value tree with usage counts (for those who manage the classification), field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
+- **Automatic tagging rules** — by name or extension, for new items found by a scan; tags set by people always win.
 - **Storage provider abstraction** — `local` first; `SMB` / `FTP` / `S3` reserved.
 - **Multi-user, fine-grained permissions** — user/group principals, 6 actions, most-specific-wins + deny-wins per action.
 - **Auth** — password, GitHub / Google OAuth, 2FA (TOTP with QR enrollment), backup codes; self-service password change.
@@ -323,9 +329,13 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # the code for the first setup
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~20 MB, ~9 MB compressed), runs as non-root and has no shell or libc; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is based on Debian slim, contains ffmpeg and GPU drivers (~600 MB, ~215 MB compressed) and runs as non-root; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
 
-**Restoring a backup**: the image has no shell, so `busybox` does the copying. Pick a snapshot from the list, then copy it over the database file:
+**Update the image regularly**: security updates of ffmpeg and the other Debian packages only come with a new image. With a released image, run `docker compose pull && docker compose up -d`; if you build it yourself, `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`. ffmpeg is a separate program under the GPL, unmodified; its licence is in `/usr/share/doc` in the image, its source code is available from Debian.
+
+If you do not need conversion, `docker build --build-arg BASE=scratch -t filetag:small .` builds a small image of static binaries only (~20 MB, ~9 MB compressed), without ffmpeg, shell or libc.
+
+**Restoring a backup**: `busybox` does the copying (the small image has no shell). Pick a snapshot from the list, then copy it over the database file:
 
 ```bash
 docker compose stop filetag
@@ -348,7 +358,7 @@ This is for SQLite, the default, and for a PostgreSQL database chosen in the web
 Videos that browsers cannot play can be converted by the server. That takes **ffmpeg (with ffprobe)** and a **GPU** (NVIDIA NVENC, Intel Quick Sync, AMD / Intel VA-API, AMD AMF or Apple VideoToolbox). The server tries them when it starts and logs the encoder it chose, or why there is none. Then grant **影片轉檔** (video conversion) to users or groups under 管理 → 權限 (Admin → Permissions), for one folder or for everything; system administrators have it anyway. Everybody else can still play what their browser supports, and download the rest.
 
 - Running it directly: install ffmpeg and have it in `PATH` (or set `FFMPEG=/path/to/ffmpeg`).
-- Docker: the default image has no ffmpeg. Build one with `docker build --build-arg BASE=ffmpeg -t filetag:gpu .` and hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
+- Docker: the image already contains ffmpeg. Just hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
 - `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
 
 ### Behind a reverse proxy

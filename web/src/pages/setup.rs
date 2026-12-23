@@ -68,8 +68,12 @@ pub fn SetupPage(needed: RwSignal<bool>) -> impl IntoView {
                     return;
                 }
             };
+            if user.is_some() {
+                if let Err(e) = session.signed_in(user).await {
+                    notice.err(e);
+                }
+            }
             needed.set(false);
-            session.user.set(user);
         });
     };
 

@@ -609,6 +609,26 @@ pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<(Vec<ValueHit>
     Ok((hits, more))
 }
 
+pub async fn tag_rules() -> ApiResult<Vec<TagRule>> {
+    json(M::Get, "/api/tag-rules", None).await
+}
+
+pub async fn preview_tag_rule(rule: &TagRuleInput) -> ApiResult<RulePreview> {
+    json(M::Post, "/api/tag-rules/preview", to_value(rule)).await
+}
+
+pub async fn create_tag_rule(rule: &TagRuleInput) -> ApiResult<TagRule> {
+    json(M::Post, "/api/tag-rules", to_value(rule)).await
+}
+
+pub async fn delete_tag_rule(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/tag-rules/{id}"), None).await
+}
+
+pub async fn apply_tag_rule(id: i64) -> ApiResult<CountResponse> {
+    json(M::Post, &format!("/api/tag-rules/{id}/apply"), None).await
+}
+
 // ── administration ───────────────────────────────────────────────────────────
 
 pub async fn users() -> ApiResult<Vec<User>> {

@@ -9,6 +9,7 @@ mod extract;
 mod files;
 mod middleware;
 mod preview;
+mod rules;
 mod site;
 mod storages;
 mod tags;
@@ -50,6 +51,8 @@ pub struct AppState {
     pub disks: Arc<Disks>,
     /// ZIP downloads.
     bundles: bundle::Bundles,
+    /// Going through everything known for a tagging rule: one at a time.
+    rule_slot: Arc<tokio::sync::Semaphore>,
     /// See [`AppState::transcoder`].
     transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
@@ -100,15 +103,16 @@ impl AppState {
         }
         Ok(AppState {
             site: None,
+            jobs: Jobs::new(cfg.require_admin_2fa),
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),
-            jobs: Jobs::default(),
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
             disks: Arc::new(Disks::new(crate::disk::PATIENCE)),
             bundles: Default::default(),
+            rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             transcoder: Arc::default(),
         })
     }
@@ -335,6 +339,10 @@ pub fn router(state: AppState) -> Router {
             "/tags/batch",
             post(files::batch).layer(DefaultBodyLimit::max(2 << 20)),
         )
+        .route("/tag-rules", get(rules::list).post(rules::create))
+        .route("/tag-rules/preview", post(rules::preview))
+        .route("/tag-rules/{id}", delete(rules::remove))
+        .route("/tag-rules/{id}/apply", post(rules::apply))
         // search
         .route("/search", get(tags::search))
         .route("/search/facets", get(tags::facets))

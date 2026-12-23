@@ -128,13 +128,16 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=raw,value=rehearsal,enable=${{ github.ref_type != 'tag' }}
       # Started once before anybody gets it. The build that pushes takes
-      # everything from this one.
+      # everything from this one. APT_STAMP is new in each run, so the first
+      # build installs the current ffmpeg, whatever the cache of main holds; it
+      # is the same in both, so the second takes exactly those packages.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           load: true
           tags: filetag:release
+          build-args: APT_STAMP=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha
       - name: Start the image
         run: bash .github/image-test.sh filetag:release
@@ -145,6 +148,7 @@ jobs:
           push: ${{ github.ref_type == 'tag' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: APT_STAMP=${{ github.run_id }}-${{ github.run_attempt }}
           # Build provenance (SLSA) and an SBOM, attached to the image
           # manifest: `docker buildx imagetools inspect <image> --format '{{ json .Provenance }}'`.
           provenance: mode=max

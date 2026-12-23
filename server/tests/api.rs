@@ -223,7 +223,7 @@ async fn end_to_end_tagging_flow() {
         .delete(&format!("/api/field-values/{game}?dry_run=1"))
         .await
         .json();
-    assert_eq!(d, json!({"values": 2, "files": 1}));
+    assert_eq!(d, json!({"values": 2, "files": 1, "rules": 0}));
 
     // audit trail
     let a = c.get("/api/audit").await;

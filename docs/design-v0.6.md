@@ -297,7 +297,7 @@ Server 端的攝入與「外部刪除偵測」流程:
 1. 記下 scan_start 時間戳
 2. 逐筆接收記錄 → 批次 UPSERT 進 files(見 §7.1)
    - 命中既有列 → 更新 metadata,path_status = 'ok',last_scanned = scan_start
-   - 新項目     → 插入
+   - 新項目     → 插入,同一筆交易內套用自動貼標籤規則(§5.13)
 3. 走訪完成後,找出**本次掃描範圍內**(該 storage 且 path 落在掃描根前綴下)
    沒被碰到的列(last_scanned 為 NULL 或 <> scan_start;時鐘曾經超前時會比它晚),
    到磁碟確認:確實不在,才標記 path_status = 'missing';
@@ -431,10 +431,28 @@ CREATE TABLE file_fields (
   file_id         INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
   field_type_id   INTEGER NOT NULL REFERENCES field_types(id) ON DELETE CASCADE,
   field_value_id  INTEGER NOT NULL REFERENCES field_values(id) ON DELETE CASCADE,
+  by_rule         BOOLEAN NOT NULL DEFAULT FALSE,   -- 由規則貼上,不是人貼的(§5.13)
   PRIMARY KEY (file_id, field_type_id, field_value_id)
 );
 
 CREATE INDEX idx_file_fields_value ON file_fields(field_value_id);
+```
+
+#### `tag_rules` — 自動貼標籤規則(見 §5.13)
+
+```sql
+CREATE TABLE tag_rules (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,   -- 不重用:舊頁面上的 id 不會指到別條規則
+  user_id        INTEGER REFERENCES users(id) ON DELETE SET NULL,              -- 建立者;NULL 時規則停擺
+  storage_id     INTEGER REFERENCES storage_providers(id) ON DELETE CASCADE,   -- NULL = 所有儲存空間
+  folder         TEXT NOT NULL,      -- 只限此資料夾底下;'' = 不限
+  on_files       BOOLEAN NOT NULL,
+  on_folders     BOOLEAN NOT NULL,
+  name_test      TEXT NOT NULL,      -- contains / starts_with / ends_with / extension
+  text           TEXT NOT NULL,
+  field_value_id INTEGER NOT NULL REFERENCES field_values(id) ON DELETE CASCADE,
+  created_at     DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
 #### `field_value_aliases` — 標籤別名
@@ -615,11 +633,12 @@ LIMIT 1;
 
 | 動作 | 行為 |
 |------|------|
-| 刪 `storage_providers` | cascade 刪該來源所有 `files`(連帶 `file_fields`)|
+| 刪 `storage_providers` | cascade 刪該來源所有 `files`(連帶 `file_fields`)與只限該來源的 `tag_rules` |
 | 刪 `files` | cascade 刪其 `file_fields`;底下項目的列不隨之刪除(清除遺失紀錄時,先把它們的 `parent_id` 清為 `NULL`;`below` 逐列檢查後才一併清除,§8.10)|
-| 刪 `field_types` | cascade 刪其 `field_values`、`file_fields` |
-| 刪 `field_values` | cascade 刪子孫、別名、`file_fields` |
-| 刪 user / group | cascade 刪其 oauth / 2fa / backup / token / 工作階段 / 群組關聯 |
+| 刪 `field_types` | cascade 刪其 `field_values`、`file_fields`、`tag_rules` |
+| 刪 `field_values` | cascade 刪子孫、別名、`file_fields`、`tag_rules` |
+| 刪 `tag_rules` | 只刪規則;它貼上的標籤保留 |
+| 刪 user / group | cascade 刪其 oauth / 2fa / backup / token / 工作階段 / 群組關聯;使用者建立的 `tag_rules` 留著但停擺(§5.13)|
 
 **刪標籤值的子樹走 `path`,不靠遞迴 cascade**(一句刪完,再由 cascade 清 `file_fields` 與別名):
 
@@ -918,6 +937,31 @@ ON CONFLICT DO NOTHING;
 
 > **繼承的語意**:對每個欄位,往上找到「最近一層有該欄位標籤」的節點就停,並取該層的**所有**值(多選欄位完整保留)。搜尋預設只回直接套用的節點(§5.7);勾選「包含繼承」才展開。
 
+### 5.13 自動貼標籤規則
+
+規則寫在分類管理頁:某個儲存空間(或全部)、某個資料夾底下(可不限)的檔案、資料夾或兩者,名稱**包含 / 開頭是 / 結尾是**某段文字,或**副檔名**是列出的其中之一(可多段,如 `tar.gz`),就貼上某個欄位值。不分大小寫,只看項目自己的名稱;沒有正規表示式或腳本。規則只能新增與刪除,最多 200 條;實作在 `tags/rules.rs`。
+
+**何時套用**
+
+- **掃描時,只對第一次出現的項目**:`Ingestor` 每批(1000 筆)寫入新列的同一筆交易內就套用,因此取消掃描立即生效,也不會留下「已經知道、卻沒套到規則」的項目。改名或搬動對掃描而言就是新項目。
+- **按下「套用到現有項目」時**,對那一條規則、所有已知且沒有遺失的項目,每 2000 筆一筆交易,不會長時間佔住寫入;同一時間全站只執行一個預覽或套用。瀏覽器斷線就停在那裡,已完成的部分保留。
+
+由此而來:
+
+- 人移除的標籤不會隨下次掃描回來,只有再按按鈕才會(介面會提醒)。
+- 規則建立之前就已掃描到的項目,要按按鈕才會套用。掃描前就因為貼標、設封面或指派權限而有 `files` 列的項目(§2.3),也不算新的。
+- 掃描器不跟隨符號連結,連結與其下的項目不會被規則貼標。
+
+**人貼的優先**:規則只新增,不取代也不移除。單選欄位只填空的;多選欄位加在項目自己的值旁邊。已從上層資料夾繼承到該欄位的一律略過:貼在項目上的值會蓋掉繼承來的(§4.2)。父資料夾先處理,所以同一次掃描中,資料夾剛貼上的標籤底下不會重複貼。兩條規則要填同一個單選欄位時,先建立的優先。
+
+`file_fields.by_rule` 記下哪些是規則貼的,只用於 `relink`:改名後新位置先被掃描、貼上規則的標籤,之後才有人把遺失的舊項目接過來;這時舊項目或它上層一起搬移的資料夾在該欄位記得的值優先,新位置上規則貼的同欄位標籤讓位。兩者在該欄位什麼都沒有時,無法分辨是移除了還是從未貼過,新位置的標籤會留著。`relink` 資料夾時,限定在它底下的規則一起改路徑。
+
+**權限**:規則以**建立者當下**的權限執行(每筆交易重新查一次,含 `REQUIRE_ADMIN_2FA`):帳號啟用中、有系統層 `manage`,且對項目有 `read` 與 `write_meta`。也要 `read`,是因為使用次數與預覽數量會透露讀不到的東西。建立者被停用、刪除或失去權限時規則停擺,清單上會註明;權限恢復就再度生效,帳號已刪除的則只能刪掉重建。按「套用到現有項目」的人,自己對每個項目也要有同樣的權限。看不到規則所指資料夾的人,看不到那條規則(刪除、套用一律 404)。預覽只計入呼叫者讀得到且可貼標的項目。
+
+**欄位值異動**:規則以 id 指向欄位值,移動與改名不受影響;合併時改指目標值;刪除時規則一起刪除,`?dry_run=1` 的 `rules` 會先列出條數。
+
+**稽核**:新增與刪除各記一筆(`tag_rule.create`、`tag_rule.delete`);貼上的標籤不逐筆記,每次掃描或套用只有一筆 `tag.rule`,含總數 `count` 與規則 id,每批在同一筆交易內更新,中途取消也正確。掃描的那筆記在儲存空間名下、沒有 `user_id`;按鈕套用的記在規則名下。
+
 ---
 
 ## 6. 驗證與權限系統
@@ -1033,6 +1077,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
 - **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
+- **前端核對登入狀態**:登入成功(含第二步與首次設定)後,前端先讀一次 `/api/auth/me` 才進入畫面;得到 401 表示瀏覽器沒有收下 cookie(以 `http://` 開啟,但 cookie 帶 `Secure`,或瀏覽器存有同主機的 `Secure` cookie),留在表單上說明原因,其他錯誤不算。各分頁共用 cookie,因此分頁重新顯示時與主動換新 token 後也會再讀一次,使用者已不同就重新載入頁面。
 - **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔,以及直接放在 `DATA_DIR` 裡的所有檔案(先前的資料庫、匯出檔等,不論名稱;其中的其他資料夾不在此限)即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
 - **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`;它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
@@ -1166,7 +1211,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 登入:`login`、`login.pending`、`login.fail`、`login.locked`(§8.11)、`session.revoke`
   - 帳號:`user.create`、`user.update`、`user.password`、`user.delete`、`user.recover`、`2fa.change`、`group.change`
   - 權限:`perm.grant`、`perm.revoke`
-  - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`field_value.merge`、`field_value.delete`、`field_type.delete`
+  - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`tag.rule`、`tag_rule.create`、`tag_rule.delete`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
   - 資料庫:`database.move`
 - 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組、異動群組成員、合併標籤值(連同欄位)都記下名稱,授予與撤銷權限記下對象(含名稱)與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。`file.forget` 記下總數與前 10 個路徑,以及一併刪除的權限規則(總數 `rule_count`,與篇幅容許的前幾條)。
@@ -1347,6 +1392,15 @@ GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
 - 群組成員異動、使用者更新、密碼變更皆寫入 `audit_log`(`group.change` / `user.update` / `user.password`)。
 - 前端新增「我的帳號」(變更密碼、2FA 設定:QR code 以 SVG 元素繪製、備用碼僅顯示一次)與「管理」(使用者、群組、權限規則與有效權限檢查、稽核紀錄)頁面。
 
+```
+# 自動貼標籤規則(§5.13;都需要系統層 manage)
+GET    /api/tag-rules                     規則清單;`works` 為 false 表示目前停擺
+POST   /api/tag-rules                     新增    body: { storage_id?, folder?, files, folders, test, text, field_value_id };限定範圍時需該處的 read 與 write_meta
+POST   /api/tag-rules/preview             試算(同上的 body,不儲存)→ {count, new, first}
+DELETE /api/tag-rules/:id                 刪除規則,標籤保留
+POST   /api/tag-rules/:id/apply           套用到現有項目 → {count}
+```
+
 - `PUT /api/field-types/:id` 為**部分更新**(`name` / `allow_multi` / `description` 皆可省略)。
 - `GET /api/field-values/:id/aliases` 回傳 `[{id, alias}]`。
 - `POST /api/tags/batch` 另接受 `remove_values: [{field_type_id, field_value_id}]`。
@@ -1380,7 +1434,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **登入鎖定**:一般門檻以「帳號 + IP」計(陌生人無法把帳號擁有者鎖在外面),另有每 IP 4 倍、每帳號 20 倍的寬鬆門檻;失敗次數超過鎖定時間窗即遺忘(§7.4)。
 - **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留)的稽核紀錄,並(SQLite)`PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
 - **資料庫備份**:每日從唯讀連線寫出一致快照(SQLite 用 `VACUUM INTO`;PostgreSQL 在一個快照交易中匯出成 SQLite 檔案)到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。以最新快照的時間判斷是否該備份,因此反覆重啟不會用幾分鐘內的副本洗掉歷史;時間在未來的快照(寫入時時鐘超前)不列入判斷。輪替時一定保留剛寫好的那一份,其餘依檔名留下最新的。失敗(例如磁碟空間不足)時刪除寫到一半的檔案;每次備份前先清掉上次中斷留下的 `.tmp`。還原:停止伺服器,刪除舊的 `-wal` / `-shm`(屬於舊資料庫;若伺服器不是正常停止,留著會損毀還原後的檔案),再把快照複製回資料庫檔案位置。不要直接把 `backups/` 裡的檔案當成使用中的資料庫:它會隨輪替被刪除。Docker 的步驟見 README,還原到 PostgreSQL 見 §2.4。
-- **容器運維**:`filetag-server healthcheck` 對本機 `/api/health` 發請求(映像沒有 shell / curl,Dockerfile 的 `HEALTHCHECK` 用它);收到 SIGTERM(`docker stop`)會取消進行中的掃描,最多等進行中的下載 7 秒,再把 WAL 併回檔案後結束,全程不超過 10 秒。進行中的資料庫搬移會中斷,原資料庫不受影響,但可能要到新的資料庫伺服器上手動移除已建立的資料庫與帳號。`--help` 列出所有指令;不認得的指令會顯示用法並以代碼 2 結束,不會啟動伺服器。
+- **容器運維**:`filetag-server healthcheck` 對本機 `/api/health` 發請求(映像沒有 curl,Dockerfile 的 `HEALTHCHECK` 用它);收到 SIGTERM(`docker stop`)會取消進行中的掃描,最多等進行中的下載 7 秒,再把 WAL 併回檔案後結束,全程不超過 10 秒。進行中的資料庫搬移會中斷,原資料庫不受影響,但可能要到新的資料庫伺服器上手動移除已建立的資料庫與帳號。`--help` 列出所有指令;不認得的指令會顯示用法並以代碼 2 結束,不會啟動伺服器。
 - **傳輸壓縮**:JSON 與網頁資源以 brotli / gzip 壓縮(WASM 約縮為 1/3);原檔下載(帶 `Content-Disposition`)與 Range 回應一律不壓縮,以維持位元組範圍語意。
 - **含繼承搜尋**:從最具選擇性條件的已貼標項目出發,以 `(storage_id, path)` 索引範圍取其子孫——資料夾 `A/` 涵蓋 `["A/", "A0")`(`'0'` 是 `'/'` 的下一個位元組);成本隨符合數量而非整個檔案庫大小增長。
 - **大型資料夾**:前端每次呈現 300 列(「顯示更多」)、可依名稱篩選、可全選目前顯示的項目。
@@ -1525,6 +1579,7 @@ GET /api/zip/:id                              上面取得的網址:邊打包邊
 - **播放**(`web/src/player.rs`):以 Media Source Extensions 餵給 `<video>`,時間軸就是整部影片;跳到還沒載入的位置時,以 `start=` 開新的連線。預先載入 45 秒後停止讀取,靠背壓讓 ffmpeg 停下來等。檔案的聲音比畫面早結束(或中間斷開)時,伺服器在那一段補靜音、每次只送 10 秒(即往前檢查過的長度),播放器再接著要——瀏覽器只播放聲音與畫面都有的部分,少了一邊就會卡住。檢查聲音的區間相對於檔案本身的開頭(`-read_intervals +start`),錄影檔的時間不從 0 起算也正確。重新連線失敗與讀取中斷同樣計次,緩衝還有內容時會繼續嘗試;同一處失敗超過 3 次且已無可播放的內容才顯示訊息,按「重試」從原位置繼續。
 - **資源**:同時轉檔數以 `TRANSCODE_MAX`(預設 2)為限,滿了等 5 秒後回 409。連線一斷就終止 ffmpeg;同一個播放器(`player`,由前端隨機產生)再次請求時,直接頂替它先前的轉檔——有些瀏覽器與代理要好幾秒才會真的關閉舊連線,等它會讓跳轉撞上名額上限。60 秒沒有讀取(暫停、失聯)也終止並**中斷連線**(不是正常結束,否則播放器會以為影片播完了),播放器需要時從緩衝的末端接續。反向代理不可緩衝此回應(`X-Accel-Buffering: no`)。
 - **安全**:ffmpeg 處理的是不可信的檔案。交給它的是已通過 `verify_opened` 的檔案(Unix 上經由標準輸入)而非路徑;`-protocol_whitelist file` 與 `-format_whitelist`(只含一般容器格式)擋掉 HLS / concat 之類會引用其他檔案或網址的「影片」;子程序的環境變數移除我們的密鑰(`config::SECRETS`)。ffmpeg 以伺服器的身分執行,請保持更新。
+- **Docker 映像**:預設以 Debian slim 為基底,內含 ffmpeg、ffprobe 與 Intel / AMD 的 VA-API 驅動(NVIDIA 的由它的 container toolkit 提供),交給容器 GPU 就能轉檔。因此映像裡有 shell、libc 與許多套件,安全性更新只隨新映像而來:發佈時以每次不同的 `APT_STAMP` 重新安裝套件,不使用建置快取裡的舊版;推送的就是啟動測試過的那一份。伺服器仍是靜態執行檔、以 65532 執行,不需要 Debian 的任何東西。`--build-arg BASE=scratch` 建置不含 ffmpeg 的小映像。
 
 ### 9.10 資料夾與選取項目的 ZIP 下載
 

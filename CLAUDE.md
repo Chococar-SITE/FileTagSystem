@@ -58,7 +58,7 @@
 - **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`tls`/`config` → `db` → `database` → `disk` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/`(tower `oneshot`,不開 port);指令與正常停止的測試在 `commands.rs`(真正的執行檔)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
 - 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`;不設 `ADMIN_PASSWORD` 會進入首次設定精靈);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080),伺服器須以 `TRUST_PROXY=true` 啟動,否則 `Origin` 檢查會拒絕登入與所有變更。
-- 部署:`Dockerfile`(`scratch` + 靜態 musl 執行檔、非 root;base image 以 digest 釘選)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像(`v*-rc1` 這類後綴 = 預覽版,不動 `latest`);在 Actions 頁手動執行 Release 是只建置不發佈的演練。CI 另有 Windows 建置/測試與 Docker 建置;完整建置時與 release 推送前,會以 `.github/image-test.sh` 實際啟動映像。
+- 部署:`Dockerfile`(預設 = Debian slim + ffmpeg + 靜態 musl 執行檔、非 root;`BASE=scratch` = 不含 ffmpeg 的小映像;base image 以 digest 釘選,release 以 `APT_STAMP` 重新安裝套件)+ `docker-compose.yml`(檔案庫以唯讀掛載);推 `v*` tag 由 `release.yml` 發佈執行檔與 GHCR 映像(`v*-rc1` 這類後綴 = 預覽版,不動 `latest`);在 Actions 頁手動執行 Release 是只建置不發佈的演練。CI 另有 Windows 建置/測試與 Docker 建置;完整建置時與 release 推送前,會以 `.github/image-test.sh` 實際啟動映像。
 - 機密一律環境變數,範本見 `.env.example`;**真實 `.env`、`*.db`、`database.json`、keyfile、`config.toml` 已被 `.gitignore` 擋下,勿提交**。
 - 提交前確認沒有把密鑰 / 憑證 / 個資 / 內部路徑寫進任何檔案(本 repo 公開)。
 

@@ -1,10 +1,9 @@
 use super::error::{ApiError, ApiResult};
 use super::AppState;
 use crate::auth::Claims;
-use crate::db::Connection;
+pub use crate::auth::Principal;
 use crate::error::Error;
 use crate::models::Action;
-use crate::perm::Resolver;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -16,15 +15,6 @@ use serde_json::value::RawValue;
 pub const COOKIE_ACCESS: &str = "ft_access";
 pub const COOKIE_REFRESH: &str = "ft_refresh";
 pub const COOKIE_PENDING: &str = "ft_pending";
-
-/// The authenticated caller plus group memberships (§6.3.1).
-#[derive(Debug, Clone)]
-pub struct Principal {
-    pub user_id: i64,
-    pub groups: Vec<i64>,
-    /// `REQUIRE_ADMIN_2FA` is on and the account has no 2FA.
-    pub needs_2fa: bool,
-}
 
 /// Of the access token. It may have been taken back since it was issued: see
 /// [`Principal::signed_in`].
@@ -59,55 +49,6 @@ impl FromRequestParts<AppState> for Principal {
 }
 
 impl Principal {
-    /// Whose token it is. Sessions revoked after it was issued (password change
-    /// or reset, deactivation, signing this device out) end immediately, not
-    /// when the token expires.
-    pub fn signed_in(
-        c: &Connection,
-        claims: &Claims,
-        require_2fa: bool,
-    ) -> crate::error::Result<Self> {
-        // The session must belong to this very account: SQLite may
-        // reuse a deleted user's id, and the session row (gone with
-        // the old account) is what tells the two apart.
-        let found = c.query_row(
-            "SELECT is_active, session_epoch,
-                    EXISTS (SELECT 1 FROM user_sessions
-                            WHERE id=?2 AND user_id=?1 AND revoked_at IS NULL)
-             FROM users WHERE id=?1",
-            crate::db::params![claims.uid, claims.sid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        );
-        let (active, epoch, signed_in): (bool, i64, bool) = found.map_err(|e| match e.into() {
-            Error::NotFound => Error::Unauthorized, // the account is gone
-            // A database in trouble is no reason to sign everybody out.
-            e => e,
-        })?;
-        if !active || claims.sep != epoch || !signed_in {
-            return Err(Error::Unauthorized);
-        }
-        Principal::load(c, claims.uid, require_2fa)
-    }
-
-    pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> crate::error::Result<Self> {
-        Ok(Principal {
-            user_id,
-            groups: crate::auth::user_group_ids(c, user_id)?,
-            needs_2fa: require_2fa && !crate::auth::Auth::has_2fa(c, user_id)?,
-        })
-    }
-
-    /// The rules that count for them on one storage. All checks go through
-    /// here, or an admin without the 2FA they need would keep some rights.
-    pub fn rules(&self, c: &Connection, storage: i64) -> crate::error::Result<Resolver> {
-        let rules = Resolver::load(c, self.user_id, &self.groups, storage)?;
-        Ok(if self.needs_2fa {
-            rules.without_admin()
-        } else {
-            rules
-        })
-    }
-
     pub async fn require(
         &self,
         state: &AppState,
