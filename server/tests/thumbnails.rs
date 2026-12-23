@@ -204,16 +204,17 @@ async fn a_frame_of_a_video() {
     }
     let mut w = world(|_| {}).await;
     let root = Path::new(&w.env.root).to_path_buf();
-    // Black at first; in the short one, for one of its two seconds.
-    let dark = |seconds: u32, name: &str| {
+    // Black at first, and in the short one for as long as ffmpeg can see
+    // without decoding more than single pictures: only the first is one.
+    let dark = |seconds: u32, distance: u32, name: &str| {
         let filter = format!("drawbox=c=black:t=fill:enable='lt(t,{seconds})'");
-        let length = seconds + seconds.min(10);
+        let length = seconds + 10;
         let source = format!("-f lavfi -i testsrc2=s=320x180:r=5:d={length}");
-        let args = format!("{source} -vf {filter} -c:v mpeg4 -g 2");
+        let args = format!("{source} -vf {filter} -c:v mpeg4 -g {distance}");
         ffmpeg(&args, &root.join(name));
     };
-    dark(55, "film.avi");
-    dark(1, "clip.mkv");
+    dark(55, 2, "film.avi");
+    dark(1, 250, "clip.mkv");
     for name in ["film.avi", "clip.mkv"] {
         let url = w.url(name);
         let r = w.admin.get(&url).await;
@@ -231,6 +232,105 @@ async fn a_frame_of_a_video() {
     );
     w.put("list.mp4", list);
     assert_eq!(w.status("list.mp4").await, StatusCode::NOT_FOUND);
+}
+
+/// Videos wait for their turn, but not for ever, and not for all of those that
+/// another user asked for.
+#[cfg(unix)]
+#[tokio::test]
+async fn nobody_takes_all_the_places() {
+    let mut w = world(|c| c.ffmpeg = program(c, "sleep 0.2; exit 1")).await;
+    for i in 0..10 {
+        w.put(&format!("{i}.mp4"), "a video");
+    }
+    w.put("GameB/mine.mp4", "a video");
+    let new = json!({"username": "bob", "password": "password-1"});
+    let bob = w.admin.post("/api/users", new).await.json()["id"].clone();
+    let read = json!({"principal_type": "user", "principal_id": bob, "resource_type": "system",
+        "grant": {"read": true}});
+    let r = w.admin.post("/api/permissions", read).await;
+    assert!(r.status.is_success());
+    let mut bob = Client::new(&w.env);
+    bob.login("bob", "password-1").await;
+
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..10 {
+        let (url, mut c) = (w.url(&format!("{i}.mp4")), Client::new(&w.env));
+        c.cookies = bob.cookies.clone();
+        all.spawn(async move { c.get(&url).await.status });
+    }
+    while w.env.state.media_slots.available_permits() > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(w.status("GameB/mine.mp4").await, StatusCode::NOT_FOUND);
+    let before = std::iter::from_fn(|| all.try_join_next()).count();
+    assert!(before <= 5, "after {before} of the other's");
+    all.shutdown().await;
+
+    // Something that never ends. Nothing is known about the file then.
+    w.put("last.mp4", "a video");
+    let slots = w.env.state.media_slots.clone();
+    let places = slots.acquire_many(2).await.unwrap();
+    let known = w.cached().len();
+    tokio::time::pause();
+    assert_eq!(w.status("last.mp4").await, StatusCode::NOT_FOUND);
+    tokio::time::resume();
+    assert_eq!(w.cached().len(), known);
+    drop(places);
+}
+
+/// A program that takes the place of ffmpeg.
+#[cfg(unix)]
+fn program(c: &filetag_server::config::Config, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = c.data_dir.join("ffmpeg");
+    std::fs::create_dir_all(&c.data_dir).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+    path
+}
+
+/// The files are not to blame when the server is stopped, and the programs with
+/// it. ffmpeg then ends by itself, with 255.
+#[cfg(unix)]
+#[tokio::test]
+async fn programs_ended_by_others() {
+    for (script, cached) in [
+        ("kill -TERM $$", 0),
+        ("kill -KILL $$", 0),
+        ("exit 255", 0),
+        ("kill -ABRT $$", 1),
+        ("exit 1", 1),
+    ] {
+        let mut w = world(|c| c.ffmpeg = program(c, script)).await;
+        w.put("a.mp4", "a video");
+        assert_ne!(w.status("a.mp4").await, StatusCode::OK);
+        assert_eq!(w.cached().len(), cached, "{script}");
+    }
+}
+
+/// A video of a few hundred bytes can make ffmpeg ask for gigabytes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn programs_get_little_memory() {
+    let script = "sleep 0.3; ulimit -d >> $0.limit; exit 1";
+    let mut w = world(|c| c.ffmpeg = program(c, script)).await;
+    w.put("a.mp4", "a video");
+    w.status("a.mp4").await;
+    let limits = w.env.state.cfg.data_dir.join("ffmpeg.limit");
+    let limits = std::fs::read_to_string(limits).unwrap();
+    assert!(limits.lines().all(|l| l == "1048576"), "{limits}");
+}
+
+/// What a link's name makes of a file says nothing about the file itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_with_another_ending() {
+    let mut w = world(|_| {}).await;
+    let link = Path::new(&w.env.root).join("GameA/art/pic.pdf");
+    std::os::unix::fs::symlink("pic.png", link).unwrap();
+    assert_eq!(w.status("GameA/art/pic.pdf").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.status("GameA/art/pic.png").await, StatusCode::OK);
 }
 
 /// Without ffmpeg there is an icon, and thumbnails once it is installed.

@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::perm::Resolver;
 use crate::storage::{open_permitted, FileInfo, Provider};
+use crate::transcode::PICTURE_TIME;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -20,12 +21,21 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::fs::File;
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
 
 const THUMB_MAX_DIM: u32 = 256;
 const THUMB_INPUT_LIMIT: u64 = 50 << 20;
+/// For the thumbnail of a video or a PDF. Then there is an icon: a browser has
+/// few connections, and needs them for more than pictures.
+const MEDIA_WAIT: Duration = Duration::from_secs(30);
 const ARCHIVE_MAX_ENTRIES: usize = 10_000;
 /// Bytes of a zip's index read before giving up. Every entry is kept in
 /// memory, so a crafted archive that is nothing but index would exhaust it.
@@ -725,9 +735,10 @@ async fn thumb_for(
     };
     // Cache key covers path + mtime + size, so edits invalidate naturally;
     // and a version, for changes in how thumbnails are made. The path is where
-    // the picture really is: a link may be replaced by something else.
+    // the picture really is: a link may be replaced by something else. What
+    // makes the thumbnail depends on the name of the link, though.
     let key = hex::encode(Sha256::digest(format!(
-        "2\0{sid}\0{}\0{:?}\0{}",
+        "2\0{sid}\0{}\0{:?}\0{}\0{rank}",
         source.real.as_ref().unwrap_or(&source.path),
         source.modified,
         source.size
@@ -755,22 +766,14 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
-    let slots = match rank {
-        PICTURE => &state.thumb_slots,
-        _ => &state.media_slots,
-    };
-    let slot = slots.clone().acquire_owned().await;
-    let slot = slot.map_err(Error::internal)?;
     if rank != PICTURE {
+        let share = state.media_share(p.user_id, sid);
         let work = media_thumb(state.clone(), sid, source, rules, cache);
-        // A task: finished, and the place held, also if the viewer has gone.
-        let thumb = tokio::spawn(async move {
-            let _slot = slot;
-            work.await
-        });
-        let thumb = thumb.await.map_err(Error::internal)??;
-        return Ok(thumb_response(etag, thumb));
+        let thumb = timeout(MEDIA_WAIT, in_turn(state, share, work)).await;
+        return Ok(thumb_response(etag, thumb.map_err(|_| Error::NotFound)??));
     }
+    let slot = state.thumb_slots.clone().acquire_owned().await;
+    let slot = slot.map_err(Error::internal)?;
     let thumb = state
         .files(sid, move |prov| {
             // Held until the work is done, also if the viewer has gone.
@@ -787,6 +790,31 @@ async fn thumb_for(
         })
         .await?;
     Ok(thumb_response(etag, thumb))
+}
+
+/// Does `work` when there is a place for it, see [`AppState::media_slots`].
+async fn in_turn<T: Send + 'static>(
+    state: &AppState,
+    share: Arc<Semaphore>,
+    work: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    let share = share.acquire_owned().await.map_err(Error::internal)?;
+    let slot = state.media_slots.clone().acquire_owned().await;
+    let slot = slot.map_err(Error::internal)?;
+    // A task: finished, and the places held, also if the viewer has gone.
+    let done = tokio::spawn(async move {
+        let _share = share;
+        let mut work = pin!(work);
+        let in_time = timeout(2 * PICTURE_TIME, &mut work).await;
+        // Later than that, it is the disk that hangs. Not even a program that
+        // was ended is gone then, but it does nothing.
+        drop(slot);
+        match in_time {
+            Ok(done) => done,
+            Err(_) => work.await,
+        }
+    });
+    done.await.map_err(Error::internal)?
 }
 
 /// The thumbnail of a video or a PDF. Another program makes a picture of it.

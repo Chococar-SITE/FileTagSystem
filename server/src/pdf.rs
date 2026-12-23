@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use tokio::time::Instant;
 
 /// The first argument that makes `filetag-server` draw what it reads.
 pub const COMMAND: &str = "draw-pdf";
@@ -33,7 +34,7 @@ pub async fn first_page(program: &Path, file: File) -> Result<Vec<u8>> {
     }
     let mut c = command(program);
     c.arg(COMMAND).stdin(file);
-    let page = picture(c).await?;
+    let page = picture(c, Instant::now() + PICTURE_TIME).await?;
     page.ok_or_else(|| Error::invalid("the PDF cannot be drawn"))
 }
 

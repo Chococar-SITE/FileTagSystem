@@ -29,7 +29,13 @@ use crate::transcode::Transcoder;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// Thumbnails of videos and PDFs made at the same time.
+const MEDIA_SLOTS: usize = 2;
+/// By user and storage.
+type MediaShares = HashMap<(i64, i64), Weak<tokio::sync::Semaphore>>;
 
 /// Shared application state.
 #[derive(Clone)]
@@ -46,6 +52,10 @@ pub struct AppState {
     /// The same for thumbnails of videos and PDFs, each made by a program of
     /// its own, which may take seconds.
     pub media_slots: Arc<tokio::sync::Semaphore>,
+    /// As many for each user in each storage, held first and until the program
+    /// is really gone. So nobody has to wait for all that one user asked for,
+    /// nor for a disk that hangs.
+    media_shares: Arc<Mutex<MediaShares>>,
     /// Caps concurrent work on storages. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub io_slots: Arc<tokio::sync::Semaphore>,
@@ -106,7 +116,8 @@ impl AppState {
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
-            media_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            media_slots: Arc::new(tokio::sync::Semaphore::new(MEDIA_SLOTS)),
+            media_shares: Arc::default(),
             io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             transcoder: Arc::default(),
         })
@@ -130,6 +141,19 @@ impl AppState {
         })
         .await
         .map_err(Error::internal)??)
+    }
+
+    /// See [`AppState::media_shares`].
+    fn media_share(&self, user: i64, sid: i64) -> Arc<tokio::sync::Semaphore> {
+        let shares = self.media_shares.lock();
+        let mut shares = shares.unwrap_or_else(PoisonError::into_inner);
+        shares.retain(|_, s| s.strong_count() > 0);
+        let known = shares.get(&(user, sid)).and_then(Weak::upgrade);
+        known.unwrap_or_else(|| {
+            let new = Arc::new(tokio::sync::Semaphore::new(MEDIA_SLOTS));
+            shares.insert((user, sid), Arc::downgrade(&new));
+            new
+        })
     }
 
     /// What converts videos on this machine, if anything can. The first call
