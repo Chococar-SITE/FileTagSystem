@@ -738,16 +738,13 @@ fn what_a_scan_passes_over_is_found_again() {
 #[test]
 fn a_deep_path_that_leads_nowhere_costs_little() {
     use filetag_server::error::{Error, Result};
-    use filetag_server::storage::{stat_permitted, FileInfo, LocalProvider, Provider};
+    use filetag_server::storage::{stat_permitted, Content, FileInfo, LocalProvider, Provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Counting(LocalProvider, AtomicUsize);
     impl Provider for Counting {
         fn kind(&self) -> &'static str {
             self.0.kind()
-        }
-        fn root(&self) -> &Path {
-            self.0.root()
         }
         fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
             self.0.list_dir(rel)
@@ -756,7 +753,7 @@ fn a_deep_path_that_leads_nowhere_costs_little() {
             self.1.fetch_add(1, Ordering::Relaxed);
             self.0.stat(rel)
         }
-        fn open(&self, rel: &str) -> Result<(std::fs::File, FileInfo)> {
+        fn open(&self, rel: &str) -> Result<(Content, FileInfo)> {
             self.0.open(rel)
         }
         fn link(&self, rel: &str) -> Result<Option<String>> {

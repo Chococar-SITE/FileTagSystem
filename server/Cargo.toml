@@ -21,6 +21,7 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "catch-panic", "compression-br", "compression-gzip"] }
 socket2 = "0.6"
+smb2 = "0.45"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -59,4 +60,7 @@ tikv-jemallocator = "0.7"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
+# A NAS for the tests: another implementation than `smb2` above.
+smb-server = "0.12"
+async-trait = "0.1"
 http-body-util = "0.1"

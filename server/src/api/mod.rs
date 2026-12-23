@@ -24,7 +24,7 @@ use crate::db::Db;
 use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
-use crate::storage::{stat_permitted, FileInfo, Provider};
+use crate::storage::{stat_permitted, FileInfo, Place, Provider, Shares};
 use crate::transcode::Transcoder;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
@@ -38,6 +38,7 @@ pub struct AppState {
     pub db: Db,
     pub auth: Arc<Auth>,
     pub jobs: Jobs,
+    pub shares: Arc<Shares>,
     /// The program around this state, except in tests.
     site: Option<Arc<Site>>,
     /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
@@ -52,6 +53,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(cfg: Config, db: Db, keys: KeyRing, jwt_key: &[u8]) -> Result<Self> {
+        let shares = Arc::new(Shares::new(keys.clone()));
         let mut auth = Auth::new(
             db.clone(),
             keys,
@@ -100,6 +102,7 @@ impl AppState {
             db,
             auth: Arc::new(auth),
             jobs: Jobs::default(),
+            shares,
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
@@ -108,21 +111,29 @@ impl AppState {
         })
     }
 
+    pub async fn place(&self, sid: i64) -> ApiResult<Place> {
+        let source = self.db.read(move |c| crate::catalog::get_source(c, sid));
+        Ok(self.shares.place(sid, &source.await?)?)
+    }
+
     /// Runs file work on storage `sid` on a blocking thread, holding no
-    /// database connection (see [`crate::catalog::provider`]).
+    /// database connection (see [`Place::open`]).
     pub async fn files<T, F>(&self, sid: i64, f: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&dyn Provider) -> Result<T> + Send + 'static,
     {
-        let st = self
-            .db
-            .read(move |c| crate::catalog::get_storage(c, sid))
-            .await?;
+        let place = self.place(sid).await?;
+        // Its own first: waiting for a slow storage must not keep one of those
+        // that all storages share.
+        let own = match place.slots() {
+            Some(slots) => Some(slots.acquire_owned().await),
+            None => None,
+        };
         let slot = self.io_slots.clone().acquire_owned().await;
         Ok(tokio::task::spawn_blocking(move || {
-            let _slot = slot; // held until the call really returns
-            f(crate::catalog::provider(&st)?.as_ref())
+            let _slots = (own, slot); // held until the call really returns
+            f(place.open()?.as_ref())
         })
         .await
         .map_err(Error::internal)??)

@@ -1,0 +1,420 @@
+//! Storages on a NAS (SMB, §2.2). The NAS is a server in this process, by
+//! others than the client that is tested. It has to have an address other
+//! machines could use: this one's own are refused.
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::{json, Value};
+use smb_server::{
+    Access, BackendCapabilities, Handle, LocalFsBackend, OpenAction, OpenOptions, Share,
+    ShareBackend, ShutdownHandle, SmbPath, SmbResult, SmbServer,
+};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+
+const PASS: &str = "nas 密碼";
+
+/// The address this machine has for others.
+fn address() -> IpAddr {
+    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+    s.connect("192.0.2.1:9").expect("no network");
+    s.local_addr().unwrap().ip()
+}
+
+/// A folder that also answers to other spellings, as Windows and Samba do.
+struct Lenient(LocalFsBackend);
+
+fn listed_name(asked: &SmbPath) -> SmbPath {
+    let text = asked.display_backslash().replace("SECRET~1", "Secret");
+    let text = text.replace("secret", "Secret");
+    let units: Vec<u16> = text.trim_start_matches('\\').encode_utf16().collect();
+    SmbPath::from_utf16(&units).unwrap()
+}
+
+#[async_trait::async_trait]
+impl ShareBackend for Lenient {
+    async fn open(
+        &self,
+        path: &SmbPath,
+        opts: OpenOptions,
+    ) -> SmbResult<(Box<dyn Handle>, OpenAction)> {
+        self.0.open(&listed_name(path), opts).await
+    }
+    async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
+        panic!("{path:?} deleted")
+    }
+    async fn rename(&self, from: &SmbPath, _: &SmbPath, _: bool) -> SmbResult<()> {
+        panic!("{from:?} renamed")
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        self.0.capabilities()
+    }
+}
+
+struct Nas {
+    addr: SocketAddr,
+    stop: ShutdownHandle,
+    task: JoinHandle<()>,
+}
+
+impl Nas {
+    async fn start(root: &str, port: u16) -> Self {
+        let folder = Lenient(LocalFsBackend::new(root).unwrap());
+        // As the account's rights are, so nothing depends on them.
+        let share = Share::new("media", folder).user("tags", Access::ReadWrite);
+        let server = SmbServer::builder()
+            .listen(SocketAddr::new(address(), port))
+            .user("tags", PASS)
+            .share(share)
+            .build()
+            .unwrap();
+        let addr = server.bind().await.unwrap();
+        Nas {
+            addr,
+            stop: server.shutdown_handle(),
+            task: tokio::spawn(async move { server.serve().await.unwrap() }),
+        }
+    }
+
+    async fn stop(self) {
+        self.stop.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.task).await;
+    }
+
+    fn settings(&self) -> Value {
+        json!({"host": self.addr.ip().to_string(), "port": self.addr.port(),
+            "share": "media", "folder": "", "username": "tags", "domain": ""})
+    }
+}
+
+/// The NAS has the test library and a few more items; it is storage `id`.
+async fn with_nas() -> (Env, Client, Nas, i64) {
+    let env = setup();
+    let root = PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Secret")).unwrap();
+    std::fs::write(root.join("Secret/plan.txt"), b"hidden").unwrap();
+    std::fs::write(root.join("GameB/「夜」 100%.txt"), b"night").unwrap();
+    let nas = Nas::start(&env.root, 0).await;
+    let mut a = admin(&env).await;
+    let r = a.post("/api/storages", new_storage(nas.settings())).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let id = r.json()["id"].as_i64().unwrap();
+    (env, a, nas, id)
+}
+
+fn new_storage(smb: Value) -> Value {
+    json!({"name": "nas", "type": "smb", "smb": smb, "password": PASS})
+}
+
+/// The status of the scan once it is over.
+async fn scan(c: &mut Client, id: i64) -> Value {
+    let r = c.post(&format!("/api/storages/{id}/scan"), json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
+    loop {
+        let s = c.get(&format!("/api/storages/{id}/status")).await.json();
+        if s["state"] != "scanning" {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn missing(c: &mut Client, id: i64) -> usize {
+    let r = c.get(&format!("/api/storages/{id}/missing")).await.json();
+    r["items"].as_array().unwrap().len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn used_like_a_local_one() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let get = |what: &str, path: &str| format!("/api/storages/{id}/{what}?path={path}");
+
+    let r = a.get(&format!("/api/files?storage_id={id}")).await.json();
+    let names = r["entries"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|i| i["path"].as_str().unwrap()).collect();
+    assert_eq!(names, ["GameA/", "GameB/", "Secret/"]);
+
+    let s = scan(&mut a, id).await;
+    assert_eq!((&s["state"], &s["unread"]), (&json!("done"), &json!(0)));
+    assert_eq!(s["processed"], 9);
+
+    // What is read arrives whole, in parts, and as something else.
+    let r = a
+        .get(&get("text", "GameB/「夜」 100%25.txt").replace(' ', "%20"))
+        .await;
+    assert_eq!(r.json()["text"], "night");
+    let picture = png(600, 300);
+    assert_eq!(a.get(&get("raw", "GameA/art/pic.png")).await.body, picture);
+    let part = [("range", "bytes=10-19")];
+    let r = a
+        .req(Method::GET, &get("raw", "GameA/art/pic.png"), None, &part)
+        .await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.body, picture[10..20]);
+    let r = a.get(&get("archive", "GameA/bundle.zip")).await;
+    assert_eq!(r.json()["total"], 2);
+    let r = a.get(&get("thumbnail", "GameA/art/pic.png")).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Tags and what happened to the items.
+    let r = a.post("/api/field-types", json!({"name": "作品"})).await;
+    let field = r.json()["id"].clone();
+    let value = json!({"field_type_id": field, "value": "A"});
+    let value = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tag = json!({"path": "GameA/", "field_type_id": field, "field_value_id": value});
+    let r = a.post(&format!("/api/storages/{id}/tags"), tag).await;
+    assert!(r.status.is_success(), "{}", r.json());
+    std::fs::remove_dir_all(format!("{}/GameB", env.root)).unwrap();
+    assert_eq!(scan(&mut a, id).await["state"], "done");
+    assert_eq!(missing(&mut a, id).await, 2);
+    nas.stop().await;
+}
+
+/// The spelling the folder lists is the only one, and links lead nowhere, not
+/// even those only the NAS knows of, if they lead back to a folder above:
+/// otherwise a rule against a folder could be got around.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_names_and_links_are_not_found() {
+    let (env, mut a, nas, id) = with_nas().await;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".", PathBuf::from(&env.root).join("round")).unwrap();
+    let bob = json!({"username": "bob", "email": "", "password": "password-1"});
+    let bob = a.post("/api/users", bob).await.json()["id"].clone();
+    for (rule, deny) in [
+        (
+            json!({"resource_type": "storage", "resource_id": id}),
+            false,
+        ),
+        (
+            json!({"resource_type": "file", "storage_id": id, "path": "Secret"}),
+            true,
+        ),
+    ] {
+        let mut rule = rule;
+        rule["principal_type"] = json!("user");
+        rule["principal_id"] = bob.clone();
+        rule["grant"] = json!({"read": true});
+        rule["is_deny"] = json!(deny);
+        let r = a.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    }
+    let mut b = Client::new(&env);
+    b.login("bob", "password-1").await;
+    // The administrator may see it all, and does so under one name only.
+    let raw = |path: &str| format!("/api/storages/{id}/raw?path={path}");
+    assert_eq!(a.get(&raw("Secret/plan.txt")).await.body, b"hidden");
+    for path in [
+        "secret/plan.txt",
+        "SECRET~1/plan.txt",
+        "round/Secret/plan.txt",
+    ] {
+        assert_eq!(
+            a.get(&raw(path)).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+        assert_eq!(
+            b.get(&raw(path)).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    for path in [
+        "Secret/plan.txt",
+        "GameA/../Secret/plan.txt",
+        "Secret/nothing",
+    ] {
+        assert_eq!(
+            b.get(&raw(path)).await.status,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    assert_eq!(b.get(&raw("GameA/readme.txt")).await.body, b"hello world");
+    let r = b.get(&format!("/api/files?storage_id={id}")).await;
+    assert!(!String::from_utf8_lossy(&r.body).contains("Secret"));
+    nas.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_stays_with_the_system_administrators() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let url = format!("/api/storages/{id}");
+    let folder = |folder: &str| {
+        let mut s = nas.settings();
+        s["folder"] = json!(folder);
+        s
+    };
+    // The password stays the same for the same account on the same NAS only.
+    let r = a.put(&url, json!({"smb": folder("GameA")})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert!(r.json()["root_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/media/GameA"));
+    let r = a.get(&format!("/api/files?storage_id={id}")).await.json();
+    assert_eq!(r["entries"].as_array().unwrap().len(), 3);
+    for (key, value) in [
+        ("host", json!("192.0.2.7")),
+        ("port", json!(4455)),
+        ("username", json!("other")),
+        ("domain", json!("OTHER")),
+    ] {
+        let mut s = folder("GameA");
+        s[key] = value;
+        let r = a.put(&url, json!({"smb": s})).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{key}");
+        assert_eq!(r.json()["error"], "enter the password of the NAS account");
+    }
+    let r = a
+        .put(&url, json!({"smb": folder("GameA"), "password": "x"}))
+        .await;
+    assert_eq!(
+        r.json()["error"],
+        "the NAS refused the account or its password"
+    );
+
+    // Someone who manages this storage only.
+    let eve = json!({"username": "eve", "email": "", "password": "password-1"});
+    let eve = a.post("/api/users", eve).await.json()["id"].clone();
+    let rule = json!({"principal_type": "user", "principal_id": eve, "resource_type": "storage",
+        "resource_id": id, "grant": {"read": true, "manage": true, "admin": true}});
+    a.post("/api/permissions", rule).await;
+    let mut e = Client::new(&env);
+    e.login("eve", "password-1").await;
+    let st = &e.get("/api/storages").await.json()[0];
+    assert!(st["root_path"].as_str().unwrap().starts_with("smb://"));
+    assert_eq!(st["smb"], Value::Null);
+    assert_eq!(
+        a.get("/api/storages").await.json()[0]["smb"],
+        folder("GameA")
+    );
+    for smb in [folder("GameA"), folder("")] {
+        let r = e.put(&url, json!({"smb": smb})).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        e.put(&url, json!({"name": "new"})).await.status,
+        StatusCode::OK
+    );
+    let r = e.post("/api/storages", new_storage(nas.settings())).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // Neither kind becomes the other.
+    let r = a.put(&url, json!({"root_path": env.root})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // The password is nowhere to be read.
+    let audit = a.get("/api/audit?limit=200").await.body;
+    let kept: String = env
+        .db
+        .read_sync(|c| Ok(c.query_row("SELECT config FROM storage_providers", [], |r| r.get(0))?))
+        .unwrap();
+    let list = a.get("/api/storages").await.body;
+    for text in [&audit[..], kept.as_bytes(), &list] {
+        assert!(!String::from_utf8_lossy(text).contains(PASS));
+    }
+    assert!(kept.contains("\"password\""));
+    assert!(!String::from_utf8_lossy(&list).contains("password"));
+    nas.stop().await;
+}
+
+/// This machine and what a cloud provider tells its machines.
+#[tokio::test(flavor = "multi_thread")]
+async fn addresses_that_are_no_nas() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    for host in [
+        "127.0.0.1",
+        "127.8.8.8",
+        "localhost",
+        "0.0.0.0",
+        "::1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+        "169.254.169.254",
+        "2852039166", // the same as one number
+        "fe80::1",
+        "fd00:ec2::254",
+        "fd20:ce::254",
+        "100.100.100.200",
+    ] {
+        let smb = json!({"host": host, "port": 445, "share": "s", "username": "u"});
+        let r = a.post("/api/storages", new_storage(smb)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{host}");
+        let e = r.json()["error"].clone();
+        assert_eq!(e, "this address may not be used for a storage", "{host}");
+    }
+    assert_eq!(a.get("/api/storages").await.json(), json!([]));
+}
+
+/// It fails at once, or in time, and only for those who need that storage.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nas_that_is_off_or_hangs() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let local = storage(&mut a, &env.root).await;
+    assert_eq!(scan(&mut a, id).await["state"], "done");
+    let port = nas.addr.port();
+    let raw = format!("/api/storages/{id}/raw?path=GameA/readme.txt");
+
+    // It was restarted: the old connection is gone, a new one is made.
+    nas.stop().await;
+    let nas = Nas::start(&env.root, port).await;
+    assert_eq!(a.get(&raw).await.body, b"hello world");
+
+    // It accepts a connection and says nothing more.
+    nas.stop().await;
+    let silent = std::net::TcpListener::bind((address(), port)).unwrap();
+    let asked = Instant::now();
+    let waiting: Vec<_> = (0..100)
+        .map(|_| {
+            let (mut c, raw) = (Client::new(&env), raw.clone());
+            c.cookies = a.cookies.clone();
+            tokio::spawn(async move { c.get(&raw).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let other = format!("/api/storages/{local}/raw?path=GameA/readme.txt");
+    let other = tokio::time::timeout(Duration::from_secs(5), a.get(&other)).await;
+    assert_eq!(
+        other.expect("the other storage answers").status,
+        StatusCode::OK
+    );
+    for r in waiting {
+        let r = r.await.unwrap();
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.json()["error"], "the NAS cannot be reached");
+    }
+    assert!(
+        asked.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        asked.elapsed()
+    );
+
+    // What cannot be looked at is not missing.
+    drop(silent);
+    let r = a.post(&format!("/api/storages/{id}/scan"), json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let place = env.state.place(id).await.ok().unwrap();
+    let start = env
+        .state
+        .jobs
+        .start(env.db.clone(), id, place, String::new(), Default::default());
+    start.unwrap();
+    while env.state.jobs.is_running(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s = env.state.jobs.status(id);
+    assert_eq!(s.error.as_deref(), Some("the NAS cannot be reached"));
+    let flagged: i64 = env
+        .db
+        .read_sync(|c| {
+            let sql = "SELECT COUNT(*) FROM files WHERE path_status='missing'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(flagged, 0);
+}

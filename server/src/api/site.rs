@@ -88,7 +88,8 @@ impl Site {
     /// Puts a server in charge, in place of the one before.
     pub fn run(&self, state: AppState, place: Place) {
         let (db, jobs, cfg) = (state.db.clone(), state.jobs.clone(), state.cfg.clone());
-        let upkeep = tokio::spawn(crate::maintenance::run(db, jobs, cfg));
+        let shares = state.shares.clone();
+        let upkeep = tokio::spawn(crate::maintenance::run(db, jobs, shares, cfg));
         // Tries the GPU now, not when the first video is opened.
         let warm = state.clone();
         tokio::spawn(async move { warm.transcoder().await.is_some() });

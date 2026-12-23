@@ -5,7 +5,7 @@
 use crate::db::placeholders;
 use crate::db::{params, params_from_iter, Connection, Param, Row};
 use crate::error::{Error, Result};
-use crate::storage::{build_provider, FileInfo, Provider};
+use crate::storage::{smb, FileInfo};
 use filetag_shared::{FileEntry, FileRow, ScanSettings, Storage, StorageImpact};
 use rusqlite::OptionalExtension;
 use std::collections::HashMap;
@@ -32,17 +32,38 @@ fn storage_from_row(r: &Row) -> rusqlite::Result<Storage> {
         created_at: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         scan: scan_settings_from(config.as_deref()),
         last_scan_at: r.get(6)?,
+        smb: None,
     })
+}
+
+/// How to get at the files of a storage.
+pub struct Source {
+    pub kind: String,
+    pub root_path: String,
+    pub smb: Option<smb::Stored>,
+}
+
+pub fn get_source(c: &Connection, id: i64) -> Result<Source> {
+    let sql = "SELECT type, root_path, config FROM storage_providers WHERE id=?";
+    Ok(c.query_row(sql, [id], |r| {
+        let config: Option<String> = r.get(2)?;
+        Ok(Source {
+            kind: r.get(0)?,
+            root_path: r.get(1)?,
+            smb: config_value(config.as_deref(), "smb"),
+        })
+    })?)
 }
 
 /// Scan settings live under `"scan"` in the JSON `config` column; anything
 /// missing or unreadable falls back to the defaults.
 fn scan_settings_from(config: Option<&str>) -> ScanSettings {
-    config
-        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-        .and_then(|v| v.get("scan").cloned())
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default()
+    config_value(config, "scan").unwrap_or_default()
+}
+
+fn config_value<T: serde::de::DeserializeOwned>(config: Option<&str>, key: &str) -> Option<T> {
+    let config: serde_json::Value = serde_json::from_str(config?).ok()?;
+    serde_json::from_value(config.get(key)?.clone()).ok()
 }
 
 /// Rejects settings that would break or bloat a scan.
@@ -78,9 +99,18 @@ pub fn validate_scan_settings(s: &ScanSettings) -> Result<ScanSettings> {
     Ok(out)
 }
 
-/// Stores scan settings, keeping any other keys of the config object.
 pub fn set_scan_settings(c: &Connection, id: i64, settings: &ScanSettings) -> Result<()> {
-    let settings = validate_scan_settings(settings)?;
+    set_config(c, id, "scan", &validate_scan_settings(settings)?)
+}
+
+/// The share a storage of type `smb` is in, and its shown form as the root.
+pub fn set_share(c: &Connection, id: i64, share: &smb::Stored) -> Result<()> {
+    update_storage(c, id, None, Some(&smb::shown(&share.settings)))?;
+    set_config(c, id, "smb", share)
+}
+
+/// Stores a value in the config object, keeping its other keys.
+fn set_config(c: &Connection, id: i64, key: &str, value: &impl serde::Serialize) -> Result<()> {
     let cur: Option<String> = c.query_row(
         "SELECT config FROM storage_providers WHERE id=?",
         [id],
@@ -90,7 +120,7 @@ pub fn set_scan_settings(c: &Connection, id: i64, settings: &ScanSettings) -> Re
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}));
-    obj["scan"] = serde_json::to_value(&settings).map_err(Error::internal)?;
+    obj[key] = serde_json::to_value(value).map_err(Error::internal)?;
     c.execute(
         "UPDATE storage_providers SET config=? WHERE id=?",
         params![obj.to_string(), id],
@@ -181,13 +211,6 @@ pub fn delete_storage(c: &Connection, id: i64) -> Result<()> {
         return Err(Error::NotFound);
     }
     Ok(())
-}
-
-/// A live provider for a source. Everything it does — even creating it —
-/// touches the disk, so never call it while holding a database connection: one
-/// hung network mount would tie up the pool, and with it the whole server.
-pub fn provider(st: &Storage) -> Result<Box<dyn Provider>> {
-    build_provider(&st.kind, &st.root_path)
 }
 
 // ── files ────────────────────────────────────────────────────────────────────
@@ -355,6 +378,7 @@ fn files_by_paths(
 mod tests {
     use super::*;
     use crate::db::test_db;
+    use crate::storage::{LocalProvider, Provider};
 
     #[test]
     fn materialize_is_idempotent_and_listing_joins() {
@@ -364,7 +388,7 @@ mod tests {
         std::fs::write(root.join("b.txt"), b"hi").unwrap();
         db.write_sync(|c| {
             let sid = create_storage(c, "s", "local", root.to_str().unwrap())?;
-            let prov = provider(&get_storage(c, sid)?)?;
+            let prov = LocalProvider::new(&root)?;
             let fi = prov.stat("A")?;
             let a = materialize(c, sid, &fi)?;
             let b = materialize(c, sid, &fi)?;

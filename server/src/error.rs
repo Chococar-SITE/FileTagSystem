@@ -81,7 +81,8 @@ impl From<std::io::Error> for Error {
             // Below a file, or longer than any name can be: not there either.
             K::NotFound | K::NotADirectory | K::InvalidFilename => Error::NotFound,
             _ if e.raw_os_error() == Some(SYMLINK_LOOP) => Error::NotFound,
-            _ => Error::Io(e),
+            // Ours, on its way through a reader.
+            _ => e.downcast().unwrap_or_else(Error::Io),
         }
     }
 }
