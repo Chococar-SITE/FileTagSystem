@@ -3122,18 +3122,21 @@ fn a_passkey_with_a_code_from_the_terminal() {
 
     ui.base = server.base.replace("127.0.0.1", "localhost");
     let device = ui.device();
-    let recover = Command::new(server_bin())
-        .args(["recover-admin", "admin", &ui.base])
-        .env_remove("DATABASE_URL")
-        .env("DATA_DIR", server._dir.path().join("data"))
-        .env("APP_KEYFILE", server._dir.path().join("keys/master.key"))
-        .output()
-        .unwrap();
-    let said = String::from_utf8(recover.stdout).unwrap();
     let start = format!("{}/passkey", ui.base);
-    let link = said.lines().find(|l| l.trim().starts_with(&start));
-    let link = link.expect("a link").trim();
-    let code = link.split_once('#').unwrap().1;
+    let new_code = || {
+        let recover = Command::new(server_bin())
+            .args(["recover-admin", "admin", &ui.base])
+            .env_remove("DATABASE_URL")
+            .env("DATA_DIR", server._dir.path().join("data"))
+            .env("APP_KEYFILE", server._dir.path().join("keys/master.key"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8(recover.stdout).unwrap();
+        let link = said.lines().find(|l| l.trim().starts_with(&start));
+        let link = link.expect("a link").trim();
+        link.split_once('#').unwrap().1.to_string()
+    };
+    let code = new_code();
 
     // The code moves from the address bar into the field, and stays there after
     // another one that was wrong. Nothing is sent by itself.
@@ -3144,6 +3147,16 @@ fn a_passkey_with_a_code_from_the_terminal() {
     ui.see("這個代碼無效");
     ui.wait_text("document.activeElement.tagName", "INPUT");
     ui.run(&format!("location.hash = '{code}'"));
+    ui.wait_text(shown, &format!("{start} {code}"));
+    // The answer comes after another link was opened: it is not about that one.
+    ui.slow("/code.start/");
+    ui.click_text("button", "繼續");
+    ui.wait_count("button:disabled", 1);
+    ui.run("location.hash = '4567'");
+    ui.wait_text(shown, &format!("{start} 4567"));
+    ui.wait_count("button:enabled", 1);
+    assert_eq!(ui.count("#what"), 0);
+    ui.run(&format!("window.fetch = answer; location.hash = '{code}'"));
     ui.wait_text(shown, &format!("{start} {code}"));
     ui.click_text("button", "繼續");
     ui.see("admin 原有的 Passkey 會全部移除");
@@ -3165,9 +3178,29 @@ fn a_passkey_with_a_code_from_the_terminal() {
 
     // Used up; and the page is there for those signed in, too.
     ui.go("/passkey");
-    ui.fill(".login input", code);
+    ui.fill(".login input", &code);
     ui.click_text("button", "繼續");
     ui.see("這個代碼無效");
+    ui.go("/account");
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+
+    // As if the browser had refused the cookies. The code is used, and making
+    // another passkey would replace the new one on the device: not offered.
+    ui.go("/passkey");
+    ui.fill(".login input", &new_code());
+    ui.click_text("button", "繼續");
+    ui.see("admin 原有的 Passkey 會全部移除");
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('/auth/me')
+           ? Promise.resolve(new Response('{}', {status: 401})) : answer(r)",
+    );
+    ui.click_text("button", "建立 Passkey");
+    ui.xpath("//*[@role='alert'][contains(., 'https://')]");
+    ui.see("Passkey 已經建立");
+    assert_eq!(ui.count("#what"), 0);
+    ui.wait_text(shown, &format!("{start} "));
     ui.go("/account");
     ui.click_text("button", "登出");
     ui.click_text("button", "使用 Passkey 登入");
