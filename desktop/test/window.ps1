@@ -19,6 +19,7 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e);
@@ -73,19 +74,34 @@ foreach ($i in 1..200) {
   $bmp.Save((Join-Path $photos ('相片 {0:000}.jpg' -f $i)), [Drawing.Imaging.ImageFormat]::Jpeg)
   $g.Dispose(); $bmp.Dispose()
 }
+# Not to be read, as if it were only in OneDrive.
+$away = Get-Item (Join-Path $photos '相片 003.jpg')
+$away.Attributes = $away.Attributes -bor [IO.FileAttributes]::Offline
+"attributes of the photo that is 'in the cloud': $((Get-Item $away.FullName).Attributes)"
+# As many as from a journey, each as large as from a camera.
+$journey = Join-Path $base '旅行照片'
+[void](New-Item -ItemType Directory -Force $journey)
+foreach ($i in 0..799) { Copy-Item (Join-Path $photos ('相片 {0:000}.jpg' -f (($i % 20 + 1) * 10))) (Join-Path $journey ('{0:0000}.jpg' -f $i)) }
 function Contents { Get-ChildItem $library -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.FullName) $($_.LastWriteTimeUtc.Ticks) $((Get-FileHash $_.FullName).Hash)" } }
 $before = Contents
 
 # ── the program, as somebody would unpack it ─────────────────────────────────
 $home2 = Join-Path $base '檔案標籤試用'
-[void](New-Item -ItemType Directory -Force (Join-Path $home2 'data'))
+$data = Join-Path $home2 'FileTag-trial-data'
+[void](New-Item -ItemType Directory -Force $data)
 $exe = Join-Path $home2 'FileTag.exe'
 Copy-Item $Program $exe
 $log = Join-Path $home2 'FileTag-log.txt'
 # Neither may be looked at: both name a database that is not there.
 $env:DATABASE_URL = 'postgres://a:b@127.0.0.1:1/c'
 $env:DATA_DIR = Join-Path $base 'elsewhere'
-Set-Content (Join-Path $home2 'data\database.json') '{ "host": "127.0.0.1" }'
+Set-Content (Join-Path $data 'database.json') '{ "host": "127.0.0.1" }'
+# As if an installed server lay here: its folder is not ours.
+$server = Join-Path $home2 'data'
+[void](New-Item -ItemType Directory -Force $server)
+Set-Content (Join-Path $server 'filetag.db') 'the database of a server'
+function Server { Get-ChildItem $server -Recurse | ForEach-Object { "$($_.FullName) $($_.LastWriteTimeUtc.Ticks) $(if (-not $_.PSIsContainer) { (Get-FileHash $_.FullName).Hash })" } }
+$serverBefore = Server
 
 function Start-It($arguments) {
   $o = @{ FilePath = $exe; PassThru = $true; WorkingDirectory = $env:SystemRoot }
@@ -138,15 +154,21 @@ function Shot($name, $small = 1000) {
 }
 function Front { [void][Win]::SetForegroundWindow($script:p.MainWindowHandle); Start-Sleep -Milliseconds 300 }
 # At a place in the window's own measure, whatever the scale.
-function Click($x, $y) {
+function Click($x, $y, $times = 1) {
   $h = $script:p.MainWindowHandle
   $k = [Win]::GetDpiForWindow($h) / 96
   $at = New-Object Win+POINT; $at.X = [int]($x * $k); $at.Y = [int]($y * $k)
   [void][Win]::ClientToScreen($h, [ref]$at)
   [void][Win]::SetCursorPos($at.X, $at.Y); Start-Sleep -Milliseconds 150
-  [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
-  [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700
+  foreach ($i in 1..$times) {
+    if ($i -gt 1) { Start-Sleep -Milliseconds 120 }
+    [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60
+    [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+  }
+  Start-Sleep -Milliseconds 700
 }
+# How many small pictures have been made so far.
+function Made { @(Get-ChildItem (Join-Path $data 'thumbnails') -Recurse -File -ErrorAction SilentlyContinue).Count }
 function Memory($when) {
   $script:p.Refresh()
   'NUMBER {0}: working set {1:N1} MB, private {2:N1} MB, peak {3:N1} MB, threads {4}, handles {5}' -f $when,
@@ -192,14 +214,16 @@ try {
   # The button, the system's own dialog, a folder: as a person would.
   Front
   $k = [Win]::GetDpiForWindow($h) / 96
-  Click ($r.R / $k / 2) (($r.B / $k - 26) / 2 + 6)
+  # Twice, as people do on Windows.
+  Click ($r.R / $k / 2) (($r.B / $k - 26) / 2 + 6) 2
   Start-Sleep 4; Shot 'dialog'
   [void][Win]::Type($library); Start-Sleep 1
   # Goes there first, and takes it the second time.
   Key 0x0D 0x1C; Start-Sleep 2; Key 0x0D 0x1C
   $chosen = Wait-Log '資料夾已開啟' 15
-  Start-Sleep 1; Shot 'chosen'
+  Start-Sleep 2; Shot 'chosen'
   Check $chosen 'a folder chosen with the button and the dialog of the system'
+  Check ([Win]::IsWindowEnabled($h)) 'a double-click on the button asks only once'
   Get-Content $log -Encoding utf8
   Close-It 'the program'
 
@@ -209,9 +233,15 @@ try {
   Start-Sleep 3; $script:p.Refresh(); Front
   Shot 'list'
   Memory 'list'
-  # The second row, after 文件.
-  Click 500 (48 + 32 + 28 + 14)
+  # The second row, after 文件. A double-click must not go on into 家人, which
+  # then stands in the same place.
+  Click 500 (48 + 32 + 28 + 14) 2
   Start-Sleep 1; Shot 'list-of-folder'
+  # Back to the top, and the same folder with a double-click in the tree: it
+  # must not be folded again.
+  Click 100 (48 + 32 + 13)
+  Click 100 (48 + 32 + 26 * 2 + 13) 2
+  Start-Sleep 1; Shot 'tree-double-click'
   Click 426 24
   Start-Sleep 5; Shot 'thumbnails'
   $many = $script:colours
@@ -239,16 +269,39 @@ try {
   if (Test-Path "$PSScriptRoot\ime.ps1") { . "$PSScriptRoot\ime.ps1" }
   Close-It 'the program'
 
+  "--- third start: 800 photos of 12 megapixels, scrolled past in a few seconds"
+  $first = Get-Content $log -Raw -Encoding utf8
+  $script:p = Start-It @('--test-open', "`"$journey`"")
+  Check (Wait-Log '資料夾已開啟' 60) 'folder opened'
+  Start-Sleep 2; $script:p.Refresh(); Front
+  $old = Made
+  Click 426 24
+  Click 700 85
+  $t = Get-Date
+  foreach ($i in 1..80) { [Win]::mouse_event(0x800, 0, 0, -600, [UIntPtr]::Zero); Start-Sleep -Milliseconds 50 }
+  'scrolled for {0:N1} s, {1} small pictures made' -f ((Get-Date) - $t).TotalSeconds, ((Made) - $old)
+  Start-Sleep 2; Shot 'far-down'
+  $soon = $script:colours
+  $one = (Made) - $old; Start-Sleep 5; $two = (Made) - $old
+  Shot 'far-down-later'
+  "small pictures made 2 s after scrolling: $one, 5 s later: $two; colours $soon, then $($script:colours)"
+  Check ($soon -gt 1000) 'the photos in view are there 2 s after scrolling'
+  Check ($one -eq $two -and $two -lt 700) 'photos that were only scrolled past are not worked on'
+  Memory '800 large photos, scrolled past'
+  Close-It 'the program'
+
   "--- afterwards"
-  $text = Get-Content $log -Raw -Encoding utf8
+  $text = $first + (Get-Content $log -Raw -Encoding utf8)
   $text
   Check ($text -match '資料庫已關閉' -and $text -match '程式正常結束') 'database closed, normal end'
-  Check ($text -notmatch '我的檔案|相片') "no names in the log"
-  $wal = Join-Path $home2 'data\filetag.db-wal'
+  Check ($text -notmatch '我的檔案|相片|旅行照片') "no names in the log"
+  $wal = Join-Path $data 'filetag.db-wal'
   Check (-not (Test-Path $wal) -or (Get-Item $wal).Length -eq 0) 'the database is one file'
   Check (-not (Test-Path $env:DATA_DIR)) 'nothing from the environment'
   Check ($null -eq (Compare-Object $before (Contents))) 'the files are unchanged'
-  "data: $((Get-ChildItem (Join-Path $home2 'data')).Name -join ', ')"
+  Check ($null -eq (Compare-Object $serverBefore (Server))) "a server's folder beside the program is left alone"
+  "beside the program: $((Get-ChildItem $home2).Name -join ', ')"
+  "data: $((Get-ChildItem $data).Name -join ', ')"
 }
 finally {
   if ((Test-Path $log) -and $script:failed) { "--- log"; Get-Content $log -Encoding utf8 }

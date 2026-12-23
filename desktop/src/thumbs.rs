@@ -1,14 +1,25 @@
 //! Pictures decoded at the size they are shown, and dropped again: the pixels
 //! here, and the copy on the graphics card (`cx.drop_image`).
-use crate::{browser::Browser, local::Client};
+use crate::{browser::Browser, local::Client, system};
+use filetag_shared::Storage;
 use gpui::{App, Context, RenderImage, Task, Window};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
+use tokio::task::AbortHandle;
 
 /// How many stay when they are out of view.
 const KEEP: usize = 80;
 
+/// Ends the work when it is dropped. Tokio itself would let it go on: after
+/// scrolling past a thousand photos those in view would come last.
+struct Stop(AbortHandle);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 enum Slot {
-    Loading(#[allow(dead_code)] Task<()>),
+    Loading(#[allow(dead_code)] (Task<()>, Stop)),
     Ready(Arc<RenderImage>),
     /// Not a picture, or one that cannot be read.
     Failed,
@@ -45,7 +56,7 @@ impl Thumbs {
         &mut self,
         client: &Arc<Client>,
         rt: &tokio::runtime::Handle,
-        sid: i64,
+        library: &Storage,
         path: &str,
         cx: &mut Context<Browser>,
     ) -> Option<Arc<RenderImage>> {
@@ -57,12 +68,19 @@ impl Thumbs {
             };
         }
         let (c, p, key) = (client.clone(), path.to_string(), path.to_string());
+        let (sid, file) = (library.id, Path::new(&library.root_path).join(path));
         let work = rt.spawn(async move {
+            // Reading it would make OneDrive and the like download it.
+            let cloud = tokio::task::spawn_blocking(move || system::only_in_the_cloud(&file));
+            if cloud.await.ok()? {
+                return None;
+            }
             let data = c.thumb(sid, &p).await.ok()?;
             tokio::task::spawn_blocking(move || decode(&data))
                 .await
                 .ok()?
         });
+        let stop = Stop(work.abort_handle());
         let task = cx.spawn(async move |this, cx| {
             let img = work.await.ok().flatten();
             this.update(cx, |v, cx| {
@@ -74,11 +92,15 @@ impl Thumbs {
             .ok();
         });
         self.slots
-            .insert(path.into(), (self.clock, Slot::Loading(task)));
+            .insert(path.into(), (self.clock, Slot::Loading((task, stop))));
         None
     }
-    /// Drops what was not shown for the longest time, down to `KEEP`.
+    /// Stops what is not ready and no longer in view, and drops what was not
+    /// shown for the longest time, down to `KEEP`.
     pub fn evict(&mut self, window: &mut Window, cx: &mut App) {
+        let now = self.clock;
+        self.slots
+            .retain(|_, (used, slot)| *used + 1 >= now || !matches!(slot, Slot::Loading(_)));
         if self.slots.len() <= KEEP {
             return;
         }

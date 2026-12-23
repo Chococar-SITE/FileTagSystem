@@ -1,6 +1,6 @@
 //! 檔案標籤，Windows 試用版: does GPUI draw a window there, is Chinese right,
-//! does the input method work, how much memory? The data goes into `data`
-//! beside the program and nowhere else; no port; nothing from the environment.
+//! does the input method work, how much memory? The data goes into one folder
+//! beside the program ([`DATA`]) and nowhere else; no port; nothing from the environment.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![recursion_limit = "256"]
 
@@ -19,9 +19,13 @@ use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
-/// The folder `data` beside the program, for this program alone.
+/// Not `data`, the name an installed server gives its own folder: beside such
+/// a server this program would open, migrate and maintain the live database.
+const DATA: &str = "FileTag-trial-data";
+
+/// The folder beside the program, for this program alone.
 fn data_folder(beside: &Path) -> (PathBuf, File) {
-    let data = beside.join("data");
+    let data = beside.join(DATA);
     let made = std::fs::create_dir_all(&data).and_then(|()| {
         let mut open = File::options();
         open.write(true).create(true).truncate(false);
@@ -29,7 +33,7 @@ fn data_folder(beside: &Path) -> (PathBuf, File) {
     });
     let lock = made.unwrap_or_else(|e| {
         report::give_up(
-            "無法寫入程式旁邊的 data 資料夾。請把程式解壓縮到可以寫入的地方，例如桌面上的一個新資料夾，再執行一次。",
+            "無法寫入程式旁邊的 FileTag-trial-data 資料夾。請把程式解壓縮到可以寫入的地方，例如「下載」裡的一個新資料夾，再執行一次。",
             &e.to_string(),
         )
     });

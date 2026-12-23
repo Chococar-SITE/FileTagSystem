@@ -18,6 +18,14 @@ struct Node {
     open: bool,
 }
 
+const READING: &str = "讀取中…";
+
+/// One click opens a folder. The second of a double-click, which is what people
+/// are used to, would hit whatever has taken its place.
+fn first(click: &ClickEvent) -> bool {
+    click.click_count() < 2
+}
+
 pub struct ChooseFolder;
 impl EventEmitter<ChooseFolder> for Browser {}
 
@@ -29,6 +37,8 @@ pub struct Browser {
     at: String,
     /// Counts the folders asked for: only the last one is shown.
     asked: usize,
+    /// The one being read now.
+    reading: Option<String>,
     entries: Vec<FileEntry>,
     /// Those of `entries` that match the search field.
     shown: Vec<usize>,
@@ -59,13 +69,14 @@ impl Browser {
             tree: vec![root],
             at: String::new(),
             asked: 0,
+            reading: None,
             entries: vec![],
             shown: vec![],
             grid: false,
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: UniformListScrollHandle::new(),
             thumbs: Thumbs::default(),
-            status: "讀取中…".into(),
+            status: "".into(),
             search,
             fresh: true,
         };
@@ -87,6 +98,7 @@ impl Browser {
             .filter(|&i| want.is_empty() || name(&self.entries[i]).contains(&want))
             .collect();
         self.status = match want.is_empty() {
+            _ if self.reading.is_some() => READING.into(),
             true => format!("{} 個項目", self.shown.len()),
             false => format!(
                 "{} 個項目中有 {} 個符合",
@@ -99,12 +111,27 @@ impl Browser {
     }
 
     #[cfg(test)]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+    #[cfg(test)]
+    pub fn tree(&self) -> Vec<&str> {
+        self.tree.iter().map(|n| n.path.as_str()).collect()
+    }
+    #[cfg(test)]
     pub fn names(&self) -> Vec<&str> {
         let name = |&i: &usize| paths::file_name(&self.entries[i].path);
         self.shown.iter().map(name).collect()
     }
 
     pub fn go(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.reading.as_ref() == Some(&path) {
+            return;
+        }
+        // 100,000 files take seconds.
+        self.reading = Some(path.clone());
+        self.status = READING.into();
+        cx.notify();
         self.asked += 1;
         let asked = self.asked;
         let (client, sid, p) = (self.client.clone(), self.library.id, path.clone());
@@ -112,10 +139,14 @@ impl Browser {
         cx.spawn(async move |this, cx| {
             let done = work.await;
             this.update(cx, |this, cx| {
+                let last = asked == this.asked;
+                if last {
+                    this.reading = None;
+                }
                 match done.map_err(anyhow::Error::from).flatten() {
                     Ok(l) => {
                         this.expand(&path, &l.entries);
-                        if asked != this.asked {
+                        if !last {
                             return cx.notify();
                         }
                         this.entries = l.entries;
@@ -126,7 +157,9 @@ impl Browser {
                     }
                     Err(e) => {
                         report::line(&format!("無法讀取一個資料夾：{e:#}"));
-                        this.status = format!("無法讀取這個資料夾：{e:#}").into();
+                        if last {
+                            this.status = format!("無法讀取這個資料夾：{e:#}").into();
+                        }
                     }
                 }
                 cx.notify();
@@ -215,7 +248,11 @@ impl Browser {
                     .text_color(rgb(p.dim))
                     .child(when.unwrap_or_default()),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(ix, cx)))
+            .on_click(cx.listener(move |this, click, _, cx| {
+                if first(click) {
+                    this.open_entry(ix, cx)
+                }
+            }))
     }
 
     fn cell(&mut self, ix: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -232,7 +269,7 @@ impl Browser {
         let picture = (!dir)
             .then(|| {
                 self.thumbs
-                    .get(&self.client, &self.rt, self.library.id, &e.path, cx)
+                    .get(&self.client, &self.rt, &self.library, &e.path, cx)
             })
             .flatten();
         let frame = div()
@@ -260,7 +297,11 @@ impl Browser {
             })
             .child(div().w_full().text_xs().truncate().child(name))
             .when(dir, |d| d.cursor_pointer())
-            .on_click(cx.listener(move |this, _, _, cx| this.open_entry(ix, cx)))
+            .on_click(cx.listener(move |this, click, _, cx| {
+                if first(click) {
+                    this.open_entry(ix, cx)
+                }
+            }))
             .into_any_element()
     }
 
@@ -356,7 +397,11 @@ impl Browser {
             .when(self.at == n.path, |s| s.bg(rgb(p.on)))
             .child(if n.open { "▾" } else { "▸" })
             .child(div().min_w_0().truncate().child(n.name.clone()))
-            .on_click(cx.listener(move |this, _, _, cx| this.pick(ix, cx)))
+            .on_click(cx.listener(move |this, click, _, cx| {
+                if first(click) {
+                    this.pick(ix, cx)
+                }
+            }))
     }
 }
 

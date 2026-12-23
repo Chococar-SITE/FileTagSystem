@@ -79,7 +79,7 @@ impl Client {
     }
 }
 
-/// Everything under `data`; nothing from the environment.
+/// Everything in the folder `data`; nothing from the environment.
 fn config(data: &Path) -> Config {
     // One session lasts as long as the program.
     let year = Duration::from_secs(365 * 24 * 3600);

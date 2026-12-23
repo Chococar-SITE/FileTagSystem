@@ -21,6 +21,8 @@ pub struct Shell {
     open: Open,
     client: Option<Arc<Client>>,
     browser: Option<Entity<Browser>>,
+    /// The system's dialog has been asked for and has not answered yet.
+    choosing: bool,
     busy: bool,
     problem: SharedString,
     memory: SharedString,
@@ -69,6 +71,7 @@ impl Shell {
             open,
             client: None,
             browser: None,
+            choosing: false,
             busy: false,
             problem: "".into(),
             memory: memory().into(),
@@ -97,8 +100,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Asks for a folder with the system's own dialog.
+    /// Asks for a folder with the system's own dialog. Only once: GPUI would
+    /// show one for each click of a double-click, one after the other.
     fn choose(&mut self, cx: &mut Context<Self>) {
+        if self.choosing || self.busy {
+            return;
+        }
+        self.choosing = true;
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -107,14 +115,17 @@ impl Shell {
         });
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
-            this.update(cx, |this, cx| match answer {
-                Ok(Ok(Some(folders))) => {
-                    if let Some(f) = folders.into_iter().next() {
-                        this.open(f, cx)
+            this.update(cx, |this, cx| {
+                this.choosing = false;
+                match answer {
+                    Ok(Ok(Some(folders))) => {
+                        if let Some(f) = folders.into_iter().next() {
+                            this.open(f, cx)
+                        }
                     }
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(e)) => this.fail("無法開啟選擇資料夾的視窗", &e, cx),
                 }
-                Ok(Ok(None)) | Err(_) => {}
-                Ok(Err(e)) => this.fail("無法開啟選擇資料夾的視窗", &e, cx),
             })
             .ok();
         })
@@ -157,8 +168,12 @@ impl Shell {
                         this.client = Some(client);
                         library
                     }
-                    Ok(Err(e)) => return this.fail("無法開啟 data 裡的資料庫", &e, cx),
-                    Err(e) => return this.fail("無法開啟 data 裡的資料庫", &e.into(), cx),
+                    Ok(Err(e)) => {
+                        return this.fail("無法開啟 FileTag-trial-data 裡的資料庫", &e, cx);
+                    }
+                    Err(e) => {
+                        return this.fail("無法開啟 FileTag-trial-data 裡的資料庫", &e.into(), cx);
+                    }
                 };
                 match (library, &this.client) {
                     (Ok(st), Some(client)) => {

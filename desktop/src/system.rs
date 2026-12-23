@@ -1,5 +1,6 @@
 //! What the system tells about this process, and how to say something without
 //! a window.
+use std::path::Path;
 use std::time::Duration;
 
 pub struct Memory {
@@ -84,6 +85,19 @@ mod imp {
         ))
     }
 
+    /// Whether reading the file would first bring it here from somewhere else.
+    pub fn only_in_the_cloud(file: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        };
+        let away = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+        std::fs::symlink_metadata(file).is_ok_and(|m| m.file_attributes() & away.0 != 0)
+    }
+
     pub fn message(title: &str, text: &str) {
         let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
         // SAFETY: no owner window, and two strings that live long enough.
@@ -125,9 +139,13 @@ mod imp {
         Some(utc.get(..16)?.replace('T', " "))
     }
 
+    pub fn only_in_the_cloud(_: &Path) -> bool {
+        false
+    }
+
     pub fn message(title: &str, text: &str) {
         eprintln!("{title}: {text}");
     }
 }
 
-pub use imp::{age, local_time, memory, message, name};
+pub use imp::{age, local_time, memory, message, name, only_in_the_cloud};

@@ -51,7 +51,7 @@ fn a_folder_is_shown_and_nothing_else() {
     let dir = std::env::temp_dir().join(format!("filetag-desktop-{}", std::process::id()));
     let root = dir.join("我的檔案");
     // As on a stick: the program lies in the folder that is looked at.
-    let data = root.join("試用版/data");
+    let data = root.join("試用版").join(crate::DATA);
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(root.join("照片/旅行")).unwrap();
     for i in 0..40 {
@@ -139,7 +139,7 @@ fn a_folder_is_shown_and_nothing_else() {
             "backups/filetag-1.db",
             "thumbnails/",
         ] {
-            let p = format!("試用版/data/{p}");
+            let p = format!("試用版/{}/{p}", crate::DATA);
             let url = |what: &str| format!("{what}path={}", filetag_shared::enc(&p));
             for url in [url("/api/files?storage_id=1&"), url("/api/storages/1/raw?")] {
                 let got = client.get::<serde_json::Value>(&url).await.unwrap_err();
@@ -164,12 +164,76 @@ fn a_folder_is_shown_and_nothing_else() {
         })
         .unwrap()
     };
-    browser(&mut cx, &mut |b, _, cx| b.go("照片/".into(), cx));
+    // Double-clicks: the second click must not do anything with what has come
+    // to that place meanwhile. First in the list, then in the tree.
+    let click = |cx: &mut HeadlessAppContext, x: f32, y: f32, click_count: usize| {
+        use gpui::{InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+        let (position, button) = (gpui::point(px(x), px(y)), MouseButton::Left);
+        let modifiers = Modifiers::default();
+        cx.update_window(window.into(), |_, w, cx| {
+            let down = MouseDownEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            };
+            let up = MouseUpEvent {
+                button,
+                position,
+                modifiers,
+                click_count,
+            };
+            w.dispatch_event(down.to_platform_input(), cx);
+            w.dispatch_event(up.to_platform_input(), cx);
+        })
+        .unwrap();
+    };
+    let status = |s: &Shell, cx: &gpui::App| s.browser().unwrap().read(cx).status().to_string();
+    let still_there = |cx: &mut HeadlessAppContext| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait(cx, &|s, cx| status(s, cx) == "41 個項目");
+        browser(cx, &mut |b, _, _| {
+            assert_eq!(b.tree(), ["", "照片/", "照片/旅行/", "試用版/"]);
+            assert_eq!(b.names().len(), 41);
+        });
+    };
+    shot(&mut cx, "root.png");
+    click(&mut cx, 500., 94., 1);
+    browser(&mut cx, &mut |b, _, _| {
+        assert_eq!((b.status(), b.names().len()), ("讀取中…", 2))
+    });
     wait(&mut cx, &|s, cx| names(s, cx).len() == 41);
+    shot(&mut cx, "double-list.png");
+    click(&mut cx, 500., 94., 2);
+    still_there(&mut cx);
+    click(&mut cx, 100., 93., 1);
+    wait(&mut cx, &|s, cx| names(s, cx).len() == 2);
+    shot(&mut cx, "root.png");
+    click(&mut cx, 100., 119., 1);
+    wait(&mut cx, &|s, cx| names(s, cx).len() == 41);
+    shot(&mut cx, "double-tree.png");
+    click(&mut cx, 100., 119., 2);
+    still_there(&mut cx);
     shot(&mut cx, "list.png");
     browser(&mut cx, &mut |b, _, cx| {
         b.grid = true;
         crate::look::choose(true, cx);
+    });
+    shot(&mut cx, "asked.png");
+    // Out of view before they were ready: nobody waits for them any more.
+    browser(&mut cx, &mut |b, _, cx| {
+        assert!(b.thumbs.counts().0 > 0);
+        b.grid = false;
+        cx.notify();
+    });
+    for _ in 0..3 {
+        shot(&mut cx, "list.png");
+    }
+    browser(&mut cx, &mut |b, _, cx| {
+        assert_eq!(b.thumbs.counts().0, 0);
+        b.grid = true;
+        cx.notify();
     });
     shot(&mut cx, "asked.png");
     wait(&mut cx, &|s, cx| {
