@@ -1,7 +1,7 @@
-//! Tag search (§5.3–§5.7, §8.7).
+//! Search by tags and names (§5.3–§5.7, §5.14, §8.7).
 //!
-//! Filters are AND-combined. Each is *fuzzy* (the value plus its whole subtree
-//! via the Materialized Path) or *strict* (that node only). By default only
+//! Conditions are AND-combined. A tag is *fuzzy* (the value plus its whole
+//! subtree via the Materialized Path) or *strict* (that node only). By default only
 //! items that carry a matching tag themselves are returned (§5.7); the opt-in
 //! *inherit* mode also returns indexed items below a matching folder, judged by
 //! their effective (nearest-wins) tags. Facets count values among the matches
@@ -13,11 +13,13 @@ use crate::error::{Error, Result};
 use crate::tags::{
     breadcrumbs, effective_fields_batch, enrich_hits, query_values, FV_SELECT, MAX_NAME,
 };
-use filetag_shared::paths::parse_path_ids;
-use filetag_shared::{EffectiveField, Facet, FacetValue, Facets, SearchFilter, ValueHit};
+use filetag_shared::paths::{file_name, parse_path_ids};
+use filetag_shared::{
+    EffectiveField, Facet, FacetValue, Facets, SearchFilter, SearchQuery, ValueHit,
+};
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -61,6 +63,34 @@ fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> &'static str {
     "SELECT value FROM json_each(?)"
 }
 
+/// The ids of the items that are `visible` and whose name (the last part of the
+/// path) contains every word of `q.name`, without regard to case.
+///
+/// Compared here, since the databases know the two cases of ASCII letters only.
+/// What is not visible is left out at once: whoever asks chooses the words, so
+/// not even how many there are may show.
+fn named(
+    c: &Connection,
+    q: &SearchQuery,
+    visible: &mut dyn FnMut(i64, &str) -> bool,
+) -> Result<Vec<i64>> {
+    let name = q.name.to_uppercase();
+    let words: BTreeSet<&str> = name.split_whitespace().collect();
+    let within = q.storage_id.map_or("", |_| "WHERE storage_id = ?");
+    let sql = format!("SELECT id, storage_id, path FROM files {within}");
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(params_from_iter(q.storage_id))?;
+    let mut ids = Vec::new();
+    while let Some(r) = rows.next()? {
+        let path: String = r.get(2)?;
+        let last = file_name(&path).to_uppercase();
+        if words.iter().all(|w| last.contains(w)) && visible(r.get(1)?, &path) {
+            ids.push(r.get(0)?);
+        }
+    }
+    Ok(ids)
+}
+
 /// The ids of the items that may match, in order: those after `cursor`, at most
 /// `limit` of them (`None`: all). With *inherit*, these are the tagged items
 /// and all below them; nearest-wins overrides are checked afterwards
@@ -71,9 +101,9 @@ fn in_clause(ids: &[i64], args: &mut Vec<Value>) -> &'static str {
 /// in the same statement it may compare every file with every match.
 fn candidates(
     c: &Connection,
-    storage: Option<i64>,
+    q: &SearchQuery,
     sets: &[Vec<i64>],
-    inherit: bool,
+    visible: &mut dyn FnMut(i64, &str) -> bool,
     limit: Option<i64>,
     cursor: i64,
 ) -> Result<Vec<i64>> {
@@ -91,7 +121,7 @@ fn candidates(
     // tell how few items such a range holds, and would rather compare every
     // file with every tagged item. `OFFSET 0` keeps it from turning this back
     // into a plain join.
-    let (id, below) = if !inherit {
+    let (id, below) = if !q.inherit {
         ("a.id", String::new())
     } else if c.is_postgres() {
         let all = format!("SELECT t.id FROM files t WHERE {BELOW} OFFSET 0");
@@ -99,12 +129,12 @@ fn candidates(
     } else {
         ("t.id", format!("CROSS JOIN files t ON {BELOW}"))
     };
-    let within = storage.map_or("", |_| "a.storage_id = ? AND");
+    let within = q.storage_id.map_or("", |_| "a.storage_id = ? AND");
     let mut args: Vec<Value> = Vec::new();
-    let subs: Vec<String> = sets
+    let mut subs: Vec<String> = sets
         .iter()
         .map(|ids| {
-            args.extend(storage.map(Value::Integer));
+            args.extend(q.storage_id.map(Value::Integer));
             let ids = in_clause(ids, &mut args);
             format!(
                 "SELECT {id} FROM file_fields ff CROSS JOIN files a {below}
@@ -112,6 +142,10 @@ fn candidates(
             )
         })
         .collect();
+    if !q.name.is_empty() {
+        let ids = in_clause(&named(c, q, visible)?, &mut args);
+        subs.push(format!("SELECT f.id FROM files f WHERE f.id IN ({ids})"));
+    }
     let mut sql = format!(
         "SELECT DISTINCT m.id FROM ({}) AS m WHERE m.id > ? ORDER BY m.id",
         subs.join(" INTERSECT ")
@@ -141,35 +175,32 @@ fn expand_all(c: &Connection, filters: &[SearchFilter]) -> Result<Vec<Vec<i64>>>
 const LARGEST_PAGE: usize = 500;
 
 /// How many hits in a row that are not `visible` one search skips at most (it
-/// then returns an empty page with a cursor to continue from).
+/// then returns what it has, with a cursor to continue from).
 const MAX_HIDDEN: usize = 10_000;
 
 /// Searches; returns hits plus the keyset cursor for the next page.
 /// `visible(storage_id, path)` decides which items may be found.
 pub fn search(
     c: &Connection,
-    storage: Option<i64>,
-    filters: &[SearchFilter],
-    inherit: bool,
-    limit: i64,
-    cursor: i64,
+    q: &SearchQuery,
     visible: &mut dyn FnMut(i64, &str) -> bool,
 ) -> Result<(Vec<Hit>, Option<i64>)> {
-    if filters.is_empty() {
+    if q.is_empty() {
         return Err(Error::invalid("at least one filter is required"));
     }
-    let limit = usize::try_from(limit).ok();
+    let limit = q.limit.and_then(|n| usize::try_from(n).ok());
     let limit = limit.filter(|n| (1..=LARGEST_PAGE).contains(n));
     let limit = limit.unwrap_or(50);
-    let sets = expand_all(c, filters)?;
+    let sets = expand_all(c, &q.filters)?;
     let most = (MAX_HIDDEN + LARGEST_PAGE) as i64;
-    let ids = candidates(c, storage, &sets, inherit, Some(most), cursor)?;
-    // A page may consist entirely of items that are not visible (or that an
-    // override excludes); go on until there is something to show.
-    let (mut hits, mut done, mut size) = (Vec::new(), 0, limit);
-    while hits.is_empty() && done < ids.len().min(MAX_HIDDEN) {
+    let ids = candidates(c, q, &sets, visible, Some(most), q.cursor.unwrap_or(0))?;
+    // Any of them may be not visible (or excluded by an override); go on until
+    // the page is full and one more is found. Saying that there may be more
+    // when it is not visible would tell what is called so.
+    let (mut hits, mut done, mut size) = (Vec::new(), 0, limit + 1);
+    while hits.len() <= limit && done < ids.len().min(MAX_HIDDEN) {
         let page = &ids[done..ids.len().min(done + size)];
-        hits = matches(c, page, &sets, inherit, visible)?;
+        hits.extend(matches(c, page, &sets, q.inherit, visible)?);
         done += page.len();
         size = LARGEST_PAGE;
     }
@@ -209,7 +240,7 @@ fn matches(
     })?;
     let mut hits: Vec<Hit> = rows.collect::<rusqlite::Result<_>>()?;
     hits.retain(|h| visible(h.storage_id, &h.path));
-    if inherit {
+    if inherit && !sets.is_empty() {
         hits = apply_overrides(c, hits, sets)?;
     }
     Ok(hits)
@@ -254,39 +285,39 @@ fn apply_overrides(c: &Connection, hits: Vec<Hit>, sets: &[Vec<i64>]) -> Result<
         .collect())
 }
 
-/// Facet counts among items matching `filters` (direct tags; effective tags in
-/// inherit mode). With no filters,
-/// counts cover every tagged item in scope — a "browse by tag" entry point.
-/// Counts roll up the tree: a parent value counts distinct items tagged with it
-/// or any descendant.
+/// Facet counts among items matching the conditions (direct tags; effective
+/// tags in inherit mode). With no conditions, counts cover every tagged item in
+/// scope — a "browse by tag" entry point. Counts roll up the tree: a parent
+/// value counts distinct items tagged with it or any descendant.
 /// `visible(storage_id, path)` decides which items may be counted, so the
 /// numbers never reveal items the caller cannot read.
 pub fn facets(
     c: &Connection,
-    storage: Option<i64>,
-    filters: &[SearchFilter],
-    inherit: bool,
+    q: &SearchQuery,
     per_field: usize,
     visible: &mut dyn FnMut(i64, &str) -> bool,
 ) -> Result<Facets> {
-    if inherit && !filters.is_empty() {
-        return facets_inherited(c, storage, filters, per_field, visible);
+    if q.inherit && !q.is_empty() {
+        return facets_inherited(c, q, per_field, visible);
     }
-    let sets = expand_all(c, filters)?;
+    let sets = expand_all(c, &q.filters)?;
     if sets.iter().any(Vec::is_empty) {
         return Ok(Facets::default());
     }
     let (mut args, mut within) = (Vec::new(), Vec::new());
-    if !sets.is_empty() {
+    if !q.is_empty() {
         // Not one `IN (…)` for each: PostgreSQL would take seconds to plan that.
         let having = |ids: &Vec<i64>| {
             let ids = in_clause(ids, &mut args);
             format!("SELECT file_id FROM file_fields WHERE field_value_id IN ({ids})")
         };
-        let subs: Vec<String> = sets.iter().map(having).collect();
+        let mut subs: Vec<String> = sets.iter().map(having).collect();
+        if !q.name.is_empty() {
+            subs.push(in_clause(&named(c, q, visible)?, &mut args).into());
+        }
         within.push(format!("ff.file_id IN ({})", subs.join(" INTERSECT ")));
     }
-    if let Some(s) = storage {
+    if let Some(s) = q.storage_id {
         within.push("f.storage_id = ?".into());
         args.push(Value::Integer(s));
     }
@@ -334,15 +365,14 @@ const INHERIT_FACET_CAP: usize = 5000;
 /// tags (nearest-wins), so values tagged on subfolders become drill-downs.
 fn facets_inherited(
     c: &Connection,
-    storage: Option<i64>,
-    filters: &[SearchFilter],
+    q: &SearchQuery,
     per_field: usize,
     visible: &mut dyn FnMut(i64, &str) -> bool,
 ) -> Result<Facets> {
-    let sets = expand_all(c, filters)?;
+    let sets = expand_all(c, &q.filters)?;
     let mut hits = Vec::new();
     // One more than are counted, to know whether that is all of them.
-    for ids in candidates(c, storage, &sets, true, None, 0)?.chunks(INHERIT_FACET_CAP + 1) {
+    for ids in candidates(c, q, &sets, visible, None, 0)?.chunks(INHERIT_FACET_CAP + 1) {
         hits.extend(matches(c, ids, &sets, true, visible)?);
         if hits.len() > INHERIT_FACET_CAP {
             break;

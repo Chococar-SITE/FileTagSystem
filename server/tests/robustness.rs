@@ -568,7 +568,7 @@ async fn names_in_a_denied_folder_cannot_be_probed() {
 #[test]
 fn large_vocabularies_can_be_searched() {
     use filetag_server::{search, tags};
-    use filetag_shared::SearchFilter;
+    use filetag_shared::{SearchFilter, SearchQuery};
     let d = tempfile::tempdir().unwrap();
     let db = open(d.path());
     let n = 33_000i64;
@@ -598,10 +598,15 @@ fn large_vocabularies_can_be_searched() {
             strict: false,
         }];
         for inherit in [false, true] {
-            let (found, _) = search::search(c, None, &f, inherit, 50, 0, &mut |_, _| true)?;
+            let q = SearchQuery {
+                filters: f.to_vec(),
+                inherit,
+                ..Default::default()
+            };
+            let (found, _) = search::search(c, &q, &mut |_, _| true)?;
             assert_eq!(found.len(), 1);
         }
-        let facets = search::facets(c, None, &[], false, 5, &mut |_, _| true)?;
+        let facets = search::facets(c, &SearchQuery::default(), 5, &mut |_, _| true)?;
         assert_eq!(facets.fields[0].values[0].count, 1);
         assert_eq!(tags::unused_values(c, 1)?.len() as i64, (n - 2) / 2);
         Ok(())

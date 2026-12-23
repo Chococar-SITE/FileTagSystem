@@ -158,6 +158,7 @@ pub fn zh_error(msg: &str) -> String {
         }
         "the passkey could not be checked; try again" => "無法確認這個 Passkey，請再試一次",
         "this passkey exists already" => "這個 Passkey 已經登記過了",
+        "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
         "at most 200 excluded names" => "略過的名稱最多 200 個",
         "at most 20 filters" => "條件最多 20 個，請先移除幾個",
         "at most 50 changes per batch" => "一次最多套用或移除 50 個標籤",
