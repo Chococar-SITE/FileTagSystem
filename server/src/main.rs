@@ -1,5 +1,6 @@
 //! FileTagSystem server entry point.
 
+use axum::serve::ListenerExt;
 use filetag_server::api::Site;
 use filetag_server::config::Config;
 use filetag_server::crypto::{self, KeyRing};
@@ -7,10 +8,19 @@ use filetag_server::database::{self, Place};
 use filetag_server::db::{self, Db};
 use filetag_server::error::{Error, Result};
 use filetag_server::storage::PrivatePaths;
+use socket2::{SockRef, TcpKeepalive};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+
+const USAGE: &str = "\
+filetag-server                         start the server (settings: see .env.example)
+filetag-server healthcheck             does the server on this machine answer?
+filetag-server recover-admin [user]    new password and admin rights, no two-step verification
+filetag-server export-database <file>  write everything to a new SQLite file
+filetag-server --version";
 
 fn main() {
     filetag_server::config::load_env_file();
@@ -22,7 +32,15 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("recover-admin") => std::process::exit(recover_admin(std::env::args().nth(2))),
         Some("export-database") => std::process::exit(export_database(std::env::args().nth(2))),
-        _ => serve(),
+        Some("--help" | "-h") => println!("{USAGE}"),
+        Some("--version") => println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
+        // Not a server: a second one on the same database would be the worst
+        // answer to a mistyped command.
+        Some(other) => {
+            eprintln!("unknown command {other:?}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+        None => serve(),
     }
 }
 
@@ -87,30 +105,35 @@ fn recover_admin(username: Option<String>) -> i32 {
         .or_else(|| std::env::var("ADMIN_USERNAME").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin".into());
-    let run = || -> std::result::Result<String, String> {
+    let run = || -> std::result::Result<(String, Vec<String>), String> {
         let db = open_beside()?;
         let password = crypto::random_hex(16);
         let hash = filetag_server::auth::hash_password(&password).map_err(|e| e.to_string())?;
-        db.write_tx_sync(|c| {
-            let id = filetag_server::auth::recover_admin(c, &username, &hash)?;
-            filetag_server::audit::log(
-                c,
-                None,
-                filetag_server::audit::USER_RECOVER,
-                Some("user"),
-                Some(id),
-                None,
-            )
-        })
-        .map_err(|e| match e {
-            Error::NotFound => format!("no user named {username:?}"),
-            e => e.to_string(),
-        })?;
-        Ok(password)
+        let left = db
+            .write_tx_sync(|c| {
+                let (id, left) = filetag_server::auth::recover_admin(c, &username, &hash)?;
+                filetag_server::audit::log(
+                    c,
+                    None,
+                    filetag_server::audit::USER_RECOVER,
+                    Some("user"),
+                    Some(id),
+                    (!left.is_empty()).then(|| serde_json::json!({ "left_groups": left })),
+                )?;
+                Ok(left)
+            })
+            .map_err(|e| match e {
+                Error::NotFound => format!("no user named {username:?}"),
+                e => e.to_string(),
+            })?;
+        Ok((password, left))
     };
     match run() {
-        Ok(password) => {
+        Ok((password, left)) => {
             println!("user {username:?}: new password {password:?}; two-step verification removed, system admin rights restored. Change the password after signing in.");
+            if !left.is_empty() {
+                println!("Taken out of the groups that are denied admin rights: {left:?}.");
+            }
             0
         }
         Err(e) => {
@@ -125,7 +148,6 @@ fn recover_admin(username: Option<String>) -> i32 {
 fn healthcheck(addr: &str) -> i32 {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
-    use std::time::Duration;
     let Some(mut sa) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
         eprintln!("healthcheck: bad HTTP_ADDR {addr:?}");
         return 1;
@@ -157,8 +179,7 @@ fn healthcheck(addr: &str) -> i32 {
     }
 }
 
-#[tokio::main]
-async fn serve() {
+fn serve() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -166,7 +187,13 @@ async fn serve() {
         // Colour only on a terminal: container / journald logs stay plain text.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
-    if let Err(e) = run().await {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let result = runtime.block_on(run());
+    // Ends the tasks, and ffmpeg with them, but does not wait for a scan or a
+    // database move: that can take minutes. Whatever they were writing is
+    // undone by the database.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    if let Err(e) = result {
         tracing::error!("fatal: {e}");
         std::process::exit(1);
     }
@@ -193,10 +220,10 @@ async fn run() -> Result<()> {
     let jwt_key = at("JWT keyfile", &jwt_keyfile(&cfg), load_jwt_key(&cfg))?;
     filetag_server::storage::set_private(PrivatePaths::new(
         &cfg.db_path,
+        &cfg.data_dir,
         &[
             cfg.data_dir.join("backups"),
             cfg.data_dir.join("thumbnails"),
-            cfg.data_dir.join("database.json"),
             cfg.keyfile_path.clone(),
             jwt_keyfile(&cfg),
             ".env".into(),
@@ -224,7 +251,18 @@ async fn run() -> Result<()> {
     let app = site.router();
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr)
         .await
-        .map_err(|e| Error::internal(format!("HTTP_ADDR {}: {e}", cfg.http_addr)))?;
+        .map_err(|e| Error::internal(format!("HTTP_ADDR {}: {e}", cfg.http_addr)))?
+        // Otherwise the last part of an answer may wait some 40 ms for the
+        // browser to confirm the part before.
+        .tap_io(|connection| {
+            let _ = connection.set_nodelay(true);
+            // A phone out of reach never says that it is gone. Without asking,
+            // its connections stay until there are too many open files.
+            let asking = TcpKeepalive::new()
+                .with_time(Duration::from_secs(300))
+                .with_interval(Duration::from_secs(30));
+            let _ = SockRef::from(&*connection).set_tcp_keepalive(&asking);
+        });
     tracing::info!(
         "listening on {} (data dir {})",
         cfg.http_addr,
@@ -235,20 +273,26 @@ async fn run() -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        shutdown_signal().await;
-        let _ = stop.send(());
+    .with_graceful_shutdown({
+        let site = site.clone();
+        async move {
+            shutdown_signal().await;
+            site.wind_down();
+            let _ = stop.send(());
+        }
     });
     // A download or a video may go on for hours. `docker stop` kills after 10
-    // seconds, so end by ourselves before that.
+    // seconds, so end by ourselves before that, with some time to close the
+    // database.
     let too_long = async {
         let _ = stopping.await;
-        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        tokio::time::sleep(Duration::from_secs(7)).await;
     };
     tokio::select! {
         r = server => r?,
         _ = too_long => tracing::info!("open downloads were cut off"),
     }
+    site.close().await;
     Ok(())
 }
 
@@ -332,10 +376,8 @@ fn jwt_keyfile(cfg: &Config) -> std::path::PathBuf {
 
 /// JWT signing key: `APP_JWT_KEY`, else a keyfile beside the master keyfile.
 fn load_jwt_key(cfg: &Config) -> Result<Vec<u8>> {
-    if let Ok(v) = std::env::var("APP_JWT_KEY") {
-        if !v.is_empty() {
-            return Ok(v.into_bytes());
-        }
+    if !cfg.jwt_key.is_empty() {
+        return Ok(cfg.jwt_key.clone().into_bytes());
     }
     let path = jwt_keyfile(cfg);
     match std::fs::read(&path) {

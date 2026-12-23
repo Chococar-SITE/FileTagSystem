@@ -191,13 +191,17 @@ impl Player {
     }
 }
 
-/// Plays the video that `url` converts in `video` until `stopped`. Returns a
-/// message for the viewer if that does not work (any more).
+/// Plays the video that `url` converts in `video`, from `start` seconds on,
+/// until `stopped`. Returns a message for the viewer if that does not work (any
+/// more).
 pub async fn play(
     video: HtmlVideoElement,
     url: String,
+    start: f64,
     stopped: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    // It goes there once it has something to play, and says so until then.
+    video.set_current_time(start);
     let source = media_source(&video).map_err(unsupported)?;
     let link = Url::create_object_url_with_source(&source).map_err(unsupported)?;
     event(|f| {
@@ -208,7 +212,8 @@ pub async fn play(
     let _ = Url::revoke_object_url(&link);
 
     let url = format!("{url}&player={}", js_sys::Math::random());
-    let (first, mime, duration) = Connection::open(&url, 0.0).await?;
+    let from = (start - 1.0).max(0.0);
+    let (first, mime, duration) = Connection::open(&url, from).await?;
     let mut connection = Some(first);
     if stopped.load(Ordering::Relaxed) {
         return Ok(());
@@ -222,6 +227,7 @@ pub async fn play(
         source,
         buffer,
     };
+    player.begin(from);
     if let Ok(started) = player.video.play() {
         // If the browser wants another click for that, the controls are there.
         leptos::task::spawn_local(async move {
@@ -243,16 +249,29 @@ pub async fn play(
         if end.is_some_and(|e| want >= e - 0.5) || !connection.as_ref().is_some_and(coming) {
             connection = None;
         }
+        // Where the connection broke off or could not be made, and what to say.
+        let mut broken = None;
         match &mut connection {
-            None if ahead > LEAST || end.is_some_and(|e| want >= e - 0.5) => sleep(250).await,
+            None if end.is_some_and(|e| want >= e - 0.5) => {
+                // Again: after a jump back from the end more was added.
+                let _ = player.source.end_of_stream();
+                sleep(250).await;
+            }
+            None if ahead > LEAST => sleep(250).await,
+            // Paused, and it keeps failing: try again when it is needed.
+            None if failures > 3 && ahead >= 1.0 && player.video.paused() => sleep(250).await,
             None => {
                 // A little earlier, so that no gap is left. And not at the very
                 // end, where there may be no picture any more.
                 let last = duration.map_or(f64::INFINITY, |d| d - 1.0);
                 let from = (want - 0.5).min(last).max(0.0);
-                let (c, _, _) = Connection::open(&url, from).await?;
-                player.begin(from);
-                connection = Some(c);
+                match Connection::open(&url, from).await {
+                    Ok((c, _, _)) => {
+                        player.begin(from);
+                        connection = Some(c);
+                    }
+                    Err(e) => broken = Some((want, e)),
+                }
             }
             Some(_) if ahead > MOST => sleep(250).await,
             Some(c) => match c.read().await {
@@ -274,21 +293,23 @@ pub async fn play(
                         let _ = player.source.end_of_stream();
                     }
                 }
-                // Cut off: by a long pause, or by trouble. Try again there.
-                Err(_) => {
-                    failures = if c.next > broke_at + 1.0 {
-                        1
-                    } else {
-                        failures + 1
-                    };
-                    if failures > 3 {
-                        return Err("影片的連線中斷了".into());
-                    }
-                    broke_at = c.next;
-                    connection = None;
-                    sleep(500 * failures).await;
-                }
+                Err(_) => broken = Some((c.next, "影片的連線中斷了".into())),
             },
+        }
+        // By a long pause, or by trouble. Try again there, at least for as long
+        // as there is something to watch meanwhile.
+        if let Some((at, message)) = broken {
+            connection = None;
+            failures = if (at - broke_at).abs() > 1.0 {
+                1
+            } else {
+                failures + 1
+            };
+            broke_at = at;
+            if failures > 3 && ahead < 1.0 {
+                return Err(message);
+            }
+            sleep(500 * failures.min(10)).await;
         }
     }
     Ok(())

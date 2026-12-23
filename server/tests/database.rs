@@ -369,6 +369,14 @@ async fn a_site_can_move_there_and_back() {
     assert_eq!(r.status, StatusCode::CREATED, "{}", text(&r));
     let next = database::configured(&new.cfg, &new.keys).unwrap();
     assert!(matches!(next, Some(Place::Postgres(_))));
+    // The old file is complete by itself once the last request is done with it.
+    for i in 0.. {
+        if !d.path().join("t.db-wal").exists() {
+            break;
+        }
+        assert!(i < 100, "still open");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // And back, to a new file beside the old one.
     let s = moved(&mut c, &sqlite).await;
@@ -587,4 +595,100 @@ fn lost_connections_are_made_again() {
     assert_eq!(count().unwrap(), 1);
     add("two").unwrap();
     assert_eq!(count().unwrap(), 2);
+}
+
+/// Known before setting up, not as an "internal error" afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_database_is_refused_with_the_reason() {
+    if postgres().is_none() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let db = db::open_for_test(d.path());
+    let name: String = db
+        .write_sync(|c| {
+            c.execute("UPDATE schema_version SET version = version + 1", [])?;
+            Ok(c.query_row("SELECT current_database()::text", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    drop(db);
+    let u = url::Url::parse(&std::env::var("TEST_DATABASE_URL").unwrap()).unwrap();
+    let choice = json!({"kind": "postgres", "tls": "off", "database": name,
+        "host": u.host_str(), "port": u.port().unwrap_or(5432),
+        "user": u.username(), "password": u.password()});
+    let new = new_server(&d.path().join("new"));
+    let mut c = new.client();
+    for path in ["/api/setup/check", "/api/setup"] {
+        let r = c.post(path, new.request(&choice)).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{path}: {}", text(&r));
+        assert!(text(&r).contains("newer version"), "{path}: {}", text(&r));
+    }
+}
+
+/// A scan does not go on while the server is stopping, and what it has not
+/// seen is not taken for gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_cancels_scans() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    // More than are saved at a time.
+    for i in 0..1500 {
+        std::fs::write(root.join(format!("{i}")), b"").unwrap();
+    }
+    let new = new_server(d.path());
+    let db = db::open_for_test(d.path());
+    let state = new.site.state(db.clone()).unwrap();
+    let jobs = state.jobs.clone();
+    new.site.run(state, Place::File(new.cfg.db_path.clone()));
+    db.write_sync(|c| {
+        c.execute_batch(
+            "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+             INSERT INTO files(storage_id,path,last_scanned) VALUES (1,'z/seen.txt','2000-01-01');",
+        )?;
+        // Nothing can be saved until this returns.
+        jobs.start(db.clone(), 1, root, String::new(), Default::default())?;
+        new.site.wind_down();
+        Ok(())
+    })
+    .unwrap();
+    while jobs.is_running(1) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(jobs.status(1).state, "cancelled");
+    let gone = "SELECT count(*) FROM files WHERE path_status='missing'";
+    let gone: i64 = db
+        .read_sync(|c| Ok(c.query_row(gone, [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(gone, 0);
+}
+
+/// A mistyped `DB_PATH` during a restore must not end in an empty site.
+#[test]
+fn a_file_to_restore_that_is_not_there_is_an_error() {
+    let Some(pg) = postgres() else {
+        return;
+    };
+    let name = pg.new["database"].as_str().unwrap();
+    pg.admin()
+        .execute_batch(&format!("CREATE DATABASE {name}"))
+        .unwrap();
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let keys = KeyRing::new(&generate_key(), &[]).unwrap();
+    let mut cfg = Config::for_tests(d.path());
+    cfg.database_url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+    cfg.db_path_set = true;
+    let place = database::configured(&cfg, &keys).unwrap().unwrap();
+    let e = database::open(&place, &cfg, &keys).err().unwrap();
+    assert!(e.to_string().contains("t.db"), "{e}");
+    // Nobody has named the default one: this is simply a new server.
+    cfg.db_path_set = false;
+    let db = database::open(&place, &cfg, &keys).unwrap();
+    db.write_sync(|c| filetag_server::auth::create_group(c, "one"))
+        .unwrap();
+    drop(db);
+    // Once there is something in the database, the file does not matter.
+    cfg.db_path_set = true;
+    database::open(&place, &cfg, &keys).unwrap();
 }

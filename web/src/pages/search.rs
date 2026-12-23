@@ -2,17 +2,28 @@
 //! (chips elsewhere link here). Facets drive drill-down.
 
 use crate::api;
-use crate::app::{notice, vocab};
-use crate::components::{ChipList, PreviewDrawer};
+use crate::app::{notice, vocab, Session};
+use crate::components::{more_hits, ChipList, PreviewDrawer, StorageSelect, Thumb};
+use crate::focus::{focus_on, pass_focus};
 use crate::latest::latest;
+use crate::places::{address, Places};
 use crate::util::{browse_href, build_qs, crumb_label, search_query_from};
 use filetag_shared::paths::{file_name, parent_dir};
-use filetag_shared::{SearchFilter, SearchQuery, SearchResult, ValueHit};
+use filetag_shared::{Facets, SearchFilter, SearchQuery, SearchResult};
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_url};
 
-const PAGE: i64 = 60;
+const PAGE: usize = 60;
+/// The most that the server gives at once.
+const MOST: usize = 500;
+
+/// How the results of a search were left.
+pub struct SearchPlace {
+    top: i32,
+    shown: usize,
+}
 
 #[component]
 pub fn SearchPage() -> impl IntoView {
@@ -44,10 +55,12 @@ pub fn SearchPage() -> impl IntoView {
                 });
             }
             set_q(nq);
+            // The button goes away; the next one is found there.
+            focus_on(".facets > summary");
         }
     };
 
-    let storages = LocalResource::new(|| async { api::storages().await.unwrap_or_default() });
+    let storages = LocalResource::new(|| async { api::storages().await });
     // Labels for the active filter chips.
     let labels = LocalResource::new(move || {
         let fs = q.get().filters;
@@ -69,12 +82,47 @@ pub fn SearchPage() -> impl IntoView {
     let next = RwSignal::new(None::<i64>);
     let loading = RwSignal::new(false);
     let failed = RwSignal::new(None::<String>);
+
+    // The results scroll by themselves, on a phone together with the page.
+    let page = NodeRef::<html::Div>::new();
+    let list = NodeRef::<html::Section>::new();
+    let top = StoredValue::new(0);
+    let scroll_to = move |y: i32| {
+        // The page may be gone by now.
+        if let (Some(Some(page)), Some(Some(list))) =
+            (page.try_get_untracked(), list.try_get_untracked())
+        {
+            page.set_scroll_top(y);
+            list.set_scroll_top(y);
+        }
+    };
+    let scrolled = move |ev| top.set_value(event_target::<web_sys::Element>(&ev).scroll_top());
+    // What to load again, and where to scroll then.
+    let return_to = StoredValue::new(None::<SearchPlace>);
+    let places = expect_context::<Places<SearchPlace>>();
+    let here = StoredValue::new(None::<String>);
+    let leave = move || {
+        let Some(search) = here.get_value() else {
+            return;
+        };
+        let place = return_to.try_update_value(Option::take).flatten();
+        let place = place.unwrap_or_else(|| SearchPlace {
+            top: top.get_value(),
+            shown: results.with_untracked(Vec::len),
+        });
+        places.leave(search, place);
+    };
+    on_cleanup(move || {
+        leave();
+        places.forget_return();
+    });
+
     // Answers may overtake each other when conditions change quickly; only the
     // one to the latest question counts.
-    let latest = StoredValue::new(0u32);
+    let newest = StoredValue::new(0u32);
     let load = move |cursor: Option<i64>| {
-        let turn = latest.get_value() + 1;
-        latest.set_value(turn);
+        let turn = newest.get_value() + 1;
+        newest.set_value(turn);
         let mut query = q.get_untracked();
         failed.set(None);
         if query.filters.is_empty() {
@@ -83,22 +131,41 @@ pub fn SearchPage() -> impl IntoView {
             loading.set(false);
             return;
         }
-        query.limit = Some(PAGE);
         query.cursor = cursor;
+        let before = return_to.with_value(|p| p.as_ref().map_or(0, |p| p.shown));
         loading.set(true);
         spawn_local(async move {
-            let answer = api::search(&query).await;
-            if latest.try_get_value() != Some(turn) {
-                return; // outdated, or the page is gone
-            }
-            match answer {
-                Ok(r) => {
-                    if cursor.is_some() {
-                        results.update(|v| v.extend(r.results));
-                    } else {
-                        results.set(r.results);
+            let mut found = Vec::new();
+            let answer = loop {
+                let missing = before.max(PAGE) - found.len();
+                query.limit = Some(missing.min(MOST) as i64);
+                let answer = api::search(&query).await;
+                if newest.try_get_value() != Some(turn) {
+                    return; // outdated, or the page is gone
+                }
+                match answer {
+                    Ok(r) => {
+                        found.extend(r.results);
+                        query.cursor = r.next_cursor;
                     }
-                    next.set(r.next_cursor);
+                    Err(e) => break Err(e),
+                }
+                if query.cursor.is_none() || found.len() >= before.max(PAGE) {
+                    break Ok(found);
+                }
+            };
+            match answer {
+                Ok(found) => {
+                    if cursor.is_some() {
+                        results.update(|v| v.extend(found));
+                    } else {
+                        results.set(found);
+                    }
+                    next.set(query.cursor);
+                    if let Some(p) = return_to.try_update_value(Option::take).flatten() {
+                        // Once they are there.
+                        request_animation_frame(move || scroll_to(p.top));
+                    }
                 }
                 Err(e) if cursor.is_some() => notice.err(e),
                 // What is there answers the question before.
@@ -111,50 +178,84 @@ pub fn SearchPage() -> impl IntoView {
             loading.set(false);
         });
     };
+    // Another search starts at the top, unless "back" leads to where one was.
     Effect::new(move |_| {
         q.track();
+        leave();
+        let search = url.with_untracked(address);
+        return_to.set_value(places.on_return(&search));
+        here.set_value(Some(search));
+        top.set_value(0);
+        scroll_to(0);
         load(None);
     });
 
     // Keyword → value hits across all fields.
     let keyword = RwSignal::new(String::new());
-    let hits = LocalResource::new(move || {
-        let k = keyword.get();
-        async move {
-            if k.trim().is_empty() {
-                Ok(Vec::<ValueHit>::new())
+    let hits = latest(
+        move || keyword.with(|k| k.trim().to_string()),
+        RwSignal::new(0),
+        |k| async move {
+            if k.is_empty() {
+                Ok((Vec::new(), false))
             } else {
-                api::search_values(k.trim(), None).await
+                api::search_values(&k, None).await
+            }
+        },
+    );
+    let preview = RwSignal::new(None::<(i64, String)>);
+
+    // On a phone the results come below the facets: with a condition chosen
+    // those are folded up, for the results to be seen.
+    let narrow = || {
+        let width = window().inner_width().ok().and_then(|w| w.as_f64());
+        width.is_some_and(|w| w <= 760.)
+    };
+    let facet_box = NodeRef::<html::Details>::new();
+    Effect::new(move |_| {
+        let browsing = q.with(|q| q.filters.is_empty());
+        if let Some(d) = facet_box.get() {
+            if narrow() {
+                d.set_open(browsing);
             }
         }
     });
-    let preview = RwSignal::new(None::<(i64, String)>);
 
     view! {
-        <div class="search">
+        <div class="search" node_ref=page
+            on:scroll=scrolled>
             <aside class="search-side">
                 <section>
-                    <h4>"找標籤"</h4>
-                    <input type="search" placeholder="例如：凱爾希、明日方舟…"
+                    <h2>"找標籤"</h2>
+                    <input type="search" aria-label="找標籤" placeholder="例如：凱爾希、明日方舟…"
                         prop:value=move || keyword.get() on:input=move |ev| keyword.set(event_target_value(&ev))/>
                     <ul class="pick-list">
                         {
                             let add_filter = add_filter.clone();
-                            move || hits.get().and_then(|r| r.ok()).unwrap_or_default().into_iter().map(|h| {
-                                let (ft, vid) = (h.value.field_type_id, h.value.id);
-                                let add_filter = add_filter.clone();
-                                view! {
-                                    <li><button class="pick-item" on:click=move |_| { add_filter(ft, vid); keyword.set(String::new()); }>
-                                        <span class="chip-field">{h.field_type_name.clone()}</span>
-                                        {crumb_label(&h.breadcrumb, &h.value.value)}
-                                    </button></li>
+                            move || match hits.get() {
+                                _ if keyword.with(|k| k.trim().is_empty()) => ().into_any(),
+                                None => view! { <li class="hint">"搜尋中…"</li> }.into_any(),
+                                Some(Err(e)) => view! { <li class="error">{e.to_string()}</li> }.into_any(),
+                                Some(Ok((hits, _))) if hits.is_empty() => view! { <li class="hint">"沒有符合的標籤"</li> }.into_any(),
+                                Some(Ok((hits, more))) => {
+                                    let hits = hits.into_iter().map(|h| {
+                                        let (ft, vid) = (h.value.field_type_id, h.value.id);
+                                        let add_filter = add_filter.clone();
+                                        view! {
+                                            <li><button class="pick-item" on:click=move |_| { add_filter(ft, vid); keyword.set(String::new()); }>
+                                                <span class="chip-field">{h.field_type_name.clone()}</span>
+                                                {crumb_label(&h.breadcrumb, &h.value.value)}
+                                            </button></li>
+                                        }
+                                    }).collect_view();
+                                    view! { {hits}{more.then(more_hits)} }.into_any()
                                 }
-                            }).collect_view()
+                            }
                         }
                     </ul>
                 </section>
                 <section>
-                    <h4>"條件"<span class="muted small">"（全部符合）"</span></h4>
+                    <h2>"條件"<span class="muted small">"（全部符合）"</span></h2>
                     {
                         let set_q = set_q.clone();
                         move || {
@@ -179,7 +280,7 @@ pub fn SearchPage() -> impl IntoView {
                                             {if strict { "僅此值" } else { "含子分類" }}
                                         </button>
                                         <button class="chip-x" title="移除條件" aria-label=format!("移除條件 {label}")
-                                            on:click=move |_| { let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
+                                            on:click=move |ev| { pass_focus(&ev, ".filter .chip-x", ".facets > summary"); let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
                                     </div>
                                 }
                             }).collect_view().into_any()
@@ -191,24 +292,22 @@ pub fn SearchPage() -> impl IntoView {
                         "包含繼承（列出符合資料夾裡已索引的內容）"
                     </label>
                     <label>"儲存空間"
-                        <select on:change={ let set_q = set_q.clone(); move |ev| { let mut nq = q.get_untracked(); nq.storage_id = event_target_value(&ev).parse().ok(); set_q(nq); } }
-                            prop:value=move || q.get().storage_id.map(|s| s.to_string()).unwrap_or_default()>
-                            <option value="">"全部"</option>
-                            {move || storages.get().unwrap_or_default().into_iter().map(|s| view! { <option value=s.id.to_string() prop:selected=move || q.get().storage_id == Some(s.id)>{s.name}</option> }).collect_view()}
-                        </select>
+                        <StorageSelect storages=storages label="儲存空間" none="全部"
+                            value=Signal::derive(move || q.get().storage_id)
+                            on_pick=Callback::new({ let set_q = set_q.clone(); move |s| { let mut nq = q.get_untracked(); nq.storage_id = s; set_q(nq); } })/>
                     </label>
                 </section>
-                <section>
-                    <h4>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h4>
+                <details class="facets" node_ref=facet_box open>
+                    <summary><h2>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h2></summary>
                     {
                         let add_filter = add_filter.clone();
                         move || match facets.get() {
                             None => view! { <p class="hint">"載入中…"</p> }.into_any(),
                             Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
-                            Some(Ok(fs)) if fs.is_empty() => view! { <p class="hint">"沒有可用的分類"</p> }.into_any(),
-                            Some(Ok(fs)) => {
+                            Some(Ok(fs)) if fs.fields.is_empty() => view! { <p class="hint">"沒有可用的分類"</p> }.into_any(),
+                            Some(Ok(Facets { fields, only_first })) => {
                                 let active: Vec<i64> = q.get_untracked().filters.iter().map(|f| f.field_value_id).collect();
-                                fs.into_iter()
+                                let fields = fields.into_iter()
                                     .filter(|f| f.values.iter().any(|v| !active.contains(&v.value_id)))
                                     .map(|f| {
                                     let ft = f.field_type_id;
@@ -229,15 +328,21 @@ pub fn SearchPage() -> impl IntoView {
                                                     }
                                                 }).collect_view()}
                                             </ul>
+                                            {(f.more > 0).then(|| view! { <p class="hint small">{format!("還有 {} 個，可用上方的「找標籤」搜尋", f.more)}</p> })}
                                         </details>
                                     }
-                                }).collect_view().into_any()
+                                }).collect_view();
+                                view! {
+                                    {only_first.map(|n| view! { <p class="hint small">{format!("符合的項目太多，只統計前 {n} 項，可能有些分類沒有列出")}</p> })}
+                                    {fields}
+                                }.into_any()
                             }
                         }
                     }
-                </section>
+                </details>
             </aside>
-            <section class="results">
+            <section class="results" node_ref=list
+                on:scroll=scrolled>
                 <p class="muted small" role="status">
                     {move || if q.get().filters.is_empty() || failed.get().is_some() {
                         String::new()
@@ -281,9 +386,9 @@ pub fn SearchPage() -> impl IntoView {
 
 #[component]
 fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoView {
-    let failed = RwSignal::new(false);
     let thumb = api::thumb_url(r.storage_id, &r.path, r.thumbnail_path.as_deref());
-    let open_href = if r.is_dir {
+    let can_manage = expect_context::<Session>().can_manage;
+    let open_href = if r.is_dir && !r.missing {
         browse_href(r.storage_id, &r.path)
     } else {
         browse_href(r.storage_id, &parent_dir(&r.path))
@@ -293,18 +398,19 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
         <div class="card result">
             // The name below is the same link.
             <a class="card-thumb" href=open_href.clone() tabindex="-1" aria-hidden="true">
-                {move || if failed.get() {
-                    view! { <span class="icon big">{if is_dir { "📁" } else { "📄" }}</span> }.into_any()
-                } else {
-                    view! { <img src=thumb.clone() loading="lazy" alt="" on:error=move |_| failed.set(true)/> }.into_any()
-                }}
+                <Thumb src=Some(thumb) is_dir=is_dir big=true/>
             </a>
             <div class="card-body">
                 <a class="card-name" href=open_href title=r.path.clone()>{file_name(&r.path).to_string()}</a>
                 <p class="muted small ellipsis" title=r.path.clone()>{r.path.clone()}</p>
+                {move || r.missing.then(|| if can_manage.get() {
+                    view! { <p><a class="badge warn" href=format!("/missing?s={sid}") title="上次掃描找不到這個項目；它的標籤還在，可以重新對應或清除">"⚠ 遺失"</a></p> }.into_any()
+                } else {
+                    view! { <p><span class="badge warn" title="上次掃描找不到這個項目">"⚠ 遺失"</span></p> }.into_any()
+                })}
                 {r.via.clone().map(|v| view! { <p class="hint small">"繼承自 "{if v.is_empty() { "/".into() } else { v }}</p> })}
                 <ChipList chips=r.tags.clone() compact=true/>
-                {(!is_dir).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
+                {(!is_dir && !r.missing).then(|| view! { <button class="btn small" on:click=move |_| preview.set(Some((sid, path.clone())))>"預覽"</button> })}
             </div>
         </div>
     }

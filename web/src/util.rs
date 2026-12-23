@@ -2,6 +2,7 @@
 
 pub use filetag_shared::enc;
 use filetag_shared::{EffectiveField, SearchFilter, SearchQuery, TagChip};
+use leptos::prelude::*;
 
 /// Decodes `%XX` and `+` in a query component.
 pub fn dec(s: &str) -> String {
@@ -121,9 +122,6 @@ pub fn zh_error(msg: &str) -> String {
     let known = match msg {
         "2FA is already enabled; disable it first" => "兩步驟驗證已經啟用，請先停用",
         "a field type with this name already exists" => "已經有同名的欄位",
-        "a group this user belongs to is denied admin; pick another account" => {
-            "此使用者所屬的群組被拒絕管理員權限，請改用其他帳號"
-        }
         "a scan is already running" => "已有掃描在進行中",
         "a scan is running; cancel it first" => "掃描進行中，請先取消掃描",
         "a value with this name already exists at the destination" => "目的地已經有同名的值",
@@ -143,6 +141,10 @@ pub fn zh_error(msg: &str) -> String {
         }
         "at least one filter is required" => "請至少選一個條件",
         "at most 200 excluded names" => "略過的名稱最多 200 個",
+        "at most 20 filters" => "條件最多 20 個，請先移除幾個",
+        "at most 50 changes per batch" => "一次最多套用或移除 50 個標籤",
+        "at most 2000 targets per batch" => "一次最多選取 2000 個項目",
+        "email too long" => "Email 太長（最多 254 字）",
         "cannot deactivate yourself" => "不能停用自己的帳號",
         "cannot delete yourself" => "不能刪除自己的帳號",
         "cannot grant permissions beyond your own" => "不能授予超過自己擁有的權限",
@@ -231,6 +233,9 @@ pub fn zh_error(msg: &str) -> String {
         "the server has no permission to read this" => {
             "伺服器程式沒有權限讀取這個項目，請檢查檔案系統的權限"
         }
+        "the item is there again, or cannot be checked; scan the storage again" => {
+            "這個項目可能已經回到原位，或目前無法確認；請重新掃描後再處理"
+        }
         "the storage's folder is not available" => {
             "找不到這個儲存空間的根目錄（磁碟沒有掛載，或資料夾已被移走？）"
         }
@@ -240,13 +245,14 @@ pub fn zh_error(msg: &str) -> String {
         "the new path must be the same kind (file or folder)" => {
             "新位置必須是同一種項目（檔案對檔案、資料夾對資料夾）"
         }
-        "too many attempts, try again later" => "嘗試次數過多，請稍後再試",
+        "too many attempts, try again later" => "失敗太多次，已暫時鎖定（預設 15 分鐘），請稍後再試",
         "unknown field type" | "unknown field value" | "unknown parent value" => {
             "這個標籤已不存在，請重新整理"
         }
         "unknown user or group" => "找不到這個使用者或群組",
         "username contains control characters" => "帳號含有不允許的字元",
         "username or email already exists" => "帳號或 Email 已經有人使用",
+        "too much at once" => "一次處理的項目太多，請分批進行",
         "too many levels (at most 32)" => "層數太多（最多 32 層）",
         "username required" => "請輸入帳號",
         "username too long" => "帳號太長（最多 64 字）",
@@ -274,6 +280,9 @@ pub fn zh_error(msg: &str) -> String {
     }
     if let Some(name) = between("the database's encoding is ", ", but must be UTF8") {
         return format!("這個資料庫的編碼是 {name}，必須是 UTF8");
+    }
+    if msg.starts_with("the database (schema v") {
+        return "這個資料庫是較新版本的 FileTag 寫入的，請先更新這台伺服器的程式".into();
     }
     if let Some((old, needed)) =
         between("PostgreSQL ", " or later is needed").and_then(|m| m.split_once(" is too old: "))
@@ -353,6 +362,18 @@ pub fn is_local_database(place: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Empties a form's field after it was sent, unless something else has been
+/// typed into it since: the next name of several, on a slow line.
+pub fn clear_sent(field: RwSignal<String>, sent: &str) {
+    field.maybe_update(|now| {
+        let same = now == sent;
+        if same {
+            now.clear();
+        }
+        same
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +436,8 @@ mod tests {
             zh_error("PostgreSQL 12 is too old: 14 or later is needed"),
             "PostgreSQL 12 太舊，需要 14 以上的版本"
         );
+        let newer = "the database (schema v10) was written by a newer version; this program supports up to v9. Update it, or restore a backup";
+        assert!(zh_error(newer).contains("較新版本"));
         let table = "the database is not empty: it has a table \"users\"";
         assert!(zh_error(table).contains("（資料表 users）"));
     }

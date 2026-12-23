@@ -164,7 +164,7 @@ async fn a_right_on_one_folder_is_reachable() {
             .await
             .json();
         assert_eq!(
-            facets.as_array().unwrap().len(),
+            facets["fields"].as_array().unwrap().len(),
             1,
             "only his folder counts"
         );
@@ -296,4 +296,226 @@ async fn searches_skip_past_unreadable_pages() {
         }
     }
     assert_eq!(found.len(), 6);
+}
+
+/// A scan elsewhere is no news to someone who may not see that place; a scan
+/// of their own folder they can also stop.
+#[tokio::test]
+async fn scans_are_shown_and_stopped_by_who_may_see_and_manage_the_folder() {
+    let mut w = world().await;
+    let sid = w.sid;
+    let rule = json!({"principal_type": "user", "principal_id": w.bob_id,
+        "grant": {"read": true, "manage": true}, "resource_type": "file",
+        "storage_id": sid, "path": "GameB/"});
+    let r = w.admin.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let scan = format!("/api/storages/{sid}/scan");
+    let cancel = format!("{scan}/cancel");
+    let status = format!("/api/storages/{sid}/status");
+    let jobs = w.env.state.jobs.clone();
+    let finished = async || {
+        while jobs.is_running(sid) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+
+    let r = w.admin.post(&scan, json!({"path": "GameA/art"})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    finished().await;
+    assert_eq!(w.admin.get(&status).await.json()["path"], "GameA/art/");
+    let st = w.bob.get(&status).await.json();
+    assert_eq!((&st["state"], &st["path"]), (&json!("done"), &json!("")));
+    assert_eq!(st["processed"], 0);
+    assert_eq!(
+        w.bob.post(&cancel, json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Something to do for the scan, so that it is still running.
+    for i in 0..3000 {
+        std::fs::write(format!("{}/GameB/{i}", w.env.root), b"").unwrap();
+    }
+    let r = w.bob.post(&scan, json!({"path": "GameB"})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(w.bob.get(&status).await.json()["path"], "GameB/");
+    let r = w.bob.post(&cancel, json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    finished().await;
+    assert_eq!(w.bob.get(&status).await.json()["state"], "cancelled");
+}
+
+/// How often a value is used says something about items the caller may not
+/// read, so only who manages the classification is told.
+#[tokio::test]
+async fn usage_counts_are_for_managers() {
+    let mut w = world().await;
+    let (ft, v) = w.tag("GameA/").await;
+    let tree = format!("/api/field-types/{ft}/tree");
+    let cleanup = [
+        format!("/api/field-values/{v}/usage"),
+        format!("/api/field-types/{ft}/unused"),
+    ];
+    for url in &cleanup {
+        assert_eq!(w.bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+        assert_eq!(w.admin.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    let node = w.bob.get(&tree).await.json()[0].clone();
+    assert_eq!(node["value"], "vGameA_");
+    assert_eq!((node.get("direct"), node.get("subtree")), (None, None));
+    let node = w.admin.get(&tree).await.json()[0].clone();
+    assert_eq!((&node["direct"], &node["subtree"]), (&json!(1), &json!(1)));
+
+    let r = json!({"principal_type": "user", "principal_id": w.bob_id,
+        "resource_type": "system", "grant": {"manage": true}});
+    let r = w.admin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(w.bob.get(&cleanup[0]).await.json()["subtree"], 1);
+    assert_eq!(w.bob.get(&tree).await.json()[0]["subtree"], 1);
+}
+
+/// A search still finds what the last scan did not, and says so.
+#[tokio::test]
+async fn searches_tell_missing_items_apart() {
+    let mut w = world().await;
+    let (ft, v) = w.tag("GameA/").await;
+    let r = w
+        .admin
+        .post(
+            &format!("/api/storages/{}/tags", w.sid),
+            json!({"path": "GameB/", "field_type_id": ft, "field_value_id": v}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    w.env
+        .db
+        .write_sync(|c| {
+            c.execute(
+                "UPDATE files SET path_status='missing' WHERE path='GameA/'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for inherit in ["", "&inherit=1"] {
+        let url = format!("/api/search?{}{inherit}", filter(ft, v));
+        let r = w.admin.get(&url).await.json();
+        let found: Vec<_> = r["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["path"].as_str().unwrap(), r.get("missing")))
+            .collect();
+        assert_eq!(found, [("GameA/", Some(&json!(true))), ("GameB/", None)]);
+    }
+}
+
+/// A value that moves and gets a new name at once has to fit in where it goes,
+/// not where it was.
+#[tokio::test]
+async fn a_value_is_renamed_for_its_new_place() {
+    let mut w = world().await;
+    let (ft, old) = w.tag("GameA/").await;
+    let mut ids = Vec::new();
+    for (parent, value) in [
+        (None, "new"),
+        (Some(old), "a"),
+        (Some(old), "b"),
+        (None, "a"),
+    ] {
+        let r = json!({"field_type_id": ft, "parent_id": parent, "value": value});
+        let r = w.admin.post("/api/field-values", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        ids.push(r.json()["id"].as_i64().unwrap());
+    }
+    let (new, a) = (ids[0], ids[1]);
+    let url = format!("/api/field-values/{a}");
+    let mut put = async |parent: Option<i64>, value: &str| {
+        let r = json!({"value": value, "reparent": true, "parent_id": parent});
+        let r = w.admin.put(&url, r).await;
+        (r.status, r.json())
+    };
+    // "b" is taken where it was, "a" where it goes.
+    assert_eq!(put(None, "A").await.0, StatusCode::CONFLICT);
+    assert_eq!(put(Some(new), " ").await.0, StatusCode::BAD_REQUEST);
+    let (status, v) = put(Some(new), "b").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!((&v["value"], &v["parent_id"]), (&json!("b"), &json!(new)));
+    let (status, v) = put(None, "c").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // Staying where it is, it still gets its name.
+    assert_eq!(put(None, "new").await.0, StatusCode::CONFLICT);
+    assert_eq!(put(None, "d").await.1["value"], "d");
+}
+
+/// Nor does a chosen cover the caller may not see leave the folder without one.
+#[tokio::test]
+async fn an_unreadable_cover_is_replaced() {
+    let mut w = world().await;
+    let dir = std::path::Path::new(&w.env.root);
+    std::fs::write(dir.join("GameA/art/secret.png"), png(300, 300)).unwrap();
+    std::fs::write(dir.join("GameB/z.png"), png(20, 10)).unwrap();
+    w.rule(None, false).await;
+    w.rule(Some("GameA/"), true).await;
+    let cover = format!("/api/storages/{}/cover", w.sid);
+    let chosen = json!({"folder": "GameB", "image": "GameA/art/secret.png"});
+    let r = w.admin.put(&cover, chosen).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let url = format!("/api/storages/{}/thumbnail?path=GameB/", w.sid);
+    for (c, want) in [(&mut w.admin, (256, 256)), (&mut w.bob, (20, 10))] {
+        let r = c.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let img = image::load_from_memory(&r.body).unwrap();
+        assert_eq!((img.width(), img.height()), want);
+    }
+}
+
+/// Each entry says whether the caller may tag it: the rules on the item
+/// count, not those on the folder being listed.
+#[tokio::test]
+async fn entries_say_what_can_be_tagged() {
+    let mut w = world().await;
+    w.rule(None, false).await;
+    for (path, deny) in [("GameA/", false), ("GameA/art/pic.png", true)] {
+        let rule = json!({"principal_type": "user", "principal_id": w.bob_id,
+            "resource_type": "file", "storage_id": w.sid, "path": path,
+            "grant": {"write_meta": true}, "is_deny": deny});
+        let r = w.admin.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    for (dir, folder, entry) in [
+        ("", false, "GameA/"),
+        ("GameA/", true, "GameA/art/"),
+        ("GameA/art/", true, "GameA/art/pic.png"),
+    ] {
+        let url = format!("/api/files?storage_id={}&path={dir}", w.sid);
+        let l = w.bob.get(&url).await.json();
+        assert_eq!(l["can"]["write_meta"], folder, "{dir}");
+        let entries = l["entries"].as_array().unwrap();
+        let e = entries.iter().find(|e| e["path"] == entry).unwrap();
+        assert_eq!(e["can_tag"], !entry.ends_with(".png"), "{entry}");
+    }
+}
+
+/// The same for a chosen cover that is a link into a folder that is off limits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cover_behind_a_link_is_replaced() {
+    let mut w = world().await;
+    let dir = std::path::PathBuf::from(&w.env.root);
+    std::fs::write(dir.join("GameA/art/secret.png"), png(300, 300)).unwrap();
+    std::os::unix::fs::symlink("../GameA/art/secret.png", dir.join("GameB/a.png")).unwrap();
+    std::fs::write(dir.join("GameB/z.png"), png(20, 10)).unwrap();
+    w.rule(None, false).await;
+    w.rule(Some("GameA/"), true).await;
+    let cover = format!("/api/storages/{}/cover", w.sid);
+    let chosen = json!({"folder": "GameB", "image": "GameB/a.png"});
+    let r = w.admin.put(&cover, chosen).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let url = format!("/api/storages/{}/thumbnail?path=GameB/", w.sid);
+    for (c, want) in [(&mut w.admin, (256, 256)), (&mut w.bob, (20, 10))] {
+        let r = c.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let img = image::load_from_memory(&r.body).unwrap();
+        assert_eq!((img.width(), img.height()), want);
+    }
 }

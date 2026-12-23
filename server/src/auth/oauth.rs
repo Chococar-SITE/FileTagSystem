@@ -1,7 +1,7 @@
 //! OAuth 2 login with `state` + PKCE (S256) (§6.4). Accounts are linked or
 //! created only from a provider-verified email.
 
-use super::users::{get_user, MAX_USERNAME};
+use super::users::{session_epoch, MAX_USERNAME};
 use super::{hash_password, Auth, LoginOutcome};
 use crate::db::params;
 use crate::error::{Error, Result};
@@ -106,9 +106,11 @@ impl Auth {
         verifier: &str,
     ) -> Result<OAuthUser> {
         let p = self.oauth.get(name).ok_or(Error::NotFound)?;
-        #[derive(Deserialize)]
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
         struct Tok {
             access_token: String,
+            error: String,
         }
         let resp = self
             .http
@@ -125,15 +127,14 @@ impl Auth {
             .send()
             .await
             .map_err(Error::internal)?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        let tok: Tok = resp.json().await.unwrap_or_default();
+        // GitHub refuses with a 200, too.
+        if !status.is_success() || tok.access_token.is_empty() {
             return Err(Error::internal(format!(
-                "oauth token exchange failed: {}",
-                resp.status()
+                "no access token from {}: {status} {:?}",
+                p.token_url, tok.error
             )));
-        }
-        let tok: Tok = resp.json().await.map_err(Error::internal)?;
-        if tok.access_token.is_empty() {
-            return Err(Error::internal("oauth token response missing access_token"));
         }
         let get = |url: String| {
             let req = self
@@ -262,8 +263,8 @@ impl Auth {
                 Ok(uid)
             })
             .await?;
-        let _ = self.db.read(move |c| get_user(c, uid)).await?;
-        self.finish_login(uid).await
+        let epoch = self.db.read(move |c| session_epoch(c, uid)).await?;
+        self.finish_login(uid, epoch).await
     }
 }
 
@@ -378,5 +379,45 @@ mod tests {
                 && u.contains("code_challenge_method=S256")
         );
         assert!(auth.auth_code_url("nope", "s", "c").is_err());
+    }
+
+    /// Providers say what is set up wrongly, GitHub even with a 200.
+    #[tokio::test]
+    async fn a_refused_code_says_why() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let no = |status, why| move || async move { (status, Json(serde_json::json!(why))) };
+        let github = serde_json::json!({"error": "incorrect_client_credentials"});
+        let google = serde_json::json!({"error": "invalid_client"});
+        let app = Router::new()
+            .route("/github", post(no(StatusCode::OK, github)))
+            .route("/google", post(no(StatusCode::UNAUTHORIZED, google)))
+            .route("/down", post(|| async { StatusCode::BAD_GATEWAY }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (_d, db) = test_db();
+        let mut auth = test_auth(&db);
+        for (name, why) in [
+            ("github", "incorrect_client_credentials"),
+            ("google", "401 Unauthorized \"invalid_client\""),
+            ("down", "502"),
+        ] {
+            auth.register_oauth(
+                name,
+                OAuthProvider {
+                    kind: name.into(),
+                    client_id: "cid".into(),
+                    client_secret: "s".into(),
+                    auth_url: format!("{base}/authorize"),
+                    token_url: format!("{base}/{name}"),
+                    user_url: format!("{base}/user"),
+                    emails_url: None,
+                    redirect_url: "https://app.test/cb".into(),
+                    scopes: vec![],
+                },
+            );
+            let e = auth.exchange_and_fetch(name, "c", "v").await.unwrap_err();
+            assert!(e.to_string().contains(why), "{e}");
+        }
     }
 }

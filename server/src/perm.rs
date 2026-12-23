@@ -8,8 +8,10 @@ use crate::db::placeholders;
 use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
+use crate::storage::FileInfo;
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
+use std::collections::HashMap;
 
 /// One permission row relevant to a target.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,38 +39,27 @@ fn specificity(r: &Row) -> (u8, usize) {
     }
 }
 
-fn resolve_action(rows: &[Row], action: Action) -> Decision {
-    let mut sorted: Vec<&Row> = rows.iter().collect();
-    sorted.sort_by_key(|r| std::cmp::Reverse(specificity(r)));
-    let mut i = 0;
-    while i < sorted.len() {
-        let level = specificity(sorted[i]);
-        let (mut grant, mut deny) = (false, false);
-        let mut j = i;
-        while j < sorted.len() && specificity(sorted[j]) == level {
-            if sorted[j].grant.has(action) {
-                if sorted[j].is_deny {
-                    deny = true;
-                } else {
-                    grant = true;
-                }
-            }
-            j += 1;
+/// The rules that apply to one item, gone through once for every action. They
+/// are neither copied nor sorted: a folder may hold 20,000 files.
+trait Rules<'r>: Iterator<Item = &'r Row> + Clone {}
+impl<'r, T: Iterator<Item = &'r Row> + Clone> Rules<'r> for T {}
+
+fn resolve_action<'r>(rows: impl Rules<'r>, action: Action) -> Decision {
+    let mut decided = ((0, 0), Decision::Undecided);
+    for r in rows.filter(|r| r.grant.has(action)) {
+        let level = specificity(r);
+        if r.is_deny && level >= decided.0 {
+            decided = (level, Decision::Deny);
+        } else if level > decided.0 {
+            decided = (level, Decision::Allow);
         }
-        if deny {
-            return Decision::Deny;
-        }
-        if grant {
-            return Decision::Allow;
-        }
-        i = j;
     }
-    Decision::Undecided
+    decided.1
 }
 
 /// Decides one action. Undecided actions fall back to `admin` (except admin).
-pub fn check(rows: &[Row], action: Action) -> bool {
-    match resolve_action(rows, action) {
+fn check<'r>(rows: impl Rules<'r>, action: Action) -> bool {
+    match resolve_action(rows.clone(), action) {
         Decision::Allow => true,
         Decision::Deny => false,
         Decision::Undecided => {
@@ -77,16 +68,54 @@ pub fn check(rows: &[Row], action: Action) -> bool {
     }
 }
 
-/// The resolved set across all actions (§8.8).
-pub fn effective(rows: &[Row]) -> PermSet {
-    PermSet {
-        read: check(rows, Action::Read),
-        write_meta: check(rows, Action::WriteMeta),
-        write_file: check(rows, Action::WriteFile),
-        transcode: check(rows, Action::Transcode),
-        manage: check(rows, Action::Manage),
-        admin: check(rows, Action::Admin),
+/// Do the rules say no, rather than nothing? As in [`check`], what they say
+/// about `admin` counts where they do not mention the action.
+fn refuses<'r>(rows: impl Rules<'r>, action: Action) -> bool {
+    match resolve_action(rows.clone(), action) {
+        Decision::Allow => false,
+        Decision::Deny => true,
+        Decision::Undecided => resolve_action(rows, Action::Admin) == Decision::Deny,
     }
+}
+
+fn set_of(may: impl Fn(Action) -> bool) -> PermSet {
+    PermSet {
+        read: may(Action::Read),
+        write_meta: may(Action::WriteMeta),
+        write_file: may(Action::WriteFile),
+        transcode: may(Action::Transcode),
+        manage: may(Action::Manage),
+        admin: may(Action::Admin),
+    }
+}
+
+/// The resolved set across all actions (§8.8).
+fn effective<'r>(rows: impl Rules<'r>) -> PermSet {
+    set_of(|a| check(rows.clone(), a))
+}
+
+/// The condition for the rules `p` of a user and their groups, and its values.
+fn principals(user: i64, groups: &[i64]) -> (String, Vec<Value>) {
+    let mut sql = String::from("(p.principal_type='user' AND p.principal_id=?)");
+    if !groups.is_empty() {
+        sql.push_str(&format!(
+            " OR (p.principal_type='group' AND p.principal_id IN ({}))",
+            placeholders(groups.len())
+        ));
+    }
+    let ids = std::iter::once(&user).chain(groups);
+    (sql, ids.map(|id| Value::Integer(*id)).collect())
+}
+
+/// Does the subject have `admin` anywhere: a grant not denied in the same place?
+pub fn admin_somewhere(c: &Connection, user: i64, groups: &[i64]) -> Result<bool> {
+    let (principal, args) = principals(user, groups);
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM permissions p WHERE ({principal}) AND p.can_admin
+                        GROUP BY p.resource_type, p.resource_id
+                        HAVING COUNT(CASE WHEN p.is_deny THEN 1 END) = 0)"
+    );
+    Ok(c.query_row(&sql, params_from_iter(args), |r| r.get(0))?)
 }
 
 /// A user's permission rules for one storage, loaded with ONE query (§6.3.5)
@@ -99,15 +128,8 @@ impl Resolver {
     /// Rules for the subject's principals on system, the storage, and every
     /// remembered item of that storage.
     pub fn load(c: &Connection, user: i64, groups: &[i64], storage_id: i64) -> Result<Self> {
-        let mut principal = String::from("(p.principal_type='user' AND p.principal_id=?)");
-        let mut args: Vec<Value> = vec![Value::Integer(storage_id), Value::Integer(user)];
-        if !groups.is_empty() {
-            principal.push_str(&format!(
-                " OR (p.principal_type='group' AND p.principal_id IN ({}))",
-                placeholders(groups.len())
-            ));
-            args.extend(groups.iter().map(|g| Value::Integer(*g)));
-        }
+        let (principal, mut args) = principals(user, groups);
+        args.insert(0, Value::Integer(storage_id));
         args.push(Value::Integer(storage_id));
         let sql = format!(
             "SELECT p.resource_type, COALESCE(f.path, ''),
@@ -142,6 +164,14 @@ impl Resolver {
         })
     }
 
+    /// Without what `admin` grants; what it denies still counts.
+    pub fn without_admin(mut self) -> Self {
+        for r in self.rows.iter_mut().filter(|r| !r.is_deny) {
+            r.grant.admin = false;
+        }
+        self
+    }
+
     /// Does a rule apply to `target`? A rule on a folder (path ending in `/`,
     /// or `""` for the storage's root) covers everything below it; a rule on a
     /// file covers only that file — a rule on `a.txt` must not leak onto
@@ -156,20 +186,57 @@ impl Resolver {
         }
     }
 
-    pub fn rows_for(&self, target: &str) -> Vec<Row> {
-        self.rows
-            .iter()
-            .filter(|r| Self::applies(r, target))
-            .cloned()
-            .collect()
+    /// The few of the subject's rules that apply to `target`.
+    fn rows_for(&self, target: &str) -> Vec<&Row> {
+        let rows = self.rows.iter();
+        rows.filter(|r| Self::applies(r, target)).collect()
     }
 
     pub fn check(&self, target: &str, action: Action) -> bool {
-        check(&self.rows_for(target), action)
+        check(self.rows_for(target).into_iter(), action)
     }
 
     pub fn effective(&self, target: &str) -> PermSet {
-        effective(&self.rows_for(target))
+        effective(self.rows_for(target).into_iter())
+    }
+
+    /// Would handing `set` on `target` to somebody give them nothing the
+    /// subject lacks? `admin` stands for every action (see [`check`]), and a
+    /// right on a folder reaches the places in it where the subject's own end.
+    fn may_hand_out(&self, target: &str, set: &PermSet) -> bool {
+        let covers = |path: &str| {
+            let mine = self.effective(path);
+            let given = |a: Action| set.admin || set.has(a);
+            Action::ALL.iter().all(|a| !given(*a) || mine.has(*a))
+        };
+        let folder = target.is_empty() || target.ends_with('/');
+        let inside = |r: &&Row| {
+            folder && r.resource_type == ResourceType::File && r.path.starts_with(target)
+        };
+        covers(target) && self.rows.iter().filter(inside).all(|r| covers(&r.path))
+    }
+
+    fn system_admin(&self) -> bool {
+        let system = |r: &&Row| r.resource_type == ResourceType::System;
+        check(self.rows.iter().filter(system), Action::Admin)
+    }
+
+    /// May the subject take the rule `p` off the item at `path`? Lifting a deny
+    /// hands the denied actions back, so it is limited like a grant (§6.3.1):
+    /// nobody but a system admin may lift one that restricts themselves. And a
+    /// system admin may do so even where a rule denies them `admin`.
+    pub fn may_drop(&self, p: &Permission, path: &str) -> bool {
+        self.system_admin()
+            || self.check(path, Action::Admin) && (!p.is_deny || self.may_hand_out(path, &p.grant))
+    }
+
+    /// May the subject take the rule `p` from one item to another? As if they
+    /// revoked it there and granted it here (see [`revoke`] and [`grant`]).
+    pub fn may_move(&self, p: &Permission, from: &str, to: &str) -> bool {
+        let new = self.effective(to);
+        let covered = p.is_deny
+            || new.covers(&p.grant) && (self.may_hand_out(to, &p.grant) || self.system_admin());
+        self.may_drop(p, from) && new.admin && covered
     }
 
     /// Does the way to something readable lead through folder `dir` (`""` =
@@ -194,17 +261,34 @@ impl Resolver {
     pub fn can_see(&self, target: &str) -> bool {
         self.check(target, Action::Read) || self.leads_to_readable(target)
     }
-}
 
-/// The rules that apply to `target` (see [`Resolver`]).
-pub fn fetch_rows(
-    c: &Connection,
-    user: i64,
-    groups: &[i64],
-    storage_id: i64,
-    target: &str,
-) -> Result<Vec<Row>> {
-    Ok(Resolver::load(c, user, groups, storage_id)?.rows_for(target))
+    /// [`check`](Self::check) for an item on disk: a symlink opens nothing
+    /// that is refused where it leads. If the rules there say nothing, those
+    /// for the link decide, so that links can share a selection.
+    pub fn check_item(&self, fi: &FileInfo, action: Action) -> bool {
+        let refused = |real: &str| refuses(self.rows_for(real).into_iter(), action);
+        self.check(&fi.path, action) && !fi.real.as_deref().is_some_and(refused)
+    }
+
+    /// [`can_see`](Self::can_see) for an item on disk.
+    pub fn can_see_item(&self, fi: &FileInfo) -> bool {
+        let hidden = |real: &str| {
+            refuses(self.rows_for(real).into_iter(), Action::Read) && !self.leads_to_readable(real)
+        };
+        self.can_see(&fi.path) && !fi.real.as_deref().is_some_and(hidden)
+    }
+
+    /// [`effective`](Self::effective) for an item on disk.
+    pub fn effective_item(&self, fi: &FileInfo) -> PermSet {
+        let set = self.effective(&fi.path);
+        match &fi.real {
+            Some(real) => {
+                let there = self.rows_for(real);
+                set.and(&set_of(|a| !refuses(there.iter().copied(), a)))
+            }
+            None => set,
+        }
+    }
 }
 
 pub fn resolve(
@@ -215,20 +299,7 @@ pub fn resolve(
     target: &str,
     action: Action,
 ) -> Result<bool> {
-    Ok(check(
-        &fetch_rows(c, user, groups, storage_id, target)?,
-        action,
-    ))
-}
-
-pub fn resolve_effective(
-    c: &Connection,
-    user: i64,
-    groups: &[i64],
-    storage_id: i64,
-    target: &str,
-) -> Result<PermSet> {
-    Ok(effective(&fetch_rows(c, user, groups, storage_id, target)?))
+    Ok(Resolver::load(c, user, groups, storage_id)?.check(target, action))
 }
 
 // ── administration ───────────────────────────────────────────────────────────
@@ -260,7 +331,7 @@ pub fn grant_raw(c: &Connection, p: &Permission) -> Result<i64> {
 }
 
 /// (storage id, path) used to resolve permissions for a permission's resource.
-fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)> {
+pub fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)> {
     let bad = || Error::invalid("invalid resource");
     match p.resource_type {
         ResourceType::System => Ok((0, String::new())),
@@ -286,17 +357,22 @@ fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)> {
 
 /// Inserts a permission on behalf of `granter`, enforcing anti-escalation
 /// (§6.3.1, §6.4): the granter needs `admin` on the target, and a grant (not a
-/// deny) may not exceed the granter's own effective permissions there.
+/// deny) may not exceed the granter's own effective permissions, there or (but
+/// for a system admin) further down.
 pub fn grant(c: &Connection, granter: i64, granter_groups: &[i64], p: &Permission) -> Result<i64> {
     if p.resource_type == ResourceType::System && p.resource_id.is_some() {
         return Err(Error::invalid("invalid resource"));
     }
     let (sid, path) = resource_context(c, p)?;
-    let mine = resolve_effective(c, granter, granter_groups, sid, &path)?;
+    let rules = Resolver::load(c, granter, granter_groups, sid)?;
+    let mine = rules.effective(&path);
     if !mine.admin {
         return Err(Error::forbidden());
     }
-    if !p.is_deny && !mine.covers(&p.grant) {
+    let within = mine.covers(&p.grant)
+        && (rules.may_hand_out(&path, &p.grant)
+            || resolve(c, granter, granter_groups, 0, "", Action::Admin)?);
+    if !p.is_deny && !within {
         return Err(Error::Forbidden(
             "cannot grant permissions beyond your own".into(),
         ));
@@ -319,20 +395,19 @@ pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
     )?)
 }
 
-/// Revokes a permission. The revoker needs `admin` on the row's resource.
-/// Lifting a deny hands the denied actions back, so it is limited like a grant
-/// (§6.3.1): nobody but a system admin may lift one that restricts themselves.
+/// Revokes a permission. The revoker needs `admin` on the row's resource or on
+/// the system, and for a deny a bit more (see [`Resolver::may_drop`]).
 pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<Permission> {
     let p = permission_target(c, id)?;
     let (sid, path) = resource_context(c, &p).unwrap_or((0, String::new()));
-    let mine = resolve_effective(c, revoker, groups, sid, &path)?;
-    if !mine.admin {
-        return Err(Error::forbidden());
-    }
-    if p.is_deny && !mine.covers(&p.grant) && !resolve(c, revoker, groups, 0, "", Action::Admin)? {
-        return Err(Error::Forbidden(
-            "cannot lift a restriction beyond your own permissions".into(),
-        ));
+    let rules = Resolver::load(c, revoker, groups, sid)?;
+    if !rules.may_drop(&p, &path) {
+        return Err(match rules.check(&path, Action::Admin) {
+            true => {
+                Error::Forbidden("cannot lift a restriction beyond your own permissions".into())
+            }
+            false => Error::forbidden(),
+        });
     }
     c.execute("DELETE FROM permissions WHERE id=?", [id])?;
     ensure_admin_remains(c)?;
@@ -384,6 +459,38 @@ fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {
         },
         is_deny: r.get(10)?,
     })
+}
+
+/// The rules on any of the files `ids`, with whom and what they are for.
+pub fn list_files(c: &Connection, ids: &[i64]) -> Result<Vec<Permission>> {
+    let mut st = c.prepare(
+        "SELECT id, principal_type, principal_id, resource_type, resource_id,
+                can_read, can_write_meta, can_write_file, can_manage, can_admin, is_deny, can_transcode
+         FROM permissions WHERE resource_type='file' AND resource_id IN (SELECT value FROM json_each(?))",
+    )?;
+    let rows = st.query_map([crate::catalog::id_list(ids)], perm_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The names of the users and groups that `rules` are about.
+pub fn principal_names(
+    c: &Connection,
+    rules: &[Permission],
+) -> Result<HashMap<(PrincipalType, i64), String>> {
+    let ids: Vec<i64> = rules.iter().map(|p| p.principal_id).collect();
+    let ids = crate::catalog::id_list(&ids);
+    let mut st = c.prepare(
+        "SELECT TRUE, id, username FROM users WHERE id IN (SELECT value FROM json_each(?))
+         UNION ALL SELECT FALSE, id, name FROM groups WHERE id IN (SELECT value FROM json_each(?))",
+    )?;
+    let rows = st.query_map([&ids, &ids], |r| {
+        let kind = match r.get(0)? {
+            true => PrincipalType::User,
+            false => PrincipalType::Group,
+        };
+        Ok(((kind, r.get(1)?), r.get(2)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Permission rows on one resource.
@@ -479,14 +586,14 @@ mod tests {
 
     #[test]
     fn default_deny() {
-        assert!(!check(&[], Action::Read));
+        assert!(!check([].iter(), Action::Read));
     }
 
     #[test]
     fn system_grant_only_that_action() {
         let rows = [g(ResourceType::System, "", READ)];
-        assert!(check(&rows, Action::Read));
-        assert!(!check(&rows, Action::WriteFile));
+        assert!(check(rows.iter(), Action::Read));
+        assert!(!check(rows.iter(), Action::WriteFile));
     }
 
     #[test]
@@ -495,7 +602,7 @@ mod tests {
             g(ResourceType::Storage, "", READ),
             d(ResourceType::File, "a/b/", READ),
         ];
-        assert!(!check(&rows, Action::Read));
+        assert!(!check(rows.iter(), Action::Read));
     }
 
     #[test]
@@ -504,7 +611,7 @@ mod tests {
             g(ResourceType::File, "a/b/", READ),
             d(ResourceType::File, "a/b/", READ),
         ];
-        assert!(!check(&rows, Action::Read));
+        assert!(!check(rows.iter(), Action::Read));
     }
 
     #[test]
@@ -513,14 +620,14 @@ mod tests {
             d(ResourceType::File, "a/", READ),
             g(ResourceType::File, "a/b/", READ),
         ];
-        assert!(check(&rows, Action::Read));
+        assert!(check(rows.iter(), Action::Read));
     }
 
     #[test]
     fn admin_fallback_and_explicit_deny() {
         let rows = [g(ResourceType::System, "", ADMIN)];
         for a in Action::ALL {
-            assert!(check(&rows, a));
+            assert!(check(rows.iter(), a));
         }
         let rows = [
             g(ResourceType::Storage, "", ADMIN),
@@ -533,9 +640,10 @@ mod tests {
                 },
             ),
         ];
-        assert!(!check(&rows, Action::Manage));
-        assert!(check(&rows, Action::Read));
-        assert!(!check(&[g(ResourceType::System, "", READ)], Action::Admin));
+        assert!(!check(rows.iter(), Action::Manage));
+        assert!(check(rows.iter(), Action::Read));
+        let rows = [g(ResourceType::System, "", READ)];
+        assert!(!check(rows.iter(), Action::Admin));
     }
 
     fn seed(c: &Connection) {
@@ -743,6 +851,54 @@ mod tests {
         .unwrap();
     }
 
+    /// `admin` gives every right that nothing denies, and a right on a folder
+    /// covers what is below it: neither may lead past the granter's own.
+    #[test]
+    fn a_grant_ends_where_the_granters_rights_do() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            seed(c);
+            let storage = |who, grant, deny| p(who, ResourceType::Storage, Some(1), grant, deny);
+            let file = |who, id, grant, deny| p(who, ResourceType::File, Some(id), grant, deny);
+            let beyond = |r| matches!(r, Err(Error::Forbidden(m)) if m.contains("beyond"));
+            grant_raw(c, &storage(10, ADMIN, false))?;
+            grant_raw(c, &file(10, 11, READ, true))?; // a/b/
+            for over in [
+                storage(20, ADMIN, false),
+                storage(20, READ, false),
+                file(20, 10, READ, false),
+                file(20, 11, ADMIN, false),
+            ] {
+                assert!(beyond(grant(c, 10, &[], &over)), "{over:?}");
+            }
+            for fine in [
+                storage(20, READ, true),
+                file(20, 12, ADMIN, false),
+                file(20, 12, READ, false),
+                storage(
+                    20,
+                    PermSet {
+                        manage: true,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            ] {
+                assert!(grant(c, 10, &[], &fine).is_ok(), "{fine:?}");
+            }
+            // lifting a deny is limited in the same way
+            let deny = grant_raw(c, &storage(20, READ, true))?;
+            assert!(matches!(revoke(c, 10, &[], deny), Err(Error::Forbidden(_))));
+
+            // not so a system admin, who can lift the deny anyway
+            grant_raw(c, &p(1, ResourceType::System, None, ADMIN, false))?;
+            grant_raw(c, &file(1, 11, READ, true))?;
+            assert!(grant(c, 1, &[], &storage(21, ADMIN, false)).is_ok());
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn revoking_requires_admin_and_no_lifting_beyond_ones_own() {
         let (_d, db) = test_db();
@@ -761,6 +917,17 @@ mod tests {
             assert!(forbidden(revoke(c, 10, &[], denied)), "their own deny");
             assert_eq!(revoke(c, 10, &[], given)?.principal_id, 20);
             assert_eq!(revoke(c, 1, &[], denied)?.principal_id, 10);
+            // Whoever administers only this place can deny a system admin
+            // `admin` there, but not keep them from taking that back.
+            let own = grant(c, 10, &[], &storage(1, ADMIN, true))?;
+            assert!(!resolve(c, 1, &[], 1, "a/", Action::Admin)?);
+            assert_eq!(revoke(c, 1, &[], own)?.principal_id, 1);
+            assert!(resolve(c, 1, &[], 1, "a/", Action::Admin)?);
+            // Those denied it on the system itself are no system admins.
+            grant_raw(c, &p(2, ResourceType::System, None, ADMIN, false))?;
+            grant_raw(c, &p(2, ResourceType::System, None, ADMIN, true))?;
+            let given = grant_raw(c, &storage(20, READ, false))?;
+            assert!(forbidden(revoke(c, 2, &[], given)));
             Ok(())
         })
         .unwrap();

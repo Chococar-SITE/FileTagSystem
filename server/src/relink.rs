@@ -3,118 +3,239 @@
 //! remembered about them (tags, cover, permissions) to their new path.
 
 use crate::catalog::{files_by_ids, get_file, id_list};
-use crate::db::{params, Connection};
+use crate::clock::{self, Duration, OffsetDateTime};
+use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
-use crate::models::Action;
+use crate::models::Permission;
+use crate::perm::list_files;
 use crate::storage::FileInfo;
 use crate::tags::direct_chips;
+use filetag_shared::paths::ancestor_paths;
 use filetag_shared::{FileRow, MissingItem, MissingList};
 use std::collections::{HashMap, HashSet};
 
 const LIST_CAP: usize = 500;
 
-fn file_name(path: &str) -> &str {
-    filetag_shared::paths::file_name(path)
+/// Kind (folder?), size (files only), and the last names of a path: `c`, `b/c`
+/// or `a/b/c`.
+type Ending = (bool, Option<i64>, String);
+/// The present items that may be a missing one, moved, by the endings the paths
+/// have in common.
+type Present = HashMap<Ending, Match>;
+
+#[derive(Default)]
+struct Match {
+    /// Of several, the one remembered last: a scan found the others earlier,
+    /// or just now as well.
+    id: i64,
+    path: String,
+    count: usize,
+    created: Option<OffsetDateTime>,
+    /// `created` is the start of the scan that found it. In rows of versions
+    /// before that it is when the row was written, in whole seconds.
+    exact: bool,
 }
 
-/// Where present items are, by what identifies a moved one: kind, name and —
-/// for files — size. Of several, the most recently scanned.
-type Present = HashMap<Identity, String>;
-/// Folder?, name, size (files only).
-type Identity = (bool, String, Option<i64>);
+/// Whether something was there already when the missing item was last seen, and
+/// so is more likely a copy than the item itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Known {
+    Before,
+    Perhaps,
+    Since,
+}
 
-/// Collects candidates for every name in `wanted`, with one of `sizes` if they
-/// are files, in ONE pass over the storage: looking each missing item up on
-/// its own would read the whole table hundreds of times.
-fn present_by_name(
+impl Match {
+    fn known(&self, seen: Option<OffsetDateTime>) -> Known {
+        match (self.created, seen) {
+            (Some(at), Some(seen)) if self.exact && at > seen => Known::Since,
+            (Some(at), Some(seen)) if self.exact || at + Duration::SECOND <= seen => Known::Before,
+            _ => Known::Perhaps,
+        }
+    }
+}
+
+/// The endings of `path`, shortest first.
+fn endings(path: &str, is_dir: bool, size: Option<i64>) -> impl Iterator<Item = Ending> + '_ {
+    let names = path.trim_end_matches('/');
+    let starts = names.rmatch_indices('/').map(|(i, _)| i + 1);
+    let size = size.filter(|_| !is_dir);
+    starts
+        .chain([0])
+        .map(move |i| (is_dir, size, names[i..].to_string()))
+}
+
+/// Finds the present items for all of `wanted` in ONE pass over the storage:
+/// looking each missing item up on its own would read the whole table hundreds
+/// of times.
+fn present_by_ending(
     c: &Connection,
     storage_id: i64,
-    wanted: &HashSet<String>,
+    wanted: impl Iterator<Item = Ending>,
     sizes: &[i64],
 ) -> Result<Present> {
-    let mut best: HashMap<Identity, (Option<String>, String)> = HashMap::new();
+    let mut present: Present = wanted.map(|e| (e, Match::default())).collect();
+    if present.is_empty() {
+        return Ok(present);
+    }
     let mut st = c.prepare(
-        "SELECT path, is_dir, size_bytes, last_scanned FROM files WHERE storage_id=? AND path_status='ok'
+        "SELECT id, path, is_dir, size_bytes, created_at FROM files WHERE storage_id=? AND path_status='ok'
            AND (is_dir OR size_bytes IS NULL OR size_bytes IN (SELECT value FROM json_each(?)))",
     )?;
     let mut rows = st.query(params![storage_id, id_list(sizes)])?;
     while let Some(r) = rows.next()? {
-        let path = r.text(0)?;
-        let name = file_name(path);
-        if !wanted.contains(name) {
-            continue;
-        }
-        let is_dir = r.get::<_, Option<bool>>(1)?.unwrap_or(false);
-        let size = if is_dir { None } else { r.get(2)? };
-        let seen: Option<String> = r.get(3)?;
-        let slot = best
-            .entry((is_dir, name.to_string(), size))
-            .or_insert_with(|| (seen.clone(), path.to_string()));
-        if seen > slot.0 {
-            *slot = (seen, path.to_string());
+        let (id, path) = (r.get(0)?, r.text(1)?);
+        let is_dir = r.get::<_, Option<bool>>(2)?.unwrap_or(false);
+        let mut known = None;
+        for ending in endings(path, is_dir, r.get(3)?) {
+            let Some(m) = present.get_mut(&ending) else {
+                break; // nor will a longer one be wanted
+            };
+            let (created, exact) = match known {
+                Some(at) => at,
+                None => {
+                    let at = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+                    *known.insert((clock::parse(&at), at.contains('.')))
+                }
+            };
+            m.count += 1;
+            if (created, id) > (m.created, m.id) {
+                (m.id, m.path) = (id, path.to_string());
+                (m.created, m.exact) = (created, exact);
+            }
         }
     }
-    Ok(best.into_iter().map(|(k, (_, p))| (k, p)).collect())
+    Ok(present)
 }
 
-fn twin<'a>(
-    present: &'a Present,
-    path: &str,
-    is_dir: bool,
+/// A missing file.
+struct Gone {
+    path: String,
     size: Option<i64>,
-) -> Option<&'a String> {
-    let size = if is_dir { None } else { size };
-    present.get(&(is_dir, file_name(path).to_string(), size))
+    /// When it was last known to be there.
+    seen: Option<OffsetDateTime>,
 }
 
-/// Path and size of missing files, by the id of a missing folder above them.
-type Below = HashMap<i64, Vec<(String, Option<i64>)>>;
+/// The present file with the name and size of a missing one; of several, one
+/// that was not there before, and then the one whose path has most in common.
+fn twin<'a>(present: &'a Present, gone: &Gone) -> Option<(&'a String, Known)> {
+    endings(&gone.path, false, gone.size)
+        .map_while(|e| present.get(&e).filter(|m| m.count > 0))
+        .map(|m| (&m.path, m.known(gone.seen)))
+        .max_by_key(|(_, known)| *known) // the last one of equals
+}
+
+/// The present folder with the name of the missing one, if there is only one
+/// and it was not known before that.
+fn same_name(present: &Present, dir: &FileRow, seen: Option<OffsetDateTime>) -> Option<String> {
+    let found = present.get(&endings(&dir.path, true, None).next()?)?;
+    let new = found.id > dir.id && found.known(seen) != Known::Before;
+    (found.count == 1 && new).then(|| found.path.clone())
+}
+
+/// When each of the items `ids` was last known to be there.
+fn last_seen(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Option<OffsetDateTime>>> {
+    let mut st = c.prepare(&format!(
+        "SELECT id, {SEEN} FROM files WHERE id IN (SELECT value FROM json_each(?))"
+    ))?;
+    let rows = st.query_map([id_list(ids)], |r| Ok((r.get(0)?, seen_at(r, 1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Rows made for a tag were never scanned.
+const SEEN: &str = "COALESCE(last_scanned, created_at)";
+
+fn seen_at(r: &Row, column: usize) -> rusqlite::Result<Option<OffsetDateTime>> {
+    let at: Option<String> = r.get(column)?;
+    Ok(at.and_then(|at| clock::parse(&at)))
+}
+
+/// Missing files, by the missing folder above them.
+type Below = HashMap<String, Vec<Gone>>;
 
 /// For each of the missing folders `dirs`, the first 20 missing files below it.
-fn missing_below(c: &Connection, dirs: &[i64]) -> Result<Below> {
-    // `A/` covers exactly the paths in ["A/", "A0"): '0' is the byte after '/'.
-    // The range ends earlier where there is a 21st.
-    let mut st = c.prepare(
-        "SELECT d.id, b.path, b.size_bytes FROM files d
-         JOIN files b ON b.storage_id=d.storage_id AND b.path_status='missing' AND NOT b.is_dir
-          AND b.path > d.path AND b.path < COALESCE(
-              (SELECT x.path FROM files x
-               WHERE x.storage_id=d.storage_id AND x.path_status='missing' AND NOT x.is_dir
-                 AND x.path > d.path AND x.path < rtrim(d.path, '/') || '0'
-               ORDER BY x.path LIMIT 1 OFFSET 20),
-              rtrim(d.path, '/') || '0')
-         WHERE d.id IN (SELECT value FROM json_each(?))",
-    )?;
-    let mut rows = st.query([id_list(dirs)])?;
-    let mut out = Below::new();
+/// Reads all missing files: how databases go about joining the two is not
+/// predictable while so many have only just gone missing.
+fn missing_below(c: &Connection, storage_id: i64, dirs: Vec<String>) -> Result<Below> {
+    let mut out: Below = dirs.into_iter().map(|d| (d, Vec::new())).collect();
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let mut st = c.prepare(&format!(
+        "SELECT path, size_bytes, {SEEN} FROM files
+         WHERE storage_id=? AND path_status='missing' AND NOT is_dir ORDER BY path"
+    ))?;
+    let mut rows = st.query([storage_id])?;
     while let Some(r) = rows.next()? {
-        let file = (r.get(1)?, r.get(2)?);
-        out.entry(r.get(0)?).or_default().push(file);
+        let path = r.text(0)?;
+        for (i, _) in path.match_indices('/') {
+            if let Some(files) = out.get_mut(&path[..=i]).filter(|f| f.len() < 20) {
+                files.push(Gone {
+                    path: path.to_string(),
+                    size: r.get(1)?,
+                    seen: seen_at(&r, 2)?,
+                });
+            }
+        }
     }
     Ok(out)
 }
 
-/// A renamed folder has no same-named twin, so infer it from its contents:
-/// each missing file below it that reappears elsewhere (same name and size)
-/// implies where the folder went; the most common answer wins.
-fn folder_by_contents(
-    present: &Present,
-    dir: &str,
-    below: &[(String, Option<i64>)],
-) -> Option<String> {
-    let mut votes: HashMap<&str, usize> = HashMap::new();
-    for (path, size) in below {
-        let base = twin(present, path, false, *size)
-            .and_then(|found| found.strip_suffix(&path[dir.len()..]))
+/// Where a folder went, going by its contents: each missing file below it that
+/// reappears elsewhere (same name and size) implies a place; the most common
+/// answer wins. The folder's own name says less: many have a `Disc 1`.
+fn folder_by_contents(present: &Present, dir: &str, below: &[Gone]) -> Option<String> {
+    let mut votes: HashMap<&str, (usize, Known)> = HashMap::new();
+    for gone in below {
+        let Some((found, known)) = twin(present, gone) else {
+            continue;
+        };
+        let base = found
+            .strip_suffix(&gone.path[dir.len()..])
             .filter(|b| b.ends_with('/') && *b != dir);
         if let Some(base) = base {
-            *votes.entry(base).or_default() += 1;
+            let (count, newest) = votes.entry(base).or_insert((0, known));
+            *count += 1;
+            *newest = known.max(*newest);
         }
     }
     votes
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
         .map(|(k, _)| k.to_string())
+}
+
+/// Missing items among those `visible` that carry tags, a cover or permission
+/// rules, and the folders above them: to relink the folder relinks all of that.
+/// True for those that have rules themselves.
+fn laden(
+    c: &Connection,
+    storage_id: i64,
+    visible: &dyn Fn(&str) -> bool,
+) -> Result<HashMap<String, bool>> {
+    let mut st = c.prepare(&format!(
+        "SELECT f.path, {HAS_RULES} FROM files f WHERE f.storage_id=? AND f.path_status='missing'
+           AND (f.thumbnail_path IS NOT NULL OR {HAS_RULES}
+             OR EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id))"
+    ))?;
+    let mut rows = st.query([storage_id])?;
+    let mut out = HashMap::new();
+    while let Some(r) = rows.next()? {
+        let path = r.text(0)?;
+        if !visible(path) {
+            continue;
+        }
+        for path in ancestor_paths(path) {
+            if out.contains_key(path) {
+                break;
+            }
+            out.insert(path.to_string(), false);
+        }
+        if r.get(1)? {
+            out.insert(path.to_string(), true);
+        }
+    }
+    Ok(out)
 }
 
 /// How many permission rules each item has; items without any are left out.
@@ -128,91 +249,113 @@ fn rule_counts(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, i64>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Missing rows among those `visible`, items carrying tags, permissions or a
-/// cover first, with candidates for where they went. `count_only` skips all
-/// but the total.
+/// Missing rows among those `visible`: first those with permission rules, which
+/// protect nothing until they are relinked, then items carrying tags, rules or
+/// a cover (themselves or somewhere below), then the rest; with candidates for where
+/// they went. `count_only` skips all but the total.
 pub fn missing_items(
     c: &Connection,
     storage_id: i64,
     visible: &dyn Fn(&str) -> bool,
     count_only: bool,
 ) -> Result<MissingList> {
-    let mut ids: Vec<i64> = {
-        let order = if count_only {
-            ""
-        } else {
-            "ORDER BY f.thumbnail_path IS NULL
-               AND NOT EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id)
-               AND NOT EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id),
-             f.path"
-        };
+    let laden = if count_only {
+        HashMap::new()
+    } else {
+        laden(c, storage_id, visible)?
+    };
+    let (mut total, mut ids, mut lists) = (0, Vec::new(), [const { Vec::<i64>::new() }; 3]);
+    {
+        let order = if count_only { "" } else { "ORDER BY path" };
         let mut st = c.prepare(&format!(
-            "SELECT f.id, f.path FROM files f WHERE f.storage_id=? AND f.path_status='missing' {order}"
+            "SELECT id, path FROM files WHERE storage_id=? AND path_status='missing' {order}"
         ))?;
         let mut rows = st.query([storage_id])?;
-        let mut out = Vec::new();
         while let Some(r) = rows.next()? {
-            if visible(r.text(1)?) {
-                out.push(r.get(0)?);
+            let path = r.text(1)?;
+            if !visible(path) {
+                continue;
+            }
+            total += 1;
+            let list = &mut lists[match laden.get(path) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            }];
+            if list.len() < LIST_CAP {
+                list.push(r.get(0)?);
             }
         }
-        out
-    };
-    let total = ids.len() as i64;
+    }
     if count_only {
         return Ok(MissingList {
             total,
             ..Default::default()
         });
     }
-    ids.truncate(LIST_CAP);
+    ids.extend(lists.into_iter().flatten().take(LIST_CAP));
     let mut files = files_by_ids(c, &ids)?;
     let mut chips = direct_chips(c, &ids)?;
     let mut rules = rule_counts(c, &ids)?;
+    let mut seen = last_seen(c, &ids)?;
 
-    let dirs: Vec<i64> = files.values().filter(|f| f.is_dir).map(|f| f.id).collect();
-    let below = missing_below(c, &dirs)?;
-    let wanted: HashSet<String> = files
+    let dirs = files.values().filter(|f| f.is_dir);
+    let below = missing_below(c, storage_id, dirs.map(|f| f.path.clone()).collect())?;
+    let below_files = || below.values().flatten();
+    let wanted = files
         .values()
-        .map(|f| f.path.as_str())
-        .chain(below.values().flatten().map(|(p, _)| p.as_str()))
-        .map(|p| file_name(p).to_string())
-        .collect();
+        .flat_map(|f| endings(&f.path, f.is_dir, f.size_bytes))
+        .chain(below_files().flat_map(|g| endings(&g.path, false, g.size)));
     let sizes: Vec<i64> = files
         .values()
         .map(|f| f.size_bytes)
-        .chain(below.values().flatten().map(|(_, size)| *size))
+        .chain(below_files().map(|g| g.size))
         .flatten()
         .collect();
-    let present = if wanted.is_empty() {
-        Present::new()
-    } else {
-        present_by_name(c, storage_id, &wanted, &sizes)?
-    };
+    let present = present_by_ending(c, storage_id, wanted, &sizes)?;
 
     let mut items = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(file) = files.remove(&id) else {
             continue;
         };
-        let candidate = twin(&present, &file.path, file.is_dir, file.size_bytes)
-            .cloned()
-            .or_else(|| folder_by_contents(&present, &file.path, below.get(&id)?))
-            .filter(|p| visible(p));
+        let seen = seen.remove(&id).flatten();
+        let candidate = match below.get(&file.path) {
+            Some(files) => folder_by_contents(&present, &file.path, files)
+                .or_else(|| same_name(&present, &file, seen)),
+            None => {
+                let gone = Gone {
+                    path: file.path.clone(),
+                    size: file.size_bytes,
+                    seen,
+                };
+                twin(&present, &gone).map(|(path, _)| path.clone())
+            }
+        };
+        let tags = chips.remove(&id).unwrap_or_default();
+        let permissions = rules.remove(&id).unwrap_or(0);
         items.push(MissingItem {
-            tags: chips.remove(&id).unwrap_or_default(),
-            permissions: rules.remove(&id).unwrap_or(0),
-            candidate,
+            only_below: laden.contains_key(&file.path)
+                && tags.is_empty()
+                && permissions == 0
+                && file.thumbnail_path.is_none(),
+            tags,
+            permissions,
+            candidate: candidate.filter(|p| visible(p)),
             file,
         });
     }
-    Ok(MissingList { total, items })
+    Ok(MissingList {
+        total,
+        items,
+        ..Default::default()
+    })
 }
 
-/// Refuses to touch permission rules without `admin`. Moving or dropping a
-/// rule changes who may do what, as much as granting or revoking one does.
-fn rules_need_admin(admin: bool) -> Result<()> {
-    if admin {
+/// Refuses to touch permission rules without the right to. Moving or dropping
+/// a rule changes who may do what, as much as granting or revoking one does.
+fn rules_need_admin(may: bool) -> Result<()> {
+    if may {
         return Ok(());
     }
     Err(Error::Forbidden(
@@ -223,70 +366,99 @@ fn rules_need_admin(admin: bool) -> Result<()> {
 const HAS_RULES: &str =
     "EXISTS (SELECT 1 FROM permissions p WHERE p.resource_type='file' AND p.resource_id=f.id)";
 
-/// Deletes missing rows (their tags cascade; permission rows are removed in
-/// the same step). Only rows that are actually missing are touched, and only
-/// where `may(path, action)` allows it: `manage`, plus `admin` for rows with
-/// permission rules. Run inside a transaction.
-pub fn forget(
+/// Those of the rows `ids` that are missing: their paths by id.
+pub fn missing_paths(c: &Connection, storage_id: i64, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut st = c.prepare(
+        "SELECT id, path FROM files
+         WHERE id IN (SELECT value FROM json_each(?)) AND storage_id=? AND path_status='missing'",
+    )?;
+    let rows = st.query_map(params![id_list(ids), storage_id], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Which rows [`forget`] deletes. Only rows that are actually missing, and only
+/// where one `may_manage(path)`; each of their permission rules takes
+/// `may_drop(rule, path)`. `below` adds the missing rows below the named
+/// folders that it accepts itself, leaving out those that lack these rights.
+/// `all_unused` adds those that carry nothing, themselves or below.
+pub fn forgettable(
     c: &Connection,
     storage_id: i64,
     ids: &[i64],
     all_unused: bool,
-    may: &dyn Fn(&str, Action) -> bool,
-) -> Result<i64> {
-    let named: HashMap<i64, (String, bool)> = {
-        let mut st = c.prepare(&format!(
-            "SELECT f.id, f.path, {HAS_RULES} FROM files f
-             WHERE f.id IN (SELECT value FROM json_each(?)) AND f.storage_id=? AND f.path_status='missing'"
-        ))?;
-        let rows = st.query_map(params![id_list(ids), storage_id], |r| {
-            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    let mut targets: Vec<i64> = Vec::new();
-    for id in ids {
-        let Some((path, has_rules)) = named.get(id) else {
-            continue;
-        };
-        if !may(path, Action::Manage) {
-            return Err(Error::forbidden());
-        }
-        rules_need_admin(!has_rules || may(path, Action::Admin))?;
-        targets.push(*id);
+    below: Option<&dyn Fn(&str) -> bool>,
+    may_manage: &dyn Fn(&str) -> bool,
+    may_drop: &dyn Fn(&Permission, &str) -> bool,
+) -> Result<Vec<i64>> {
+    let named = missing_paths(c, storage_id, ids)?;
+    if !named.values().all(|path| may_manage(path)) {
+        return Err(Error::forbidden());
     }
-    if all_unused {
-        let mut st = c.prepare(&format!(
-            "SELECT f.id, f.path FROM files f WHERE f.storage_id=? AND f.path_status='missing' AND f.thumbnail_path IS NULL
-               AND NOT EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id)
-               AND NOT {HAS_RULES}",
-        ))?;
+    let mut targets: Vec<i64> = named.keys().copied().collect();
+    for rule in list_files(c, &targets)? {
+        let path = rule.resource_id.and_then(|id| named.get(&id));
+        rules_need_admin(may_drop(&rule, path.ok_or(Error::NotFound)?))?;
+    }
+    let laden = match all_unused {
+        true => Some(laden(c, storage_id, &|_| true)?),
+        false => None,
+    };
+    if laden.is_some() || below.is_some() {
+        let dirs: HashSet<&str> = named.values().map(|p| &**p).collect();
+        let in_named = |path: &str| {
+            let mut above = path.match_indices('/').map(|(i, _)| &path[..=i]);
+            above.any(|dir| dirs.contains(dir))
+        };
+        let mut inside: HashMap<i64, String> = HashMap::new();
+        let mut st =
+            c.prepare("SELECT id, path FROM files WHERE storage_id=? AND path_status='missing'")?;
         let mut rows = st.query([storage_id])?;
         while let Some(r) = rows.next()? {
-            if may(r.text(1)?, Action::Manage) {
-                targets.push(r.get(0)?);
+            let (id, path) = (r.get(0)?, r.text(1)?);
+            if named.contains_key(&id) || !may_manage(path) {
+                continue;
+            }
+            if laden.as_ref().is_some_and(|l| !l.contains_key(path)) {
+                targets.push(id);
+            } else if below.is_some_and(|may| in_named(path) && may(path)) {
+                inside.insert(id, path.to_string());
             }
         }
+        let ids: Vec<i64> = inside.keys().copied().collect();
+        for rule in list_files(c, &ids)? {
+            let id = rule.resource_id.ok_or(Error::NotFound)?;
+            if inside.get(&id).is_some_and(|path| !may_drop(&rule, path)) {
+                inside.remove(&id);
+            }
+        }
+        targets.extend(inside.into_keys());
     }
-    targets.sort_unstable();
-    targets.dedup();
-    if !targets.is_empty() {
-        let gone = id_list(&targets);
-        c.execute(
-            "DELETE FROM permissions WHERE resource_type='file'
-               AND resource_id IN (SELECT value FROM json_each(?))",
-            [&gone],
-        )?;
-        delete_rows(c, &gone)?;
-        // Covers are stored as `file:<id>`, and SQLite reuses ids: a dangling
-        // one would later show some unrelated new file.
-        c.execute(
-            "UPDATE files SET thumbnail_path=NULL WHERE thumbnail_path IS NOT NULL AND thumbnail_path LIKE 'file:%'
-               AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS BIGINT))",
-            [],
-        )?;
+    Ok(targets)
+}
+
+/// Deletes the rows `targets` (see [`forgettable`]); their tags cascade, their
+/// permission rules are removed in the same step. Run inside a transaction.
+pub fn forget(c: &Connection, targets: &[i64]) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
     }
-    Ok(targets.len() as i64)
+    let gone = id_list(targets);
+    c.execute(
+        "DELETE FROM permissions WHERE resource_type='file'
+           AND resource_id IN (SELECT value FROM json_each(?))",
+        [&gone],
+    )?;
+    delete_rows(c, &gone)?;
+    // Covers are stored as `file:<id>`, and SQLite reuses ids: a dangling
+    // one would later show some unrelated new file.
+    c.execute(
+        "UPDATE files SET thumbnail_path=NULL WHERE thumbnail_path IS NOT NULL AND thumbnail_path LIKE 'file:%'
+           AND NOT EXISTS (SELECT 1 FROM files t WHERE t.id=CAST(substr(files.thumbnail_path, 6) AS BIGINT))",
+        [],
+    )?;
+    Ok(())
 }
 
 /// Deletes the rows `gone` (see [`id_list`]); their tags cascade.
@@ -307,11 +479,16 @@ fn delete_rows(c: &Connection, gone: &str) -> Result<()> {
 /// remembered below it) to `target`, an existing path of the same kind. Where
 /// the new path already has a row, tags are merged without overriding the
 /// row's own single-value fields, and permissions and covers are repointed.
-/// Returns the number of rows moved or merged. Permission rules move only if
-/// the caller is `admin` (of both places). However many rows there are, it takes
+/// Returns the number of rows moved or merged. Each permission rule that moves
+/// along takes `may_move(rule, from, to)`. However many rows there are, it takes
 /// a dozen statements: nothing else can be written meanwhile. Run inside a
 /// transaction.
-pub fn relink(c: &Connection, file_id: i64, target: &FileInfo, admin: bool) -> Result<usize> {
+pub fn relink(
+    c: &Connection,
+    file_id: i64,
+    target: &FileInfo,
+    may_move: &dyn Fn(&Permission, &str, &str) -> bool,
+) -> Result<usize> {
     let old = get_file(c, file_id)?;
     if old.is_dir != target.is_dir {
         return Err(Error::invalid(
@@ -325,8 +502,18 @@ pub fn relink(c: &Connection, file_id: i64, target: &FileInfo, admin: bool) -> R
         return Err(Error::invalid("cannot move a folder into itself"));
     }
     let rows = moving(c, &old, &target.path)?;
-    rules_need_admin(admin || !rows.iter().any(|r| r.has_rules))?;
-    let leaving: HashSet<i64> = rows.iter().map(|r| r.id).collect();
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let rules = list_files(c, &ids)?;
+    if !rules.is_empty() {
+        let places: HashMap<i64, &str> = rows.iter().map(|r| (r.id, &*r.new_path)).collect();
+        for rule in &rules {
+            let to = rule.resource_id.and_then(|id| places.get(&id));
+            let to = to.ok_or(Error::NotFound)?;
+            let from = format!("{}{}", old.path, &to[target.path.len()..]);
+            rules_need_admin(may_move(rule, &from, to))?;
+        }
+    }
+    let leaving: HashSet<i64> = ids.into_iter().collect();
     let (mut merged, mut stay, mut renamed) = (Vec::new(), Vec::new(), Vec::new());
     for r in &rows {
         crate::catalog::must_fit(c, &r.new_path)?;
@@ -343,7 +530,7 @@ pub fn relink(c: &Connection, file_id: i64, target: &FileInfo, admin: bool) -> R
         merge(c, &old.path, &target.path, &merged, &stay)?;
     }
     rename(c, &old.path, &target.path, &renamed)?;
-    // The item itself was just seen there; what is below it, a scan will find.
+    // The item itself was just seen there; what is below it is looked for later.
     c.execute(
         "UPDATE files SET path_status='ok' WHERE storage_id=? AND path=?",
         params![old.storage_id, target.path],
@@ -357,7 +544,6 @@ struct Moving {
     new_path: String,
     /// The row that has this path already.
     taken_by: Option<i64>,
-    has_rules: bool,
 }
 
 /// `old` and everything remembered below it, on the way to `target`.
@@ -368,7 +554,7 @@ fn moving(c: &Connection, old: &FileRow, target: &str) -> Result<Vec<Moving>> {
         "f.id=?3"
     };
     let mut st = c.prepare(&format!(
-        "SELECT f.id, ?1 || substr(f.path, length(?2) + 1), t.id, {HAS_RULES} FROM files f
+        "SELECT f.id, ?1 || substr(f.path, length(?2) + 1), t.id FROM files f
          LEFT JOIN files t ON t.storage_id=f.storage_id AND t.path=?1 || substr(f.path, length(?2) + 1)
          WHERE {which}"
     ))?;
@@ -378,7 +564,6 @@ fn moving(c: &Connection, old: &FileRow, target: &str) -> Result<Vec<Moving>> {
             id: r.get(0)?,
             new_path: r.get(1)?,
             taken_by: r.get(2)?,
-            has_rules: r.get(3)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -487,6 +672,7 @@ mod tests {
             is_dir: p.ends_with('/'),
             size: 0,
             modified: None,
+            real: None,
         }
     }
 
@@ -512,10 +698,10 @@ mod tests {
             assert_eq!(m.items[0].permissions, 1);
             assert_eq!(m.items[1].candidate.as_deref(), Some("New/a.png"));
             // kind mismatch and self-nesting refused
-            assert!(relink(c, 10, &info("New/a.png"), true).is_err());
-            assert!(relink(c, 10, &info("Old/sub/x/"), true).is_err());
+            assert!(relink(c, 10, &info("New/a.png"), &|_, _, _| true).is_err());
+            assert!(relink(c, 10, &info("Old/sub/x/"), &|_, _, _| true).is_err());
 
-            assert_eq!(relink(c, 10, &info("New/"), true)?, 3);
+            assert_eq!(relink(c, 10, &info("New/"), &|_, _, _| true)?, 3);
             // single-value 作品 on New/ kept (B), multi 角色 merged in (x)
             let vals: Vec<i64> = c
                 .prepare("SELECT field_value_id FROM file_fields WHERE file_id=20 ORDER BY 1")?
@@ -556,8 +742,8 @@ mod tests {
                  UPDATE files SET thumbnail_path='file:13' WHERE id=12;
                  UPDATE files SET parent_id=14 WHERE id=13;",
             )?;
-            assert!(relink(c, 10, &info("A/"), false).is_err(), "has rules");
-            assert_eq!(relink(c, 10, &info("A/"), true)?, 5);
+            assert!(relink(c, 10, &info("A/"), &|_, _, _| false).is_err(), "has rules");
+            assert_eq!(relink(c, 10, &info("A/"), &|_, _, _| true)?, 5);
             let files = c
                 .prepare("SELECT id, path, path_status, COALESCE(thumbnail_path, '') FROM files WHERE parent_id IS NULL ORDER BY path")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -608,10 +794,10 @@ mod tests {
                 "INSERT INTO files(storage_id,path,is_dir,path_status,size_bytes) VALUES (1,?,FALSE,'missing',5)",
                 (0..20).map(|i| [format!("Many/{i:02}")]),
             )?;
+            let paths = ["Few/", "Many/", "Many/sub/", "None/"];
+            let below = missing_below(c, 1, paths.map(String::from).to_vec())?;
+            assert_eq!(paths.map(|p| below[p].len()), [1, 20, 1, 0]);
             let folders = [101, 102, 103, 104];
-            let below = missing_below(c, &folders)?;
-            let count = |id| below.get(&id).map_or(0, Vec::len);
-            assert_eq!(folders.map(count), [1, 20, 1, 0]);
             let m = missing_items(c, 1, &|_| true, false)?;
             let candidate = |id| {
                 let item = m.items.iter().find(|i| i.file.id == id);
@@ -627,6 +813,35 @@ mod tests {
     }
 
     #[test]
+    fn rules_come_first() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            c.execute_batch(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+                 INSERT INTO files(id,storage_id,path,is_dir,path_status,thumbnail_path) VALUES
+                   (1,1,'a',FALSE,'missing',NULL),(2,1,'b',FALSE,'missing','x.png'),
+                   (3,1,'c/',TRUE,'missing',NULL),(4,1,'c/d/',TRUE,'missing',NULL);
+                 INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read,is_deny)
+                   VALUES ('user',1,'file',4,TRUE,TRUE);",
+            )?;
+            let m = missing_items(c, 1, &|_| true, false)?;
+            let items = m.items.iter().map(|i| (i.file.id, i.permissions, i.only_below));
+            assert_eq!(
+                items.collect::<Vec<_>>(),
+                [(4, 1, false), (2, 0, false), (3, 0, true), (1, 0, false)]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn forget_all(c: &Connection, ids: &[i64], all_unused: bool) -> Result<usize> {
+        let gone = forgettable(c, 1, ids, all_unused, None, &|_| true, &|_, _| true)?;
+        forget(c, &gone)?;
+        Ok(gone.len())
+    }
+
+    #[test]
     fn forget_only_missing_and_unused() {
         let (_d, db) = test_db();
         db.write_sync(|c| {
@@ -638,9 +853,8 @@ mod tests {
                  INSERT INTO file_fields VALUES (2,1,1);
                  INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',TRUE,'file:1'),(9,1,'B/',TRUE,'file:3');",
             )?;
-            let any = |_: &str, _: Action| true;
-            assert_eq!(forget(c, 1, &[3], true, &any)?, 1); // here.txt untouched; gone.txt removed
-            assert_eq!(forget(c, 1, &[2], false, &any)?, 1);
+            assert_eq!(forget_all(c, &[3], true)?, 1); // here.txt untouched; gone.txt removed
+            assert_eq!(forget_all(c, &[2], false)?, 1);
             let n: i64 = c.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
             assert_eq!(n, 3);
             // the cover that pointed at gone.txt is dropped, the other kept
@@ -649,6 +863,81 @@ mod tests {
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<Option<String>>>>()?;
             assert_eq!(covers, [None, Some("file:3".into())]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Every parent folder has the same subfolders; one of them is renamed.
+    #[test]
+    fn a_moved_folder_is_told_by_its_contents_and_place() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            c.execute_batch(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+                 INSERT INTO files(id,storage_id,path,is_dir,path_status,size_bytes) VALUES
+                   (1,1,'X/',TRUE,'ok',NULL),(2,1,'X/Disc 1/',TRUE,'ok',NULL),(3,1,'X/Disc 1/a.flac',FALSE,'ok',1),
+                   (4,1,'X/Disc 1/cover.jpg',FALSE,'ok',9),(5,1,'X/Empty/',TRUE,'ok',NULL),
+                   (11,1,'Z/',TRUE,'missing',NULL),(12,1,'Z/Disc 1/',TRUE,'missing',NULL),(13,1,'Z/Disc 1/b.flac',FALSE,'missing',2),
+                   (14,1,'Z/Disc 1/cover.jpg',FALSE,'missing',9),(15,1,'Z/Empty/',TRUE,'missing',NULL),
+                   (16,1,'Z/Old/',TRUE,'missing',NULL),(17,1,'Z/New/',TRUE,'missing',NULL),
+                   (21,1,'Z2/',TRUE,'ok',NULL),(22,1,'Z2/Disc 1/',TRUE,'ok',NULL),(23,1,'Z2/Disc 1/b.flac',FALSE,'ok',2),
+                   (24,1,'Z2/Disc 1/cover.jpg',FALSE,'ok',9),(25,1,'Z2/Empty/',TRUE,'ok',NULL),
+                   (26,1,'Z2/New/',TRUE,'ok',NULL),(6,1,'X/Old/',TRUE,'ok',NULL),
+                   (31,1,'Y/',TRUE,'ok',NULL),(32,1,'Y/cover.jpg',FALSE,'ok',9);",
+            )?;
+            let m = missing_items(c, 1, &|_| true, false)?;
+            let found: Vec<_> = m
+                .items
+                .iter()
+                .map(|i| (i.file.path.as_str(), i.candidate.as_deref()))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    ("Z/", Some("Z2/")),
+                    ("Z/Disc 1/", Some("Z2/Disc 1/")),
+                    ("Z/Disc 1/b.flac", Some("Z2/Disc 1/b.flac")),
+                    // not the newer one in Y/, which has less in common
+                    ("Z/Disc 1/cover.jpg", Some("Z2/Disc 1/cover.jpg")),
+                    ("Z/Empty/", None), // there are two
+                    ("Z/New/", Some("Z2/New/")),
+                    ("Z/Old/", None), // X/Old/ was there before
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The folder comes before its many tagged files, and is not "unused".
+    #[test]
+    fn a_folder_counts_what_is_below_it() {
+        let (_d, db) = test_db();
+        db.write_sync(|c| {
+            c.execute_batch(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+                 INSERT INTO field_types(id,name) VALUES (1,'t');
+                 INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'v','/1/');
+                 INSERT INTO files(id,storage_id,path,is_dir,path_status) VALUES
+                   (1001,1,'A/',TRUE,'missing'),(1002,1,'Trip/',TRUE,'missing'),(1003,1,'Trip/none/',TRUE,'missing');",
+            )?;
+            c.execute_many(
+                "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (1,?,FALSE,'missing')",
+                (0..600).map(|i| [format!("Trip/{i:03}")]),
+            )?;
+            c.execute("INSERT INTO file_fields SELECT id,1,1 FROM files WHERE NOT is_dir", [])?;
+            let m = missing_items(c, 1, &|_| true, false)?;
+            assert_eq!((m.total, m.items.len()), (603, LIST_CAP));
+            assert_eq!(m.items[0].file.path, "Trip/");
+            assert!(m.items[0].only_below && !m.items[1].only_below);
+            // For who may not see the files there is nothing about it.
+            let m = missing_items(c, 1, &|p| p.ends_with('/'), false)?;
+            let shown = m.items.iter().map(|i| (i.file.id, i.only_below));
+            assert_eq!(shown.collect::<Vec<_>>(), [(1001, false), (1002, false), (1003, false)]);
+
+            assert_eq!(forget_all(c, &[], true)?, 2);
+            assert_eq!(get_file(c, 1002)?.path, "Trip/");
             Ok(())
         })
         .unwrap();

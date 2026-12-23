@@ -16,9 +16,9 @@ pub fn LoginPage() -> impl IntoView {
     let code = RwSignal::new(String::new());
     let twofa = RwSignal::new(query.with_untracked(|q| q.get("twofa").is_some()));
     let code_input = NodeRef::<leptos::html::Input>::new();
-    code_input.on_load(|el| {
-        let _ = el.focus();
-    });
+    // Not `on_load`, which is for once and panics when, after starting over, the
+    // code is asked for again.
+    Effect::new(move |_| code_input.get().map(|el| el.focus()));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(query.with_untracked(|q| match q.get("error").as_deref() {
         Some("email_unverified") => Some("此第三方帳號的 Email 尚未驗證，無法登入。".to_string()),
@@ -79,7 +79,7 @@ pub fn LoginPage() -> impl IntoView {
                 <Show
                     when=move || twofa.get()
                     fallback=move || view! {
-                        <label>"帳號"<input autocomplete="username" required
+                        <label>"帳號"<input autocomplete="username" autocapitalize="none" spellcheck="false" required
                             prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev))/></label>
                         <label>"密碼"<input type="password" autocomplete="current-password" required
                             prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
@@ -98,7 +98,8 @@ pub fn LoginPage() -> impl IntoView {
                 {
                     let start_over = start_over.clone();
                     move || twofa.get().then(|| view! {
-                        <button class="btn ghost" type="button" on:click=start_over.clone()>"← 改用其他帳號或重新登入"</button>
+                        // Not while an answer is on its way, which would sign in after all.
+                        <button class="btn ghost" type="button" disabled=move || busy.get() on:click=start_over.clone()>"← 改用其他帳號或重新登入"</button>
                     })
                 }
                 {move || {

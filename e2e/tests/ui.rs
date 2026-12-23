@@ -88,12 +88,12 @@ fn start_server() -> Option<Server> {
 
 fn start_server_with(env: &[(&str, &str)]) -> Option<Server> {
     let password = [("ADMIN_PASSWORD", ADMIN_PASS)];
-    launch(&[&password, env].concat(), Stdio::inherit())
+    launch(&[&password, env].concat(), false)
 }
 
 /// A server that has not been set up, and the code to do so from its log.
 fn start_new_server() -> Option<(Server, String)> {
-    let mut server = launch(&[], Stdio::piped())?;
+    let mut server = launch(&[], true)?;
     let mut log = BufReader::new(server.child.stderr.take().unwrap()).lines();
     let code = log
         .find_map(|l| Some(l.unwrap().split_once("設定碼:")?.1.trim().to_string()))
@@ -103,7 +103,8 @@ fn start_new_server() -> Option<(Server, String)> {
     Some((server, code))
 }
 
-fn launch(env: &[(&str, &str)], stderr: Stdio) -> Option<Server> {
+/// `log`: the caller reads what the server writes.
+fn launch(env: &[(&str, &str)], log: bool) -> Option<Server> {
     let bin = std::env::var("E2E_SERVER_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace().join("target/debug/filetag-server"));
@@ -135,38 +136,53 @@ fn launch(env: &[(&str, &str)], stderr: Stdio) -> Option<Server> {
         .write_all("<b>not html</b>".as_bytes())
         .unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let base = format!("http://127.0.0.1:{port}");
-    let child = Command::new(&bin)
-        .env_remove("ADMIN_PASSWORD")
-        .env_remove("DB_PATH")
-        .env_remove("DATABASE_URL")
-        .env("HTTP_ADDR", format!("127.0.0.1:{port}"))
-        .env("DATA_DIR", dir.path().join("data"))
-        .env("APP_KEYFILE", dir.path().join("keys/master.key"))
-        .env("WEB_DIST", &web)
-        .env("RUST_LOG", "warn")
-        .envs(env.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(stderr)
-        .spawn()
-        .expect("start server");
-    let server = Server {
-        child,
-        base,
-        library,
-        _dir: dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "server did not start");
-        std::thread::sleep(Duration::from_millis(100));
+    // The free port may be taken by someone else before the server has it.
+    for _ in 0..5 {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        let mut child = Command::new(&bin)
+            .env_remove("ADMIN_PASSWORD")
+            .env_remove("DB_PATH")
+            .env_remove("DATABASE_URL")
+            .env("HTTP_ADDR", &addr)
+            .env("DATA_DIR", dir.path().join("data"))
+            .env("APP_KEYFILE", dir.path().join("keys/master.key"))
+            .env("WEB_DIST", &web)
+            .env("RUST_LOG", "warn")
+            .envs(env.iter().copied())
+            .stdout(Stdio::null())
+            .stderr(if log {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            })
+            .spawn()
+            .expect("start server");
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            let healthy = Command::new(&bin)
+                .arg("healthcheck")
+                .env("HTTP_ADDR", &addr)
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            if healthy.success() {
+                return Some(Server {
+                    child,
+                    base: format!("http://{addr}"),
+                    library,
+                    _dir: dir,
+                });
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "server did not start"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
-    Some(server)
+    panic!("the server ends at once");
 }
 
 fn browser() -> Option<Browser> {
@@ -219,7 +235,15 @@ impl Ui {
     fn xpath(&self, xp: &str) -> headless_chrome::Element<'_> {
         self.tab
             .wait_for_xpath_with_custom_timeout(xp, Duration::from_secs(20))
-            .unwrap_or_else(|e| panic!("element not found: {xp}: {e}"))
+            .unwrap_or_else(|e| {
+                let page = self.tab.evaluate(
+                    "location.href + ' focus: ' + document.activeElement.outerHTML.slice(0, 200)
+                     + '\\n' + document.body.innerText.slice(0, 2000)",
+                    false,
+                );
+                let page = page.ok().and_then(|r| r.value).unwrap_or_default();
+                panic!("element not found: {xp}: {e}\n{page}")
+            })
     }
 
     fn click_text(&self, tag: &str, text: &str) {
@@ -394,6 +418,21 @@ fn large_folder_pages_and_filter() {
     ui.wait_count(".row-item", 300);
     ui.click_text("button", "顯示更多（還有 400 項）");
     ui.wait_count(".row-item", 600);
+    // Another order, or fewer rows, are seen from the start.
+    let top = "String(document.querySelector('.listing').scrollTop)";
+    let scroll = || {
+        ui.run("document.querySelector('.listing').scrollTop = 6000");
+        ui.wait_text(top, "6000");
+    };
+    scroll();
+    ui.run(
+        "(e => { e.value = e.options[1].value; e.dispatchEvent(new Event('change', { bubbles: true })) })(document.querySelector('.list-head select'))",
+    );
+    ui.wait_count(".row-item", 300);
+    ui.wait_text(top, "0");
+    scroll();
+    ui.fill(".list-filter", "f");
+    ui.wait_text(top, "0");
     ui.fill(".list-filter", "f69");
     ui.wait_count(".row-item", 10); // f690..f699
     ui.fill(".list-filter", "");
@@ -496,6 +535,7 @@ fn second_step_and_signing_out() {
     ui.click_text("button", "重新登入");
     ui.wait_count("input[autocomplete=one-time-code]", 0);
     password(&ui);
+    ui.wait_text("document.activeElement.autocomplete", "one-time-code");
     let typed = backup.replace('-', " ").to_uppercase();
     ui.fill("input[autocomplete=one-time-code]", &typed);
     ui.click_text("button", "登入");
@@ -563,9 +603,36 @@ fn video_converted_by_the_server() {
         ui.wait_text(&js, "true");
     };
     playing(0.5, 30.0);
-    let jump = "document.querySelector('.drawer video').currentTime = 80";
-    ui.tab.evaluate(jump, false).unwrap();
+    let jump = |to: u32| {
+        ui.run(&format!(
+            "document.querySelector('.drawer video').currentTime = {to}"
+        ));
+    };
+    let ended = || {
+        let js = "String(document.querySelector('.drawer video').ended)";
+        ui.wait_text(js, "true");
+    };
+    // The server is gone for good, or so it seems: trying again goes on there.
+    ui.run(
+        "window.answer = fetch;
+         window.gone = r => /video/.test(r.url) ? Promise.reject(new TypeError()) : answer(r);
+         window.fetch = gone",
+    );
+    jump(80);
+    ui.see("連不上伺服器");
+    ui.run("window.fetch = answer");
+    ui.click_text("button", "重試");
     playing(80.5, 90.1);
+    ended();
+    // Gone for a moment: nobody notices. And what was fetched before joins what
+    // comes now, up to the end.
+    ui.run("window.fetch = gone");
+    jump(60);
+    std::thread::sleep(Duration::from_millis(700));
+    ui.run("window.fetch = answer");
+    ui.run("const v = document.querySelector('.drawer video'); v.playbackRate = 4; v.play()");
+    playing(60.5, 89.0);
+    ended();
     ui.api("POST", "/api/auth/logout", serde_json::json!({}));
 
     ui.go("/browser");
@@ -745,7 +812,9 @@ fn keyboard_double_click_and_phone() {
         serde_json::json!({"name": "lib", "root_path": server.library}),
     );
     ui.go("/browser");
-    ui.open("作品A");
+    ui.wait_count(".row-item", 2);
+    ui.double_click(".row-item .name");
+    ui.wait_text("decodeURIComponent(location.search)", "?s=1&p=作品A/");
     ui.row_button("readme.txt", "預覽").focus().unwrap();
     ui.tab.press_key("Enter").unwrap();
     ui.see("<b>not html</b>");
@@ -756,6 +825,25 @@ fn keyboard_double_click_and_phone() {
     ui.row_button("readme.txt", "標籤").focus().unwrap();
     ui.tab.press_key("Enter").unwrap();
     ui.wait_text(FOCUS, "項目的標籤");
+    let topic = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "主題", "allow_multi": true}),
+    );
+    let values: Vec<_> = ["戰後臺灣攝影", "街頭與市場", "人物肖像", "黑白底片"]
+        .iter()
+        .map(|v| {
+            let v = serde_json::json!({"field_type_id": topic["id"], "value": v});
+            let v = ui.api("POST", "/api/field-values", v);
+            serde_json::json!({"field_type_id": topic["id"], "field_value_id": v["id"]})
+        })
+        .collect();
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": [{"storage_id": st["id"], "path": "作品A/readme.txt"}],
+            "apply": values}),
+    );
 
     let grant = |action: &str| {
         serde_json::json!({"principal_type": "user", "principal_id": 1,
@@ -816,12 +904,31 @@ fn keyboard_double_click_and_phone() {
     })()";
     ui.go("/admin?tab=audit");
     ui.wait_text(in_view, "true");
+    // So does the log, whose details would be a few characters wide.
+    let details = "document.querySelector('td > code')?.parentElement.offsetWidth";
+    ui.wait_text(&format!("String({details} >= 260)"), "true");
     ui.run("document.querySelector('.tabs a').click()");
     ui.wait_text(
         "document.querySelector('.tabs .active').textContent",
         "儲存空間",
     );
     ui.wait_text(in_view, "true");
+    // However many tags a file has, and however long its name is, its buttons
+    // stay beside its name.
+    let long = "作品A/IMG_20240503_123456_original_from_the_camera_0001.jpg";
+    std::fs::write(server.library.join(long), png()).unwrap();
+    ui.go("/browser?s=1&p=%E4%BD%9C%E5%93%81A%2F");
+    ui.wait_count(".row-item .chip", 4);
+    let beside = "(() => {
+        const rows = [...document.querySelectorAll('.row-item')];
+        return String(rows.some(r => r.querySelector('.name').textContent.length > 40) && rows.every(row => {
+            const [name, preview, tags] = ['.name', '.icon-btn', '.tag-btn'].map(
+                css => row.querySelector(css).getBoundingClientRect());
+            return [preview, tags].every(
+                b => b.top < name.bottom && b.bottom > name.top && b.left >= name.right);
+        }));
+    })()";
+    ui.wait_text(beside, "true");
 }
 
 /// Someone with read access to a single folder finds it, and is offered only
@@ -850,6 +957,16 @@ fn reader_of_one_folder() {
         "/api/field-types",
         serde_json::json!({"name": "作品"}),
     );
+    let used = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "狀態"}),
+    );
+    ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": used["id"], "value": "完成"}),
+    );
     ui.api("POST", "/api/auth/logout", serde_json::json!({}));
 
     let sign_in = || {
@@ -869,6 +986,10 @@ fn reader_of_one_folder() {
     ui.go(&format!("/tags?ft={}", ft["id"]));
     ui.see("這個欄位還沒有值");
     assert_eq!(ui.count(".field-editor"), 0);
+    // Nor how much a value is used, or that nothing does.
+    ui.go(&format!("/tags?ft={}", used["id"]));
+    ui.wait_count(".tree-row", 1);
+    assert_eq!(ui.count(".tree-row .count, .tree-row.unused"), 0);
     ui.api("POST", "/api/auth/logout", serde_json::json!({}));
 
     ui.login();
@@ -1012,4 +1133,1590 @@ fn first_start_and_database() {
         "String([...document.querySelectorAll('td')].filter(e => e.textContent === '搬移資料庫').length)",
         "2",
     );
+}
+
+/// The forms of the classification page can be worked with from the keyboard:
+/// each opens with the focus in it, and where it was opened gets it back.
+#[test]
+fn classification_forms_keep_the_focus() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    for v in ["b", "c", "d"] {
+        ui.api(
+            "POST",
+            "/api/field-values",
+            serde_json::json!({"field_type_id": ft["id"], "value": v}),
+        );
+    }
+    ui.go(&format!("/tags?ft={}", ft["id"]));
+    ui.wait_count(".tree-row", 3);
+    let press = |line: &str, what: &str| {
+        ui.xpath(&format!("//button[@aria-label='{what}：{line}']"))
+            .focus()
+            .unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    let enter = |text: &str| {
+        ui.tab.type_str(text).unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+    let field = "document.activeElement.placeholder + '=' + document.activeElement.value";
+
+    // Several children in a row.
+    press("b", "新增子值");
+    for (i, child) in ["b1", "b2"].into_iter().enumerate() {
+        ui.wait_text(field, "子值名稱=");
+        enter(child);
+        ui.wait_count(".tree-row", 4 + i);
+        ui.wait_text(field, "子值名稱=");
+    }
+    ui.click_text("button", "關閉");
+    ui.wait_text(FOCUS, "新增子值");
+
+    // Several aliases.
+    press("b", "別名");
+    for n in 1..=2 {
+        ui.wait_text(field, "新增別名（同義詞、外文名…）=");
+        enter(&format!("alias{n}"));
+        ui.see(&format!("別名 {n}"));
+        ui.wait_text(field, "新增別名（同義詞、外文名…）=");
+    }
+    ui.click_text("button", "取消");
+    ui.wait_text(FOCUS, "別名");
+
+    // A new name moves the line, here past the others.
+    press("b", "重新命名");
+    ui.wait_text(field, "新名稱=b");
+    enter("x");
+    ui.see("bx");
+    let first = "document.querySelector('.tree-label').textContent";
+    press("bx", "重新命名");
+    ui.wait_text(field, "新名稱=bx");
+    ui.fill(".node-action input", "z");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(first, "c");
+    let focus = "document.activeElement.ariaLabel";
+    std::thread::sleep(Duration::from_millis(300));
+    ui.wait_text(focus, "重新命名：z");
+
+    press("d", "移動到…");
+    ui.wait_text("document.activeElement.ariaLabel", "目標");
+    ui.click_text("button", "取消");
+    ui.wait_text(focus, "移動到…：d");
+
+    // What is gone cannot have the focus.
+    press("d", "刪除");
+    ui.click_text("button", "確定刪除");
+    ui.wait_count(".tree-row", 4);
+    ui.wait_text("document.activeElement.className", "tree");
+}
+
+/// On a phone a search shows its results at once, with a hint at what is gone
+/// from the disk; lists that end early and words that lead nowhere say so.
+#[test]
+fn search_on_a_phone() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    let mut value = 0;
+    for i in 0..33 {
+        let v = ui.api(
+            "POST",
+            "/api/field-values",
+            serde_json::json!({"field_type_id": ft["id"], "value": format!("v{i}")}),
+        );
+        value = v["id"].as_i64().expect("value");
+        let tags = format!("/api/storages/{}/tags", st["id"]);
+        for path in ["作品A/", "作品B/"] {
+            ui.api(
+                "POST",
+                &tags,
+                serde_json::json!({"path": path, "field_type_id": ft["id"], "field_value_id": value}),
+            );
+        }
+    }
+    let scan = || {
+        let scanned = || ui.api("GET", "/api/storages", Value::Null)[0]["last_scan_at"].clone();
+        let before = scanned();
+        let url = format!("/api/storages/{}/scan", st["id"]);
+        ui.api("POST", &url, serde_json::json!({}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while scanned() == before {
+            assert!(Instant::now() < deadline, "the scan does not end");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    scan();
+    std::fs::rename(server.library.join("作品B"), server.library.join("作品C")).unwrap();
+    scan();
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 390, "height": 844, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/search");
+    ui.wait_count(".facet-item", 30);
+    ui.see("還有 3 個");
+    ui.fill(".search-side input[type=search]", "nowhere");
+    ui.see("沒有符合的標籤");
+
+    // Choosing one folds the facets, also when they were opened by hand.
+    let open = "String(document.querySelector('.facets').open)";
+    ui.wait_text(open, "true");
+    ui.run("document.querySelector('.facet-item').click()");
+    ui.wait_count(".result", 2);
+    ui.wait_text(open, "false");
+    ui.run("document.querySelector('.facets > summary').click()");
+    ui.wait_text(open, "true");
+    ui.run("document.querySelector('.facet-item').click()");
+    ui.wait_text(open, "false");
+
+    ui.go(&format!(
+        "/search?filters[0][field_type_id]={}&filters[0][field_value_id]={value}",
+        ft["id"]
+    ));
+    ui.wait_count(".result", 2);
+    let name = "document.querySelector('.result .card-name').getBoundingClientRect()";
+    ui.wait_text(&format!("String({name}.bottom < innerHeight)"), "true");
+    ui.wait_count(".result .badge.warn", 1);
+    ui.click_text("a", "⚠ 遺失");
+    ui.see("遺失的項目");
+    ui.see("作品B/");
+}
+
+/// An open preview is a step of its own in the browser's history: "back" closes
+/// it and stays in the folder, and however it is closed, "back" leads on.
+#[test]
+fn back_closes_the_preview() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let shown = |name: &str| {
+        let title = "document.querySelector('.drawer[open] h2')?.textContent ?? ''";
+        ui.wait_text(title, name);
+    };
+    let in_folder = |rows: usize| {
+        shown("");
+        ui.wait_count(".row-item", rows);
+    };
+    ui.go("/browser");
+    ui.open("作品A");
+    ui.open("角色甲");
+    for close in [
+        "history.back()",
+        "document.querySelector('.drawer-head button').click()",
+        "document.querySelector('.drawer').click()",
+    ] {
+        ui.row_button("01.png", "預覽").click().unwrap();
+        shown("01.png");
+        // Another one in its place is not another step.
+        ui.run("document.querySelectorAll('.row-item button[title=預覽]')[1].click()");
+        shown("02.png");
+        ui.run(close);
+        in_folder(2);
+        ui.wait_text("history.state ?? ''", "");
+    }
+    ui.wait_text(FOCUS, "預覽");
+    ui.run("history.forward()");
+    shown("02.png");
+    ui.run("location.reload()");
+    std::thread::sleep(Duration::from_millis(500));
+    shown("02.png");
+    ui.run("history.back()");
+    in_folder(2);
+    ui.run("history.back()");
+    ui.xpath("//button[normalize-space(.)='readme.txt']");
+
+    let ft = ui.api("POST", "/api/field-types", serde_json::json!({"name": "k"}));
+    let v = ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": ft["id"], "value": "v"}),
+    );
+    ui.api(
+        "POST",
+        &format!("/api/storages/{}/tags", st["id"]),
+        serde_json::json!({"path": "作品B/cover.png", "field_type_id": ft["id"],
+            "field_value_id": v["id"]}),
+    );
+    ui.nav("/search");
+    ui.xpath("//button[contains(@class,'facet-item')]")
+        .click()
+        .unwrap();
+    for close in [
+        "history.back()",
+        "document.querySelector('.drawer-head button').click()",
+    ] {
+        ui.click_text("button", "預覽");
+        shown("cover.png");
+        ui.run(close);
+        shown("");
+        ui.wait_text("history.state ?? ''", "");
+        ui.wait_count(".result", 1);
+    }
+    ui.run("history.back()");
+    ui.see("選擇一個或多個標籤來搜尋");
+}
+
+impl Ui {
+    /// Clicks what is in the middle of this element twice, like a double
+    /// click: the second one hits whatever is there by then.
+    fn double_click(&self, css: &str) {
+        let js = format!(
+            "(async () => {{
+                const r = document.querySelector({}).getBoundingClientRect();
+                for (const detail of [1, 2]) {{
+                    const click = new MouseEvent('click', {{ detail, bubbles: true, cancelable: true }});
+                    document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2).dispatchEvent(click);
+                    await new Promise(done => setTimeout(done, 300));
+                }}
+            }})()",
+            serde_json::to_string(css).unwrap()
+        );
+        self.tab.evaluate(&js, true).unwrap();
+    }
+
+    /// A field with these values; returns its id.
+    fn field(&self, name: &str, values: &[&str]) -> i64 {
+        let body = serde_json::json!({"name": name, "allow_multi": true});
+        let ft = self.api("POST", "/api/field-types", body);
+        let ft = ft["id"].as_i64().expect("field type");
+        for v in values {
+            let body = serde_json::json!({"field_type_id": ft, "value": v});
+            self.api("POST", "/api/field-values", body);
+        }
+        ft
+    }
+
+    fn select(&self, css: &str, value: i64) {
+        self.run(&format!(
+            "(e => {{ e.value = '{value}'; e.dispatchEvent(new Event('change', {{ bubbles: true }})); }})(document.querySelector('{css}'))"
+        ));
+    }
+
+    fn tick(&self, name: &str) {
+        self.xpath(&format!("//input[@aria-label='選取 {name}']"))
+            .click()
+            .unwrap();
+    }
+}
+
+/// Tagging one thing after the other: the pickers stay as they are, a double
+/// click tags once, and the keyboard reaches the panel for what is selected.
+#[test]
+fn tagging_many() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let values: Vec<String> = (0..250).map(|i| format!("t{i:03}")).collect();
+    let ft = ui.field(
+        "角色",
+        &values.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    ui.go("/browser");
+
+    // One item: a double click on a hit, and picking far down in the tree.
+    ui.row_button("作品B", "標籤").click().unwrap();
+    ui.select(".side select", ft);
+    ui.wait_count(".pick-tree .pick-item", 201);
+    ui.fill(".side input[type=search]", "t249");
+    ui.wait_count(".pick-list .pick-item", 1);
+    ui.double_click(".pick-list .pick-item");
+    let tags = "[...document.querySelectorAll('.side .chip-value')].map(e => e.textContent).join()";
+    ui.wait_text(tags, "t249");
+    ui.click_text("button", "顯示更多（還有 50 個");
+    ui.wait_count(".pick-tree .pick-item", 250);
+    let far =
+        "//ul[@class='pick-tree']//button[starts-with(@title, '套用')][starts-with(., 't240')]";
+    ui.xpath(far).focus().unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(tags, "t240,t249");
+    ui.wait_count(".pick-tree .pick-item", 250);
+    ui.wait_text("document.activeElement.textContent.split(' ')[0]", "t240");
+    ui.double_click(".side .chip-x");
+    ui.wait_text(tags, "t249");
+
+    // Several: field and text survive another tick and a tag.
+    ui.tick("作品A");
+    ui.see("已選 1 項");
+    ui.select(".side select", ft);
+    ui.wait_count(".pick-tree .pick-item", 201);
+    ui.fill(".side input[type=search]", "t00");
+    ui.tick("作品B");
+    ui.see("已選 2 項");
+    ui.wait_count(".pick-list .pick-item", 11); // t000..t009, and to add t00
+    ui.xpath("//ul[@class='pick-list']//button[contains(., 't007')]")
+        .click()
+        .unwrap();
+    ui.xpath(
+        "//section[contains(., '批次移除')]//span[contains(@class, 'chip')][contains(., 't007')]",
+    );
+    ui.wait_count(".pick-tree .pick-item", 201);
+    ui.xpath("//button[normalize-space(.)='批次標籤']")
+        .focus()
+        .unwrap();
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(FOCUS, "已選項目的標籤");
+
+    // The next value moves up to where the first one was.
+    ui.go("/search");
+    ui.wait_count(".facet-item", 2);
+    ui.double_click(".facet-item");
+    ui.wait_count(".filter", 1);
+    ui.wait_count(".facet-item", 1);
+
+    // More conditions than the server takes.
+    let filters = (0..21).map(|i| {
+        let value = i + 1;
+        format!("filters[{i}][field_type_id]={ft}&filters[{i}][field_value_id]={value}")
+    });
+    let filters: Vec<String> = filters.collect();
+    ui.go(&format!("/search?{}", filters.join("&")));
+    ui.see("條件最多 20 個");
+    ui.wait_count(".filter", 21);
+}
+
+/// "Back" leads to the place in the list one came from; a click starts at the
+/// top.
+#[test]
+fn back_to_the_same_place() {
+    let Some(server) = start_server() else { return };
+    for i in 0..400 {
+        std::fs::create_dir_all(server.library.join(format!("Many/d{i:03}"))).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.go("/browser");
+    ui.open("Many");
+    ui.click_text("button", "顯示更多（還有 100 項）");
+    ui.wait_count(".row-item", 400);
+    let top = "String(document.querySelector('.listing').scrollTop)";
+    ui.run("document.querySelector('.listing').scrollTop = 14000");
+    ui.wait_text(top, "14000");
+    ui.open("d360");
+    ui.see("此資料夾是空的");
+    ui.wait_text(top, "0");
+    ui.run("history.back()");
+    ui.wait_count(".row-item", 400);
+    ui.wait_text(top, "14000");
+
+    // Also from another page, and with the list narrowed.
+    ui.fill(".list-filter", "d3");
+    ui.wait_count(".row-item", 100);
+    ui.run("document.querySelector('.listing').scrollTop = 900");
+    ui.wait_text(top, "900");
+    ui.nav("/tags");
+    ui.see("分類管理");
+    ui.run("history.back()");
+    ui.wait_count(".row-item", 100);
+    ui.wait_text(top, "900");
+    ui.wait_text("document.querySelector('.list-filter').value", "d3");
+
+    ui.click_text("button", "根目錄");
+    ui.wait_count(".row-item", 3);
+    ui.wait_text("document.querySelector('.list-filter').value", "");
+    ui.open("Many");
+    ui.wait_count(".row-item", 300);
+    ui.wait_text(top, "0");
+}
+
+/// The right to tag is that on the item, not that on the folder it is in.
+#[test]
+fn tagging_one_delegated_folder() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let bob = ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "bob", "password": "bob-pass-1"}),
+    );
+    ui.field("作品", &["測試作品"]);
+    for (path, grant) in [
+        ("", serde_json::json!({"read": true})),
+        ("作品A", serde_json::json!({"write_meta": true})),
+    ] {
+        ui.api(
+            "POST",
+            "/api/permissions",
+            serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+                "resource_type": "file", "storage_id": st["id"], "path": path, "grant": grant}),
+        );
+    }
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+
+    ui.row_button("作品B", "標籤").click().unwrap();
+    ui.see("尚無標籤");
+    assert_eq!(ui.count(".picker"), 0);
+    ui.row_button("作品A", "標籤").click().unwrap();
+    ui.fill(".side input[type=search]", "測試作");
+    ui.xpath("//button[contains(@class,'pick-item')][contains(., '測試作品')]")
+        .click()
+        .unwrap();
+    ui.see("已套用");
+
+    ui.tick("作品A");
+    ui.see("批次套用");
+    ui.wait_count(".side section:not([hidden])", 2);
+    ui.tick("作品B");
+    ui.see("您沒有「編輯標籤」權限：作品B");
+    ui.wait_count(".side section:not([hidden])", 0);
+}
+
+impl Ui {
+    /// A button on the card with this heading.
+    fn card_button(&self, heading: &str, text: &str) -> headless_chrome::Element<'_> {
+        self.xpath(&format!(
+            "//div[contains(@class,'card')][.//h2[contains(., '{heading}')]]//button[contains(., '{text}')]"
+        ))
+    }
+}
+
+/// Changing one member or user leaves alone what was chosen or typed for
+/// another, and a list that could not be read is not shown as empty.
+#[test]
+fn choices_survive_other_changes() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let [alice, _, carol] = ["alice", "bob", "carol"].map(|name| {
+        let user = ui.api(
+            "POST",
+            "/api/users",
+            serde_json::json!({"username": name, "email": "", "password": "some-pass-1"}),
+        );
+        user["id"].as_i64().expect("user")
+    });
+    let group = ui.api("POST", "/api/groups", serde_json::json!({"name": "編輯組"}));
+    let members = format!("/api/groups/{}/members", group["id"]);
+    ui.api("POST", &members, serde_json::json!({"user_id": alice}));
+
+    ui.go("/admin?tab=groups");
+    ui.click_text("button", "編輯組");
+    let chosen = "document.querySelector('select').selectedOptions[0].textContent";
+    let choose = |id: i64| {
+        ui.wait_count(&format!("option[value='{id}']"), 1);
+        ui.run(&format!(
+            "(e => {{ e.value = {id}; e.dispatchEvent(new Event('change', {{ bubbles: true }})) }})(document.querySelector('select'))"
+        ));
+    };
+    ui.xpath("//button[@aria-label='將 alice 移出群組']");
+    choose(carol);
+    ui.xpath("//button[@aria-label='將 alice 移出群組']")
+        .click()
+        .unwrap();
+    ui.see("尚無成員");
+    ui.wait_count(&format!("option[value='{alice}']"), 1);
+    assert_eq!(ui.text_of(chosen), "carol");
+    ui.click_text("button", "加入");
+    ui.xpath("//button[@aria-label='將 carol 移出群組']");
+    ui.wait_text(chosen, "— 加入使用者 —");
+    let now = ui.api("GET", &members, Value::Null);
+    assert_eq!(now.as_array().unwrap().len(), 1, "{now}");
+    assert_eq!(now[0]["username"], "carol");
+
+    ui.go("/admin?tab=groups");
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.endsWith('/members')
+           ? Promise.resolve(new Response('', { status: 500 })) : answer(r)",
+    );
+    ui.click_text("button", "編輯組");
+    ui.wait_count(".chips .error", 1);
+    ui.wait_count(".chips .hint", 0);
+
+    ui.go("/admin?tab=users");
+    ui.xpath("//tr[contains(., 'bob')]//button[normalize-space(.)='重設密碼']")
+        .click()
+        .unwrap();
+    ui.fill("td input[type=password]", "half-typed");
+    ui.xpath("//tr[contains(., 'carol')]//button[normalize-space(.)='停用']")
+        .click()
+        .unwrap();
+    ui.xpath("//tr[contains(., 'carol')]//button[normalize-space(.)='啟用']");
+    ui.wait_text(
+        "document.querySelector('td input[type=password]')?.value ?? 'gone'",
+        "half-typed",
+    );
+}
+
+/// A scan that ends leaves the open settings alone; closing them drops what
+/// was typed.
+#[test]
+fn storage_settings_survive_a_scan() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let root = server.library.to_str().unwrap();
+    for name in ["first", "second"] {
+        ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": root}),
+        );
+    }
+
+    ui.go("/admin?tab=storages");
+    ui.card_button("first", "設定").click().unwrap();
+    ui.answer("根目錄", "/half/typed");
+    ui.answer("最大深度", "5");
+    let typed = "[...document.querySelectorAll('form input:is([placeholder], [type=number])')].map(e => e.value).join()";
+    for name in ["second", "first"] {
+        ui.card_button(name, "⟳ 掃描").click().unwrap();
+        ui.xpath(&format!(
+            "//div[contains(@class,'card')][.//h2[contains(., '{name}')]]/p[contains(., '上次完整掃描：2')]"
+        ));
+        assert_eq!(ui.text_of(typed), "/half/typed,5", "after scanning {name}");
+    }
+    ui.click_text("button", "取消");
+    ui.wait_count("form", 0);
+    ui.card_button("first", "設定").click().unwrap();
+    ui.wait_text(typed, &format!("{root},"));
+    ui.answer("最大深度", "5");
+    ui.card_button("first", "儲存").click().unwrap();
+    ui.see("深度 ≤ 5");
+    ui.wait_count("form", 0);
+
+    // The form for a new one starts empty each time, and its scan is followed.
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.answer("名稱", "third");
+    ui.answer("根目錄", root);
+    ui.click_text("button", "新增並掃描");
+    ui.xpath("//h2[contains(., 'third')]");
+    ui.wait_count("form", 0);
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.wait_text(typed, ",");
+    assert_eq!(ui.text_of("document.querySelector('form input').value"), "");
+}
+
+/// Clearing one missing item keeps the path being typed for another.
+#[test]
+fn missing_items_keep_input() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let scan = || {
+        ui.go("/admin?tab=storages");
+        ui.card_button("lib", "⟳ 掃描").click().unwrap();
+        ui.see("掃描完成");
+    };
+    scan();
+    for f in ["作品A/角色甲/02.png", "作品B/cover.png"] {
+        std::fs::remove_file(server.library.join(f)).unwrap();
+    }
+    scan();
+    ui.go(&format!("/missing?s={}", st["id"]));
+    ui.wait_count("td input", 2);
+    ui.run(
+        "(e => { e.value = '作品A/new.png'; e.dispatchEvent(new Event('input', { bubbles: true })) })(document.querySelectorAll('td input')[1])",
+    );
+    ui.xpath("//tr[contains(., '02.png')]//button[normalize-space(.)='清除']")
+        .click()
+        .unwrap();
+    ui.wait_count("td input", 1);
+    ui.see("共 1 項");
+    assert_eq!(
+        ui.text_of("document.querySelector('td input').value"),
+        "作品A/new.png"
+    );
+
+    // A folder goes with what was in it, once it is said how much that is.
+    let topic = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "主題"}),
+    );
+    let value = ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": topic["id"], "value": "舊"}),
+    );
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({
+            "targets": [{"storage_id": st["id"], "path": "作品A/角色乙/01.png"}],
+            "apply": [{"field_type_id": topic["id"], "field_value_id": value["id"]}],
+        }),
+    );
+    std::fs::remove_dir_all(server.library.join("作品A")).unwrap();
+    scan();
+    ui.go(&format!("/missing?s={}", st["id"]));
+    ui.see("共 7 項");
+    let row = "//tr[contains(., '作品A/') and contains(., '裡面的項目有標籤')][1]";
+    ui.xpath(&format!("{row}//button[normalize-space(.)='清除']"))
+        .click()
+        .unwrap();
+    ui.see("裡面的 5 項紀錄會一起清除");
+    ui.see("共 7 項");
+    ui.click_text("button", "確定清除");
+    ui.see("已清除 6 筆紀錄");
+    ui.see("共 1 項");
+    ui.see("作品B/cover.png");
+}
+
+/// A rule stays behind when its folder is renamed on disk, and the page of the
+/// missing items says so. Who may not mend that is not offered to.
+#[test]
+fn rules_left_behind() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let bob = ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "bob", "password": "bob-pass-1"}),
+    );
+    for (kind, path, deny) in [
+        ("storage", None, false),
+        ("file", Some("作品B/"), true),
+        ("file", Some("作品A/角色甲/"), false),
+    ] {
+        ui.api(
+            "POST",
+            "/api/permissions",
+            serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+                "resource_type": kind, "resource_id": st["id"], "storage_id": st["id"], "path": path,
+                "grant": {"read": true}, "is_deny": deny}),
+        );
+    }
+    let scan = || {
+        ui.go("/admin?tab=storages");
+        ui.card_button("lib", "⟳ 掃描").click().unwrap();
+        ui.see("掃描完成");
+    };
+    scan();
+    for (from, to) in [("作品B", "作品C"), ("作品A/角色甲", "作品A/角色丙")] {
+        std::fs::rename(server.library.join(from), server.library.join(to)).unwrap();
+    }
+    scan();
+    ui.go("/admin?tab=perms");
+    ui.see("檢查有效權限");
+    let path = "input[aria-label=路徑]";
+    ui.wait_count(&format!("{path}:disabled"), 1);
+    ui.run("(s => { s.value = s.options[1].value; s.dispatchEvent(new Event('change', { bubbles: true })) })(document.querySelector('select[aria-label=範圍]'))");
+    ui.wait_count(&format!("{path}:enabled"), 1);
+    let missing = format!("/missing?s={}", st["id"]);
+    ui.go(&missing);
+    ui.see("1 條權限，尚未用在新位置");
+    ui.see("按「對應」把它們接到新位置");
+    assert!(ui.count("td.actions button") > 0);
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+    ui.xpath("//nav//a[contains(., 'bob')]");
+    ui.go(&missing);
+    ui.see("請聯絡管理員");
+    ui.see("作品A/角色甲/");
+    assert_eq!(ui.count("td.actions, .page button"), 0);
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/browser");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "wrong");
+    for _ in 0..6 {
+        ui.click_text("button", "登入");
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    ui.see("已暫時鎖定");
+}
+
+/// Pictures of a folder that was left are no longer loaded: the next one would
+/// wait for them.
+#[test]
+fn a_left_folder_loads_no_more() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let folder = "%E4%BD%9C%E5%93%81A%2F%E8%A7%92%E8%89%B2%E7%94%B2%2F"; // 作品A/角色甲/
+    ui.go(&format!("/browser?s={}&p={folder}", st["id"]));
+    ui.wait_count(".row-item img[src]", 2);
+    ui.run("window.left = document.querySelector('.row-item img')");
+    ui.click_text("button", "根目錄");
+    ui.see("作品B");
+    let left = "`${window.left.isConnected} ${window.left.hasAttribute('src')}`";
+    assert_eq!(ui.text_of(left), "false false");
+}
+
+/// The device list follows a password change, and a tag is not offered for
+/// deletion before it is known what that would remove.
+#[test]
+fn devices_after_password_change_and_unknown_impact() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.wait_count("input[autocomplete=username][autocapitalize=none]", 1);
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/auth/login",
+        serde_json::json!({"username": "admin", "password": ADMIN_PASS}),
+    );
+    ui.go("/account");
+    ui.wait_count("tbody tr", 2);
+    ui.answer("目前密碼", ADMIN_PASS);
+    ui.answer("新密碼", "e2e-admin-pass-2");
+    ui.answer("再輸入一次", "e2e-admin-pass-2");
+    ui.click_text("button", "更新密碼");
+    ui.wait_count("tbody tr", 1);
+    ui.see("目前這台");
+
+    let ft = ui.api(
+        "POST",
+        "/api/field-types",
+        serde_json::json!({"name": "角色", "allow_multi": true}),
+    );
+    ui.api(
+        "POST",
+        "/api/field-values",
+        serde_json::json!({"field_type_id": ft["id"], "value": "陳"}),
+    );
+    ui.go(&format!("/tags?ft={}", ft["id"]));
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('dry_run')
+           ? Promise.resolve(new Response('', { status: 500 })) : answer(r)",
+    );
+    let delete = || {
+        ui.xpath("//button[@aria-label='刪除：陳']")
+            .click()
+            .unwrap();
+    };
+    delete();
+    ui.wait_count(".node-action .error", 1);
+    ui.wait_count(".node-action .btn.danger", 0);
+    delete();
+    ui.run("window.fetch = answer");
+    delete();
+    ui.see("將刪除 1 個值");
+    ui.click_text("button", "確定刪除");
+    ui.wait_count(".tree-row", 0);
+}
+
+/// The address is that of the page shown, also when a link leads where "back"
+/// had led before: closing a preview there stays there.
+#[test]
+fn address_after_back_and_forward() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let at = |place: &str, title: &str| {
+        ui.wait_text(
+            "decodeURIComponent(location.pathname + location.search)",
+            place,
+        );
+        ui.wait_text("document.title", &format!("{title} · FileTag"));
+    };
+    ui.go("/browser");
+    ui.open("作品A");
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.open("角色甲");
+    at("/browser?s=1&p=作品A/角色甲/", "角色甲");
+    ui.run("history.back()");
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.run("history.forward()");
+    at("/browser?s=1&p=作品A/角色甲/", "角色甲");
+    ui.xpath("//nav[@class='crumbs']//button[.='作品A']")
+        .click()
+        .unwrap();
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.row_button("readme.txt", "預覽").click().unwrap();
+    ui.see("<b>not html</b>");
+    ui.tab.press_key("Escape").unwrap();
+    ui.wait_count(".drawer", 0);
+    ui.wait_text("history.state ?? ''", "");
+    at("/browser?s=1&p=作品A/", "作品A");
+    ui.run("history.back()");
+    at("/browser?s=1&p=作品A/角色甲/", "角色甲");
+
+    // Between pages as well.
+    ui.nav("/tags");
+    ui.nav("/account");
+    at("/account", "我的帳號");
+    ui.run("history.back()");
+    at("/tags", "分類管理");
+    ui.run("history.forward()");
+    at("/account", "我的帳號");
+    ui.nav("/tags");
+    at("/tags", "分類管理");
+}
+
+/// The value chosen to merge into stays chosen when others are added, and the
+/// form for a new field opens more than once.
+#[test]
+fn merging_into_the_value_shown() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let ft = ui.field("角色", &["b", "c", "m"]);
+    ui.go(&format!("/tags?ft={ft}"));
+    ui.xpath("//button[@aria-label='合併到…：c']")
+        .click()
+        .unwrap();
+    let tree = ui.api("GET", &format!("/api/field-types/{ft}/tree"), Value::Null);
+    let m = tree.as_array().unwrap().iter().find(|v| v["value"] == "m");
+    ui.wait_count(".node-action option", 3);
+    ui.select(".node-action select", m.unwrap()["id"].as_i64().unwrap());
+    let chosen = "document.querySelector('.node-action select').selectedOptions[0].textContent";
+    ui.wait_text(chosen, "m");
+    for (i, added) in ["a", "d", "z"].into_iter().enumerate() {
+        ui.fill("input[placeholder^='新增最上層']", added);
+        ui.xpath("//button[.='新增']").click().unwrap();
+        ui.wait_count(".node-action option", 4 + i);
+        assert_eq!(ui.text_of(chosen), "m", "after adding {added}");
+    }
+    ui.xpath("//button[.='合併']").click().unwrap();
+    ui.see("已合併");
+    ui.xpath("//div[contains(@class,'tree-row')][.//span[.='m']][.//span[.='別名 1']]");
+
+    for _ in 0..2 {
+        ui.wait_count(".tags-side form", 0);
+        ui.click_text("button", "＋ 新增");
+        ui.wait_text("document.activeElement.placeholder", "欄位名稱（如：角色）");
+        ui.click_text("button", "取消");
+        ui.wait_text("document.activeElement.textContent", "＋ 新增");
+    }
+}
+
+/// "Back" leads to as many results as were loaded and to the place among them;
+/// another search starts at the top.
+#[test]
+fn back_to_the_same_results() {
+    let Some(server) = start_server() else { return };
+    let folders: Vec<String> = (0..150).map(|i| format!("Many/d{i:03}/")).collect();
+    for f in &folders {
+        std::fs::create_dir_all(server.library.join(f)).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let ft = ui.field("角色", &["a", "b"]);
+    let targets: Vec<_> = (folders.iter())
+        .map(|f| serde_json::json!({"storage_id": st["id"], "path": f}))
+        .collect();
+    let apply = [1, 2].map(|v| serde_json::json!({"field_type_id": ft, "field_value_id": v}));
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": targets, "apply": apply}),
+    );
+
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 390, "height": 844, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    // On a phone the page scrolls as a whole.
+    for scrolls in [".results", ".search"] {
+        if scrolls == ".search" {
+            ui.tab.call_method(phone.clone()).unwrap();
+        }
+        let top = format!("String(document.querySelector('{scrolls}').scrollTop)");
+        let scroll = |y: u32| {
+            ui.run(&format!(
+                "document.querySelector('{scrolls}').scrollTop = {y}"
+            ));
+            ui.wait_text(&top, &y.to_string());
+            // The page hears of it with the next frame.
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        ui.go(&format!(
+            "/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]=1"
+        ));
+        ui.wait_count(".result", 60);
+        ui.click_text("button", "載入更多");
+        ui.wait_count(".result", 120);
+        scroll(4000);
+        ui.run("document.querySelectorAll('.card-name')[100].click()");
+        ui.see("此資料夾是空的");
+        ui.run("history.back()");
+        ui.wait_count(".result", 120);
+        ui.wait_text(&top, "4000");
+        ui.see("120 項以上");
+
+        // From one search to the next.
+        ui.run("document.querySelector('.result .chip-link[href*=\"value_id%5D=2\"]').click()");
+        ui.wait_count(".result", 60);
+        ui.wait_text(&top, "0");
+        ui.run("history.back()");
+        ui.wait_count(".result", 120);
+        ui.wait_text(&top, "4000");
+    }
+}
+
+/// What a click takes away hands the focus to its neighbour, and a file that
+/// is gone from the disk does not stay selected.
+#[test]
+fn the_focus_moves_on() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.field("角色", &["a", "b"]);
+    for name in ["alice", "bob"] {
+        ui.api(
+            "POST",
+            "/api/users",
+            serde_json::json!({"username": name, "password": "some-pass-1"}),
+        );
+    }
+    let press = |button: &str| {
+        ui.xpath(button).focus().unwrap();
+        ui.tab.press_key("Enter").unwrap();
+    };
+
+    // Tags.
+    ui.go("/browser");
+    press("//button[@aria-label='作品A 的標籤']");
+    for (n, tag) in ["a", "b"].into_iter().enumerate() {
+        ui.fill(".side input[type=search]", tag);
+        press(&format!(
+            "//ul[@class='pick-list']//button[contains(., '{tag}')]"
+        ));
+        ui.wait_count(".side .chip-x", n + 1);
+        ui.wait_text("document.activeElement.type", "search");
+    }
+    press("//aside//button[@aria-label='移除 b']");
+    ui.wait_count(".side .chip-x", 1);
+    ui.wait_text("document.activeElement.ariaLabel", "移除 a");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text("document.activeElement.ariaLabel", "項目的標籤");
+
+    // Two are selected, and one of them goes.
+    ui.tick("作品A");
+    ui.tick("作品B");
+    ui.see("已選 2 項");
+    std::fs::remove_dir_all(server.library.join("作品B")).unwrap();
+    for (tag, answer) in [("a", "找不到該路徑"), ("b", "已為 1 個項目套用「b」")] {
+        ui.fill(".side input[type=search]", tag);
+        press(&format!(
+            "//ul[@class='pick-list']//button[contains(., '{tag}')]"
+        ));
+        ui.see(answer);
+        ui.wait_text(
+            "document.querySelector('.side h2').textContent",
+            "已選 1 項",
+        );
+    }
+
+    // Conditions.
+    ui.go("/search");
+    press("//button[contains(@class, 'facet-item')]");
+    ui.wait_count(".filter", 1);
+    ui.wait_text("document.activeElement.textContent", "縮小範圍");
+
+    // Users.
+    ui.go("/admin?tab=users");
+    let row = "document.activeElement.textContent
+        + ' ' + document.activeElement.closest('tr')?.querySelector('b').textContent";
+    let of_bob = |text: &str| format!("//tr[contains(., 'bob')]//button[.='{text}']");
+    press(&of_bob("刪除"));
+    ui.wait_text(row, "取消 bob");
+    ui.tab.press_key("Enter").unwrap();
+    ui.wait_text(row, "刪除 bob");
+    press(&of_bob("刪除"));
+    press(&of_bob("確定刪除"));
+    ui.wait_count("tbody tr", 2);
+    ui.wait_text(row, "重設密碼 alice");
+}
+
+impl Ui {
+    /// From now on, answers to requests that match take a second and a half.
+    fn slow(&self, requests: &str) {
+        self.run(&format!(
+            "window.answer ??= fetch;
+             window.fetch = r => {requests}.test(r.method + ' ' + r.url)
+                 ? new Promise(done => setTimeout(done, 1500)).then(() => answer(r)) : answer(r)"
+        ));
+    }
+}
+
+/// An answer that comes late says nothing about what is asked by then, and does
+/// nothing to a page that is gone.
+#[test]
+fn late_answers() {
+    let Some(server) = start_server() else { return };
+    for i in 0..300 {
+        std::fs::create_dir_all(server.library.join(format!("Many/d{i:03}"))).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.api(
+        "POST",
+        "/api/users",
+        serde_json::json!({"username": "alice", "password": "some-pass-1"}),
+    );
+    let ft = ui.field("角色", &["b", "c"]);
+    let apply = serde_json::json!([{"field_type_id": ft, "field_value_id": 1}]);
+    let targets: Vec<_> = (0..60)
+        .map(|i| serde_json::json!({"storage_id": st["id"], "path": format!("Many/d{i:03}/")}))
+        .collect();
+    ui.api(
+        "POST",
+        "/api/tags/batch",
+        serde_json::json!({"targets": targets, "apply": apply}),
+    );
+    let late = || std::thread::sleep(Duration::from_millis(1700));
+
+    // Another user's rights.
+    ui.go("/admin?tab=perms");
+    let of_user = |id: i64| {
+        ui.wait_count(
+            &format!("select[aria-label=使用者] option[value='{id}']"),
+            1,
+        );
+        ui.select("select[aria-label=使用者]", id);
+    };
+    ui.slow("/user_id=1/");
+    of_user(1);
+    ui.xpath("//button[.='檢查']").click().unwrap();
+    of_user(2);
+    late();
+    assert_eq!(ui.count("form .badge"), 0, "the answer about admin");
+    ui.xpath("//button[.='檢查']").click().unwrap();
+    ui.wait_count("form .badge.deny", 6);
+
+    // The form of another line, and the next of several names.
+    ui.go(&format!("/tags?ft={ft}"));
+    ui.slow("/PUT|POST/");
+    ui.xpath("//button[@aria-label='重新命名：b']")
+        .click()
+        .unwrap();
+    ui.fill(".node-action input", "bx");
+    ui.click_text("button", "確定");
+    ui.xpath("//button[@aria-label='新增子值：c']")
+        .click()
+        .unwrap();
+    ui.fill(".node-action input", "c1");
+    ui.see("bx");
+    let typed = "document.querySelector('.node-action input')?.value ?? 'closed'";
+    ui.wait_text(typed, "c1");
+    ui.click_text("button", "確定");
+    ui.fill(".node-action input", "c2");
+    ui.wait_count(".tree-row", 3);
+    ui.wait_text(typed, "c2");
+
+    // Pages that are gone.
+    let failures = "(window.failures ?? ['none are recorded']).join()";
+    let record = || {
+        ui.run("window.failures = []; addEventListener('error', e => failures.push(e.message))");
+    };
+    ui.go("/browser?s=1&p=Many/");
+    ui.wait_count(".row-item", 300);
+    record();
+    ui.row_button("d000", "標籤").click().unwrap();
+    ui.select(".side select", ft);
+    ui.fill(".side input[type=search]", "new");
+    ui.xpath("//button[contains(., '＋ 在「角色」新增「new」')]");
+    ui.slow("/POST/");
+    ui.run("document.querySelector('.pick-item.create').click()");
+    ui.nav("/tags");
+    late();
+    assert_eq!(ui.text_of(failures), "", "after adding a value");
+
+    let search = format!("/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]=1");
+    for (page, list, shown) in [
+        ("/browser?s=1&p=Many/", ".listing", ".row-item"),
+        (&search, ".results", ".result"),
+    ] {
+        ui.go(page);
+        ui.wait_count(shown, if shown == ".result" { 60 } else { 300 });
+        record();
+        ui.run(&format!("document.querySelector('{list}').scrollTop = 500"));
+        std::thread::sleep(Duration::from_millis(100));
+        ui.nav("/account");
+        ui.see("變更密碼");
+        // Drawing is slow, and the next click comes before.
+        ui.run(
+            "window.draw ??= requestAnimationFrame;
+             window.requestAnimationFrame = f => setTimeout(() => draw(f), 700);
+             history.back()",
+        );
+        ui.wait_count(shown, if shown == ".result" { 60 } else { 300 });
+        ui.nav("/account");
+        ui.see("變更密碼");
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(ui.text_of(failures), "", "after leaving {page}");
+    }
+}
+
+/// What is chosen while an answer is on its way stays chosen, and what was
+/// asked for is done to what was chosen then.
+#[test]
+fn choices_made_before_the_answer() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let lib = serde_json::json!({"name": "lib", "root_path": server.library});
+    let st = ui.api("POST", "/api/storages", lib)["id"].clone();
+    let user = serde_json::json!({"username": "alice", "password": "some-pass-1"});
+    ui.api("POST", "/api/users", user);
+    for name in ["甲組", "乙組"] {
+        ui.api("POST", "/api/groups", serde_json::json!({ "name": name }));
+    }
+    let ft = ui.field("角色", &["b"]);
+    let late = || std::thread::sleep(Duration::from_millis(1700));
+
+    // A new value goes to the items that were selected when it was added.
+    ui.go("/browser");
+    ui.tick("作品A");
+    ui.select(".side select", ft);
+    ui.fill(".side input[type=search]", "new");
+    ui.xpath("//button[contains(., '＋ 在「角色」新增「new」')]");
+    ui.slow("/POST .*field-values/");
+    ui.run("document.querySelector('.pick-item.create').click()");
+    ui.tick("作品B");
+    ui.tick("作品A");
+    ui.see("已選 1 項");
+    ui.see("已為 1 個項目套用「new」");
+    let tags = |path: &str| {
+        let url = format!("/api/storages/{st}/tags?path={path}");
+        ui.api("GET", &url, Value::Null).to_string()
+    };
+    assert!(tags("作品A").contains("new"), "{}", tags("作品A"));
+    assert!(!tags("作品B").contains("new"), "{}", tags("作品B"));
+
+    // A new group, and a new field, while looking at another one.
+    let active =
+        "document.querySelector('.field-item.active')?.innerText.trim().split('\\n')[0] ?? ''";
+    ui.go("/admin?tab=groups");
+    ui.wait_count(".field-item", 2);
+    ui.slow("/POST/");
+    ui.fill("input[placeholder='新群組名稱']", "丙組");
+    ui.click_text("button", "新增");
+    ui.click_text("button", "乙組");
+    ui.wait_count(".field-item", 3);
+    late();
+    ui.wait_text(active, "乙組");
+
+    ui.go("/tags");
+    ui.wait_count(".field-item", 1);
+    let add_field = |name: &str| {
+        ui.click_text("button", "＋ 新增");
+        ui.fill("input[aria-label=欄位名稱]", name);
+        ui.click_text("button", "建立");
+    };
+    // Two in a row: the list with the first alone arrives last.
+    ui.run(
+        "window.answer ??= fetch; let first = true;
+         window.fetch = async r => {
+             const a = await answer(r);
+             if (r.url.endsWith('/field-types') && r.method === 'GET' && first) {
+                 first = false;
+                 await new Promise(done => window.release = done);
+             }
+             return a;
+         }",
+    );
+    for (name, n) in [("作品", 1), ("場景", 3)] {
+        add_field(name);
+        ui.wait_count(".tags-side form", 0);
+        ui.wait_count(".field-item", n);
+    }
+    ui.run("release()");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ui.count(".field-item"), 3);
+    ui.slow("/POST/");
+    add_field("畫師");
+    ui.click_text("button", "角色");
+    ui.wait_count(".field-item", 4);
+    late();
+    ui.wait_text(active, "角色");
+
+    // A password that was reset closes only its own question.
+    ui.go("/admin?tab=users");
+    let of_alice = |button: &str| {
+        let css = format!("//tr[contains(., 'alice')]//button[.='{button}']");
+        ui.xpath(&css).click().unwrap();
+    };
+    ui.slow("/PUT/");
+    of_alice("重設密碼");
+    ui.fill("td.actions input", "other-pass-1");
+    of_alice("確定");
+    of_alice("取消");
+    of_alice("刪除");
+    ui.see("已重設密碼");
+    late();
+    ui.see("刪除後無法復原");
+}
+
+impl Ui {
+    /// From now on, requests that match fail; none do if this never matches.
+    fn fail(&self, requests: &str) {
+        self.run(&format!(
+            "window.answer ??= fetch;
+             window.fetch = r => {requests}.test(r.method + ' ' + r.url)
+                 ? Promise.resolve(new Response('', {{ status: 500 }})) : answer(r)"
+        ));
+    }
+
+    fn click(&self, xpath: &str) {
+        self.xpath(xpath).click().unwrap();
+    }
+}
+
+const NONE: &str = "/^$/";
+
+/// What was in a folder is there as soon as the folder is relinked, though no
+/// scan has been at its new place; and a name may begin with a space.
+#[test]
+fn relinked_items_are_there() {
+    let Some(server) = start_server() else { return };
+    let lib = &server.library;
+    std::fs::create_dir_all(lib.join("W/Alb")).unwrap();
+    std::fs::create_dir(lib.join("V")).unwrap();
+    for i in 0..300 {
+        std::fs::write(lib.join(format!("W/Alb/p{i}.txt")), b"x").unwrap();
+    }
+    std::fs::write(lib.join("only.txt"), b"one of its kind").unwrap();
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": lib}),
+    );
+    let sid = st["id"].as_i64().expect("storage");
+    let scan = |path: &str| {
+        let url = format!("/api/storages/{sid}");
+        let body = serde_json::json!({ "path": path });
+        ui.api("POST", &format!("{url}/scan"), body);
+        while ui.api("GET", &format!("{url}/status"), Value::Null)["state"] == "scanning" {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    scan("");
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    scan("W/");
+    ui.go(&format!("/missing?s={sid}"));
+    ui.see("共 301 項");
+    ui.fill("td input", "V/Album/");
+    ui.click("//tr[contains(., 'W/Alb/')][1]//button[.='對應']");
+    ui.see("已對應到 V/Album/（301 筆紀錄）");
+    ui.see("沒有遺失的項目");
+
+    std::fs::create_dir(lib.join(" new")).unwrap();
+    std::fs::rename(lib.join("only.txt"), lib.join(" new/only.txt")).unwrap();
+    scan("");
+    ui.go(&format!("/missing?s={sid}"));
+    ui.see("可能搬到 new/only.txt");
+    ui.click("//button[.='對應']");
+    ui.see("沒有遺失的項目");
+}
+
+/// A request that gets lost does not end the scan, nor is every reason why
+/// there is no scan the same.
+#[test]
+fn a_scan_is_followed_to_its_end() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    ui.go("/admin?tab=storages");
+    // What the server says is going on, one after the other; then the truth.
+    let states = |list: &str| {
+        ui.run(&format!(
+            "window.answer ??= fetch; window.states = [{list}];
+             window.fetch = r => {{
+                 if (!r.url.endsWith('/status') || !states.length) return answer(r);
+                 const state = states.shift();
+                 return state ? Promise.resolve(Response.json({{ state, processed: 7 }}))
+                     : Promise.reject(new TypeError());
+             }}"
+        ));
+    };
+    states("'scanning', null, 'scanning'");
+    ui.card_button("lib", "⟳ 掃描").click().unwrap();
+    ui.see("掃描完成");
+    assert_eq!(ui.text_of("String(states.length)"), "0");
+    states("'scanning', null, 'idle'");
+    ui.card_button("lib", "⟳ 掃描").click().unwrap();
+    ui.see("掃描中斷了");
+    ui.card_button("lib", "⟳ 掃描");
+
+    std::fs::rename(&server.library, server.library.with_extension("away")).unwrap();
+    ui.card_button("lib", "⟳ 掃描").click().unwrap();
+    ui.see("找不到這個儲存空間的根目錄");
+}
+
+/// Lists that are cut say so, and those that could not be read do not look
+/// empty.
+#[test]
+fn cut_and_unread_lists_say_so() {
+    let Some(server) = start_server() else { return };
+    std::fs::create_dir_all(server.library.join("Many")).unwrap();
+    for i in 0..5000 {
+        std::fs::write(server.library.join(format!("Many/{i}")), b"").unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let names: Vec<String> = (1..=31).map(|i| format!("Chapter {i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let ft = ui.field("章節", &names);
+
+    ui.go("/browser");
+    ui.row_button("Many", "標籤").click().unwrap();
+    let more = "還有更多，請輸入更完整的關鍵字";
+    let looks = |field: &str| {
+        ui.fill(field, "chapter");
+        ui.wait_count(".pick-item", 30);
+        ui.see(more);
+        ui.fill(field, "chapter 0");
+        ui.wait_count(".pick-item", 9);
+        assert!(!ui.text_of("document.body.innerText").contains(more));
+    };
+    looks(".side input[type=search]");
+    ui.go("/search");
+    looks("input[aria-label=找標籤]");
+
+    let of_many = serde_json::json!({
+        "targets": [{"storage_id": st["id"], "path": "Many/"}],
+        "apply": [{"field_type_id": ft, "field_value_id": 1}],
+    });
+    ui.api("POST", "/api/tags/batch", of_many);
+    ui.go("/admin?tab=storages");
+    ui.card_button("lib", "⟳ 掃描").click().unwrap();
+    ui.see("掃描完成");
+    let found = format!("/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]=1");
+    ui.go(&format!("{found}&inherit=1"));
+    ui.see("只統計前 5000 項");
+    ui.go(&found);
+    ui.see("1 項");
+    ui.wait_count(".facets .hint", 0);
+
+    // Aliases.
+    let alias = serde_json::json!({"alias": "第一章"});
+    ui.api("POST", "/api/field-values/1/aliases", alias);
+    ui.go(&format!("/tags?ft={ft}"));
+    ui.fail("/aliases/");
+    ui.click("//button[@aria-label='別名：Chapter 01']");
+    ui.wait_count(".node-action .error", 1);
+    ui.fail(NONE);
+
+    // Storages, in three places.
+    let choices = |label: &str| format!("select[aria-label={label}] option");
+    ui.fail("/storages$/");
+    ui.nav("/search");
+    ui.wait_count(".search-side .error", 1);
+    ui.wait_count(&choices("儲存空間"), 0);
+    ui.fail(NONE);
+    ui.click("//span[@class='error']/button[.='重試']");
+    ui.wait_count(&choices("儲存空間"), 2);
+    ui.wait_count(".search-side .error", 0);
+    ui.go("/admin?tab=users");
+    ui.fail("/storages$/");
+    ui.run("document.querySelector(\".tabs a[href$='perms']\").click()");
+    ui.wait_count("form .error", 2);
+    ui.fail(NONE);
+    ui.click("//span[@class='error']/button[.='重試']");
+    ui.wait_count("form .error", 0);
+    ui.wait_count(&choices("儲存空間"), 2);
+    ui.wait_count(&choices("範圍"), 2);
+}
+
+/// The audit log says in words what is gone for good.
+#[test]
+fn the_audit_log_in_words() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let sid = st["id"].as_i64().expect("storage");
+    let ids = ui.field("角色", &["甲", "乙"]);
+    assert_eq!(ids, 1);
+    let into = serde_json::json!({"target_id": 2});
+    ui.api("POST", "/api/field-values/1/merge", into);
+    let eve = serde_json::json!({"username": "eve", "password": "some-pass-1"});
+    let eve = ui.api("POST", "/api/users", eve)["id"].clone();
+    let rule = serde_json::json!({"principal_type": "user", "principal_id": eve,
+        "grant": {"read": true}, "is_deny": true,
+        "resource_type": "file", "storage_id": sid, "path": "作品B/"});
+    ui.api("POST", "/api/permissions", rule);
+    std::fs::remove_dir_all(server.library.join("作品B")).unwrap();
+    ui.go("/admin?tab=storages");
+    ui.card_button("lib", "⟳ 掃描").click().unwrap();
+    ui.see("掃描完成");
+    ui.go(&format!("/missing?s={sid}"));
+    ui.click_text("button", "清除");
+    ui.click_text("button", "確定清除");
+    ui.see("沒有遺失的項目");
+    ui.go("/admin?tab=audit");
+    ui.see("角色：甲 → 乙");
+    ui.see("1 項：作品B/");
+    ui.see("連同 1 條權限規則：作品B/：拒絕 eve 讀取");
 }

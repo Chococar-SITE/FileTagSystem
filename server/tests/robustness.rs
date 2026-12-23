@@ -74,6 +74,64 @@ fn unreadable_folder_is_not_reported_missing() {
     assert_eq!(missing(&db), ["gone.txt"]);
 }
 
+/// What the server may not read is no empty folder, nor a damaged picture.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_may_not_be_read_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup();
+    let root = Path::new(&env.root);
+    let mode = |of: &str, m| {
+        std::fs::set_permissions(root.join(of), std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    std::fs::create_dir(root.join("shut")).unwrap();
+    std::fs::write(root.join("shut/a.txt"), b"x").unwrap();
+    std::fs::write(root.join("secret.jpg"), b"x").unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    mode("shut", 0o644);
+    mode("secret.jpg", 0o000);
+    let ignored = std::fs::read(root.join("secret.jpg")).is_ok();
+    let list = a
+        .get(&format!("/api/files?storage_id={sid}&path=shut"))
+        .await;
+    let preview = format!("/api/storages/{sid}/preview?path=secret.jpg");
+    let preview = a.get(&preview).await;
+    mode("shut", 0o755);
+    if ignored {
+        eprintln!("SKIP: running with privileges that ignore permissions");
+        return;
+    }
+    let why = json!("the server has no permission to read this");
+    for r in [list, preview] {
+        assert_eq!(
+            (r.status, &r.json()["error"]),
+            (StatusCode::FORBIDDEN, &why)
+        );
+    }
+}
+
+/// Paths may be long: a full batch of them still fits. More is refused in words.
+#[tokio::test]
+async fn a_full_batch_of_long_paths() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let batch = |n: usize, long: usize| {
+        let path = "長".repeat(long);
+        let targets = vec![json!({"storage_id": sid, "path": path}); n];
+        json!({"targets": targets, "apply": [{"field_type_id": 1, "field_value_id": 1}]})
+    };
+    let r = a.post("/api/tags/batch", batch(2000, 300)).await;
+    assert_ne!(r.json()["error"], "too much at once");
+    let r = a.post("/api/tags/batch", batch(2000, 1300)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "too much at once");
+    let nonsense = json!({"targets": vec![json!({"a": 0}); 1000], "apply": []});
+    let r = a.post("/api/tags/batch", nonsense).await;
+    assert_eq!(r.json()["error"], "invalid request body");
+}
+
 /// An unmounted disk leaves an empty mount point behind.
 #[test]
 fn empty_root_does_not_mark_the_library_missing() {
@@ -145,7 +203,9 @@ fn a_panic_does_not_disable_writes() {
 #[test]
 fn upgrades_can_be_retried_and_downgrades_are_refused() {
     let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("t.db");
+    // The backup's name begins with the whole name of the database: that is
+    // how it is known to be private (`PrivatePaths`).
+    let path = d.path().join("site.sqlite");
     let raw = |p: &Path| rusqlite::Connection::open(p).unwrap();
     raw(&path)
         .execute_batch(&format!(
@@ -160,7 +220,7 @@ fn upgrades_can_be_retried_and_downgrades_are_refused() {
             include_str!("../src/db/migrations/0001_init.sql")
         ))
         .unwrap();
-    let backup = d.path().join("t.db.bak-v1");
+    let backup = d.path().join("site.sqlite.bak-v1");
     std::fs::write(&backup, b"partial").unwrap();
 
     let db = Db::open(&path).expect("a stale backup is replaced");
@@ -214,6 +274,36 @@ async fn a_failed_scan_releases_the_storage() {
     }
 }
 
+/// Until PostgreSQL has looked at a table that has grown, a search may take
+/// seconds instead of milliseconds.
+#[tokio::test]
+async fn postgres_looks_at_a_big_scan_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let db = open(d.path());
+    if !db.is_postgres() {
+        return;
+    }
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..10_000 {
+        std::fs::File::create(root.join(i.to_string())).unwrap();
+    }
+    let jobs = Jobs::default();
+    let settings = ScanSettings::default();
+    jobs.start(db.clone(), 1, root, String::new(), settings)
+        .unwrap();
+    while jobs.is_running(1) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let rows: i64 = db
+        .read_sync(|c| {
+            let sql = "SELECT CAST(reltuples AS BIGINT) FROM pg_class WHERE relname='files'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(rows, 10_000);
+}
+
 /// Storage calls that never return (a dead network mount) must not take the
 /// database connections — and so sign-in and everything else — with them.
 #[tokio::test(flavor = "multi_thread")]
@@ -260,6 +350,11 @@ async fn special_files_are_not_opened() {
             .expect("answers at once");
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
     }
+    let url = format!("/api/files?storage_id={sid}&path=pipe.txt");
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), a.get(&url))
+        .await
+        .expect("answers at once");
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 /// Without rights on a folder, existing and invented names look the same.
@@ -346,10 +441,11 @@ fn large_vocabularies_can_be_searched() {
             strict: false,
         }];
         for inherit in [false, true] {
-            assert_eq!(search::search(c, None, &f, inherit, 50, 0)?.0.len(), 1);
+            let (found, _) = search::search(c, None, &f, inherit, 50, 0, &mut |_, _| true)?;
+            assert_eq!(found.len(), 1);
         }
         let facets = search::facets(c, None, &[], false, 5, &mut |_, _| true)?;
-        assert_eq!(facets[0].values[0].count, 1);
+        assert_eq!(facets.fields[0].values[0].count, 1);
         assert_eq!(tags::unused_values(c, 1)?.len() as i64, (n - 2) / 2);
         Ok(())
     })
@@ -443,4 +539,470 @@ async fn nul_characters_are_refused() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = c.get("/api/field-values/search?q=abc%00def").await;
     assert_eq!((r.status, r.json()), (StatusCode::OK, json!([])));
+}
+
+/// Only what is gone from the disk is missing: not what the scan passes over
+/// because a link leads there, but also what it never saw.
+#[cfg(unix)]
+#[test]
+fn a_scan_looks_twice_before_calling_something_missing() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    for dir in ["Pub", "dup", "Moved/sub"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for f in [
+        "Pub/1.txt",
+        "Pub/2.txt",
+        "Pub/3",
+        "dup/real.txt",
+        "Moved/sub/x",
+    ] {
+        std::fs::write(root.join(f), b"x").unwrap();
+    }
+    symlink("Pub", root.join("link")).unwrap();
+    let db = open(d.path());
+    scan(&db, &root).unwrap();
+    // Remembered because they were tagged, or a scan of the link's folder.
+    db.write_sync(|c| {
+        Ok(c.execute_batch(
+            "INSERT INTO files(storage_id,path,is_dir) VALUES (1,'link/1.txt',FALSE),(1,'link/2.txt',FALSE),
+               (1,'fresh.txt',FALSE),(1,'fresh/',TRUE),(1,'fresh/a',FALSE),(1,'',TRUE)",
+        )?)
+    })
+    .unwrap();
+    std::fs::write(root.join("fresh2.txt"), b"x").unwrap();
+    std::fs::remove_file(root.join("Pub/1.txt")).unwrap();
+    symlink("../dup/real.txt", root.join("Pub/1.txt")).unwrap();
+    std::fs::remove_file(root.join("Pub/2.txt")).unwrap();
+    symlink(d.path().join("elsewhere"), root.join("Pub/2.txt")).unwrap();
+    std::fs::remove_file(root.join("Pub/3")).unwrap();
+    std::fs::create_dir(root.join("Pub/3")).unwrap();
+    std::fs::rename(root.join("Moved"), root.join("New")).unwrap();
+    scan(&db, &root).unwrap();
+    assert_eq!(
+        missing(&db),
+        [
+            "Moved/",
+            "Moved/sub/",
+            "Moved/sub/x",
+            "Pub/2.txt",
+            "Pub/3",
+            "fresh.txt",
+            "fresh/",
+            "fresh/a",
+            "link/2.txt"
+        ]
+    );
+}
+
+/// The same goes for tagged items that no scan has seen yet.
+#[test]
+fn an_unmounted_disk_loses_no_tagged_items() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    std::fs::create_dir(&root).unwrap();
+    let db = open(d.path());
+    let add = |path: &str| {
+        db.write_sync(|c| {
+            let sql = "INSERT INTO files(storage_id,path,is_dir) VALUES (1,?,TRUE)";
+            Ok(c.execute(sql, [path])?)
+        })
+        .unwrap()
+    };
+    add(""); // the storage itself is there
+    assert_eq!(scan(&db, &root).unwrap(), 0);
+    add("tagged/");
+    assert!(scan(&db, &root).is_err());
+    assert_eq!(missing(&db), Vec::<String>::new());
+}
+
+/// What is scanned, tagged or lies above it exists, whatever was the case before.
+#[tokio::test]
+async fn returned_items_are_no_longer_missing() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    env.db
+        .write_sync(|c| {
+            for (path, dir) in [
+                ("", true),
+                ("GameA/", true),
+                ("GameA/art", false),
+                ("GameA/art/", true),
+                ("GameA/art/pic.png", false),
+                ("GameA/readme.txt", false),
+                ("GameA/bundle.zip", false),
+                ("GameB/", true),
+            ] {
+                c.execute(
+                    "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (?,?,?,'missing')",
+                    filetag_server::db::params![sid, path, dir],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Twice in one request, which PostgreSQL is particular about.
+    let target = json!({"storage_id": sid, "path": "GameA/readme.txt"});
+    let body = json!({"targets": [target, target],
+        "apply": [{"field_type_id": ft, "field_value_id": v}]});
+    let r = a.post("/api/tags/batch", body).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let all = [
+        "",
+        "GameA/",
+        "GameA/art",
+        "GameA/art/",
+        "GameA/art/pic.png",
+        "GameA/bundle.zip",
+        "GameB/",
+    ];
+    assert_eq!(missing(&env.db), all);
+    let r = a
+        .post(
+            &format!("/api/storages/{sid}/scan"),
+            json!({"path": "GameA/art"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    while env.state.jobs.is_running(sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let left = ["GameA/art", "GameA/bundle.zip", "GameB/"];
+    assert_eq!(missing(&env.db), left);
+}
+
+/// The walk passes over links, what lies below them, and excluded names. If
+/// such an item was missing, a scan notices all the same that it is there.
+#[cfg(unix)]
+#[test]
+fn what_a_scan_passes_over_is_found_again() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    for dir in ["Real", "New/node_modules"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for f in ["Real/b.txt", "New/node_modules/n.txt"] {
+        std::fs::write(root.join(f), b"x").unwrap();
+    }
+    symlink("../Real/b.txt", root.join("New/ln.txt")).unwrap();
+    symlink("../Real", root.join("New/lnd")).unwrap();
+    let db = open(d.path());
+    // As after their folder was relinked to where it is now.
+    db.write_sync(|c| {
+        for path in [
+            "New/ln.txt",
+            "New/lnd",
+            "New/lnd/b.txt",
+            "New/lnd/gone.txt",
+            "New/node_modules/gone.txt",
+            "New/node_modules/n.txt",
+        ] {
+            c.execute(
+                "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (1,?,FALSE,'missing')",
+                [path],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    scan(&db, &root).unwrap();
+    let left = ["New/lnd", "New/lnd/gone.txt", "New/node_modules/gone.txt"];
+    assert_eq!(
+        missing(&db),
+        left,
+        "a folder, not a file; and two not there"
+    );
+
+    // Where the links lead is away for a while.
+    std::fs::rename(root.join("Real"), d.path().join("away")).unwrap();
+    scan(&db, &root).unwrap();
+    for path in ["New/ln.txt", "New/lnd/b.txt", "Real/", "Real/b.txt"] {
+        assert!(missing(&db).iter().any(|m| m == path), "{path}");
+    }
+    std::fs::rename(d.path().join("away"), root.join("Real")).unwrap();
+    scan(&db, &root).unwrap();
+    assert_eq!(missing(&db), left);
+}
+
+/// Whoever may tag one folder can ask for any path below it. Finding out what
+/// is there must not take a look at each of thousands of folders that are not.
+#[cfg(unix)]
+#[test]
+fn a_deep_path_that_leads_nowhere_costs_little() {
+    use filetag_server::error::{Error, Result};
+    use filetag_server::storage::{stat_permitted, FileInfo, LocalProvider, Provider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counting(LocalProvider, AtomicUsize);
+    impl Provider for Counting {
+        fn kind(&self) -> &'static str {
+            self.0.kind()
+        }
+        fn root(&self) -> &Path {
+            self.0.root()
+        }
+        fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
+            self.0.list_dir(rel)
+        }
+        fn stat(&self, rel: &str) -> Result<FileInfo> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.stat(rel)
+        }
+        fn open(&self, rel: &str) -> Result<(std::fs::File, FileInfo)> {
+            self.0.open(rel)
+        }
+        fn link(&self, rel: &str) -> Result<Option<String>> {
+            self.0.link(rel)
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("Real/a")).unwrap();
+    std::os::unix::fs::symlink("Real", d.path().join("link")).unwrap();
+    let prov = Counting(LocalProvider::new(d.path()).unwrap(), AtomicUsize::new(0));
+    let deep = "/x".repeat(5000);
+    for (above, real) in [("", None), ("Real/a", None), ("link/a", Some("Real/a"))] {
+        let path = format!("{above}{deep}");
+        let path = path.trim_start_matches('/');
+        prov.1.store(0, Ordering::Relaxed);
+        let found = stat_permitted(&prov, path, |fi| {
+            assert_eq!((fi.path.as_str(), real.is_some()), (path, true));
+            assert_eq!(fi.real, real.map(|r| format!("{r}{deep}")));
+            false
+        });
+        match real {
+            // Not even that there is nothing, where a rule may forbid it.
+            Some(_) => assert!(matches!(found, Err(Error::Forbidden(_)))),
+            None => assert!(matches!(found, Err(Error::NotFound))),
+        }
+        let looks = prov.1.load(Ordering::Relaxed);
+        assert!(looks < 20, "{above}: {looks}");
+    }
+}
+
+/// Paths no disk can hold, and links that lead to themselves: not there.
+#[tokio::test]
+async fn overlong_paths_and_circular_links_are_not_found() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let tags = format!("/api/storages/{sid}/tags");
+    let tag = |path: &str| json!({"path": path, "field_type_id": 1, "field_value_id": 1});
+    let r = c.post(&tags, tag(&"x/".repeat(100_000))).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("self", format!("{}/self", env.root)).unwrap();
+        for path in ["self", "self/x"] {
+            assert_eq!(c.post(&tags, tag(path)).await.status, 404, "{path}");
+            for url in [
+                format!("/api/files?storage_id={sid}&path={path}"),
+                format!("{tags}?path={path}"),
+                format!("/api/storages/{sid}/raw?path={path}"),
+            ] {
+                assert_eq!(c.get(&url).await.status, 404, "{url}");
+            }
+        }
+    }
+}
+
+/// Where a missing item went, among present ones of the same name and size: not
+/// to a copy that had been there all along, unless there is nothing else.
+#[test]
+fn a_moved_item_is_told_from_an_older_copy() {
+    let written_by = [
+        "UPDATE files SET path_status='ok'",
+        // earlier versions: whole seconds, when the row was written
+        "UPDATE files SET created_at=replace(substr(created_at, 1, 19), 'T', ' ')",
+        "UPDATE files SET created_at=NULL",
+        "UPDATE files SET created_at='?', last_scanned='2026-01-02 03:04'",
+        "UPDATE files SET last_scanned=NULL",
+    ];
+    for old_rows in written_by {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let new = |dir: &str, files: &[&str]| {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for f in files {
+                std::fs::write(root.join(dir).join(f), f).unwrap();
+            }
+        };
+        for dir in ["show/spring", "backup/spring"] {
+            new(dir, &["a", "bb", "ccc"]);
+        }
+        for dir in ["one/pics", "backup/one/pics", "was/here"] {
+            new(dir, &["pic.png"]);
+        }
+        new("two", &[]);
+        let db = open(d.path());
+        scan(&db, &root).unwrap();
+        let candidate = |path: &str| {
+            let list =
+                db.read_sync(|c| filetag_server::relink::missing_items(c, 1, &|_| true, false));
+            let items = list.unwrap().items;
+            let item = items.into_iter().find(|i| i.file.path == path);
+            item.expect(path).candidate
+        };
+        // The copy was scanned while the original was still there.
+        new("now", &["here.txt"]);
+        new("was", &["here.txt"]);
+        scan(&db, &root).unwrap();
+        std::fs::remove_file(root.join("was/here.txt")).unwrap();
+
+        db.write_sync(|c| Ok(c.execute(old_rows, [])?)).unwrap();
+        let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+        mv("show/spring", "show/spring special");
+        mv("one/pics/pic.png", "two/pic.png");
+        scan(&db, &root).unwrap();
+        for _ in 0..2 {
+            for (path, now) in [
+                ("show/spring/", "show/spring special/"),
+                ("show/spring/a", "show/spring special/a"),
+                ("one/pics/pic.png", "two/pic.png"),
+                ("was/here.txt", "now/here.txt"),
+            ] {
+                let found = candidate(path).expect(path);
+                assert!(found == now || old_rows.contains('?'), "{path}: {old_rows}");
+            }
+            scan(&db, &root).unwrap(); // tells nothing new
+        }
+    }
+}
+
+/// What an archive says about itself is not to be relied on: memory reserved
+/// for that much would run out, and with it goes the whole server.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_archive_cannot_claim_more_than_it_has() {
+    use std::io::{Cursor, Write};
+    use std::os::unix::fs::FileExt;
+    use zip::write::SimpleFileOptions;
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let path = |name: &str| Path::new(&env.root).join(name);
+
+    /// The zip64 end of an archive: the record at `at`, then where it is.
+    fn end(at: u64, extra: u64, count: u64, size: u64, start: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut record = b"PK\x06\x06".to_vec();
+        record.extend((44 + extra).to_le_bytes());
+        record.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for n in [count, count, size, start] {
+            record.extend(n.to_le_bytes());
+        }
+        let mut tail = b"PK\x06\x07\0\0\0\0".to_vec();
+        tail.extend(at.to_le_bytes());
+        tail.extend([1, 0, 0, 0]);
+        tail.extend(b"PK\x05\x06\0\0\0\0");
+        tail.extend([0xff; 12]);
+        tail.extend([0, 0]);
+        (record, tail)
+    }
+    // Files with a hole, so they take up next to nothing.
+    let (many, long) = (10_000_000_000, 300_000_000_000);
+    for (name, at, extra, count, start) in [
+        ("entries.zip", 47 * many, 0, many, many),
+        ("record.zip", 1000, long, 1, 0),
+    ] {
+        let (record, tail) = end(at, extra, count, count * 46, start);
+        let f = std::fs::File::create(path(name)).unwrap();
+        f.write_all_at(&record, at).unwrap();
+        f.write_all_at(&tail, at + 56 + extra).unwrap();
+        let url = format!("/api/storages/{sid}/archive?path={name}");
+        let r = a.get(&url).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(r.json()["error"], "archive too large to list", "{name}");
+    }
+
+    // Honest ones, of all kinds.
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["a.txt", "b/c.txt"] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"hello").unwrap();
+    }
+    let plain = zip.finish().unwrap().into_inner();
+    let ends = plain.len() - 22;
+    let u32_at = |i: usize| u32::from_le_bytes(plain[i..i + 4].try_into().unwrap()) as u64;
+    let (size, start) = (u32_at(ends + 12), u32_at(ends + 16));
+    let (record, tail) = end(ends as u64, 0, 2, size, start);
+    let zip64 = [&plain[..ends], &record, &tail].concat();
+    let mut commented = plain.clone();
+    commented[ends + 20] = 5;
+    commented.extend(b"PK\x06\x06!");
+    let mut encrypted = plain.clone();
+    encrypted[start as usize + 8] |= 1;
+    let program = b"#!/bin/sh\nexit\n".repeat(1000);
+    for (name, bytes) in [
+        ("plain.zip", plain.clone()),
+        ("zip64.zip", zip64.clone()),
+        ("commented.zip", commented),
+        ("encrypted.zip", encrypted),
+        ("extracts-itself.zip", [&program, &plain[..]].concat()),
+        ("zip64-extracts-itself.zip", [&program, &zip64[..]].concat()),
+    ] {
+        std::fs::write(path(name), bytes).unwrap();
+        let url = format!("/api/storages/{sid}/archive?path={name}");
+        let list = a.get(&url).await.json();
+        assert_eq!(list["total"], 2, "{name}");
+        assert_eq!(list["entries"][1]["name"], "b/c.txt", "{name}");
+        assert_eq!(list["entries"][1]["size"], 5, "{name}");
+    }
+}
+
+/// Somebody else deletes what a request is about while it waits its turn to
+/// write: it is not there, which is no failure of the server.
+#[tokio::test]
+async fn deleted_while_somebody_refers_to_it() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let ft = json!({"name": "角色", "allow_multi": true});
+    let ft = a.post("/api/field-types", ft).await.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "a"});
+    let value = a.post("/api/field-values", value).await.json()["id"].clone();
+    let sid = storage(&mut a, &env.root).await;
+    let tag = json!({"field_type_id": ft, "field_value_id": value});
+    let rule = json!({"principal_type": "user", "principal_id": 1, "resource_type": "file",
+        "storage_id": sid, "path": "GameB", "grant": {"read": true}, "is_deny": false});
+    let target = json!([{"storage_id": sid, "path": "GameB"}]);
+    let batch = json!({"targets": target, "apply": [tag]});
+    let by_path = format!("/api/storages/{sid}/tags");
+    let path = json!({"path": "GameB", "field_type_id": ft, "field_value_id": value});
+    for (url, body, delete) in [
+        (&*by_path, path, "DELETE FROM storage_providers"),
+        ("/api/tags/batch", batch, "DELETE FROM storage_providers"),
+        ("/api/permissions", rule, "DELETE FROM storage_providers"),
+        ("/api/groups", json!({"name": "g"}), "DELETE FROM users"),
+    ] {
+        let (db, (held, holding)) = (env.db.clone(), std::sync::mpsc::channel());
+        let other = std::thread::spawn(move || {
+            db.write_sync(|c| {
+                held.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok(c.execute(delete, [])?)
+            })
+        });
+        holding.recv().unwrap();
+        let r = a.post(url, body).await;
+        other.join().unwrap().unwrap();
+        let answer = (r.status, r.json()["error"].clone());
+        assert_eq!(answer, (StatusCode::NOT_FOUND, json!("not found")), "{url}");
+        // For the next one.
+        env.db
+            .write_sync(|c| {
+                let sql = "INSERT INTO storage_providers(id,name,type,root_path)
+                           VALUES (?1,'main','local',?2) ON CONFLICT DO NOTHING";
+                let root = env.root.clone();
+                Ok(c.execute(sql, filetag_server::db::params![sid, root])?)
+            })
+            .unwrap();
+    }
 }

@@ -97,6 +97,14 @@ fn bring_along(db: &Db, target: &Target, cfg: &Config, keys: &KeyRing) -> Result
         Some(t) if t.to_string() == target.to_string() => return Ok(()),
         Some(t) => Place::Postgres(Box::new(t)),
         None if cfg.db_path.exists() => Place::File(cfg.db_path.clone()),
+        // Mistyped while restoring a backup? An empty site would look as if
+        // everything were lost.
+        None if cfg.db_path_set => {
+            return Err(Error::internal(format!(
+                "DATABASE_URL names an empty database, and DB_PATH a file that is not there: {}. Correct DB_PATH, or remove it to start with nothing",
+                cfg.db_path.display()
+            )))
+        }
         None => return Ok(()),
     };
     let name = describe(&old).0;
@@ -208,7 +216,9 @@ pub fn check(choice: &DatabaseChoice) -> Result<DatabaseCheck> {
         None => {
             let c = db::connection(target(&server)?);
             let version = version(&c)?;
-            let users = match db::schema_version(&c)? {
+            let schema = db::schema_version(&c)?;
+            db::must_be_known(schema)?;
+            let users = match schema {
                 0 => {
                     db::must_be_unused(&c)?;
                     let sql = "SELECT has_schema_privilege('public', 'CREATE')";
@@ -315,7 +325,7 @@ impl Prepared {
             }
             (Place::File(path), None) => Db::open(path),
             (Place::File(path), Some(from)) => {
-                let new = path.with_extension("db.new");
+                let new = db::beside(path, ".new");
                 db::export(from, &new, step)?;
                 set_aside(path)?;
                 std::fs::rename(&new, path)?;
@@ -360,12 +370,8 @@ impl Prepared {
 fn set_aside(path: &Path) -> Result<()> {
     let stamp = crate::clock::file_stamp(crate::clock::now());
     for end in ["", "-wal", "-shm"] {
-        let name = |s: &str| {
-            let mut p = path.as_os_str().to_owned();
-            p.push(s);
-            PathBuf::from(p)
-        };
-        match std::fs::rename(name(end), name(&format!(".old-{stamp}{end}"))) {
+        let old = db::beside(path, &format!(".old-{stamp}{end}"));
+        match std::fs::rename(db::beside(path, end), old) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
             _ => {}
         }

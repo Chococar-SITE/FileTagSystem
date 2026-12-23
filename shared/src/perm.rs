@@ -52,7 +52,7 @@ impl ResourceType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalType {
     User,
@@ -107,6 +107,18 @@ impl PermSet {
     /// Whether `self` grants every action `other` grants (anti-escalation).
     pub fn covers(&self, other: &PermSet) -> bool {
         Action::ALL.iter().all(|a| !other.has(*a) || self.has(*a))
+    }
+
+    /// What both allow.
+    pub fn and(&self, other: &PermSet) -> PermSet {
+        PermSet {
+            read: self.read && other.read,
+            write_meta: self.write_meta && other.write_meta,
+            write_file: self.write_file && other.write_file,
+            transcode: self.transcode && other.transcode,
+            manage: self.manage && other.manage,
+            admin: self.admin && other.admin,
+        }
     }
 
     pub fn any(&self) -> bool {

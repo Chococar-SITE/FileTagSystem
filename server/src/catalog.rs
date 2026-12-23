@@ -204,16 +204,17 @@ pub fn id_list(ids: &[i64]) -> String {
     serde_json::json!(ids).to_string()
 }
 
-/// Ensures a `files` row exists for the item, returning its id (§5.9). Call it
-/// inside the same transaction as the write that needs the id.
+/// Ensures a `files` row exists for an item just seen on disk, returning its
+/// id (§5.9). Call it inside the same transaction as the write that needs the id.
 pub fn materialize(c: &Connection, storage_id: i64, fi: &FileInfo) -> Result<i64> {
     Ok(materialize_all(c, storage_id, &[fi])?[0])
 }
 
 /// [`materialize`] for many items of one storage, a few hundred at a time.
 pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> Result<Vec<i64>> {
+    let now = crate::clock::rfc3339_micros(crate::clock::now());
     for chunk in items.chunks(500) {
-        let mut args = Vec::with_capacity(chunk.len() * 5);
+        let mut args = Vec::with_capacity(chunk.len() * 6);
         for fi in chunk {
             must_fit(c, &fi.path)?;
             args.extend([
@@ -222,21 +223,29 @@ pub fn materialize_all(c: &Connection, storage_id: i64, items: &[&FileInfo]) -> 
                 fi.is_dir.value(),
                 (!fi.is_dir).then_some(fi.size).value(),
                 fi.modified.map(crate::clock::rfc3339).value(),
+                now.value(),
             ]);
         }
-        let rows = vec!["(?,?,?,?,?)"; chunk.len()].join(",");
+        let rows = vec!["(?,?,?,?,?,?)"; chunk.len()].join(",");
         c.execute(
             &format!(
-                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs)
+                "INSERT INTO files(storage_id, path, is_dir, size_bytes, modified_at_fs, created_at)
                  VALUES {rows} ON CONFLICT(storage_id, path) DO NOTHING"
             ),
-            params_from_iter(args),
+            args,
         )?;
     }
     let paths: Vec<&str> = items.iter().map(|fi| fi.path.as_str()).collect();
     let known = files_by_paths(c, storage_id, &paths)?;
     let id = |p| known.get(p).map(|(id, _)| *id).ok_or(Error::NotFound);
-    paths.into_iter().map(id).collect()
+    let ids: Vec<i64> = paths.into_iter().map(id).collect::<Result<_>>()?;
+    // Not `DO UPDATE` above: PostgreSQL refuses that if an item occurs twice.
+    c.execute(
+        "UPDATE files SET path_status='ok' WHERE path_status='missing'
+           AND id IN (SELECT value FROM json_each(?))",
+        [id_list(&ids)],
+    )?;
+    Ok(ids)
 }
 
 const FILES_SELECT: &str = "SELECT id, storage_id, path, is_dir, thumbnail_path, path_status,
@@ -298,7 +307,7 @@ pub fn set_thumbnail(c: &Connection, file_id: i64, thumb: &str) -> Result<()> {
 }
 
 /// LEFT-JOINs a live directory listing with the remembered `files` rows in one
-/// batch query (§5.9, §6.3.6). Tags are filled in by the caller.
+/// batch query (§5.9, §6.3.6). Tags and rights are filled in by the caller.
 pub fn describe(c: &Connection, storage_id: i64, entries: Vec<FileInfo>) -> Result<Vec<FileEntry>> {
     let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let known = files_by_paths(c, storage_id, &paths)?;
@@ -312,6 +321,7 @@ pub fn describe(c: &Connection, storage_id: i64, entries: Vec<FileInfo>) -> Resu
                 id: row.map(|r| r.0),
                 thumbnail_path: row.and_then(|r| r.1.clone()),
                 tags: Vec::new(),
+                can_tag: false,
                 path: e.path,
                 is_dir: e.is_dir,
             }
@@ -332,12 +342,8 @@ fn files_by_paths(
             placeholders(chunk.len())
         );
         let mut st = c.prepare(&sql)?;
-        let args = std::iter::once(rusqlite::types::Value::Integer(storage_id)).chain(
-            chunk
-                .iter()
-                .map(|p| rusqlite::types::Value::Text((*p).to_string())),
-        );
-        let mut rows = st.query(params_from_iter(args))?;
+        let args = std::iter::once(storage_id.value()).chain(chunk.iter().map(Param::value));
+        let mut rows = st.query(args.collect::<Vec<_>>())?;
         while let Some(r) = rows.next()? {
             out.insert(r.get::<_, String>(1)?, (r.get(0)?, r.get(2)?));
         }

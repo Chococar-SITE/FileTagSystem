@@ -64,12 +64,23 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// What the system calls a symlink that leads to itself. (Rust has a name for
+/// it, but not in stable versions.)
+const SYMLINK_LOOP: i32 = if cfg!(windows) {
+    1921 // ERROR_CANT_RESOLVE_FILENAME
+} else if cfg!(target_os = "linux") {
+    40 // ELOOP
+} else {
+    62 // the same, on macOS and the BSDs
+};
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         use std::io::ErrorKind as K;
         match e.kind() {
             // Below a file, or longer than any name can be: not there either.
             K::NotFound | K::NotADirectory | K::InvalidFilename => Error::NotFound,
+            _ if e.raw_os_error() == Some(SYMLINK_LOOP) => Error::NotFound,
             _ => Error::Io(e),
         }
     }

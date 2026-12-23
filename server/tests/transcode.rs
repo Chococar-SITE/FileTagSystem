@@ -166,14 +166,14 @@ async fn a_video_can_be_watched_from_anywhere() {
     assert!((4.5..5.5).contains(&length), "{length}");
 
     // Where the file's sound has ended there is silence, as the player needs
-    // sound throughout; pieces of 20 seconds, in case it starts again.
+    // sound throughout; pieces of 10 seconds, in case it starts again.
     let args = "-f lavfi -i testsrc2=s=320x240:r=25:d=60 -f lavfi -i sine=d=3 -c:v mpeg4 -c:a mp3";
     let args: Vec<_> = args.split(' ').collect();
     ffmpeg(&args, &Path::new(&w.env.root).join("GameB/short.mkv"));
     let short = w.url("video", "GameB/short.mkv&start=30");
     let (codecs, length) = examine(&w.admin.get(&short).await.body);
     assert_eq!(codecs, "h264 aac");
-    assert!((19.5..20.5).contains(&length), "{length}");
+    assert!((9.5..10.5).contains(&length), "{length}");
 
     // Beyond the end there is nothing, which is no error.
     let r = w.admin.get(&format!("{url}&start=99")).await;
@@ -256,4 +256,59 @@ async fn without_a_gpu_the_preview_says_so() {
         .get(&format!("/api/storages/{sid}/video?path=a.mkv"))
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
+}
+
+/// The loudest there is in `mp4`, in dB.
+fn loudness(mp4: &[u8]) -> f64 {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(f.path(), mp4).unwrap();
+    let out = Command::new("ffmpeg")
+        .arg("-i")
+        .arg(f.path())
+        .args(["-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8(out.stderr).unwrap();
+    let max = log.split("max_volume: ").nth(1).expect("sound");
+    max.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// A recording's clock does not start at 0, nor its sound with the picture. It
+/// is also found under the name most recorders give it.
+#[tokio::test]
+async fn the_sound_of_a_recording_is_found() {
+    let Some(mut w) = world().await else { return };
+    let args = "-f lavfi -i testsrc2=s=320x240:r=25:d=45 -itsoffset 30 -f lavfi -i sine=d=15 \
+                -c:v mpeg2video -c:a mp2 -output_ts_offset 50000 -f mpegts";
+    let args: Vec<_> = args.split_whitespace().collect();
+    ffmpeg(&args, &Path::new(&w.env.root).join("GameB/tv.ts"));
+    for (start, silent) in [("0", true), ("19.5", true), ("29", false), ("35", false)] {
+        let url = w.url("video", &format!("GameB/tv.ts&start={start}"));
+        let r = w.admin.get(&url).await;
+        assert_eq!(r.status, StatusCode::OK, "{start}");
+        let max = loudness(&r.body);
+        assert_eq!(max < -60.0, silent, "{start}: {max} dB");
+    }
+    std::fs::write(Path::new(&w.env.root).join("GameB/app.ts"), "let a = 1;").unwrap();
+    let r = w.admin.get(&w.url("video", "GameB/app.ts")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// Millions of pictures for one moment: looking ten seconds ahead, there is no
+/// end to them, and the list was kept in memory.
+#[tokio::test]
+async fn a_video_with_too_much_at_once_is_refused() {
+    let Some(mut w) = world().await else { return };
+    let file = Path::new(&w.env.root).join("GameB/dense.flv");
+    let args: Vec<_> = "-f lavfi -i testsrc2=s=64x48:r=25:d=0.2 -c:v flv1"
+        .split(' ')
+        .collect();
+    ffmpeg(&args, &file);
+    let url = w.url("video", "GameB/dense.flv");
+    assert_eq!(w.admin.get(&url).await.status, StatusCode::OK);
+    let mut flv = std::fs::read(&file).unwrap();
+    let picture = b"\x09\0\0\x02\0\0\0\0\0\0\0\x22\0\0\0\0\x0d";
+    flv.extend(picture.repeat(400_000));
+    std::fs::write(&file, flv).unwrap();
+    assert_eq!(w.admin.get(&url).await.status, StatusCode::BAD_REQUEST);
 }

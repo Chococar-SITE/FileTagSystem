@@ -206,7 +206,7 @@ pub struct Storage {
 }
 
 /// Per-storage scan settings (§3.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScanSettings {
     /// Skip every name starting with `.`.
     #[serde(default)]
@@ -323,6 +323,9 @@ pub struct FileEntry {
     /// Effective tags (direct + inherited), resolved in one batch per listing.
     #[serde(default)]
     pub tags: Vec<TagChip>,
+    /// May the caller tag it? Can differ from the folder it is listed in.
+    #[serde(default)]
+    pub can_tag: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -364,13 +367,19 @@ pub struct EffectiveField {
 
 impl EffectiveField {
     pub fn chip(&self) -> TagChip {
+        self.clone().into()
+    }
+}
+
+impl From<EffectiveField> for TagChip {
+    fn from(f: EffectiveField) -> TagChip {
         TagChip {
-            field_type_id: self.field_type_id,
-            field_type_name: self.field_type_name.clone(),
-            value_id: self.value_id,
-            value: self.value.clone(),
-            breadcrumb: self.breadcrumb.clone(),
-            inherited: self.inherited,
+            field_type_id: f.field_type_id,
+            field_type_name: f.field_type_name,
+            value_id: f.value_id,
+            value: f.value,
+            breadcrumb: f.breadcrumb,
+            inherited: f.inherited,
         }
     }
 }
@@ -385,14 +394,20 @@ pub struct MissingItem {
     pub tags: Vec<TagChip>,
     /// Permission rules attached to it.
     pub permissions: i64,
-    /// An existing item with the same name (and size, for files) — likely
-    /// where it was moved or renamed to.
+    /// It carries nothing itself, but something missing below it does.
+    #[serde(default)]
+    pub only_below: bool,
+    /// An existing item with the same name and size, or a folder with the same
+    /// contents or name — likely where it was moved or renamed to.
     pub candidate: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MissingList {
     pub total: i64,
+    /// May the caller relink and forget items at all?
+    #[serde(default)]
+    pub can_manage: bool,
     pub items: Vec<MissingItem>,
 }
 
@@ -404,6 +419,13 @@ pub struct ForgetRequest {
     pub ids: Vec<i64>,
     #[serde(default)]
     pub all_unused: bool,
+    /// With each folder of `ids` also what is missing below it, as far as the
+    /// caller may see it and could forget it.
+    #[serde(default)]
+    pub below: bool,
+    /// Only count what would go.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -496,10 +518,13 @@ pub struct TreeNode {
     pub parent_id: Option<i64>,
     pub value: String,
     pub aliases: Vec<String>,
-    /// Items tagged with exactly this value.
-    pub direct: i64,
+    /// Items tagged with exactly this value. Like `subtree` it counts items
+    /// the caller may not read, so only system `manage` gets the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<i64>,
     /// Items tagged with this value or any descendant.
-    pub subtree: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtree: Option<i64>,
     pub children: Vec<TreeNode>,
 }
 
@@ -533,7 +558,7 @@ pub struct Usage {
 
 // ── tag application (§5.9, §5.11) ────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FieldRef {
     pub field_type_id: i64,
     pub field_value_id: i64,
@@ -601,6 +626,9 @@ pub struct SearchResult {
     /// Set in "include inherited" mode: the tagged ancestor this hit came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// The last scan did not find it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -624,6 +652,17 @@ pub struct Facet {
     pub field_type_id: i64,
     pub field_type_name: String,
     pub values: Vec<FacetValue>,
+    /// How many further values were left out.
+    #[serde(default)]
+    pub more: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facets {
+    pub fields: Vec<Facet>,
+    /// Set if more items match than are looked at: only the first so many
+    /// were counted.
+    pub only_first: Option<usize>,
 }
 
 /// Parameters shared by `/api/search` and `/api/search/facets`.
@@ -668,8 +707,8 @@ impl SearchQuery {
         out
     }
 
-    /// Inverse of [`to_pairs`](Self::to_pairs); unknown keys are ignored and
-    /// filters stop at the first gap.
+    /// Inverse of [`to_pairs`](Self::to_pairs); unknown keys and repeated
+    /// filters are ignored, and filters stop at the first gap.
     pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         use std::collections::HashMap;
         let map: HashMap<&str, &str> = pairs.into_iter().collect();
@@ -695,11 +734,14 @@ impl SearchQuery {
                 map.get(format!("filters[{i}][strict]").as_str()),
                 Some(&"1") | Some(&"true")
             );
-            q.filters.push(SearchFilter {
+            let filter = SearchFilter {
                 field_type_id: ft,
                 field_value_id: fv,
                 strict,
-            });
+            };
+            if !q.filters.contains(&filter) {
+                q.filters.push(filter);
+            }
         }
         q
     }
@@ -713,7 +755,6 @@ pub struct PreviewInfo {
     pub mime: String,
     pub size: i64,
     pub streamable: bool,
-    pub truncated: bool,
     #[serde(default)]
     pub archive_supported: bool,
     /// For videos: may the caller have the server convert this one?
@@ -744,6 +785,9 @@ pub struct ArchiveEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchiveListing {
     pub entries: Vec<ArchiveEntry>,
+    /// How many there are in the archive; the list may end before that.
+    #[serde(default)]
+    pub total: usize,
 }
 
 // ── database ─────────────────────────────────────────────────────────────────
@@ -878,6 +922,13 @@ mod tests {
             cursor: None,
         };
         let pairs = q.to_pairs();
+        let back = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        assert_eq!(back, q);
+        let twice = SearchQuery {
+            filters: [&q.filters[..], &q.filters[..]].concat(),
+            ..q.clone()
+        };
+        let pairs = twice.to_pairs();
         let back = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         assert_eq!(back, q);
     }

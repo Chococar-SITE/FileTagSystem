@@ -3,8 +3,10 @@
 use crate::api;
 use crate::pages::sleep;
 use crate::pages::{
-    AccountPage, AdminPage, BrowserPage, LoginPage, MissingPage, SearchPage, SetupPage, TagsPage,
+    AccountPage, AdminPage, BrowserPage, FolderPlace, LoginPage, MissingPage, SearchPage,
+    SearchPlace, SetupPage, TagsPage,
 };
+use crate::places::{address, address_shown, Places};
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
 use filetag_shared::{FieldType, MeResponse, User, SETUP_REQUIRED};
@@ -12,9 +14,10 @@ use leptos::ev::MouseEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::{Redirect, Route, Router, Routes, A};
-use leptos_router::hooks::use_location;
+use leptos_router::hooks::{use_location, use_url};
 use leptos_router::{path, NavigateOptions};
 use std::time::Duration;
+use wasm_bindgen::JsValue;
 
 /// Logged-in user (None → login page) and account flags from `/auth/me`.
 #[derive(Clone, Copy)]
@@ -79,14 +82,22 @@ pub struct Vocab {
     pub types: RwSignal<Vec<FieldType>>,
     /// Until then, that there are no types says nothing.
     pub loaded: RwSignal<bool>,
+    /// Counts the reloads: only the newest one's answer is of use.
+    turn: StoredValue<u32>,
 }
 
 impl Vocab {
     pub fn reload(&self) {
         let v = *self;
+        let this = v.turn.get_value().wrapping_add(1);
+        v.turn.set_value(this);
         spawn_local(async move {
             loop {
-                match api::field_types().await {
+                let answer = api::field_types().await;
+                if v.turn.get_value() != this {
+                    break;
+                }
+                match answer {
                     Ok(t) => {
                         v.types.set(t);
                         v.loaded.set(true);
@@ -165,6 +176,7 @@ pub fn App() -> impl IntoView {
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
         loaded: RwSignal::new(false),
+        turn: StoredValue::new(0),
     };
     let notice = Notice {
         msg: RwSignal::new(None),
@@ -173,6 +185,9 @@ pub fn App() -> impl IntoView {
     provide_context(session);
     provide_context(vocab);
     provide_context(notice);
+    // Before the router, which opens a page on the same event.
+    provide_context(Places::<FolderPlace>::new());
+    provide_context(Places::<SearchPlace>::new());
 
     api::set_on_unauthorized(move || user.set(None));
     spawn_local(async move {
@@ -226,6 +241,7 @@ pub fn App() -> impl IntoView {
                     <NavBar/>
                     <main class="main" on:click:capture=one_click>
                         <PageTitle/>
+                        <AddressBar/>
                         {move || session.admin_needs_2fa.get().then(|| view! {
                             <div class="card policy-banner">
                                 "系統要求管理員先啟用兩步驟驗證，啟用後才能使用管理功能。"
@@ -266,14 +282,19 @@ fn ToBrowser() -> impl IntoView {
     view! { <Redirect path="/browser" options/> }
 }
 
-/// A double click counts as one. After the first the list may have moved up,
-/// and the second would revoke the next rule as well; or it would send a form
-/// again that stays filled in.
+/// A double click counts as one. After the first the list may have changed,
+/// and the second would revoke the next rule, or apply another tag, as well;
+/// or it would send a form again that stays filled in. In a list of files it
+/// would open something in the folder that the first has opened; the boxes
+/// there may be ticked as fast as one likes.
 fn one_click(ev: MouseEvent) {
     let target: web_sys::Element = event_target(&ev);
     if ev.detail() > 1
         && matches!(
-            target.closest(".actions button, [type=submit]"),
+            target.closest(
+                ".actions button, [type=submit], .pick-item, .facet-item, .chip-x, \
+                 .row-item :is(a, button)"
+            ),
             Ok(Some(_))
         )
     {
@@ -313,6 +334,31 @@ fn PageTitle() -> impl IntoView {
     });
     on_cleanup(|| document().set_title("FileTag"));
     view! { <h1 class="sr-only">{title}</h1> }
+}
+
+/// After "back" and then "forward", the router takes the page before for the one
+/// open (`path_stack` in leptos_router 0.8) and, on the way there, leaves the
+/// address as it is. A reload, or closing a preview, would lead elsewhere.
+#[component]
+fn AddressBar() -> impl IntoView {
+    let url = use_url();
+    Effect::new(move |_| {
+        url.track();
+        // Once the router is done.
+        set_timeout(
+            move || {
+                let Some(open) = url.try_with_untracked(address) else {
+                    return;
+                };
+                if open != address_shown() {
+                    if let Ok(history) = window().history() {
+                        let _ = history.push_state_with_url(&JsValue::NULL, "", Some(&open));
+                    }
+                }
+            },
+            Duration::ZERO,
+        );
+    });
 }
 
 #[component]

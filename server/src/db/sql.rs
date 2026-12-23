@@ -319,8 +319,8 @@ impl Column for &str {
     }
 }
 
-/// What the `?` in a statement stand for: an array, [`params!`], or
-/// [`params_from_iter`].
+/// What the `?` in a statement stand for: an array, [`params!`],
+/// [`params_from_iter`], or the values themselves, which are then not copied.
 pub trait Params {
     fn values(self) -> Vec<Value>;
 }
@@ -383,6 +383,12 @@ impl Params for [&dyn Param; 0] {
 impl Params for &[&dyn Param] {
     fn values(self) -> Vec<Value> {
         self.iter().map(|v| v.value()).collect()
+    }
+}
+
+impl Params for Vec<Value> {
+    fn values(self) -> Vec<Value> {
+        self
     }
 }
 

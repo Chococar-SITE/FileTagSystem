@@ -19,8 +19,10 @@ This project is in early development; only the latest `main` is supported.
 
 - The master key comes from the environment (`APP_MASTER_KEY`) or, if that is unset, from a generated 0600 key file **outside the data directory** (`APP_KEYFILE`) — never stored in the database or committed to the repository. Back the key file up separately.
   主金鑰由環境變數 `APP_MASTER_KEY` 提供;未設定時自動產生 0600 金鑰檔,放在**資料目錄之外**(`APP_KEYFILE`)。不入庫、不進 repo;金鑰檔請另外備份。
-- Sensitive fields (2FA secrets, storage credentials, OAuth client secrets, the password of a PostgreSQL database chosen in the web UI) are encrypted with **AES-256-GCM**; passwords use bcrypt; backup codes are hashed.
-  敏感欄位(包括在網頁上選擇的 PostgreSQL 的密碼)以 **AES-256-GCM** 加密;密碼用 bcrypt;備用碼以 hash 儲存。
+- Two-step verification secrets and the password of a PostgreSQL database chosen in the web UI are encrypted with **AES-256-GCM** (credentials of remote storages will be, once those exist: M9); passwords use bcrypt; backup codes are hashed.
+  兩步驟驗證的密鑰與在網頁上選擇的 PostgreSQL 的密碼以 **AES-256-GCM** 加密(遠端儲存來源的憑證也會,屆時隨 M9 加入);密碼用 bcrypt;備用碼以 hash 儲存。
+- OAuth client secrets and `DATABASE_URL` are only read from the environment and never stored by the server. They are in plain text in `.env`: let nobody else read it (`chmod 600 .env`).
+  OAuth client secret 與 `DATABASE_URL` 只從環境變數讀取,伺服器不會另外儲存。它們在 `.env` 裡是明文,請不要讓其他人讀取(`chmod 600 .env`)。
 - **Post-quantum**: data at rest and session tokens (HMAC-SHA256) use 256-bit symmetric keys; outgoing TLS (OAuth, PostgreSQL) agrees on keys with X25519MLKEM768, TLS 1.3 only. A PostgreSQL server only does that with `ssl_groups = 'X25519MLKEM768:X25519'` (version 18 or later, OpenSSL 3.5 or later); by default it uses X25519. HTTPS to the browser depends on your reverse proxy, see the README. Certificates are still signed with ECDSA/RSA, as public authorities issue no others yet.
   **抗量子**:儲存的資料與登入憑證(HMAC-SHA256)使用 256 位元對稱金鑰;對外 TLS(OAuth、PostgreSQL)以 X25519MLKEM768 協商金鑰、只用 TLS 1.3。PostgreSQL 伺服器要設 `ssl_groups = 'X25519MLKEM768:X25519'`(18 以上,搭配 OpenSSL 3.5 以上)才會使用它,預設只用 X25519。瀏覽器端的 HTTPS 取決於您的反向代理(見 README)。憑證本身仍以 ECDSA/RSA 簽署,因為公開憑證機構尚未簽發其他種類。
 - `.env`, `*.db`, key files and local `config.toml` are git-ignored. Double-check before committing.
@@ -42,6 +44,6 @@ If ffmpeg is installed, the server runs it on the videos in your library for peo
 
 ## Scope Highlights · 設計中的防護重點
 
-Path-traversal & SSRF guards, JWT algorithm pinning + httpOnly/SameSite cookies + CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
+Path-traversal guards (a symlink inside a storage opens nothing that the rules for its target explicitly deny; where they say nothing, the rules for the link decide), JWT algorithm pinning + httpOnly/SameSite cookies + an Origin check against CSRF, OAuth `state`/PKCE/`email_verified` account linking, refresh-token rotation with replay detection, sandboxed/​CSP-isolated preview (untrusted text is rendered as plain text nodes, never HTML) + zip-slip/decompression-bomb limits, login rate-limiting/lockout, and an audit log. SSRF guards come with remote storages (M9). See [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9 for details.
 
-路徑穿越與 SSRF 防護、JWT 演算法鎖定 + httpOnly/SameSite cookie + CSRF、OAuth `state`/PKCE/`email_verified` 帳號連結、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。
+路徑穿越防護(儲存空間內的符號連結不會打開其目標規則明確拒絕的內容;目標的規則沒有提到時,由連結所在位置的規則決定)、JWT 演算法鎖定 + httpOnly/SameSite cookie + 防 CSRF 的 Origin 檢查、OAuth `state`/PKCE/`email_verified` 帳號連結、refresh token 輪替與重放偵測、預覽內容沙箱化 + CSP(不可信文字一律以純文字節點呈現,不渲染 HTML)+ zip-slip/解壓炸彈上限、登入限流/鎖定、稽核紀錄。SSRF 防護隨遠端儲存來源(M9)加入。詳見 [`docs/design-v0.6.md`](docs/design-v0.6.md) §6–§9。

@@ -1,11 +1,11 @@
-use super::error::ApiResult;
+use super::error::{ApiError, ApiResult};
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
-use crate::storage::clean_rel;
+use crate::storage::{clean_rel, stat_permitted};
 use crate::tags;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,9 +16,24 @@ use filetag_shared::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
 
 const MAX_BATCH: usize = 2000;
+
+/// Values and fields that one batch may apply and remove, together. Each takes
+/// a statement of its own over all targets, and nobody else can write (or sign
+/// in) meanwhile. The web UI sends one at a time.
+const MAX_CHANGES: usize = 50;
+
+/// `list` without repeats. The last of them stays where it is: of the values
+/// for a single-value field, the last one wins.
+fn distinct<T: Copy + Eq + Hash>(list: &mut Vec<T>) {
+    let mut seen = HashSet::new();
+    list.reverse();
+    list.retain(|x| seen.insert(*x));
+    list.reverse();
+}
 
 #[derive(Deserialize)]
 pub struct ListQuery {
@@ -40,30 +55,35 @@ pub async fn list(
     if !rules.can_see(&dir) {
         return Err(Error::forbidden().into());
     }
-    let d2 = dir.clone();
-    let mut found = state.files(sid, move |prov| prov.list_dir(&d2)).await?;
-    // Only what the caller may know about: a denied folder is not even named.
-    found.retain(|e| rules.can_see(&e.path));
+    let (at, found, rights, rules) = state
+        .files(sid, move |prov| {
+            let at = stat_permitted(prov, &dir, |fi| rules.can_see_item(fi))?;
+            let mut found = prov.list_dir(&dir)?;
+            // Only what the caller may know about: a denied folder is not even named.
+            found.retain(|e| rules.can_see_item(e));
+            let rights: Vec<_> = found.iter().map(|e| rules.effective_item(e)).collect();
+            Ok((at, found, rights, rules))
+        })
+        .await?;
     let listing = state
         .db
         .read(move |c| {
             let mut entries = catalog::describe(c, sid, found)?;
             // Folders merely on the way to something readable show their name only.
-            let mut paths = Vec::new();
-            for e in &mut entries {
-                if rules.check(&e.path, Action::Read) {
-                    paths.push(e.path.clone());
+            let readable = entries.iter().zip(&rights).filter(|(_, may)| may.read);
+            let paths: Vec<&str> = readable.map(|(e, _)| e.path.as_str()).collect();
+            let mut chips = tags::effective_chips_batch(c, sid, &paths)?.into_iter();
+            for (e, may) in entries.iter_mut().zip(rights) {
+                e.can_tag = may.write_meta;
+                if may.read {
+                    e.tags = chips.next().unwrap_or_default();
                 } else {
                     (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
                 }
             }
-            let mut chips = tags::effective_chips_batch(c, sid, &paths)?;
-            for e in &mut entries {
-                e.tags = chips.remove(&e.path).unwrap_or_default();
-            }
             Ok(FileListing {
-                can: rules.effective(&dir),
-                path: dir,
+                can: rules.effective_item(&at),
+                path: at.path,
                 entries,
             })
         })
@@ -80,7 +100,11 @@ pub async fn file_for(
 ) -> ApiResult<FileRow> {
     let f = state.db.read(move |c| catalog::get_file(c, id)).await?;
     p.require(state, f.storage_id, &f.path, action).await?;
-    Ok(f)
+    match state.stat_for(p, f.storage_id, &f.path, action).await {
+        // What is gone, or offline, is still remembered.
+        Err(ApiError(Error::NotFound | Error::Conflict(_) | Error::PathEscape)) => Ok(f),
+        found => found.map(|_| f),
+    }
 }
 
 pub async fn get_file(
@@ -210,7 +234,7 @@ pub async fn tag_by_path(
 pub async fn batch(
     State(state): State<AppState>,
     p: Principal,
-    Json(req): Json<BatchTagRequest>,
+    Json(mut req): Json<BatchTagRequest>,
 ) -> ApiResult<StatusCode> {
     if req.targets.is_empty() {
         return Err(Error::invalid("no targets").into());
@@ -218,8 +242,15 @@ pub async fn batch(
     if req.targets.len() > MAX_BATCH {
         return Err(Error::invalid(format!("at most {MAX_BATCH} targets per batch")).into());
     }
-    if req.apply.is_empty() && req.remove.is_empty() && req.remove_values.is_empty() {
+    distinct(&mut req.apply);
+    distinct(&mut req.remove);
+    distinct(&mut req.remove_values);
+    let changes = req.apply.len() + req.remove.len() + req.remove_values.len();
+    if changes == 0 {
         return Err(Error::invalid("nothing to do").into());
+    }
+    if changes > MAX_CHANGES {
+        return Err(Error::invalid(format!("at most {MAX_CHANGES} changes per batch")).into());
     }
     // Per storage: load the rules once, check the names, look them up, and
     // check again what they resolved to (as in `AppState::stat_for`).
@@ -242,7 +273,8 @@ pub async fn batch(
                 paths
                     .iter()
                     .map(|p| {
-                        prov.stat(p).map_err(|e| match e {
+                        let may = |fi: &_| rules.check_item(fi, Action::WriteMeta);
+                        stat_permitted(prov, p, may).map_err(|e| match e {
                             Error::NotFound => Error::invalid("path not found"),
                             e => e,
                         })
@@ -250,9 +282,6 @@ pub async fn batch(
                     .collect::<crate::error::Result<Vec<_>>>()
             })
             .await?;
-        if !found.iter().all(|fi| may(&fi.path)) {
-            return Err(Error::forbidden().into());
-        }
         infos.extend(found.into_iter().map(|fi| tags::BatchOp {
             storage_id: sid,
             fi,

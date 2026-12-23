@@ -25,7 +25,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 - **完全自訂標籤**:欄位種類 + 無限層樹狀欄位值,系統不預設任何 schema。
 - **路徑式繼承**:標籤只存直接套用的節點,子內容查詢時動態繼承(不寫死、不膨脹)。
 - **強大搜尋**:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
-- **分類管理**:整棵標籤樹含使用次數、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
+- **分類管理**:整棵標籤樹、使用次數(給管理分類的人)、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
 - **多儲存來源抽象**:`local` 首發;`SMB` / `FTP` / `S3` 預留擴充。
 - **多人 + 細粒度權限**:user / group 主體,6 種 action,「最具體優先 + deny 優先」逐 action 判定。
 - **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP,含 QR code 設定)、備用碼;自助變更密碼。
@@ -74,7 +74,7 @@ docs/      完整設計規格(design-v0.6.md)
 | M2 | DB:Schema、WAL/PRAGMA、外鍵/串聯、加密 helper、`user_version` 遷移 |
 | M3 | API Server + 路徑穿越防護 + 權限中介層骨架 |
 | M4 | 標籤 CRUD:欄位種類/值、by-path 套用、路徑式繼承、別名 |
-| M5 | 搜尋:模糊/嚴格、Materialized Path、記憶體快取、FTS5、多條件交集、分面 |
+| M5 | 搜尋:模糊/嚴格、Materialized Path、FTS5、多條件交集、分面 |
 | M6 | 驗證與權限:JWT、OAuth、2FA、refresh 輪替、群組、稽核紀錄 |
 | M7 | 前端:瀏覽、標籤管理、批次、治理、搜尋(v0.6 起為 Leptos) |
 | M8 | 線上預覽:類型判定、Range 串流、各格式 viewer、縮圖、預覽安全 |
@@ -94,18 +94,19 @@ cargo install --locked trunk            # 或下載 trunk 的預編譯執行檔
 export APP_MASTER_KEY="$(head -c 32 /dev/urandom | base64)"   # 或固定值,妥善保管
 cargo run --release -p filetag-server                          # 監聽 0.0.0.0:8080
 
-# 開發模式:另開終端執行 `cd web && trunk serve`(:5173,/api 轉發到 :8080)
+# 開發模式:以 TRUST_PROXY=true 啟動伺服器,再另開終端執行 `cd web && trunk serve`
+# (:5173,/api 轉發到 :8080)。trunk 會改寫 Host,沒設的話登入與所有變更都會被拒絕(403)。
 ```
 
 首次啟動時開啟 http://localhost:8080,網頁會請你選擇資料庫(見下節)並建立第一個管理員;過程中要輸入印在終端機上的**設定碼**,所以別人無法搶先設定。不想用網頁設定的話,先設 `ADMIN_PASSWORD`(帳號為 `admin`,資料庫為 SQLite)即可。
 登入後在「瀏覽」頁新增儲存空間(伺服器上的資料夾)並掃描,再到「分類管理」建立欄位;頁面上有分類設計建議。
-設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。資料庫每天自動備份到 `<DATA_DIR>/backups`(保留 `BACKUP_KEEP` 份,預設 7;還原方法見 `.env.example`);若要強制管理員使用兩步驟驗證,設 `REQUIRE_ADMIN_2FA=true`。
-忘記管理員密碼、遺失兩步驟驗證或失去管理權限時,在伺服器上執行 `filetag-server recover-admin <帳號>`(Docker:`docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`)會重設密碼並恢復權限;一般使用者遺失兩步驟驗證則由管理員在「管理 → 使用者」重設。
+設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。資料庫每天自動備份到 `<DATA_DIR>/backups`(保留 `BACKUP_KEEP` 份,預設 7;還原方法見 `.env.example`,Docker 見[下文](#用-docker-部署));若要強制管理員使用兩步驟驗證,設 `REQUIRE_ADMIN_2FA=true`。
+忘記管理員密碼、遺失兩步驟驗證或失去管理權限時,在伺服器上執行 `filetag-server recover-admin <帳號>`(Docker:`docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`)會重設密碼並恢復權限,必要時移出被拒絕管理權限的群組;一般使用者遺失兩步驟驗證則由管理員在「管理 → 使用者」重設。
 獨立掃描器 CLI:`cargo run --release -p filetag-scanner -- scan --root <資料夾>` 會輸出 NDJSON。
 
 ### 選擇資料庫
 
-預設的 **SQLite** 只是一個檔案,不必另外安裝,多數情況用它就好。已經有資料庫伺服器(備份、監控都在那裡)的話,可以改用 **PostgreSQL 14 以上**,所有資料都會存在那裡。兩者功能相同,之後也能互換:
+預設的 **SQLite** 只是一個檔案,不必另外安裝,多數情況用它就好。要複製這個檔案,請先停止伺服器;執行中請用 `filetag-server export-database <檔案>`。已經有資料庫伺服器(備份、監控都在那裡)的話,可以改用 **PostgreSQL 14 以上**,所有資料都會存在那裡。兩者功能相同,之後也能互換:
 
 - **首次啟動的網頁**:選 PostgreSQL 並填位址。提供管理者帳號(例如 `postgres`)時,會自動建立資料庫與一個只能用它的低權限帳號;管理者密碼只用這一次,不會儲存。
 - **之後更換**:「管理 → 資料庫」把全部內容搬到另一個資料庫,不必重新啟動。原本的資料庫會保留不動。
@@ -127,7 +128,23 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # 首次設定要用的設定碼
 ```
 
-登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 16 MB、壓縮後約 7.5 MB)、非 root 執行、不含 shell 與 libc;資料庫與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
+登入後在「管理 → 儲存空間」新增根目錄 `/library`。映像以 `scratch` 為基底(全靜態 musl 執行檔,約 20 MB、壓縮後約 9 MB)、非 root 執行、不含 shell 與 libc;資料庫、備份與縮圖在 `/data`,金鑰檔在 `/keys`(兩個獨立 volume)。
+
+**還原備份**:映像裡沒有 shell,所以借用 `busybox` 複製檔案。先從清單選一個快照,再把它複製成資料庫檔案:
+
+```bash
+docker compose stop filetag
+c=$(docker compose ps -aq filetag)
+docker run --rm -u 65532 --volumes-from "$c" busybox ls /data/backups
+docker run --rm -u 65532 --volumes-from "$c" busybox sh -ec '
+  cd /data
+  if [ -e database.json ]; then mv database.json database.json.old; fi
+  rm -f filetag.db-wal filetag.db-shm
+  cp backups/filetag-YYYYMMDD-HHMMSS.db filetag.db'
+docker compose start filetag
+```
+
+這適用於預設的 SQLite,以及在網頁上選擇的 PostgreSQL(之後會改用還原的 SQLite,需要時再從網頁搬移)。設了 `DATABASE_URL` 時,改為:用同樣的方式移走 `database.json`(若有),建立一個新的空資料庫,在 `DATABASE_URL` 填它的位址、在 `.env` 加上 `DB_PATH=/data/backups/<快照>`,以 `docker compose up -d` 啟動一次,再拿掉 `DB_PATH`。不要讓 `DB_PATH` 一直指向 `backups/` 裡的檔案:舊的快照會自動刪除。
 
 [docker-compose.yml](docker-compose.yml) 裡有可直接使用的 PostgreSQL 18:在 `.env` 加上 `POSTGRES_PASSWORD`(`openssl rand -hex 32`),再拿掉這幾段的註解符號:
 
@@ -167,7 +184,7 @@ video conversion: h264_nvenc
 ```nginx
 location / {
     proxy_pass http://127.0.0.1:8080;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;   # 保留連接埠;$host 會去掉它 / keeps the port
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_buffering off;            # 影片串流
@@ -186,10 +203,10 @@ Caddy(`reverse_proxy 127.0.0.1:8080`)與 Traefik 的預設值即可使用。前�
 
 詳見 [SECURITY.md](SECURITY.md)。要點:
 
-- 主金鑰 `APP_MASTER_KEY` **一律由環境變數注入**,不入庫、不入 repo;敏感欄位以 AES-256-GCM 加密。
+- 主金鑰由環境變數 `APP_MASTER_KEY` 提供,未設定時放在資料目錄之外的金鑰檔;不入庫、不入 repo。兩步驟驗證的密鑰與在網頁上選擇的 PostgreSQL 的密碼以 AES-256-GCM 加密。
 - **抗量子**:儲存的資料與登入憑證只用 256 位元對稱金鑰;伺服器對外的 TLS(OAuth、PostgreSQL)以 ML-KEM 混合金鑰交換(X25519MLKEM768;對方不支援時用 X25519)。
-- 遺失主金鑰 = 2FA 與各儲存來源憑證需重新設定(這是正確的安全姿態)。
-- 路徑穿越 / SSRF 防護、JWT 演算法鎖定、預覽內容沙箱化、登入限流與稽核紀錄,皆已納入設計。
+- 遺失主金鑰 = 兩步驟驗證與上述 PostgreSQL 密碼需重新設定。
+- 路徑穿越防護、JWT 演算法鎖定、預覽內容沙箱化、登入限流與稽核紀錄,皆已實作;遠端儲存來源的 SSRF 防護隨 M9 加入。
 
 ### 文件
 
@@ -216,7 +233,7 @@ Unlike a plain file browser, this system lets users **define their own field typ
 - **Fully custom tags** — field types + unlimited-depth value trees; no built-in schema.
 - **Path-based inheritance** — tags live only on the node they're applied to; descendants inherit dynamically at query time (no write amplification).
 - **Powerful search** — fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
-- **Classification management** — full value tree with usage counts, field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
+- **Classification management** — full value tree with usage counts (for those who manage the classification), field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
 - **Storage provider abstraction** — `local` first; `SMB` / `FTP` / `S3` reserved.
 - **Multi-user, fine-grained permissions** — user/group principals, 6 actions, most-specific-wins + deny-wins per action.
 - **Auth** — password, GitHub / Google OAuth, 2FA (TOTP with QR enrollment), backup codes; self-service password change.
@@ -275,14 +292,16 @@ cargo install --locked trunk            # or download a prebuilt trunk binary
 export APP_MASTER_KEY="$(head -c 32 /dev/urandom | base64)"   # keep this safe
 cargo run --release -p filetag-server                          # listens on 0.0.0.0:8080
 
-# Dev: in another terminal run `cd web && trunk serve` (:5173, proxies /api → :8080)
+# Dev: start the server with TRUST_PROXY=true, and in another terminal run
+# `cd web && trunk serve` (:5173, proxies /api → :8080). Trunk rewrites Host;
+# without the setting, signing in and every change are refused (403).
 ```
 
-On the first start, open http://localhost:8080: the page asks for a database (see below) and the first administrator, and for the **setup code** printed on the terminal, so nobody else can get there first. To skip that, set `ADMIN_PASSWORD` (the user is `admin`, the database SQLite). After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7; `.env.example` says how to restore one); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification. Locked out (forgotten admin password, lost second factor, admin rights gone)? Run `filetag-server recover-admin <user>` on the server (Docker: `docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`); admins can reset another user's lost second factor under 管理 → 使用者 (Admin → Users). Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
+On the first start, open http://localhost:8080: the page asks for a database (see below) and the first administrator, and for the **setup code** printed on the terminal, so nobody else can get there first. To skip that, set `ADMIN_PASSWORD` (the user is `admin`, the database SQLite). After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7; `.env.example` says how to restore one, [below](#deploy-with-docker) for Docker); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification. Locked out (forgotten admin password, lost second factor, admin rights gone)? Run `filetag-server recover-admin <user>` on the server (Docker: `docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`): it sets a new password and restores the rights, taking the account out of groups that are denied them. Admins can reset another user's lost second factor under 管理 → 使用者 (Admin → Users). Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
 
 ### Choosing a database
 
-**SQLite**, the default, is one file and nothing to install; it is the right choice for most. If you run a database server anyway, with its own backups and monitoring, you can use **PostgreSQL 14 or later**, and everything is kept there. Both do the same, and you can change your mind:
+**SQLite**, the default, is one file and nothing to install; it is the right choice for most. Stop the server before copying that file, or use `filetag-server export-database <file>` while it runs. If you run a database server anyway, with its own backups and monitoring, you can use **PostgreSQL 14 or later**, and everything is kept there. Both do the same, and you can change your mind:
 
 - **On the first start**, in the web UI: choose PostgreSQL and enter its address. Given an administrator's account (such as `postgres`), it makes the database and an account that can use nothing else; the administrator's password is used once and never stored.
 - **Later**: 管理 → 資料庫 (Admin → Database) moves everything to another database without a restart. The old one is left as it is.
@@ -304,7 +323,23 @@ docker compose up -d            # http://localhost:8080
 docker compose logs filetag     # the code for the first setup
 ```
 
-After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~16 MB, ~7.5 MB compressed), runs as non-root and has no shell or libc; the database and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
+After logging in, add a storage with root `/library` under 管理 → 儲存空間 (Admin → Storages). The image is built `FROM scratch` (fully static musl binaries, ~20 MB, ~9 MB compressed), runs as non-root and has no shell or libc; the database, backups and thumbnails live in `/data`, keyfiles in `/keys` (separate volumes).
+
+**Restoring a backup**: the image has no shell, so `busybox` does the copying. Pick a snapshot from the list, then copy it over the database file:
+
+```bash
+docker compose stop filetag
+c=$(docker compose ps -aq filetag)
+docker run --rm -u 65532 --volumes-from "$c" busybox ls /data/backups
+docker run --rm -u 65532 --volumes-from "$c" busybox sh -ec '
+  cd /data
+  if [ -e database.json ]; then mv database.json database.json.old; fi
+  rm -f filetag.db-wal filetag.db-shm
+  cp backups/filetag-YYYYMMDD-HHMMSS.db filetag.db'
+docker compose start filetag
+```
+
+This is for SQLite, the default, and for a PostgreSQL database chosen in the web UI (the server then uses the restored SQLite file; move it from the web UI again if you like). With `DATABASE_URL`, instead move `database.json` away in the same way (if there is one), make a new, empty database, put its address in `DATABASE_URL` and `DB_PATH=/data/backups/<snapshot>` in `.env`, start once with `docker compose up -d`, and remove `DB_PATH` again. Do not leave `DB_PATH` pointing into `backups/`: old snapshots are deleted automatically.
 
 [docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
 
@@ -324,7 +359,7 @@ Set `TRUST_PROXY=true` and `COOKIE_SECURE=true`, and have the proxy append the c
 
 ### Security
 
-See [SECURITY.md](SECURITY.md). The master key `APP_MASTER_KEY` is **always injected via environment variable** — never stored in the DB or the repo; sensitive fields are encrypted with AES-256-GCM. Stored data and session tokens use 256-bit symmetric keys only, and outgoing TLS (OAuth, PostgreSQL) a hybrid ML-KEM key exchange (X25519MLKEM768) if the other side has it, so that neither can be broken later by a quantum computer. Losing the master key means 2FA and storage credentials must be re-set (the correct security posture). Path-traversal/SSRF guards, JWT algorithm pinning, sandboxed preview, login rate-limiting and audit logging are all part of the design.
+See [SECURITY.md](SECURITY.md). The master key comes from the environment variable `APP_MASTER_KEY`, or else from a key file outside the data directory — never from the DB or the repo. Two-step verification secrets and the password of a PostgreSQL database chosen in the web UI are encrypted with AES-256-GCM. Stored data and session tokens use 256-bit symmetric keys only, and outgoing TLS (OAuth, PostgreSQL) a hybrid ML-KEM key exchange (X25519MLKEM768) if the other side has it, so that neither can be broken later by a quantum computer. Losing the master key means that two-step verification and that PostgreSQL password must be set up again. Path-traversal guards, JWT algorithm pinning, sandboxed preview, login rate-limiting and audit logging are implemented; SSRF guards for remote storage come with M9.
 
 ### Documentation
 

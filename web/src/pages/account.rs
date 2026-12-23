@@ -3,6 +3,7 @@
 
 use crate::api;
 use crate::app::{notice, Session};
+use crate::latest::latest;
 use filetag_shared::{SessionInfo, TwoFaSetup};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
@@ -11,6 +12,8 @@ use leptos::task::spawn_local;
 #[component]
 pub fn AccountPage() -> impl IntoView {
     let session = expect_context::<Session>();
+    // Raised when devices were signed out, to list them again.
+    let devices = RwSignal::new(0u32);
     view! {
         <div class="page">
             <h2>"我的帳號"</h2>
@@ -20,15 +23,15 @@ pub fn AccountPage() -> impl IntoView {
                     {move || session.is_admin.get().then(|| view! { <span class="badge">"系統管理員"</span> })}
                 </div>
             })}
-            <PasswordCard/>
+            <PasswordCard devices=devices/>
             <TwoFaCard/>
-            <SessionsCard/>
+            <SessionsCard devices=devices/>
         </div>
     }
 }
 
 #[component]
-fn PasswordCard() -> impl IntoView {
+fn PasswordCard(devices: RwSignal<u32>) -> impl IntoView {
     let notice = notice();
     let current = RwSignal::new(String::new());
     let new = RwSignal::new(String::new());
@@ -46,6 +49,7 @@ fn PasswordCard() -> impl IntoView {
                     current.set(String::new());
                     new.set(String::new());
                     confirm.set(String::new());
+                    devices.update(|v| *v += 1);
                 }
                 Err(e) => notice.err(e),
             }
@@ -233,18 +237,18 @@ fn device_label(ua: Option<&str>) -> String {
 }
 
 #[component]
-fn SessionsCard() -> impl IntoView {
+fn SessionsCard(devices: RwSignal<u32>) -> impl IntoView {
     let notice = notice();
-    let list = RwSignal::new(Vec::<SessionInfo>::new());
-    let load = move || {
-        spawn_local(async move {
-            match api::sessions().await {
-                Ok(v) => list.set(v),
-                Err(e) => notice.err(e),
-            }
-        })
-    };
-    load();
+    let answer = latest(
+        || (),
+        devices,
+        move |()| async move { api::sessions().await.map_err(|e| notice.err(e)) },
+    );
+    let list = Memo::new(move |old: Option<&Vec<SessionInfo>>| match answer.get() {
+        Some(Ok(new)) => new,
+        _ => old.cloned().unwrap_or_default(),
+    });
+    let load = move || devices.update(|v| *v += 1);
     let sign_out = move |id: String| {
         spawn_local(async move {
             match api::revoke_session(&id).await {

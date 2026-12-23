@@ -47,6 +47,11 @@ impl IntoResponse for ApiError {
                 tracing::warn!("the server may not access a file: {e}");
                 error_response(S::FORBIDDEN, "the server has no permission to read this")
             }
+            // Somebody else deleted what this is about after it was looked up.
+            Error::Db(e) if crate::db::is_dangling(&e) => {
+                tracing::info!("gone meanwhile: {e}");
+                error_response(S::NOT_FOUND, "not found")
+            }
             e @ (Error::Db(_) | Error::Io(_) | Error::Internal(_)) => {
                 // Real cause stays in the server log (§7.2).
                 tracing::error!("internal error: {e}");

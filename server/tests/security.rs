@@ -226,6 +226,9 @@ async fn oauth_sign_in_round_trip() {
     }
     let mut c = Client::new(&env);
     assert_eq!(sign_in(&mut c).await, "/login?error=no_account");
+    let e = &a.get("/api/audit?limit=1").await.json()[0];
+    assert_eq!(e["action"], "login.fail");
+    assert!(e["detail"].as_str().unwrap().contains("google"), "{e}");
     let bob = a
         .post(
             "/api/users",
@@ -251,6 +254,8 @@ async fn oauth_sign_in_round_trip() {
         .await;
     let mut c = Client::new(&env);
     assert_eq!(sign_in(&mut c).await, "/login?error=oauth");
+    let e = &a.get("/api/audit?limit=1").await.json()[0];
+    assert_eq!(e["action"], "login.fail");
     assert_eq!(c.get("/api/auth/me").await.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -320,6 +325,21 @@ async fn the_last_admin_cannot_be_removed() {
         a.delete(&format!("/api/groups/{gid}")).await.status,
         StatusCode::CONFLICT
     );
+    // nor may joining a group that is denied the right
+    let gid = a.post("/api/groups", json!({"name": "blocked"})).await;
+    let gid = gid.json()["id"].as_i64().unwrap();
+    let deny = json!({"principal_type": "group", "principal_id": gid,
+        "resource_type": "system", "grant": {"admin": true}, "is_deny": true});
+    assert_eq!(
+        a.post("/api/permissions", deny).await.status,
+        StatusCode::CREATED
+    );
+    let members = format!("/api/groups/{gid}/members");
+    assert_eq!(
+        a.post(&members, json!({ "user_id": me })).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(a.get(&members).await.json(), json!([]));
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
 }
 
@@ -558,16 +578,20 @@ async fn operator_can_recover_a_locked_out_admin() {
                 "UPDATE users SET is_active=FALSE WHERE username='admin';
                  INSERT INTO user_2fa(user_id, totp_secret, is_enabled) VALUES (1,'x',TRUE);
                  DELETE FROM permissions;
+                 INSERT INTO groups(id,name) VALUES (1,'blocked'),(2,'staff');
+                 INSERT INTO user_groups(user_id,group_id) VALUES (1,1),(1,2);
                  INSERT INTO permissions(principal_type,principal_id,resource_type,can_admin,is_deny)
-                   VALUES ('user',1,'system',TRUE,TRUE);",
+                   VALUES ('user',1,'system',TRUE,TRUE),('group',1,'system',TRUE,TRUE);",
             )?;
             Ok(())
         })
         .unwrap();
     let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
-    env.db
+    let (_, left) = env
+        .db
         .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
         .unwrap();
+    assert_eq!(left, ["blocked"], "and stays in the others");
     let mut a = Client::new(&env);
     assert_eq!(
         a.login("admin", "brand-new-pass").await.status,
@@ -632,4 +656,922 @@ async fn changes_and_their_audit_record_are_atomic() {
         })
         .unwrap();
     assert_eq!((tags, values, storages), (0, 2, 1));
+}
+
+/// A password reset ends all sessions, also the one that somebody with the old
+/// password is starting at that very moment.
+#[tokio::test]
+async fn no_session_from_the_old_password_survives_a_reset() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let id = new_user(&mut a, "bob").await;
+    let mut thief = Client::new(&env);
+    let reset = async {
+        // Comparing the password has started by then.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        env.db
+            .write_tx_sync(|c| {
+                filetag_server::auth::set_password_hash(c, id, "x")?;
+                filetag_server::auth::revoke_sessions(c, id)
+            })
+            .unwrap();
+    };
+    tokio::join!(thief.login("bob", "password-1"), reset);
+    assert_eq!(
+        thief.get("/api/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        thief.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// The entries of the audit log since entry `after`, oldest first: action and
+/// detail.
+async fn audited(a: &mut Client, after: usize) -> Vec<(String, serde_json::Value)> {
+    let log = a.get("/api/audit?limit=1000").await.json();
+    let mut log: Vec<_> = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let detail = e["detail"].as_str().unwrap_or("null");
+            (
+                e["action"].as_str().unwrap().to_string(),
+                serde_json::from_str(detail).unwrap(),
+            )
+        })
+        .collect();
+    log.reverse();
+    log.split_off(after)
+}
+
+/// Names no account can have do not get around the lockout, or anybody could
+/// fill the audit log.
+#[tokio::test]
+async fn overlong_names_are_locked_out_too() {
+    let env = setup_with(|c| c.login_max_fails = 2); // per IP: 8
+    let mut a = admin(&env).await;
+    let before = audited(&mut a, 0).await.len();
+    let long = "x".repeat(65);
+    let mut c = Client::new(&env);
+    for i in 0..12 {
+        let want = if i < 8 { 401 } else { 429 };
+        assert_eq!(c.login(&long, "guess").await.status, want, "{i}");
+    }
+    let log = audited(&mut a, before).await;
+    let count = |what: &str| log.iter().filter(|(a, _)| a == what).count();
+    assert_eq!((count("login.fail"), count("login.locked")), (8, 1));
+}
+
+/// Every lock is on record, once, and so are wrong guesses at the password of
+/// somebody who is signed in.
+#[tokio::test]
+async fn lockouts_are_audited() {
+    let env = setup_with(|c| c.login_max_fails = 2);
+    let mut a = admin(&env).await;
+    let id = new_user(&mut a, "bob").await;
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let before = audited(&mut a, 0).await.len();
+    for _ in 0..4 {
+        Client::new(&env).login("bob", "guess").await;
+    }
+    for _ in 0..4 {
+        let guess = json!({"current": "guess", "new": "password-2"});
+        bob.post("/api/auth/password", guess).await;
+    }
+    // A new password that is too short is no guess.
+    let short = json!({"current": "password-1", "new": "x"});
+    bob.post("/api/auth/password", short).await;
+    let fail = (
+        "login.fail".to_string(),
+        json!({"username": "bob", "ip": "10.0.0.1"}),
+    );
+    let guess = (
+        "login.fail".to_string(),
+        json!({"password_change": true, "ip": "10.0.0.1"}),
+    );
+    let locked = |detail| ("login.locked".to_string(), detail);
+    assert_eq!(
+        audited(&mut a, before).await,
+        [
+            fail.clone(),
+            locked(fail.1.clone()),
+            fail,
+            guess.clone(),
+            locked(json!({"check": "password"})),
+            guess,
+        ]
+    );
+
+    // A reset gives them a fresh start with the new password.
+    let new = json!({"password": "password-3"});
+    let r = a.put(&format!("/api/users/{id}"), new).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(bob.login("bob", "password-3").await.status, StatusCode::OK);
+    let change = json!({"current": "password-3", "new": "password-4"});
+    let r = bob.post("/api/auth/password", change).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+/// Without the master key the codes of the app cannot be checked; everything
+/// else about such an account goes on, and a backup code still gets them in.
+#[tokio::test]
+async fn a_lost_master_key_does_not_lock_everybody_out() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(setup["secret"].as_str().unwrap());
+    let codes = a
+        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .await
+        .json();
+    env.db
+        .write_sync(|c| {
+            let sql = "UPDATE user_2fa SET totp_secret='gone:AAAA'";
+            Ok(c.execute(sql, [])?)
+        })
+        .unwrap();
+    assert_eq!(a.get("/api/auth/me").await.json()["twofa_enabled"], true);
+    let mut c = Client::new(&env);
+    let r = c.login("admin", ADMIN_PASS).await;
+    assert_eq!(r.json()["twofa_required"], true);
+    let code = |i: usize| json!({ "code": codes["backup_codes"][i] });
+    let r = c.post("/api/auth/2fa/verify", code(0)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = c.post("/api/auth/2fa/disable", code(1)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+/// What is gone has to be in the log by name: SQLite gives its id to the next.
+#[tokio::test]
+async fn the_audit_log_says_what_was_removed() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let bob = new_user(&mut a, "bob").await;
+    let team = a.post("/api/groups", json!({"name": "team"})).await.json()["id"].clone();
+    let rule = json!({"principal_type": "group", "principal_id": team, "resource_type": "system",
+        "grant": {"read": true}, "is_deny": true});
+    let id = a.post("/api/permissions", rule).await.json()["id"].clone();
+    let before = audited(&mut a, 0).await.len();
+    for url in [
+        format!("/api/permissions/{id}"),
+        format!("/api/groups/{team}"),
+        format!("/api/users/{bob}"),
+    ] {
+        assert_eq!(a.delete(&url).await.status, StatusCode::NO_CONTENT, "{url}");
+    }
+    let log = audited(&mut a, before - 1).await;
+    assert_eq!(log[0].0, "perm.grant");
+    assert_eq!(log[1], ("perm.revoke".into(), log[0].1.clone()));
+    assert_eq!(log[2], ("group.change".into(), json!({"deleted": "team"})));
+    assert_eq!(log[3], ("user.delete".into(), json!({"username": "bob"})));
+}
+
+/// So do changes that take something along: a value merged into another, a
+/// membership, and a missing item with its rules.
+#[tokio::test]
+async fn the_audit_log_says_what_went_along() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let field = json!({"name": "角色", "allow_multi": true});
+    let field = a.post("/api/field-types", field).await.json()["id"].clone();
+    let mut values = Vec::new();
+    let above = json!({"field_type_id": field, "value": "above"});
+    let above = a.post("/api/field-values", above).await.json()["id"].clone();
+    for parent in [json!(null), above] {
+        let v = json!({"field_type_id": field, "value": "name", "parent_id": parent});
+        values.push(a.post("/api/field-values", v).await.json()["id"].clone());
+    }
+    let eve = new_user(&mut a, "eve").await;
+    let team = a.post("/api/groups", json!({"name": "team"})).await.json()["id"].clone();
+    let sid = storage(&mut a, &env.root).await;
+    let lib = std::path::Path::new(&env.root).join("Gone");
+    std::fs::create_dir(&lib).unwrap();
+    for i in 0..100 {
+        std::fs::write(lib.join(format!("{i:03}.txt")), b"").unwrap();
+    }
+    let rule = |path: String| {
+        json!({"principal_type": "user", "principal_id": eve, "grant": {"read": true},
+            "is_deny": true, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    for i in 0..30 {
+        let r = a
+            .post("/api/permissions", rule(format!("Gone/{i:03}.txt")))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let r = a.post("/api/permissions", rule("Gone".into())).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    env.db
+        .write_sync(|c| {
+            c.execute_many(
+                &format!("INSERT INTO files(storage_id, path, is_dir) VALUES ({sid}, ?, FALSE)"),
+                (100..400).map(|i| [format!("Gone/{i}.txt")]),
+            )?;
+            Ok(c.execute("UPDATE files SET path_status='missing'", [])?)
+        })
+        .unwrap();
+    let list = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    let items = list["items"].as_array().unwrap();
+    let gone = items.iter().find(|i| i["file"]["path"] == "Gone/").unwrap();
+    std::fs::remove_dir_all(&lib).unwrap();
+
+    let before = audited(&mut a, 0).await.len();
+    let merge = format!("/api/field-values/{}/merge", values[0]);
+    let r = a.post(&merge, json!({"target_id": values[1]})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let members = format!("/api/groups/{team}/members");
+    let r = a.post(&members, json!({ "user_id": eve })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = a.delete(&format!("{members}/{eve}")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let forget = json!({"ids": [gone["file"]["id"]], "below": true});
+    let r = a
+        .post(&format!("/api/storages/{sid}/missing/forget"), forget)
+        .await;
+    assert_eq!(r.json()["count"], 331);
+
+    let log = audited(&mut a, before).await;
+    let merged =
+        json!({"field": "角色", "value": "name", "into": values[1], "into_value": "above / name"});
+    assert_eq!(log[0], ("field_value.merge".into(), merged));
+    let detail = json!({"add_user": eve, "username": "eve"});
+    assert_eq!(log[1], ("group.change".into(), detail));
+    let detail = json!({"remove_user": eve, "username": "eve"});
+    assert_eq!(log[2], ("group.change".into(), detail));
+    let (action, detail) = &log[3];
+    assert_eq!(action, "file.forget");
+    assert_eq!(
+        (&detail["count"], &detail["rule_count"]),
+        (&json!(331), &json!(31))
+    );
+    let paths = detail["paths"].as_array().unwrap();
+    assert_eq!(
+        (&paths[0], &paths[1]),
+        (&json!("Gone/"), &json!("Gone/000.txt"))
+    );
+    let rules = detail["rules"].as_array().unwrap();
+    assert_eq!(
+        rules[0],
+        json!({"principal_type": "user", "principal_id": eve, "principal": "eve", "is_deny": true,
+            "grant": rules[0]["grant"], "storage_id": sid, "path": "Gone/"})
+    );
+    assert_eq!(rules[0]["grant"]["read"], true);
+    // Some of so many are enough.
+    assert_eq!(paths.len(), 10);
+    assert!((5..=20).contains(&rules.len()), "{}", rules.len());
+}
+
+/// Over HTTPS every cookie that gets somebody in is `Secure`.
+#[tokio::test]
+async fn cookies_are_secure_over_https() {
+    let google = |c: &mut filetag_server::config::Config| {
+        c.google.client_id = "id".into();
+        c.google.client_secret = "secret".into();
+    };
+    /// Each cookie set by signing in (either way) and refreshing, and whether
+    /// it is `Secure`; and the last response.
+    async fn cookies(env: &Env, headers: &[(&str, &str)]) -> (Vec<bool>, Resp) {
+        let mut c = Client::new(env);
+        let body = json!({"username": "admin", "password": ADMIN_PASS});
+        let mut all = Vec::new();
+        let mut last = None;
+        for (method, url, body) in [
+            (Method::POST, "/api/auth/login", Some(body)),
+            (Method::POST, "/api/auth/refresh", None),
+            (Method::GET, "/api/auth/oauth/google", None),
+        ] {
+            let r = c.req(method, url, body, headers).await;
+            all.extend(r.headers.get_all("set-cookie").iter().cloned());
+            last = Some(r);
+        }
+        let secure = |c: &axum::http::HeaderValue| c.to_str().unwrap().contains("; Secure");
+        (all.iter().map(secure).collect(), last.unwrap())
+    }
+    let https = [("x-forwarded-proto", "https")];
+
+    let env = setup_with(|c| {
+        google(c);
+        c.cookie_secure = true;
+    });
+    let (secure, r) = cookies(&env, &[]).await;
+    assert_eq!(secure, [true; 6]);
+    assert!(r.headers.contains_key("strict-transport-security"));
+
+    let env = setup_with(|c| {
+        google(c);
+        c.trust_proxy = 1;
+    });
+    assert_eq!(cookies(&env, &https).await.0, [true; 6]);
+    assert_eq!(cookies(&env, &[]).await.0, [false; 6]);
+    // Anybody can send the header when there is no proxy.
+    let env = setup_with(google);
+    assert_eq!(cookies(&env, &https).await.0, [false; 6]);
+}
+
+/// Whoever administers a storage, but is denied one folder in it, cannot move
+/// that deny out of the way together with the folder above it.
+#[tokio::test]
+async fn relinking_a_parent_lifts_no_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Dir/Priv", "Dir/Noread", "Other", "Third", "Dst/Priv"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+        std::fs::write(root.join(d).join("s.txt"), b"topsecret").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let all = json!({"read": true, "write_meta": true, "write_file": true,
+        "transcode": true, "manage": true, "admin": true});
+    let rule = |who: i64, path: Option<&str>, set: &serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    let read = json!({"read": true});
+    for r in [
+        rule(bob_id, None, &all, false),
+        rule(bob_id, Some("Dir/Priv/"), &all, true),
+        rule(bob_id, Some("Dir/Noread/"), &read, true),
+        rule(bob_id, Some("Dst/Priv/"), &all, true),
+        // For carol a grant below a folder bob may move, to a place he may not.
+        rule(carol_id, Some("Other/Priv/"), &read, false),
+        rule(carol_id, Some("Third/s.txt"), &read, false),
+    ] {
+        let path = r["path"].as_str().unwrap_or_default();
+        std::fs::create_dir_all(root.join(path.trim_end_matches("s.txt"))).unwrap();
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let id_of = |path: &str| {
+        let path = path.to_string();
+        env.db
+            .write_sync(move |c| {
+                let sql = "INSERT INTO files(storage_id,path,is_dir) VALUES (?1,?2,TRUE)
+                           ON CONFLICT DO NOTHING";
+                c.execute(sql, filetag_server::db::params![sid, path])?;
+                let sql = "SELECT id FROM files WHERE path=?";
+                Ok(c.query_row(sql, [&path], |r| r.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let relink = |from: &str, to: &str| {
+        let url = format!("/api/files/{}/relink", id_of(from));
+        (url, json!({ "path": to }))
+    };
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let secret = format!("/api/storages/{sid}/text?path=Dir/Priv/s.txt");
+    for (from, to) in [
+        ("Dir/", "Third"),
+        ("Dir/Noread/", "Third"),
+        ("Other/", "Dst"),
+    ] {
+        let (url, body) = relink(from, to);
+        let r = bob.post(&url, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{from}");
+        assert_eq!(bob.get(&secret).await.status, StatusCode::FORBIDDEN);
+    }
+    // A rule he could just as well revoke and grant himself, he may move; a
+    // system administrator may move all of them.
+    let (url, body) = relink("Third/", "GameB");
+    assert_eq!(bob.post(&url, body).await.status, StatusCode::OK);
+    let (url, body) = relink("Dir/", "Other");
+    assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+}
+
+/// A symlink in the library leads nowhere the rules do not.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_do_not_lead_around_a_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Secret/Plans")).unwrap();
+    std::fs::create_dir_all(root.join("Public")).unwrap();
+    std::fs::write(root.join("Secret/Plans/budget.txt"), b"secret").unwrap();
+    std::fs::write(root.join("Secret/film.mp4"), b"secret").unwrap();
+    std::fs::write(root.join("Secret/p.png"), png(9, 9)).unwrap();
+    for (to, name) in [
+        ("../Secret", "link"),
+        ("../Secret/p.png", "top.png"),
+        ("../Secret/film.mp4", "film.mp4"),
+        ("../GameA", "game"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join("Public").join(name)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let mut rule = json!({"principal_type": "user", "principal_id": bob_id,
+        "grant": {"read": true, "write_meta": true, "manage": true, "transcode": true},
+        "resource_type": "storage", "resource_id": sid});
+    let r = a.post("/api/permissions", rule.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tag = |path: &str| json!({"path": path, "field_type_id": ft, "field_value_id": v});
+    let tags = format!("/api/storages/{sid}/tags");
+    let mut ids = Vec::new();
+    for path in ["Public/top.png", "Public/link/Plans/budget.txt"] {
+        let r = a.post(&tags, tag(path)).await;
+        ids.push(r.json()["file_id"].as_i64().unwrap());
+    }
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let public = format!("/api/files?storage_id={sid}&path=Public");
+    let names = |list: serde_json::Value| -> Vec<String> {
+        let entries = list["entries"].as_array().unwrap().iter();
+        entries
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut gets = vec![format!("{public}/link"), format!("{public}/link/Plans")];
+    for path in ["Public/top.png", "Public/link/Plans/budget.txt"] {
+        for what in ["raw", "preview", "text", "tags"] {
+            gets.push(format!("/api/storages/{sid}/{what}?path={path}"));
+        }
+    }
+    gets.push(format!("/api/storages/{sid}/thumbnail?path=Public/top.png"));
+    for id in &ids {
+        for what in ["", "/raw", "/preview", "/text", "/fields"] {
+            gets.push(format!("/api/files/{id}{what}"));
+        }
+    }
+    gets.push(format!("/api/files/{}/thumbnail", ids[0]));
+    // Who may read both sees no difference.
+    for url in &gets {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    assert_eq!(names(bob.get(&public).await.json()).len(), 4);
+
+    rule["is_deny"] = true.into();
+    rule["resource_type"] = "file".into();
+    rule["storage_id"] = sid.into();
+    rule["path"] = "Secret/".into();
+    let r = a.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    // Nor does he learn what is not there.
+    gets.push(format!("{public}/link/nothing"));
+    gets.push(format!("/api/storages/{sid}/raw?path=Public/link/nothing"));
+    gets.push(format!("/api/storages/{sid}/video?path=Public/film.mp4"));
+    for url in &gets {
+        assert_eq!(bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    let r = bob.get(&format!("{public}/nothing")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    for path in ["Public/top.png", "Public/link", "Public/link/nothing"] {
+        let r = bob.post(&tags, tag(path)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        let body = json!({"targets": [{"storage_id": sid, "path": path}],
+            "apply": [{"field_type_id": ft, "field_value_id": v}]});
+        let r = bob.post("/api/tags/batch", body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let field = json!({"field_type_id": ft, "field_value_id": v});
+    let url = format!("/api/files/{}/fields", ids[0]);
+    assert_eq!(bob.post(&url, field).await.status, StatusCode::FORBIDDEN);
+    let scan = format!("/api/storages/{sid}/scan");
+    let r = bob.post(&scan, json!({"path": "Public/link"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // The other link still works, and has the rights of both places.
+    assert_eq!(names(bob.get(&public).await.json()), ["Public/game/"]);
+    let game = bob.get(&format!("{public}/game")).await.json();
+    assert_eq!(names(game.clone()).len(), 3);
+    assert_eq!(game["can"]["write_meta"], true);
+    let explain = "/api/permissions/effective?resource_type=file";
+    let url = format!("{explain}&user_id={bob_id}&storage_id={sid}&path=Public/link");
+    assert_eq!(a.get(&url).await.json()["effective"]["read"], false);
+
+    // What is gone can still be looked up by its number.
+    std::fs::remove_file(root.join("Public/top.png")).unwrap();
+    let url = format!("/api/files/{}", ids[0]);
+    assert_eq!(bob.get(&url).await.status, StatusCode::OK);
+}
+
+/// Links that collect a selection for somebody open what they lead to, though
+/// no rule there mentions them; a refusal there still counts, whether of the
+/// action itself or of the `admin` it would follow from.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_selection_is_shared_through_links() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Library/Album/Private")).unwrap();
+    std::fs::create_dir_all(root.join("ForBob")).unwrap();
+    std::fs::write(root.join("Library/Album/c.png"), png(9, 9)).unwrap();
+    std::fs::write(root.join("Library/Album/Private/d.png"), png(9, 9)).unwrap();
+    std::os::unix::fs::symlink("../Library/Album", root.join("ForBob/Album")).unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |path: &str, set: &str, deny: bool| {
+        json!({"principal_type": "user", "principal_id": bob_id, "grant": {set: true},
+            "is_deny": deny, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    let granted = a
+        .post("/api/permissions", rule("ForBob/", "read", false))
+        .await;
+    assert_eq!(granted.status, StatusCode::CREATED);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let list = |path: &str| format!("/api/files?storage_id={sid}&path={path}");
+    let raw = |path: &str| format!("/api/storages/{sid}/raw?path={path}");
+    let effective = format!(
+        "/api/permissions/effective?user_id={bob_id}&resource_type=file&storage_id={sid}&path=ForBob/Album/"
+    );
+    let found = bob.get(&list("ForBob/")).await.json();
+    assert_eq!(found["entries"][0]["path"], "ForBob/Album/");
+    for url in [
+        list("ForBob/Album/"),
+        list("ForBob/Album/Private/"),
+        raw("ForBob/Album/c.png"),
+    ] {
+        assert_eq!(bob.get(&url).await.status, StatusCode::OK, "{url}");
+    }
+    let r = bob.get(&raw("ForBob/Album/nothing")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let set = a.get(&effective).await.json();
+    assert_eq!(set["effective"]["read"], true);
+    assert_eq!(set["effective"]["write_meta"], false);
+    // Only what the link shows, not the place itself.
+    for url in [list("Library/"), raw("Library/Album/c.png")] {
+        assert_eq!(bob.get(&url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+
+    let r = a
+        .post(
+            "/api/permissions",
+            rule("Library/Album/Private/", "read", true),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let found = bob.get(&list("ForBob/Album/")).await.json();
+    assert_eq!(found["entries"].as_array().unwrap().len(), 1, "{found}");
+    let private = raw("ForBob/Album/Private/d.png");
+    assert_eq!(bob.get(&private).await.status, StatusCode::FORBIDDEN);
+
+    // What `admin` gives on the way ends where `admin` is refused.
+    let id = granted.json()["id"].clone();
+    let gone = a.delete(&format!("/api/permissions/{id}")).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT);
+    let r = a
+        .post("/api/permissions", rule("ForBob/", "admin", false))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let album = raw("ForBob/Album/c.png");
+    assert_eq!(bob.get(&album).await.status, StatusCode::OK);
+    let r = a
+        .post("/api/permissions", rule("Library/", "admin", true))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(bob.get(&album).await.status, StatusCode::FORBIDDEN);
+    let set = a.get(&effective).await.json();
+    assert_eq!(set["effective"]["read"], false);
+}
+
+/// Whoever holds `admin` anywhere is told that it takes two-step verification,
+/// unless it is taken from them in the same place.
+#[tokio::test]
+async fn admins_of_one_storage_hear_about_required_2fa() {
+    let env = setup_with(|c| c.require_admin_2fa = true);
+    let mut a = admin(&env).await;
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local','/r');
+                 INSERT INTO user_2fa(user_id,totp_secret,is_enabled) VALUES (1,'x',TRUE);
+                 INSERT INTO groups(name) VALUES ('team');",
+            )?)
+        })
+        .unwrap();
+    let (stef, bob) = (
+        new_user(&mut a, "stef").await,
+        new_user(&mut a, "bob").await,
+    );
+    let sid = a.get("/api/storages").await.json()[0]["id"].clone();
+    let team = a.get("/api/groups").await.json()[0]["id"].clone();
+    let r = a
+        .post(
+            &format!("/api/groups/{team}/members"),
+            json!({"user_id": stef}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let mut told = Vec::new();
+    for (kind, who, set, deny) in [
+        ("user", bob, "read", false),
+        ("group", team.as_i64().unwrap(), "admin", false),
+        ("user", stef, "admin", true),
+    ] {
+        let rule = json!({"principal_type": kind, "principal_id": who, "grant": {set: true},
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        let r = a.post("/api/permissions", rule).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        for name in ["bob", "stef"] {
+            let mut c = Client::new(&env);
+            c.login(name, "password-1").await;
+            told.push(c.get("/api/auth/me").await.json()["admin_needs_2fa"] == true);
+        }
+    }
+    assert_eq!(told, [false, false, false, true, false, false]);
+}
+
+/// Ids of folders tell nobody where a rule was, least of all once it is gone.
+#[tokio::test]
+async fn the_audit_log_says_where_a_rule_was() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob = new_user(&mut a, "bob").await;
+    let rule = json!({"principal_type": "user", "principal_id": bob, "grant": {"read": true},
+        "is_deny": true, "resource_type": "file", "storage_id": sid, "path": "GameA"});
+    let before = audited(&mut a, 0).await.len();
+    let id = a.post("/api/permissions", rule).await.json()["id"].clone();
+    let r = a.delete(&format!("/api/permissions/{id}")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let log = audited(&mut a, before).await;
+    assert_eq!(log.len(), 2);
+    for (action, detail) in &log {
+        assert_eq!(
+            (&detail["storage_id"], &detail["path"]),
+            (&json!(sid), &json!("GameA/")),
+            "{action}"
+        );
+    }
+}
+
+/// Forgetting an item is no way to drop a deny one may not lift.
+#[tokio::test]
+async fn forgetting_an_item_lifts_no_deny() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let rule = |who: i64, path: Option<&str>, set: &str, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": {set: true},
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(bob_id, None, "admin", false),
+        rule(bob_id, Some("GameA/"), "read", true),
+        rule(carol_id, Some("GameB/"), "read", true),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let ids = env
+        .db
+        .write_sync(|c| {
+            c.execute("UPDATE files SET path_status='missing'", [])?;
+            let mut st = c.prepare("SELECT id FROM files ORDER BY path")?;
+            let ids = st.query_map([], |r| r.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+        .unwrap();
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let forget = format!("/api/storages/{sid}/missing/forget");
+    let r = bob.post(&forget, json!({ "ids": [ids[0]] })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // What he could revoke he may forget; a system administrator, anything.
+    let r = bob.post(&forget, json!({ "ids": [ids[1]] })).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(1)));
+    let r = a.post(&forget, json!({ "ids": [ids[0]] })).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(1)));
+}
+
+/// PostgreSQL cannot index names of any length. Longer ones from before the
+/// limit go on as they are.
+#[tokio::test]
+async fn names_and_addresses_have_a_limit() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let person = |name: &str, email: &str| json!({"username": name, "email": email, "password": "password123"});
+    for (len, status) in [(254, 201), (255, 400), (100_000, 400)] {
+        let name = format!("u{len}");
+        let r = a.post("/api/users", person(&name, &"é".repeat(len))).await;
+        assert_eq!(r.status, status, "e-mail of {len}");
+        if status == 400 {
+            assert_eq!(r.json()["error"], "email too long");
+        }
+    }
+    for (len, status) in [(200, 201), (201, 400), (100_000, 400)] {
+        let r = a
+            .post("/api/groups", json!({"name": "組".repeat(len)}))
+            .await;
+        assert_eq!(r.status, status, "group of {len}");
+        if status == 400 {
+            assert_eq!(r.json()["error"], "name too long");
+        }
+    }
+    env.db
+        .write_sync(|c| {
+            c.execute(
+                "UPDATE users SET email=? WHERE username='u254'",
+                ["x".repeat(2000)],
+            )?;
+            c.execute("UPDATE groups SET name=?", ["g".repeat(2000)])?;
+            Ok(())
+        })
+        .unwrap();
+    let users = a.get("/api/users").await.json();
+    let id = users[1]["id"].as_i64().unwrap();
+    let group = a.get("/api/groups").await.json()[0]["id"].as_i64().unwrap();
+    let r = a
+        .post(
+            &format!("/api/groups/{group}/members"),
+            json!({"user_id": id}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = a
+        .put(
+            &format!("/api/users/{id}"),
+            json!({"password": "password456"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let mut c = Client::new(&env);
+    assert_eq!(c.login("u254", "password456").await.status, StatusCode::OK);
+    // Nor can it look for a NUL character.
+    assert_eq!(c.delete("/api/auth/sessions/%00").await.status, 404);
+}
+
+/// What counts is the file that is sent, not what was at its path when the
+/// rules were looked up.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn swapping_a_file_for_a_link_does_not_get_around_a_deny() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    let same = |dir: &str, text: &str| {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("t.txt"), text).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(text, options).unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        std::fs::write(root.join(dir).join("z.zip"), zip).unwrap();
+        let side = if text == "secret" { 9 } else { 5 };
+        std::fs::write(root.join(dir).join("p.png"), png(side, side)).unwrap();
+    };
+    same("Secret", "secret");
+    same("plain", "public");
+    std::fs::create_dir(root.join("Mine")).unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let mut rule = json!({"principal_type": "user", "principal_id": bob_id,
+        "grant": {"read": true}, "resource_type": "storage", "resource_id": sid});
+    let r = a.post("/api/permissions", rule.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    rule["is_deny"] = true.into();
+    rule["resource_type"] = "file".into();
+    rule["storage_id"] = sid.into();
+    rule["path"] = "Secret/".into();
+    let r = a.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let swapping = std::thread::spawn({
+        let (stop, mine) = (stop.clone(), root.join("Mine"));
+        move || {
+            let put = |to: &str, name: &str| {
+                std::os::unix::fs::symlink(to, mine.join("new")).unwrap();
+                std::fs::rename(mine.join("new"), mine.join(name)).unwrap();
+            };
+            while !stop.load(Ordering::Relaxed) {
+                for from in ["../plain", "../Secret"] {
+                    put(from, "dir");
+                }
+            }
+        }
+    });
+    let mut sent = 0;
+    std::fs::write(root.join("Secret/secret.txt"), "").unwrap();
+    for i in 0..500 {
+        let (what, file) = [
+            ("raw", "t.txt"),
+            ("text", "t.txt"),
+            ("archive", "z.zip"),
+            ("thumbnail", "p.png"),
+            ("list", ""),
+        ][i % 5];
+        let url = match what {
+            "list" => format!("/api/files?storage_id={sid}&path=Mine/dir/"),
+            _ => format!("/api/storages/{sid}/{what}?path=Mine/dir/{file}"),
+        };
+        let r = bob.get(&url).await;
+        if r.status != StatusCode::OK {
+            continue;
+        }
+        sent += 1;
+        let secret = match what {
+            "thumbnail" => image::load_from_memory(&r.body).unwrap().height() == 9,
+            _ => String::from_utf8_lossy(&r.body).contains("secret"),
+        };
+        assert!(!secret, "request {i}: {what}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapping.join().unwrap();
+    assert!(sent > 0);
+}
+
+/// Forgetting a folder with what is below it takes along only what one could
+/// forget on its own, and may see.
+#[tokio::test]
+async fn forgetting_a_folder_leaves_what_is_off_limits() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    for d in ["Gone/Carol", "Gone/Fixed", "Gone/Secret", "Ruled"] {
+        std::fs::create_dir_all(lib.join(d)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let rule = |who: i64, path: &str, set: serde_json::Value, deny: bool| {
+        json!({"principal_type": "user", "principal_id": who, "grant": set, "is_deny": deny,
+            "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    for r in [
+        json!({"principal_type": "user", "principal_id": bob_id, "resource_type": "storage",
+            "resource_id": sid, "grant": {"read": true, "manage": true}}),
+        rule(carol_id, "Gone/Carol/", json!({"read": true}), false),
+        rule(bob_id, "Gone/Fixed/", json!({"manage": true}), true),
+        rule(bob_id, "Gone/Secret/", json!({"read": true}), true),
+        rule(carol_id, "Ruled/", json!({"read": true}), false),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    for d in ["Gone", "Ruled"] {
+        std::fs::remove_dir_all(lib.join(d)).unwrap();
+    }
+    env.db
+        .write_sync(move |c| {
+            Ok(c.execute_batch(&format!(
+                "INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},'Gone/',TRUE),
+                   ({sid},'Gone/a.txt',FALSE),({sid},'Gone/Carol/b.txt',FALSE),({sid},'Gone/Fixed/c.txt',FALSE),
+                   ({sid},'Gone/Secret/d.txt',FALSE),({sid},'Gone2/',TRUE),({sid},'Ruled/e.txt',FALSE);
+                 UPDATE files SET path_status='missing';
+                 INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},'Gone/found.txt',FALSE);"
+            ))?)
+        })
+        .unwrap();
+    let rows = || {
+        let rows = env.db.read_sync(|c| {
+            let mut st = c.prepare("SELECT path, id FROM files WHERE path <> ''")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<std::collections::BTreeMap<String, i64>>>()?)
+        });
+        rows.unwrap()
+    };
+    let ids = rows();
+    let forget = format!("/api/storages/{sid}/missing/forget");
+    let below = |path: &str, dry: bool| json!({"ids": [ids[path]], "below": true, "dry_run": dry});
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    // What he names must be his to forget.
+    for path in ["Ruled/", "Gone/Fixed/"] {
+        for dry in [true, false] {
+            let r = bob.post(&forget, below(path, dry)).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    assert_eq!(rows(), ids);
+    for dry in [true, false] {
+        assert_eq!(rows(), ids);
+        let r = bob.post(&forget, below("Gone/", dry)).await;
+        assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(3)));
+    }
+    let mut left = ids.clone();
+    left.retain(|path, _| !["Gone/", "Gone/a.txt", "Gone/Carol/b.txt"].contains(&&**path));
+    assert_eq!(rows(), left);
+    let r = a.post(&forget, below("Ruled/", false)).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(2)));
 }

@@ -3,7 +3,7 @@
 //! `index.html` for client-side routing. A strict CSP is built from the hashes
 //! of index.html's inline scripts, so no `'unsafe-inline'` is needed.
 
-use axum::http::{header, HeaderValue, Request, StatusCode};
+use axum::http::{header, HeaderValue, Request};
 use axum::middleware::{from_fn, Next};
 use axum::response::Response;
 use axum::Router;
@@ -67,7 +67,8 @@ where
             // an error), and keeping *that* for a year would break the page.
             let html = |v: &HeaderValue| v.as_bytes().starts_with(b"text/html");
             let is_asset = is_asset
-                && (res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED)
+                // A 304 does not say which of them it is about.
+                && res.status().is_success()
                 && !res.headers().get(header::CONTENT_TYPE).is_some_and(html);
             let h = res.headers_mut();
             h.insert(header::CONTENT_SECURITY_POLICY, csp);

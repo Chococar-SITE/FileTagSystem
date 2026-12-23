@@ -6,6 +6,7 @@ use super::AppState;
 use crate::audit;
 use crate::auth;
 use crate::catalog;
+use crate::db::Connection;
 use crate::error::Error;
 use crate::models::{Action, Group, PermSet, Permission, PrincipalType, ResourceType};
 use crate::perm;
@@ -36,6 +37,7 @@ pub async fn create_user(
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
     auth::validate_username(&req.username)?;
+    auth::validate_email(&req.email)?;
     let hash = hash_new_password(req.password.clone()).await?;
     let uid = p.user_id;
     let id = state
@@ -84,10 +86,11 @@ pub async fn update_user(
         None => None,
     };
     let uid = p.user_id;
-    state
+    let unlock = hash.is_some() || req.reset_2fa;
+    let user = state
         .db
         .write_tx(move |c| {
-            auth::get_user(c, id)?;
+            let user = auth::get_user(c, id)?;
             if let Some(active) = req.is_active {
                 auth::set_active(c, id, active)?;
             }
@@ -111,9 +114,12 @@ pub async fn update_user(
                     "2fa_reset": req.reset_2fa}),
                 ),
             )?;
-            Ok(())
+            Ok(user)
         })
         .await?;
+    if unlock {
+        state.auth.unlock(id, &user.username);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -130,6 +136,7 @@ pub async fn delete_user(
     state
         .db
         .write_tx(move |c| {
+            let user = auth::get_user(c, id)?;
             auth::delete_user(c, id)?;
             audit::log(
                 c,
@@ -137,7 +144,7 @@ pub async fn delete_user(
                 audit::USER_DELETE,
                 Some("user"),
                 Some(id),
-                None,
+                Some(json!({"username": user.username})),
             )
         })
         .await?;
@@ -192,6 +199,8 @@ pub async fn delete_group(
     state
         .db
         .write_tx(move |c| {
+            let sql = "SELECT name FROM groups WHERE id=?";
+            let name: String = c.query_row(sql, [id], |r| r.get(0))?;
             auth::delete_group(c, id)?;
             audit::log(
                 c,
@@ -199,7 +208,7 @@ pub async fn delete_group(
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(id),
-                Some(json!({"deleted": true})),
+                Some(json!({ "deleted": name })),
             )
         })
         .await?;
@@ -223,13 +232,14 @@ pub async fn add_member(
         .db
         .write_tx(move |c| {
             auth::add_member(c, gid, req.user_id)?;
+            let user = auth::get_user(c, req.user_id)?;
             audit::log(
                 c,
                 Some(uid),
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(gid),
-                Some(json!({"add_user": req.user_id})),
+                Some(json!({"add_user": user.id, "username": user.username})),
             )?;
             Ok(())
         })
@@ -247,6 +257,7 @@ pub async fn remove_member(
     state
         .db
         .write_tx(move |c| {
+            let user = auth::get_user(c, uid)?;
             auth::remove_member(c, gid, uid)?;
             audit::log(
                 c,
@@ -254,7 +265,7 @@ pub async fn remove_member(
                 audit::GROUP_CHANGE,
                 Some("group"),
                 Some(gid),
-                Some(json!({"remove_user": uid})),
+                Some(json!({"remove_user": uid, "username": user.username})),
             )?;
             Ok(())
         })
@@ -262,8 +273,36 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What the audit log says about `rules`, each with the storage and path of its
+/// item, if it has one. Ids alone would tell nobody whom and what they were
+/// about.
+pub(super) fn rule_details(
+    c: &Connection,
+    rules: &[Permission],
+    place: impl Fn(&Permission) -> Option<(i64, String)>,
+) -> Result<Vec<serde_json::Value>, Error> {
+    let names = perm::principal_names(c, rules)?;
+    let detail = |p: &Permission| {
+        let mut detail = json!({"principal_type": p.principal_type, "principal_id": p.principal_id,
+            "principal": names.get(&(p.principal_type, p.principal_id)),
+            "grant": p.grant, "is_deny": p.is_deny});
+        if let Some((sid, path)) = place(p) {
+            detail["storage_id"] = sid.into();
+            detail["path"] = path.into();
+        }
+        detail
+    };
+    Ok(rules.iter().map(detail).collect())
+}
+
+fn rule_detail(c: &Connection, p: &Permission) -> Result<Option<serde_json::Value>, Error> {
+    let is_item = p.resource_type == ResourceType::File;
+    let place = |p: &Permission| is_item.then(|| perm::resource_context(c, p).ok()).flatten();
+    Ok(rule_details(c, std::slice::from_ref(p), place)?.pop())
+}
+
 /// Grants (or denies) on behalf of the caller with anti-escalation (§6.3.1).
-/// Granting on a file materializes nothing: the target must already exist.
+/// An item given by its path must exist, and is remembered from then on.
 pub async fn grant(
     State(state): State<AppState>,
     p: Principal,
@@ -319,10 +358,7 @@ pub async fn grant(
                 audit::PERM_GRANT,
                 Some(req.resource_type.as_str()),
                 req.resource_id,
-                Some(
-                    json!({"principal_type": req.principal_type, "principal_id": req.principal_id,
-                            "grant": req.grant, "is_deny": req.is_deny}),
-                ),
+                rule_detail(c, &req)?,
             )?;
             Ok(id)
         })
@@ -348,7 +384,7 @@ pub async fn revoke(
                 audit::PERM_REVOKE,
                 Some(removed.resource_type.as_str()),
                 removed.resource_id,
-                Some(json!({"permission_id": id})),
+                rule_detail(c, &removed)?,
             )?;
             Ok(())
         })
@@ -426,20 +462,21 @@ pub async fn effective(
     let on_disk = match (ResourceType::parse(&q.resource_type), q.storage_id) {
         (Some(ResourceType::File), Some(sid)) => {
             let raw = q.path.clone().unwrap_or_default();
-            Some((
-                sid,
-                state.files(sid, move |prov| prov.stat(&raw)).await?.path,
-            ))
+            Some((sid, state.files(sid, move |prov| prov.stat(&raw)).await?))
         }
         _ => None,
     };
+    let require_2fa = state.cfg.require_admin_2fa;
     let set: PermSet = state
         .db
         .read(move |c| {
+            let who = Principal::load(c, q.user_id, require_2fa)?;
+            if let Some((sid, fi)) = on_disk {
+                return Ok(who.rules(c, sid)?.effective_item(&fi));
+            }
             let (sid, path) = match ResourceType::parse(&q.resource_type) {
                 Some(ResourceType::System) => (0, String::new()),
                 Some(ResourceType::Storage) => (q.resource_id.unwrap_or(0), String::new()),
-                Some(ResourceType::File) if on_disk.is_some() => on_disk.unwrap_or_default(),
                 Some(ResourceType::File) => {
                     let f = catalog::get_file(
                         c,
@@ -450,8 +487,7 @@ pub async fn effective(
                 }
                 None => return Err(Error::invalid("bad resource_type")),
             };
-            let groups = auth::user_group_ids(c, q.user_id)?;
-            perm::resolve_effective(c, q.user_id, &groups, sid, &path)
+            Ok(who.rules(c, sid)?.effective(&path))
         })
         .await?;
     Ok(axum::Json(json!({"effective": set})))

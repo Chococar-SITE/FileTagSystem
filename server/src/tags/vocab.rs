@@ -5,12 +5,15 @@ use crate::db::{params, params_from_iter, Connection, Params, Row};
 use crate::error::{Error, Result};
 use filetag_shared::paths::natural_cmp;
 use filetag_shared::paths::parse_path_ids;
-use filetag_shared::{Alias, DryRun, FieldType, FieldTypeInput, FieldValue, TreeNode, ValueHit};
+use filetag_shared::{
+    Alias, DryRun, FieldType, FieldTypeInput, FieldValue, TreeNode, Usage, ValueHit,
+};
 use rusqlite::types::Value;
 use rusqlite::OptionalExtension;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-const MAX_NAME: usize = 200;
+/// Longest name of a field, value or alias.
+pub const MAX_NAME: usize = 200;
 
 /// Trims and validates a user-supplied label.
 pub fn clean_label(s: &str, what: &str) -> Result<String> {
@@ -295,6 +298,17 @@ pub fn rename_value(c: &Connection, id: i64, value: &str) -> Result<()> {
 /// Reparents a value, rewriting its whole subtree's paths in one UPDATE (§5.4)
 /// after the cycle check.
 pub fn move_value(c: &Connection, id: i64, new_parent: Option<i64>) -> Result<()> {
+    move_value_as(c, id, new_parent, None)
+}
+
+/// [`move_value`], giving it a new name on the way: only its future siblings
+/// may object to that.
+pub fn move_value_as(
+    c: &Connection,
+    id: i64,
+    new_parent: Option<i64>,
+    name: Option<&str>,
+) -> Result<()> {
     let cur = get_value(c, id)?;
     let new_parent_path = match new_parent {
         None => "/".to_string(),
@@ -308,8 +322,12 @@ pub fn move_value(c: &Connection, id: i64, new_parent: Option<i64>) -> Result<()
     };
     let new_path = format!("{new_parent_path}{id}/");
     if new_path == cur.path {
-        return Ok(());
+        return name.map_or(Ok(()), |n| rename_value(c, id, n));
     }
+    let value = match name {
+        Some(n) => clean_label(n, "value")?,
+        None => cur.value,
+    };
     // The new parent must not be the node itself or one of its descendants.
     if new_parent_path.starts_with(&cur.path) {
         return Err(Error::invalid("cannot move a value into its own subtree"));
@@ -325,7 +343,7 @@ pub fn move_value(c: &Connection, id: i64, new_parent: Option<i64>) -> Result<()
     if shift > 0 && below + shift > MAX_DEPTH as i64 {
         return Err(too_deep());
     }
-    if sibling_taken(c, cur.field_type_id, new_parent, &cur.value, Some(id))? {
+    if sibling_taken(c, cur.field_type_id, new_parent, &value, Some(id))? {
         return Err(Error::conflict(
             "a value with this name already exists at the destination",
         ));
@@ -336,8 +354,8 @@ pub fn move_value(c: &Connection, id: i64, new_parent: Option<i64>) -> Result<()
         params![new_path, cur.path.len() as i64 + 1, cur.path],
     )?;
     c.execute(
-        "UPDATE field_values SET parent_id=? WHERE id=?",
-        params![new_parent, id],
+        "UPDATE field_values SET parent_id=?, value=? WHERE id=?",
+        params![new_parent, value, id],
     )?;
     Ok(())
 }
@@ -391,7 +409,8 @@ pub fn breadcrumbs<'a>(
     c: &Connection,
     paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<HashMap<String, Vec<String>>> {
-    let paths: Vec<&str> = paths.into_iter().collect();
+    // Many items may carry the same value.
+    let paths: HashSet<&str> = paths.into_iter().collect();
     let mut ids: Vec<i64> = paths.iter().flat_map(|p| parse_path_ids(p)).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -450,9 +469,9 @@ pub fn enrich_hits(c: &Connection, values: Vec<FieldValue>) -> Result<Vec<ValueH
         .collect())
 }
 
-/// The full value tree of a field type with aliases and usage counts
+/// The full value tree of a field type with aliases and, if `counts`, usage
 /// (direct, and distinct items across the subtree), in three queries.
-pub fn value_tree(c: &Connection, ft: i64) -> Result<Vec<TreeNode>> {
+pub fn value_tree(c: &Connection, ft: i64, counts: bool) -> Result<Vec<TreeNode>> {
     get_field_type(c, ft)?;
     let mut values = query_values(c, &format!("{FV_SELECT} WHERE field_type_id=?"), [ft])?;
     values.sort_by(|a, b| natural_cmp(&a.value, &b.value));
@@ -461,19 +480,27 @@ pub fn value_tree(c: &Connection, ft: i64) -> Result<Vec<TreeNode>> {
     // (value, file) applications → direct counts and subtree distinct-file sets.
     let path_of: HashMap<i64, &str> = values.iter().map(|v| (v.id, v.path.as_str())).collect();
     let mut direct: HashMap<i64, i64> = HashMap::new();
-    let mut subtree: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
-    let mut st =
-        c.prepare("SELECT field_value_id, file_id FROM file_fields WHERE field_type_id=?")?;
-    let mut rows = st.query([ft])?;
-    while let Some(r) = rows.next()? {
-        let (vid, fid): (i64, i64) = (r.get(0)?, r.get(1)?);
-        *direct.entry(vid).or_default() += 1;
-        if let Some(p) = path_of.get(&vid) {
-            for anc in parse_path_ids(p) {
-                subtree.entry(anc).or_default().insert(fid);
+    let mut subtree: HashMap<i64, HashSet<i64>> = HashMap::new();
+    if counts {
+        let mut st =
+            c.prepare("SELECT field_value_id, file_id FROM file_fields WHERE field_type_id=?")?;
+        let mut rows = st.query([ft])?;
+        while let Some(r) = rows.next()? {
+            let (vid, fid): (i64, i64) = (r.get(0)?, r.get(1)?);
+            *direct.entry(vid).or_default() += 1;
+            if let Some(p) = path_of.get(&vid) {
+                for anc in parse_path_ids(p) {
+                    subtree.entry(anc).or_default().insert(fid);
+                }
             }
         }
     }
+    let usage = |id: i64| {
+        counts.then(|| Usage {
+            direct: direct.get(&id).copied().unwrap_or(0),
+            subtree: subtree.get(&id).map_or(0, |s| s.len() as i64),
+        })
+    };
 
     let mut children: HashMap<Option<i64>, Vec<&FieldValue>> = HashMap::new();
     for v in &values {
@@ -483,27 +510,29 @@ pub fn value_tree(c: &Connection, ft: i64) -> Result<Vec<TreeNode>> {
         parent: Option<i64>,
         children: &HashMap<Option<i64>, Vec<&FieldValue>>,
         aliases: &HashMap<i64, Vec<String>>,
-        direct: &HashMap<i64, i64>,
-        subtree: &HashMap<i64, std::collections::HashSet<i64>>,
+        usage: &dyn Fn(i64) -> Option<Usage>,
     ) -> Vec<TreeNode> {
         children
             .get(&parent)
             .map(|vs| {
                 vs.iter()
-                    .map(|v| TreeNode {
-                        id: v.id,
-                        parent_id: v.parent_id,
-                        value: v.value.clone(),
-                        aliases: aliases.get(&v.id).cloned().unwrap_or_default(),
-                        direct: direct.get(&v.id).copied().unwrap_or(0),
-                        subtree: subtree.get(&v.id).map(|s| s.len() as i64).unwrap_or(0),
-                        children: build(Some(v.id), children, aliases, direct, subtree),
+                    .map(|v| {
+                        let used = usage(v.id);
+                        TreeNode {
+                            id: v.id,
+                            parent_id: v.parent_id,
+                            value: v.value.clone(),
+                            aliases: aliases.get(&v.id).cloned().unwrap_or_default(),
+                            direct: used.map(|u| u.direct),
+                            subtree: used.map(|u| u.subtree),
+                            children: build(Some(v.id), children, aliases, usage),
+                        }
                     })
                     .collect()
             })
             .unwrap_or_default()
     }
-    Ok(build(None, &children, &aliases, &direct, &subtree))
+    Ok(build(None, &children, &aliases, &usage))
 }
 
 // ── aliases (§5.5) ───────────────────────────────────────────────────────────

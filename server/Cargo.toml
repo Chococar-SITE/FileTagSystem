@@ -14,12 +14,13 @@ path = "src/main.rs"
 filetag-shared.workspace = true
 filetag-scanner.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["fs", "catch-panic", "limit", "compression-br", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["fs", "catch-panic", "compression-br", "compression-gzip"] }
+socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -47,6 +48,13 @@ futures-util = { version = "0.3", default-features = false }
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false }
 postgres-protocol = "0.6.13"
+
+# What we release for Linux is linked with musl, whose memory allocator has one
+# lock for all threads: more cores do not answer more requests. jemalloc scales
+# like glibc's and, unlike that one, gives memory back after busy times.
+# Not on ARM: there it only runs with the memory page size it was built for.
+[target.'cfg(all(target_env = "musl", target_arch = "x86_64"))'.dependencies]
+tikv-jemallocator = "0.7"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

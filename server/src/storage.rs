@@ -4,8 +4,9 @@
 
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
@@ -20,6 +21,10 @@ pub struct FileInfo {
     pub is_dir: bool,
     pub size: i64,
     pub modified: Option<time::OffsetDateTime>,
+    /// Where it really is, in the form of `path`, if a symlink leads there.
+    /// A deny on a folder must hold whichever way one gets into it: see
+    /// [`crate::perm::Resolver::check_item`].
+    pub real: Option<String>,
 }
 
 /// The server's own files — database, backups, thumbnails, key files. If a
@@ -30,12 +35,15 @@ pub struct FileInfo {
 pub struct PrivatePaths {
     /// Files and folders, with everything below.
     paths: Vec<PathBuf>,
+    /// The data folder: the files right in it, which may be earlier databases
+    /// and exports of any name. Not the folders, which may be someone's library.
+    data_dir: Option<PathBuf>,
     /// The database: also its `-wal`, `-shm` and `.bak-v*` siblings.
     db: Option<PathBuf>,
 }
 
 impl PrivatePaths {
-    pub fn new(db: &Path, paths: &[PathBuf]) -> Self {
+    pub fn new(db: &Path, data_dir: &Path, paths: &[PathBuf]) -> Self {
         // Resolve the parent, so files that do not exist yet are covered too.
         let real = |p: &Path| -> Option<PathBuf> {
             let name = p.file_name()?;
@@ -45,6 +53,7 @@ impl PrivatePaths {
         };
         PrivatePaths {
             paths: paths.iter().filter_map(|p| real(p)).collect(),
+            data_dir: std::fs::canonicalize(data_dir).ok(),
             db: real(db),
         }
     }
@@ -52,7 +61,11 @@ impl PrivatePaths {
     /// Is the canonical path `p` one of them?
     pub fn contains(&self, p: &Path) -> bool {
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let kind = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type());
         self.paths.iter().any(|x| p.starts_with(x))
+            || self.data_dir.as_deref().is_some_and(|dir| {
+                p.parent() == Some(dir) && !kind(p).is_ok_and(|k| k.is_dir() || k.is_symlink())
+            })
             || self.db.as_deref().is_some_and(|db| {
                 p.parent() == db.parent()
                     && matches!((name(p), name(db)), (Some(p), Some(db)) if p.starts_with(&db))
@@ -94,10 +107,74 @@ pub trait Provider: Send + Sync {
     }
 }
 
+/// [`Provider::stat`] for someone who only `may` know about certain items. If
+/// there is none at `rel`, but a symlink on the way, they learn that only if
+/// they might know about an item there.
+pub fn stat_permitted(
+    prov: &dyn Provider,
+    rel: &str,
+    may: impl Fn(&FileInfo) -> bool,
+) -> Result<FileInfo> {
+    let found = prov.stat(rel);
+    let ok = match &found {
+        Ok(fi) => may(fi),
+        Err(_) => {
+            // The last folder that is there. Below one that is not, there is
+            // nothing either, so this takes a few looks however deep `rel` is.
+            let ends: Vec<usize> = rel.match_indices('/').map(|(i, _)| i).collect();
+            let there = ends.partition_point(|&i| prov.stat(&rel[..i]).is_ok());
+            let real = there.checked_sub(1).and_then(|last| {
+                let (dir, below) = rel.split_at(ends[last] + 1);
+                let real = normalize_dir(&prov.stat(dir).ok()?.real?);
+                Some(format!("{real}{below}"))
+            });
+            real.is_none()
+                || may(&FileInfo {
+                    path: rel.to_string(),
+                    is_dir: false,
+                    size: 0,
+                    modified: None,
+                    real,
+                })
+        }
+    };
+    if ok {
+        found
+    } else {
+        Err(Error::forbidden())
+    }
+}
+
+/// [`Provider::open`] for someone who only `may` read certain items. What was
+/// known of the path before may no longer be so: it can have been swapped for a
+/// link since. This decides on the file that is really open.
+pub fn open_permitted(
+    prov: &dyn Provider,
+    rel: &str,
+    may: impl Fn(&FileInfo) -> bool,
+) -> Result<(File, FileInfo)> {
+    let (file, fi) = prov.open(rel)?;
+    if may(&fi) {
+        Ok((file, fi))
+    } else {
+        Err(Error::forbidden())
+    }
+}
+
 /// Serves a local directory subtree.
 pub struct LocalProvider {
     root: PathBuf,
     real_root: PathBuf,
+}
+
+/// An existing item on the disk.
+#[derive(PartialEq)]
+struct Located {
+    abs: PathBuf,
+    /// The same without symlinks.
+    canonical: PathBuf,
+    /// [`FileInfo::real`], in the form of [`clean_rel`].
+    real: Option<String>,
 }
 
 impl LocalProvider {
@@ -122,28 +199,79 @@ impl LocalProvider {
     /// at a time. Each name must be spelled exactly as the folder lists it (see
     /// [`entry_named`]), and a symlink must lead to a place inside the root.
     pub fn resolve(&self, rel: &str) -> Result<PathBuf> {
+        Ok(self.locate(rel, &Seen::default())?.abs)
+    }
+
+    /// [`resolve`](Self::resolve), and where the item really is.
+    fn locate(&self, rel: &str, seen: &Seen) -> Result<Located> {
         let clean = clean_rel(rel)?;
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
-        let mut abs = self.root.clone();
-        let mut real = self.real_root.clone();
+        let mut at = Located {
+            abs: self.root.clone(),
+            canonical: self.real_root.clone(),
+            real: None,
+        };
+        let mut linked = false;
         for name in clean.split('/').filter(|s| !s.is_empty()) {
-            let entry = entry_named(&abs, name)?;
-            abs.push(&entry);
-            if std::fs::symlink_metadata(&abs)?.file_type().is_symlink() {
-                real = std::fs::canonicalize(&abs)?;
-                if !real.starts_with(&self.real_root) {
-                    return Err(Error::PathEscape);
-                }
-            } else {
-                real.push(&entry);
-            }
-            if is_private(&real) {
-                return Err(Error::NotFound);
-            }
+            let entry = entry_named(&at.abs, name, seen)?;
+            linked |= self.enter(&mut at, &entry)?;
         }
-        Ok(abs)
+        if linked {
+            at.real = Some(self.real_rel(&at.canonical, seen)?);
+        }
+        Ok(at)
+    }
+
+    /// One step down, to the `entry` that the folder `at` lists. Was it a
+    /// symlink? `at.real` is left to the caller.
+    fn enter(&self, at: &mut Located, entry: &OsStr) -> Result<bool> {
+        at.abs.push(entry);
+        let link = std::fs::symlink_metadata(&at.abs)?.is_symlink();
+        if link {
+            at.canonical = std::fs::canonicalize(&at.abs)?;
+            if !at.canonical.starts_with(&self.real_root) {
+                return Err(Error::PathEscape);
+            }
+        } else {
+            at.canonical.push(entry);
+        }
+        if is_private(&at.canonical) {
+            return Err(Error::NotFound);
+        }
+        Ok(link)
+    }
+
+    /// The names in a folder, as they are shown, and whether each is a folder;
+    /// `None` if only [`Provider::stat`] can tell, as with symlinks. The rest
+    /// need no look of their own: that adds up for tens of thousands.
+    pub fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>> {
+        let dir = self.locate(rel, &Seen::default())?;
+        let entry = |e: std::io::Result<std::fs::DirEntry>| {
+            let e = e?;
+            let name = e.file_name();
+            let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
+            let plain =
+                |t: &std::fs::FileType| !t.is_symlink() && !is_private(&dir.canonical.join(&name));
+            let is_dir = kind.filter(plain).map(|t| t.is_dir());
+            Ok((name.to_string_lossy().into_owned(), is_dir))
+        };
+        std::fs::read_dir(&dir.abs)?.map(entry).collect()
+    }
+
+    /// The canonical path `real` relative to the root. A link may spell the
+    /// names differently, too, so they must be the listed ones here as well.
+    fn real_rel(&self, real: &Path, seen: &Seen) -> Result<String> {
+        let inside = real.strip_prefix(&self.real_root);
+        let mut at = self.real_root.clone();
+        let mut names = Vec::new();
+        for c in inside.map_err(|_| Error::PathEscape)?.components() {
+            let name = c.as_os_str().to_string_lossy().into_owned();
+            at.push(entry_named(&at, &name, seen)?);
+            names.push(name);
+        }
+        Ok(names.join("/"))
     }
 }
 
@@ -157,6 +285,8 @@ struct Names {
 
 impl Names {
     fn read(dir: &Path, hasher: &RandomState) -> Result<Names> {
+        #[cfg(test)]
+        tests::READ.set(tests::READ.get() + 1);
         let (mut plain, mut odd) = (HashSet::new(), Vec::new());
         for entry in std::fs::read_dir(dir)?.flatten() {
             match entry.file_name().into_string() {
@@ -184,6 +314,12 @@ impl Names {
         })
     }
 }
+
+/// Folders read for the question at hand. None is read again for it: while a
+/// folder changes, [`NameCache`] does not keep it, and a thousand links to files
+/// in it would take a thousand readings.
+#[derive(Default)]
+struct Seen(RefCell<HashMap<PathBuf, Arc<Names>>>);
 
 /// Recently read folders: their modification time then, and their names.
 #[derive(Default)]
@@ -228,9 +364,12 @@ impl NameCache {
 /// for `Secret`, `SECRET~1`, `Secret.`, another Unicode normalization — while
 /// permissions and tags belong to the real one: a rule that denies `Secret/`
 /// would not stop someone who asks for `secret/`.
-fn entry_named(dir: &Path, name: &str) -> Result<OsString> {
+fn entry_named(dir: &Path, name: &str, seen: &Seen) -> Result<OsString> {
     static CACHE: LazyLock<(RandomState, Mutex<NameCache>)> = LazyLock::new(Default::default);
     let (hasher, cache) = &*CACHE;
+    if let Some(names) = seen.0.borrow().get(dir) {
+        return names.find(name, hasher).unwrap_or(Err(Error::NotFound));
+    }
     let cache = || cache.lock().unwrap_or_else(PoisonError::into_inner);
     let modified = std::fs::metadata(dir)?.modified().ok();
     if let Some(found) = modified
@@ -248,33 +387,176 @@ fn entry_named(dir: &Path, name: &str) -> Result<OsString> {
             cache().put(dir, m, names.clone());
         }
     }
-    names.find(name, hasher).unwrap_or(Err(Error::NotFound))
+    let found = names.find(name, hasher).unwrap_or(Err(Error::NotFound));
+    seen.0.borrow_mut().insert(dir.to_path_buf(), names);
+    found
 }
 
 impl LocalProvider {
-    /// Closes the check-then-open race in `resolve()`: if a path component
-    /// was swapped for a symlink after the check, the file actually opened
-    /// lies outside the root. On Linux the kernel reports the opened file's
-    /// real path (`/proc/self/fd`), so verify that; where it is unavailable
-    /// (no procfs, other OSes) the `resolve()` checks stand alone.
-    fn verify_opened(&self, f: &File) -> Result<()> {
+    /// Is `f`, just opened, really the item found `at` the path `rel`? Between
+    /// the two, a part of the path may have been swapped for a symlink. Linux
+    /// tells where an opened file is (`/proc/self/fd`). Elsewhere we look again,
+    /// which only somebody who swaps it back in time could get around.
+    fn verify_opened(&self, f: &File, rel: &str, at: &Located, seen: &Seen) -> Result<bool> {
+        self.verify_at(f, &at.canonical, rel, at, seen)
+    }
+
+    /// [`verify_opened`](Self::verify_opened), where `f` is expected at the
+    /// canonical path `place`: that of the item, or of the folder it is in.
+    fn verify_at(
+        &self,
+        f: &File,
+        place: &Path,
+        rel: &str,
+        at: &Located,
+        seen: &Seen,
+    ) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            if let Ok(real) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
-                if !real.starts_with(&self.real_root) {
+            if let Ok(now) = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())) {
+                if now == place {
+                    return Ok(true);
+                }
+                if !now.starts_with(&self.real_root) {
                     return Err(Error::PathEscape);
                 }
-                if is_private(&real) {
+                if is_private(&now) {
                     return Err(Error::NotFound);
                 }
+                if self.real_rel(&now, seen).is_ok() {
+                    return Ok(false);
+                }
+                // No such name: deleted since, or on a drive that ignores
+                // case, where the kernel may remember another spelling.
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (opened, there) = (f.metadata()?, std::fs::metadata(place)?);
+            if (opened.dev(), opened.ino()) != (there.dev(), there.ino()) {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (f, place);
+        Ok(self.locate(rel, seen)? == *at)
+    }
+
+    /// What there is at the path `rel`, found `at` this place; `None` if the
+    /// path changed meanwhile.
+    fn look(&self, rel: &str, at: Located, seen: &Seen) -> Result<Option<FileInfo>> {
+        // Not by opening the item: that takes the right to read it, and blocks
+        // on a named pipe. (`O_PATH` would do, but the static (musl) build
+        // cannot ask for it: its `O_ACCMODE` includes that flag, and Rust
+        // removes it.) The folder it is in will do, once that one is open.
+        #[cfg(target_os = "linux")]
+        let (meta, same) = {
+            use std::os::fd::AsRawFd;
+            let name = at.canonical.file_name();
+            let (dir, name) = match at.canonical.parent().zip(name) {
+                Some(inside) if at.canonical != self.real_root => inside,
+                _ => (&*at.canonical, OsStr::new(".")),
+            };
+            // With the dot it opens nothing but folders.
+            let open = File::open(dir.join("."))?;
+            let held = PathBuf::from(format!("/proc/self/fd/{}", open.as_raw_fd()));
+            let base = if held.is_dir() { &held } else { dir };
+            let meta = std::fs::symlink_metadata(base.join(name))?;
+            let same = !meta.is_symlink() && self.verify_at(&open, dir, rel, &at, seen)?;
+            (meta, same)
+        };
         #[cfg(not(target_os = "linux"))]
-        let _ = f;
-        Ok(())
+        let (meta, same) = {
+            let meta = std::fs::metadata(&at.abs)?;
+            (meta, self.locate(rel, seen)? == at)
+        };
+        let rel = clean_rel(rel)?;
+        Ok(same.then(|| to_info(rel, at.real, &meta)))
+    }
+
+    /// [`Provider::stat`] of the symlink `entry`, just listed in the folder
+    /// `dir`; `rel` is its path.
+    fn follow(&self, dir: &Located, entry: &OsStr, rel: &str, seen: &Seen) -> Result<FileInfo> {
+        let mut at = Located {
+            abs: dir.abs.clone(),
+            canonical: dir.canonical.clone(),
+            real: None,
+        };
+        self.enter(&mut at, entry)?;
+        at.real = Some(self.real_rel(&at.canonical, seen)?);
+        self.look(rel, at, seen)?.ok_or(Error::NotFound)
+    }
+
+    /// A program may just have saved the file anew: that happens once, not
+    /// time after time.
+    fn retry<T>(find: impl Fn() -> Result<Option<T>>) -> Result<T> {
+        for _ in 0..5 {
+            if let Some(found) = find()? {
+                return Ok(found);
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    /// The folder `rel`, to be read; `None` if the path changed meanwhile.
+    ///
+    /// The [`File`] has to be kept while reading: the entries are looked up
+    /// through it, by the static (musl) build at least.
+    fn try_read_dir(&self, rel: &str) -> Result<Option<(std::fs::ReadDir, Located, Option<File>)>> {
+        let seen = Seen::default();
+        let at = self.locate(rel, &seen)?;
+        // Check first: opening a named pipe would block until somebody writes
+        // to it.
+        if !std::fs::metadata(&at.abs)?.is_dir() {
+            return Err(Error::NotFound);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let dir = File::open(&at.abs)?;
+            if !self.verify_opened(&dir, rel, &at, &seen)? {
+                return Ok(None);
+            }
+            // The one that is open, whatever is at its path by now.
+            if let Ok(rd) = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())) {
+                return Ok(Some((rd, at, Some(dir))));
+            }
+        }
+        let rd = std::fs::read_dir(&at.abs)?;
+        Ok((self.locate(rel, &seen)? == at).then_some((rd, at, None)))
+    }
+
+    /// [`Provider::open`]; `None` if the path changed meanwhile.
+    fn try_open(&self, rel: &str) -> Result<Option<(File, FileInfo)>> {
+        let seen = Seen::default();
+        let at = self.locate(rel, &seen)?;
+        // Check first: Windows refuses to open() a directory ("access
+        // denied"), which would otherwise surface as a 500, and opening a
+        // named pipe would block until somebody writes to it.
+        let kind = std::fs::metadata(&at.abs)?.file_type();
+        if kind.is_dir() {
+            return Err(Error::IsDir);
+        }
+        if !kind.is_file() {
+            return Err(Error::invalid("not a regular file"));
+        }
+        let f = File::open(&at.abs)?;
+        if !self.verify_opened(&f, rel, &at, &seen)? {
+            return Ok(None);
+        }
+        let meta = f.metadata()?;
+        if meta.is_dir() {
+            return Err(Error::IsDir);
+        }
+        Ok(Some((f, to_info(clean_rel(rel)?, at.real, &meta))))
     }
 }
+
+/// No file system holds a longer path. This is what Windows allows, in UTF-16
+/// units, and as many bytes as the scanner takes; Linux stops at 4096 bytes.
+const MAX_PATH: usize = 32_767;
 
 /// Lexically normalizes a root-relative path: rejects control characters and
 /// drive/root prefixes, drops `.`/empty segments, and collapses `..` against a
@@ -308,7 +590,11 @@ pub fn clean_rel(rel: &str) -> Result<String> {
             }
         }
     }
-    Ok(parts.join("/"))
+    let clean = parts.join("/");
+    if clean.encode_utf16().count() > MAX_PATH {
+        return Err(Error::NotFound);
+    }
+    Ok(clean)
 }
 
 fn lexical_clean(p: &Path) -> PathBuf {
@@ -325,15 +611,19 @@ fn lexical_clean(p: &Path) -> PathBuf {
     out
 }
 
-/// `rel` in the form of [`clean_rel`].
-fn to_info(rel: &str, meta: &std::fs::Metadata) -> FileInfo {
+/// `rel` and `real` in the form of [`clean_rel`].
+fn to_info(rel: String, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
     let is_dir = meta.is_dir();
-    FileInfo {
-        path: if is_dir {
-            normalize_dir(rel)
+    let shown = |p: String| {
+        if is_dir {
+            normalize_dir(&p)
         } else {
-            rel.to_string()
-        },
+            p
+        }
+    };
+    FileInfo {
+        path: shown(rel),
+        real: real.map(shown),
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
         modified: meta
@@ -355,36 +645,51 @@ impl Provider for LocalProvider {
     }
 
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>> {
-        let abs = self.resolve(rel)?;
-        let rd = std::fs::read_dir(&abs)?;
+        let (rd, at, _open) = Self::retry(|| self.try_read_dir(rel))?;
         let base = clean_rel(rel)?;
         let base = base.as_str();
-        let real_dir = std::fs::canonicalize(&abs)?;
+        let seen = Seen::default();
         let mut out: Vec<FileInfo> = Vec::new();
+        let mut full = at.canonical.clone();
+        let mut denied = None;
         for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if is_private(&real_dir.join(entry.file_name())) {
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        denied = Some(e);
+                    }
+                    continue;
+                }
+            };
+            let file = entry.file_name();
+            full.push(&file);
+            let private = is_private(&full);
+            full.pop();
+            if private {
                 continue;
             }
             // Follow symlinks for the type, but skip ones escaping the root.
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child_rel = if base.is_empty() {
-                name
-            } else {
-                format!("{base}/{name}")
+            let name = file.to_string_lossy();
+            let below = |dir: &str| {
+                let slash = if dir.is_empty() { "" } else { "/" };
+                [dir, slash, &name].concat()
             };
-            let meta = if meta.file_type().is_symlink() {
-                match self
-                    .resolve(&child_rel)
-                    .and_then(|p| Ok(std::fs::metadata(p)?))
-                {
-                    Ok(m) => m,
+            let child_rel = below(base);
+            let info = if meta.file_type().is_symlink() {
+                match self.follow(&at, &file, &child_rel, &seen) {
+                    Ok(info) => info,
                     Err(_) => continue,
                 }
             } else {
-                meta
+                to_info(child_rel, at.real.as_deref().map(below), &meta)
             };
-            out.push(to_info(&child_rel, &meta));
+            out.push(info);
+        }
+        // Names alone may be read without the right to enter the folder; it is
+        // not empty then.
+        if let Some(e) = denied.filter(|_| out.is_empty()) {
+            return Err(e.into());
         }
         out.sort_by(|a, b| {
             b.is_dir
@@ -397,30 +702,14 @@ impl Provider for LocalProvider {
     }
 
     fn stat(&self, rel: &str) -> Result<FileInfo> {
-        let abs = self.resolve(rel)?;
-        let meta = std::fs::metadata(abs)?;
-        Ok(to_info(&clean_rel(rel)?, &meta))
+        Self::retry(|| {
+            let seen = Seen::default();
+            self.look(rel, self.locate(rel, &seen)?, &seen)
+        })
     }
 
     fn open(&self, rel: &str) -> Result<(File, FileInfo)> {
-        let abs = self.resolve(rel)?;
-        // Check first: Windows refuses to open() a directory ("access
-        // denied"), which would otherwise surface as a 500, and opening a
-        // named pipe would block until somebody writes to it.
-        let kind = std::fs::metadata(&abs)?.file_type();
-        if kind.is_dir() {
-            return Err(Error::IsDir);
-        }
-        if !kind.is_file() {
-            return Err(Error::invalid("not a regular file"));
-        }
-        let f = File::open(abs)?;
-        self.verify_opened(&f)?;
-        let meta = f.metadata()?;
-        if meta.is_dir() {
-            return Err(Error::IsDir);
-        }
-        Ok((f, to_info(&clean_rel(rel)?, &meta)))
+        Self::retry(|| self.try_open(rel))
     }
 
     fn link(&self, rel: &str) -> Result<Option<String>> {
@@ -447,6 +736,11 @@ pub fn build_provider(kind: &str, root: &str) -> Result<Box<dyn Provider>> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many times this test has read a folder for its names.
+        pub(super) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn tree() -> (tempfile::TempDir, LocalProvider) {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("root");
@@ -463,27 +757,39 @@ mod tests {
     fn the_servers_own_files_are_private() {
         let d = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
-        std::fs::create_dir(root.join("keys")).unwrap();
+        for dir in ["keys", "db"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
         let private = PrivatePaths::new(
-            &d.path().join("filetag.db"),
+            &d.path().join("db/site.db"),
+            d.path(),
             &[
                 d.path().join("thumbnails"),
                 d.path().join("keys/master.key"),
             ],
         );
+        std::fs::create_dir(root.join("library")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("library", root.join("link")).unwrap();
         for p in [
+            "db/site.db",
+            "db/site.db-wal",
+            "db/site.db.bak-v4",
+            // An earlier database, and an export.
             "filetag.db",
-            "filetag.db-wal",
-            "filetag.db.bak-v4",
+            "filetag-new.db",
             "thumbnails",
             "thumbnails/ab/x.png",
             "keys/master.key",
         ] {
             assert!(private.contains(&root.join(p)), "{p}");
         }
-        for p in ["library/a.txt", "sub/filetag.db", "keys", "thumbnails2"] {
+        for p in ["library", "library/a.txt", "keys", "db/other.db"] {
             assert!(!private.contains(&root.join(p)), "{p}");
         }
+        // Where a link leads is what counts.
+        #[cfg(unix)]
+        assert!(!private.contains(&root.join("link")));
     }
 
     #[cfg(target_os = "linux")]
@@ -492,14 +798,112 @@ mod tests {
         // Simulates the race: whatever `resolve()` saw, the handle that was
         // actually opened is judged by where it really lives.
         let (d, p) = tree();
-        let inside = File::open(p.root().join("top.txt")).unwrap();
-        assert!(p.verify_opened(&inside).is_ok());
-        let outside = File::open(d.path().join("secret.txt")).unwrap();
-        assert!(matches!(p.verify_opened(&outside), Err(Error::PathEscape)));
+        let seen = Seen::default();
+        let at = p.locate("top.txt", &seen).unwrap();
+        let opened =
+            |path: PathBuf| p.verify_opened(&File::open(path).unwrap(), "top.txt", &at, &seen);
+        assert!(opened(p.root().join("top.txt")).unwrap());
+        let outside = opened(d.path().join("secret.txt"));
+        assert!(matches!(outside, Err(Error::PathEscape)));
         // `root-evil` shares the root's name as a string prefix: still outside.
         std::fs::write(d.path().join("root-evil/x"), b"x").unwrap();
-        let sibling = File::open(d.path().join("root-evil/x")).unwrap();
-        assert!(matches!(p.verify_opened(&sibling), Err(Error::PathEscape)));
+        let sibling = opened(d.path().join("root-evil/x"));
+        assert!(matches!(sibling, Err(Error::PathEscape)));
+        // Inside, but not the one whose rules were looked up.
+        assert!(!opened(p.root().join("a/b/f.txt")).unwrap());
+    }
+
+    /// The path is changed after the check, before the file is opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_swapped_for_a_link_is_noticed() {
+        use std::os::unix::fs::symlink;
+        let (_d, p) = tree();
+        let (x, aside) = (p.root().join("x"), p.root().join("aside"));
+        std::fs::create_dir(&x).unwrap();
+        std::fs::write(x.join("f.txt"), b"hello").unwrap();
+        let seen = Seen::default();
+        let before = p.locate("x/f.txt", &seen).unwrap();
+        std::fs::rename(&x, &aside).unwrap();
+        symlink("a/b", &x).unwrap();
+        let f = File::open(&before.abs).unwrap();
+        assert!(!p.verify_opened(&f, "x/f.txt", &before, &seen).unwrap());
+        // Without the help of the kernel, too: the file has been deleted.
+        std::fs::remove_file(p.root().join("a/b/f.txt")).unwrap();
+        std::fs::write(p.root().join("a/b/f.txt"), b"hello").unwrap();
+        assert!(!p.verify_opened(&f, "x/f.txt", &before, &seen).unwrap());
+        assert_eq!(p.open("x/f.txt").unwrap().1.real.unwrap(), "a/b/f.txt");
+    }
+
+    /// A program that saves a file puts a new one in its place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_saved_meanwhile_can_be_opened() {
+        let (_d, p) = tree();
+        let path = p.root().join("top.txt");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let new = p.root().join("new");
+                    std::fs::write(&new, b"x").unwrap();
+                    std::fs::rename(&new, &path).unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let failed = (0..500).find_map(|_| p.open("top.txt").err());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(failed.is_none(), "{failed:?}");
+        });
+    }
+
+    /// Somebody swaps a folder for a link time and again: `stat` never tells
+    /// the size of a file elsewhere as if it were the one asked for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_swapped_path_tells_nothing_about_another_file() {
+        let (_d, p) = tree();
+        let at = |rel: &str| p.root().join(rel);
+        std::fs::create_dir(at("x")).unwrap();
+        std::fs::write(at("x/f.txt"), b"mine").unwrap();
+        std::os::unix::fs::symlink("a/b", at("link")).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::rename(at("x"), at("aside")).unwrap();
+                    std::fs::rename(at("link"), at("x")).unwrap();
+                    std::fs::rename(at("x"), at("link")).unwrap();
+                    std::fs::rename(at("aside"), at("x")).unwrap();
+                }
+            });
+            let told = (0..20_000).filter_map(|_| p.stat("x/f.txt").ok());
+            let mut told = told.map(|f| (f.size, f.real));
+            let wrong = told.find(|(size, real)| match real.as_deref() {
+                None | Some("x/f.txt") => *size != 4,
+                _ => *size != 5,
+            });
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(wrong, None);
+        });
+    }
+
+    /// Links to files in a folder that is changing: it is read once, not again
+    /// for each of them.
+    #[cfg(unix)]
+    #[test]
+    fn many_links_take_one_look_at_the_folder() {
+        let (_d, p) = tree();
+        for i in 0..100 {
+            std::fs::write(p.root().join(format!("a/{i}")), b"x").unwrap();
+            let link = p.root().join(format!("a/b/{i}"));
+            std::os::unix::fs::symlink(format!("../{i}"), link).unwrap();
+        }
+        let before = READ.get();
+        let listed = p.list_dir("a/b").unwrap();
+        assert_eq!(listed.iter().filter(|f| f.real.is_some()).count(), 100);
+        // The root, `a` and `a/b`: for the way there, and for all the links.
+        assert!(READ.get() - before <= 6, "{}", READ.get() - before);
     }
 
     #[test]
@@ -538,6 +942,30 @@ mod tests {
         assert!(!names.iter().any(|n| n.starts_with("link")));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn links_tell_where_they_lead() {
+        use std::os::unix::fs::symlink;
+        let (_d, p) = tree();
+        let link = |to: &str, name: &str| symlink(to, p.root().join(name)).unwrap();
+        link("a", "folder");
+        link("folder/b/f.txt", "file"); // a link by way of another
+        link(".", "loop");
+        let real = |rel: &str| p.stat(rel).unwrap().real;
+        assert_eq!(real("a/b/f.txt"), None);
+        assert_eq!(real("folder").as_deref(), Some("a/"));
+        assert_eq!(real("folder/b").as_deref(), Some("a/b/"));
+        assert_eq!(real("file").as_deref(), Some("a/b/f.txt"));
+        assert_eq!(real("loop").as_deref(), Some(""));
+        assert_eq!(real("loop/loop/top.txt").as_deref(), Some("top.txt"));
+        assert_eq!(p.open("file").unwrap().1.real, real("file"));
+        for dir in ["", "a", "folder", "folder/b", "loop"] {
+            for f in p.list_dir(dir).unwrap() {
+                assert_eq!(p.stat(&f.path).unwrap(), f);
+            }
+        }
+    }
+
     #[test]
     fn listing_and_path_format() {
         let (_d, p) = tree();
@@ -552,6 +980,8 @@ mod tests {
         assert_eq!(p.stat("x/../a/./b").unwrap().path, "a/b/");
         assert_eq!(p.list_dir("../a/b").unwrap()[0].path, "a/b/f.txt");
         assert_eq!(clean_rel("/../x/../../y/").unwrap(), "y");
+        assert!(clean_rel(&"字".repeat(MAX_PATH)).is_ok());
+        assert!(clean_rel(&"字".repeat(MAX_PATH + 1)).is_err());
         assert!(matches!(p.open("a/"), Err(Error::IsDir)));
         assert!(matches!(p.stat("nope"), Err(Error::NotFound)));
     }

@@ -24,6 +24,7 @@ fn dir(p: &str) -> FileInfo {
         is_dir: p.is_empty() || p.ends_with('/'),
         size: 0,
         modified: None,
+        real: None,
     }
 }
 
@@ -35,6 +36,20 @@ fn storage(c: &Connection) -> i64 {
     .unwrap()
 }
 
+/// [`search::search`] by somebody who may read everything.
+fn find(
+    c: &Connection,
+    storage: Option<i64>,
+    filters: &[SearchFilter],
+    inherit: bool,
+    limit: i64,
+    cursor: i64,
+) -> crate::error::Result<(Vec<search::Hit>, Option<i64>)> {
+    search::search(c, storage, filters, inherit, limit, cursor, &mut |_, _| {
+        true
+    })
+}
+
 #[test]
 fn values_are_listed_in_natural_order() {
     let (_d, db) = test_db();
@@ -43,7 +58,10 @@ fn values_are_listed_in_natural_order() {
         for v in ["第10話", "第2話", "b", "A", "第1話"] {
             create_value(c, t, None, v)?;
         }
-        let names: Vec<_> = value_tree(c, t)?.into_iter().map(|n| n.value).collect();
+        let names: Vec<_> = value_tree(c, t, true)?
+            .into_iter()
+            .map(|n| n.value)
+            .collect();
         assert_eq!(names, ["A", "b", "第1話", "第2話", "第10話"]);
         Ok(())
     })
@@ -314,13 +332,13 @@ fn inheritance_nearest_wins_and_batch_listing() {
         assert_eq!(own[0].breadcrumb, vec!["手機遊戲", "明日方舟"]);
         assert!(!own[0].inherited);
 
-        let batch =
-            effective_chips_batch(c, sid, &["P/a.txt".into(), "P/sub/".into(), "Q/".into()])?;
-        assert_eq!(batch["P/a.txt"][0].value, "明日方舟");
-        assert!(batch["P/a.txt"][0].inherited);
-        assert_eq!(batch["P/sub/"][0].value, "其他");
-        assert!(!batch["P/sub/"][0].inherited);
-        assert!(batch["Q/"].is_empty());
+        let batch = effective_chips_batch(c, sid, &["P/a.txt", "P/sub/", "Q/"])?;
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0][0].value, "明日方舟");
+        assert!(batch[0][0].inherited);
+        assert_eq!(batch[1][0].value, "其他");
+        assert!(!batch[1][0].inherited);
+        assert!(batch[2].is_empty());
         Ok(())
     })
     .unwrap();
@@ -351,7 +369,7 @@ fn the_root_folder_hands_down_its_tags() {
                 field_value_id: value,
                 strict: false,
             };
-            let (hits, _) = search::search(c, None, &[f], true, 10, 0)?;
+            let (hits, _) = find(c, None, &[f], true, 10, 0)?;
             assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), want);
         }
         Ok(())
@@ -387,9 +405,9 @@ fn governance_merge_usage_unused_tree() {
         );
         let un = unused_values(c, chara)?;
         assert_eq!(un.iter().map(|v| v.id).collect::<Vec<_>>(), vec![unused.id]);
-        let tree = value_tree(c, chara)?;
+        let tree = value_tree(c, chara, true)?;
         let nb = tree.iter().find(|n| n.id == b.id).unwrap();
-        assert_eq!((nb.direct, nb.subtree), (2, 2));
+        assert_eq!((nb.direct, nb.subtree), (Some(2), Some(2)));
         // merged label is searchable as an alias
         let hits = search::search_values(c, "Kal", None, 10)?;
         assert_eq!(hits[0].value.id, b.id);
@@ -428,19 +446,17 @@ fn search_modes_and_facets() {
             strict,
         };
         // fuzzy: 手機遊戲 includes 明日方舟
-        let (h, _) = search::search(c, None, &[f(work, game.id, false)], false, 50, 0)?;
+        let (h, _) = find(c, None, &[f(work, game.id, false)], false, 50, 0)?;
         assert_eq!(
             h.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
             vec!["Ark/"]
         );
         // strict: only exactly 手機遊戲 → none
-        assert!(
-            search::search(c, None, &[f(work, game.id, true)], false, 50, 0)?
-                .0
-                .is_empty()
-        );
+        assert!(find(c, None, &[f(work, game.id, true)], false, 50, 0)?
+            .0
+            .is_empty());
         // AND across facets
-        let (h, _) = search::search(
+        let (h, _) = find(
             c,
             None,
             &[f(work, game.id, false), f(chara, kal.id, false)],
@@ -449,7 +465,7 @@ fn search_modes_and_facets() {
             0,
         )?;
         assert_eq!(h.len(), 1);
-        assert!(search::search(
+        assert!(find(
             c,
             None,
             &[f(work, game.id, false), f(chara, eren.id, false)],
@@ -460,25 +476,23 @@ fn search_modes_and_facets() {
         .0
         .is_empty());
         // a value id from another field never matches
-        assert!(
-            search::search(c, None, &[f(chara, ark.id, false)], false, 50, 0)?
-                .0
-                .is_empty()
-        );
+        assert!(find(c, None, &[f(chara, ark.id, false)], false, 50, 0)?
+            .0
+            .is_empty());
         // inherit: children of Ark/ match, but Ark/other/ overrides 作品 → excluded
-        let (h, _) = search::search(c, None, &[f(work, ark.id, false)], true, 50, 0)?;
+        let (h, _) = find(c, None, &[f(work, ark.id, false)], true, 50, 0)?;
         let paths: Vec<_> = h.iter().map(|x| x.path.as_str()).collect();
         assert_eq!(paths, vec!["Ark/", "Ark/fan/", "Ark/fan/x.png"]);
         assert_eq!(h[2].via.as_deref(), Some("Ark/"));
         // pagination
-        let (p1, next) = search::search(c, None, &[f(work, ark.id, false)], true, 1, 0)?;
+        let (p1, next) = find(c, None, &[f(work, ark.id, false)], true, 1, 0)?;
         assert_eq!(p1.len(), 1);
-        let (p2, _) = search::search(c, None, &[f(work, ark.id, false)], true, 5, next.unwrap())?;
+        let (p2, _) = find(c, None, &[f(work, ark.id, false)], true, 5, next.unwrap())?;
         assert_eq!(p2.len(), 2);
 
         // facets: everything tagged; 動畫 rolls up 進擊的巨人 (AoT/ + Ark/other/)
         let fs = search::facets(c, None, &[], false, 50, &mut |_, _| true)?;
-        let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
+        let works = fs.fields.iter().find(|x| x.field_type_id == work).unwrap();
         let count = |label: &str| {
             works
                 .values
@@ -497,7 +511,7 @@ fn search_modes_and_facets() {
             50,
             &mut |_, _| true,
         )?;
-        let works = fs.iter().find(|x| x.field_type_id == work).unwrap();
+        let works = fs.fields.iter().find(|x| x.field_type_id == work).unwrap();
         assert_eq!(works.values.len(), 2); // 手機遊戲 + 明日方舟
 
         // Inherit-mode facets count EFFECTIVE tags. Tag Ark/fan/ with 艾連: it
@@ -513,12 +527,20 @@ fn search_modes_and_facets() {
             50,
             &mut |_, _| true,
         )?;
-        let direct_chars = direct.iter().find(|x| x.field_type_id == chara).unwrap();
+        let direct_chars = direct
+            .fields
+            .iter()
+            .find(|x| x.field_type_id == chara)
+            .unwrap();
         assert!(direct_chars.values.iter().all(|v| v.value != "艾連"));
         let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50, &mut |_, _| {
             true
         })?;
-        let chars = inh.iter().find(|x| x.field_type_id == chara).unwrap();
+        let chars = inh
+            .fields
+            .iter()
+            .find(|x| x.field_type_id == chara)
+            .unwrap();
         let n = |label: &str| {
             chars
                 .values
@@ -566,6 +588,8 @@ fn inherit_search_by_two_tags_does_not_multiply() {
         let (work, chara) = (ft(c, "作品", false), ft(c, "角色", true));
         let ark = create_value(c, work, None, "明日方舟")?;
         let amiya = create_value(c, chara, None, "阿米婭")?;
+        let scene = ft(c, "場景", false);
+        let sea = create_value(c, scene, None, "海邊")?;
         let mut st = c.prepare("INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)")?;
         for d in 0..200 {
             st.execute(params![sid, format!("A{d}/"), true])?;
@@ -585,11 +609,28 @@ fn inherit_search_by_two_tags_does_not_multiply() {
             strict: false,
         });
         let start = std::time::Instant::now();
-        let (hits, _) = search::search(c, None, &filters, true, 50, 0)?;
+        let (hits, _) = find(c, None, &filters, true, 50, 0)?;
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "A7/7.png");
+
+        // Many match, but none of the first 20,000 files. PostgreSQL chose badly
+        // when it knew the numbers, too.
+        let tag = "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
+                   SELECT id, ?, ? FROM files WHERE path LIKE ?";
+        c.execute(tag, params![scene, sea.id, "A1__/"])?;
+        c.execute_batch("ANALYZE")?;
+        let filters = [(work, ark.id), (scene, sea.id)].map(|(t, v)| SearchFilter {
+            field_type_id: t,
+            field_value_id: v,
+            strict: false,
+        });
+        let start = std::time::Instant::now();
+        let (hits, _) = find(c, None, &filters, true, 50, 0)?;
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
+        assert_eq!((hits.len(), hits[0].path.as_str()), (50, "A100/"));
         Ok(())
     })
     .unwrap();
@@ -628,7 +669,7 @@ fn inherit_search_scales_with_matches_not_library_size() {
         let mut n = 0;
         let mut cursor = 0;
         loop {
-            let (hits, next) = search::search(c, None, &f, true, 500, cursor)?;
+            let (hits, next) = find(c, None, &f, true, 500, cursor)?;
             assert!(hits.iter().all(|h| h.path.starts_with("Tagged/")), "range must not leak into siblings");
             n += hits.len();
             match next {
@@ -654,4 +695,278 @@ fn inherit_search_scales_with_matches_not_library_size() {
         Ok(())
     })
     .unwrap();
+}
+
+/// Among more partial matches than fit, the value called just that, by its
+/// name or an alias, is the first.
+#[test]
+fn exact_aliases_come_before_partial_matches() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "作品", false);
+        let genshin = create_value(c, t, None, "Genshin Impact (原神)")?;
+        add_alias(c, genshin.id, "GI")?;
+        add_alias(c, genshin.id, "原神GI")?;
+        for i in 0..12 {
+            create_value(c, t, None, &format!("gi{i}"))?;
+            create_value(c, t, None, &format!("原神gi{i}"))?;
+        }
+        // Two characters are looked for without the index, three with it.
+        for word in ["gi", "原神gi"] {
+            let hits = search::search_values(c, word, None, 10)?;
+            assert_eq!(hits.len(), 10);
+            assert_eq!(hits[0].value.id, genshin.id, "{word}");
+        }
+        let named = create_value(c, t, None, "Gi")?;
+        let hits = search::search_values(c, "gi", None, 10)?;
+        assert_eq!(hits[0].value.id, named.id, "the name before the alias");
+        assert_eq!(hits[1].value.id, genshin.id);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn facets_say_how_many_values_they_leave_out() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "角色", true);
+        let all = create_value(c, t, None, "全部")?;
+        for i in 0..5 {
+            let v = create_value(c, t, Some(all.id), &format!("v{i}"))?;
+            apply_by_path(c, sid, &dir(&format!("{i}/")), None, v.id)?;
+        }
+        let f = [SearchFilter {
+            field_type_id: t,
+            field_value_id: all.id,
+            strict: false,
+        }];
+        for (filters, inherit) in [(&f[..0], false), (&f, false), (&f, true)] {
+            for (most, want) in [(4, (4, 2)), (6, (6, 0))] {
+                let fs = search::facets(c, None, filters, inherit, most, &mut |_, _| true)?;
+                let f = &fs.fields[0];
+                assert_eq!(
+                    (f.values.len(), f.more, fs.only_first),
+                    (want.0, want.1, None)
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// With *inherit* they are counted for the first 5000 items, and say so if
+/// there are more — of those that one may see.
+#[test]
+fn facets_say_that_they_looked_at_some_only() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "類型", false);
+        let v = create_value(c, t, None, "a")?;
+        apply_by_path(c, sid, &dir("G/"), None, v.id)?;
+        c.execute_many(
+            &format!("INSERT INTO files(storage_id, path, is_dir) VALUES ({sid}, ?, FALSE)"),
+            (1..=5001).map(|i| [format!("G/{i}")]),
+        )?;
+        let f = [SearchFilter {
+            field_type_id: t,
+            field_value_id: v.id,
+            strict: false,
+        }];
+        for (hidden, want) in [
+            (0, (5000, Some(5000))),
+            (1, (5000, Some(5000))),
+            (2, (5000, None)),
+        ] {
+            let mut see = |_, p: &str| !(1..=hidden).any(|i| p == format!("G/{i}"));
+            let fs = search::facets(c, None, &f, true, 30, &mut see)?;
+            assert_eq!((fs.fields[0].values[0].count, fs.only_first), want);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Searches and facets in small random libraries give what going through every
+/// item by the rules in §4.2 gives.
+#[test]
+fn random_searches_agree_with_a_simple_model() {
+    use rand::seq::{IndexedRandom, IteratorRandom};
+    use rand::{RngExt, SeedableRng};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct Item {
+        id: i64,
+        storage: i64,
+        path: String,
+        tags: BTreeSet<(i64, i64)>, // (field, value)
+    }
+    // The tags that count for `item`, each with the path it comes from.
+    fn effective<'a>(items: &'a [Item], item: &Item) -> BTreeMap<i64, (&'a str, Vec<i64>)> {
+        let mut out: BTreeMap<i64, (&str, Vec<i64>)> = BTreeMap::new();
+        for a in items.iter().filter(|a| a.storage == item.storage) {
+            let folder = a.path.is_empty() || a.path.ends_with('/');
+            if a.path != item.path && !(folder && item.path.starts_with(&a.path)) {
+                continue;
+            }
+            for (field, value) in &a.tags {
+                let (from, values) = out.entry(*field).or_insert((&a.path, Vec::new()));
+                if a.path.len() > from.len() {
+                    (*from, *values) = (&a.path, Vec::new());
+                }
+                if a.path.len() == from.len() {
+                    values.push(*value);
+                }
+            }
+        }
+        out
+    }
+
+    let (_d, db) = test_db();
+    for seed in 0..8 {
+        let rng = &mut rand::rngs::StdRng::seed_from_u64(seed);
+        db.write_tx_sync(|c| {
+            for t in ["storage_providers", "field_types"] {
+                c.execute(&format!("DELETE FROM {t}"), [])?;
+            }
+            let fields: Vec<i64> = (0..3).map(|i| ft(c, &format!("f{i}"), i > 0)).collect();
+            let mut values: Vec<(i64, i64, Vec<i64>)> = Vec::new(); // field, id, itself and above
+            for i in 0..12 {
+                let field = *fields.choose(rng).unwrap();
+                let above = values.iter().filter(|v| v.0 == field).choose(rng);
+                let above = above.filter(|_| i % 3 > 0).cloned();
+                let parent = above.as_ref().map(|v| v.1);
+                let id = create_value(c, field, parent, &format!("v{i}"))?.id;
+                let mut line = above.map_or(Vec::new(), |v| v.2);
+                line.push(id);
+                values.push((field, id, line));
+            }
+
+            // Names around the end of the range that stands for a folder.
+            let names = ["A", "A-", "A0", "A_", "a", "漫"];
+            let mut items: Vec<Item> = Vec::new();
+            let storages = [storage(c), storage(c)];
+            for sid in storages {
+                let mut paths = BTreeSet::from([String::new()]);
+                for _ in 0..60 {
+                    let folders = paths.iter().filter(|p| p.is_empty() || p.ends_with('/'));
+                    let (at, name) = (folders.choose(rng).unwrap(), names.choose(rng).unwrap());
+                    let end = ["/", "/", ".png", ""].choose(rng).unwrap();
+                    let path = format!("{at}{name}{end}");
+                    paths.insert(path);
+                }
+                let mut paths: Vec<String> = paths.into_iter().collect();
+                rand::seq::SliceRandom::shuffle(&mut paths[..], rng);
+                for path in paths {
+                    let sql = "INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)";
+                    let is_dir = path.is_empty() || path.ends_with('/');
+                    let id = c.insert(sql, params![sid, path, is_dir])?;
+                    let mut tags = BTreeSet::new();
+                    for _ in 0..[0, 0, 1, 3, 6].choose(rng).copied().unwrap() {
+                        let (field, value, _) = values.choose(rng).unwrap();
+                        apply(c, id, None, *value)?;
+                        if *field == fields[0] {
+                            tags.retain(|(f, _)| f != field);
+                        }
+                        tags.insert((*field, *value));
+                    }
+                    items.push(Item {
+                        id,
+                        storage: sid,
+                        path,
+                        tags,
+                    });
+                }
+            }
+
+            for _ in 0..25 {
+                let n = rng.random_range(1..4);
+                let filters: Vec<SearchFilter> = values
+                    .sample(rng, n)
+                    .map(|(field, value, _)| SearchFilter {
+                        field_type_id: *field,
+                        field_value_id: *value,
+                        strict: rng.random_bool(0.3),
+                    })
+                    .collect();
+                let inherit = rng.random_bool(0.6);
+                let scope = storages
+                    .choose(rng)
+                    .copied()
+                    .filter(|_| rng.random_bool(0.3));
+                let denied = items.choose(rng).unwrap();
+                let hidden = rng
+                    .random_bool(0.5)
+                    .then_some((denied.storage, &denied.path));
+                let visible = |sid: i64, path: &str| {
+                    hidden.is_none_or(|(s, p)| s != sid || !path.starts_with(p.as_str()))
+                };
+                let what = format!("seed {seed}: {filters:?} {inherit} {scope:?} {hidden:?}");
+
+                let matches = |f: &SearchFilter, value: &i64| {
+                    let (_, id, line) = values.iter().find(|v| v.1 == *value).unwrap();
+                    *id == f.field_value_id || (!f.strict && line.contains(&f.field_value_id))
+                };
+                let mut want: Vec<(i64, Option<&str>)> = Vec::new();
+                let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
+                for item in &items {
+                    if scope.is_some_and(|s| s != item.storage)
+                        || !visible(item.storage, &item.path)
+                    {
+                        continue;
+                    }
+                    let mut tags = effective(&items, item);
+                    if !inherit {
+                        tags.retain(|_, (from, _)| *from == item.path);
+                    }
+                    let source = |f: &SearchFilter| {
+                        let (from, values) = tags.get(&f.field_type_id)?;
+                        values.iter().any(|v| matches(f, v)).then_some(*from)
+                    };
+                    let Some(from) = filters.iter().map(source).collect::<Option<Vec<_>>>() else {
+                        continue;
+                    };
+                    let via = from.into_iter().filter(|p| *p != item.path);
+                    want.push((item.id, via.max_by_key(|p| p.len())));
+                    let on = tags.values().flat_map(|(_, values)| values);
+                    let on = on.map(|v| &values.iter().find(|x| x.1 == *v).unwrap().2);
+                    for value in on.flatten().collect::<BTreeSet<_>>() {
+                        *counts.entry(*value).or_default() += 1;
+                    }
+                }
+                want.sort();
+
+                let (limit, mut cursor) = (rng.random_range(1..20), Some(0));
+                let mut got = Vec::new();
+                while let Some(from) = cursor {
+                    let hits;
+                    let mut may = |s: i64, p: &str| visible(s, p);
+                    (hits, cursor) =
+                        search::search(c, scope, &filters, inherit, limit, from, &mut may)?;
+                    assert!(hits.len() <= limit as usize, "{what}");
+                    // Pages are full, but for what is hidden or overridden.
+                    let least = if inherit || hidden.is_some() {
+                        1
+                    } else {
+                        limit
+                    };
+                    assert!(cursor.is_none() || hits.len() >= least as usize, "{what}");
+                    got.extend(hits.into_iter().map(|h| (h.id, h.via)));
+                }
+                let got: Vec<_> = got.iter().map(|(id, v)| (*id, v.as_deref())).collect();
+                assert_eq!(got, want, "{what}");
+
+                let mut may = |s: i64, p: &str| visible(s, p);
+                let facets = search::facets(c, scope, &filters, inherit, 99, &mut may)?;
+                let got = facets.fields.iter().flat_map(|f| &f.values);
+                let got: BTreeMap<i64, i64> = got.map(|v| (v.value_id, v.count)).collect();
+                assert_eq!(got, counts, "{what}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }

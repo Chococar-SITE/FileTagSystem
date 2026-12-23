@@ -10,10 +10,10 @@ mod tags;
 
 pub use account::AccountPage;
 pub use admin::AdminPage;
-pub use browser::BrowserPage;
+pub use browser::{BrowserPage, FolderPlace};
 pub use login::LoginPage;
 pub use missing::MissingPage;
-pub use search::SearchPage;
+pub use search::{SearchPage, SearchPlace};
 pub use setup::SetupPage;
 pub use tags::TagsPage;
 

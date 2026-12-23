@@ -25,7 +25,7 @@ impl std::fmt::Display for ApiError {
             (403, "forbidden") => "權限不足".to_string(),
             (401, _) => "請重新登入".to_string(),
             (404, "not found") => "找不到項目".to_string(),
-            (429, _) => "請求太頻繁，請稍後再試".to_string(),
+            (429, "rate limit exceeded") => "請求太頻繁，請稍後再試".to_string(),
             (0, _) => "連不上伺服器，請檢查網路後再試".to_string(),
             (s, m) if s >= 500 && m != MOVING => "伺服器發生錯誤，請稍後再試".to_string(),
             (_, m) => crate::util::zh_error(m),
@@ -327,11 +327,11 @@ pub async fn missing_count(storage: i64) -> ApiResult<i64> {
     Ok(l.total)
 }
 
-pub async fn forget(storage: i64, ids: Vec<i64>, all_unused: bool) -> ApiResult<CountResponse> {
+pub async fn forget(storage: i64, what: &ForgetRequest) -> ApiResult<CountResponse> {
     json(
         M::Post,
         &format!("/api/storages/{storage}/missing/forget"),
-        to_value(&ForgetRequest { ids, all_unused }),
+        to_value(what),
     )
     .await
 }
@@ -583,12 +583,17 @@ pub async fn delete_alias(id: i64, alias_id: i64) -> ApiResult<()> {
     .await
 }
 
-pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<Vec<ValueHit>> {
-    let mut url = format!("/api/field-values/search?limit=30&q={}", enc(q));
+/// The values found, and whether there are more than these.
+pub async fn search_values(q: &str, ft: Option<i64>) -> ApiResult<(Vec<ValueHit>, bool)> {
+    const MOST: usize = 30;
+    let mut url = format!("/api/field-values/search?limit={}&q={}", MOST + 1, enc(q));
     if let Some(ft) = ft {
         url.push_str(&format!("&field_type_id={ft}"));
     }
-    json(M::Get, &url, None).await
+    let mut hits: Vec<ValueHit> = json(M::Get, &url, None).await?;
+    let more = hits.len() > MOST;
+    hits.truncate(MOST);
+    Ok((hits, more))
 }
 
 // ── administration ───────────────────────────────────────────────────────────
@@ -723,7 +728,7 @@ pub async fn search(q: &SearchQuery) -> ApiResult<SearchResponse> {
     .await
 }
 
-pub async fn facets(q: &SearchQuery) -> ApiResult<Vec<Facet>> {
+pub async fn facets(q: &SearchQuery) -> ApiResult<Facets> {
     let mut q = q.clone();
     q.cursor = None;
     q.limit = Some(30);

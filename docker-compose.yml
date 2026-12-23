@@ -2,6 +2,7 @@
 #   docker compose up -d
 #   docker compose logs filetag     # shows the setup code the web page asks for
 # (With ADMIN_PASSWORD in .env, that account is made and nothing is asked.)
+# How to restore a backup: README, "Deploy with Docker".
 #
 # The server runs as user 65532, not as root. It must be able to write to /data
 # and /keys, and to read your library. Docker prepares the named volumes below
@@ -16,7 +17,7 @@ services:
       - "8080:8080"
     env_file: .env
     volumes:
-      - data:/data              # SQLite DB, daily backups, thumbnail cache
+      - data:/data              # SQLite DB, daily backups, thumbnail cache, database.json
       - keys:/keys              # generated keyfiles; back this up as well
       # Your files, mounted READ-ONLY — the server never writes to them.
       # Add it in the UI as a storage with root path /library.

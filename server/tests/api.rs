@@ -197,7 +197,7 @@ async fn end_to_end_tagging_flow() {
     assert_eq!(hits[0]["breadcrumb"], json!(["手機遊戲", "明日方舟"]));
     // facets with no filters
     let fac = c.get("/api/search/facets").await.json();
-    assert!(fac
+    assert!(fac["fields"]
         .as_array()
         .unwrap()
         .iter()
@@ -534,7 +534,7 @@ async fn permissions_and_vocab_admin() {
         .await
         .json();
     assert_eq!(
-        fac[0]["values"][0]["count"], 1,
+        fac["fields"][0]["values"][0]["count"], 1,
         "denied items must not be counted: {fac}"
     );
     // bob cannot tag (read only) and cannot grant
@@ -625,6 +625,12 @@ async fn only_real_assets_are_cached() {
         assert_eq!(r.status, StatusCode::OK, "{path}");
         let cache = r.headers[header::CACHE_CONTROL].to_str().unwrap();
         assert_eq!(cache.contains("immutable"), lasting, "{path}: {cache}");
+        // Asked whether the copy is still good, neither: a 304 does not tell.
+        let since = r.headers[header::LAST_MODIFIED].to_str().unwrap();
+        let since = [("if-modified-since", since)];
+        let r = c.req(Method::GET, path, None, &since).await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-cache", "{path}");
     }
 }
 
@@ -1258,6 +1264,69 @@ async fn admin_rights_need_2fa_when_required() {
         StatusCode::FORBIDDEN
     );
 
+    // nor may they do any of what `admin` stands for
+    assert_eq!(me["can_manage"], false);
+    let new = json!({"name": "s", "type": "local", "root_path": env.root});
+    assert_eq!(
+        a.post("/api/storages", new).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let (sid, ft, v) = env
+        .db
+        .write_sync({
+            let root = env.root.clone();
+            move |c| {
+                let sid = c.insert(
+                    "INSERT INTO storage_providers(name,type,root_path) VALUES ('s','local',?)",
+                    [&root],
+                )?;
+                let file = c.insert(
+                    "INSERT INTO files(storage_id,path,is_dir) VALUES (?,'GameA/',TRUE)",
+                    [sid],
+                )?;
+                let ft = c.insert("INSERT INTO field_types(name) VALUES ('f')", [])?;
+                let sql = "INSERT INTO field_values(field_type_id,value,path) VALUES (?,'v','/1/')";
+                let v = c.insert(sql, [ft])?;
+                c.execute(
+                    "INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (?,?,?)",
+                    [file, ft, v],
+                )?;
+                Ok((sid, ft, v))
+            }
+        })
+        .unwrap();
+    let reads = [
+        format!("/api/files?storage_id={sid}"),
+        format!("/api/storages/{sid}/raw?path=GameA/readme.txt"),
+        format!("/api/search/facets?storage_id={sid}"),
+    ];
+    for url in &reads {
+        assert_eq!(a.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    assert_eq!(a.get("/api/storages").await.json(), json!([]));
+    assert_eq!(
+        a.get("/api/search/facets").await.json()["fields"],
+        json!([])
+    );
+    let search =
+        format!("/api/search?filters[0][field_type_id]={ft}&filters[0][field_value_id]={v}");
+    assert_eq!(a.get(&search).await.json()["results"], json!([]));
+    // while rights given one by one do count
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute(
+                "INSERT INTO permissions(principal_type,principal_id,resource_type,can_read)
+                 VALUES ('user',1,'system',TRUE)",
+                [],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(a.get(&reads[0]).await.status, StatusCode::OK);
+    let found = a.get(&search).await.json();
+    assert_eq!(found["results"][0]["path"], "GameA/");
+    let field = format!("/api/field-types/{ft}");
+    assert_eq!(a.delete(&field).await.status, StatusCode::FORBIDDEN);
+
     // enabling 2FA (still allowed without admin) unlocks the rights
     let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
     let secret = setup["secret"].as_str().unwrap();
@@ -1279,5 +1348,403 @@ async fn admin_rights_need_2fa_when_required() {
     let me = a.get("/api/auth/me").await.json();
     assert_eq!(me["is_admin"], true);
     assert_eq!(me["admin_needs_2fa"], false);
+    assert_eq!(me["can_manage"], true);
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
+    assert_eq!(a.delete(&field).await.status, StatusCode::NO_CONTENT);
+}
+
+/// Browsers keep copies and continue downloads that broke off, but never show
+/// or put together what belongs to another version of the file.
+#[tokio::test]
+async fn copies_are_checked_against_the_version_on_disk() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let raw = format!("/api/storages/{sid}/raw?path=GameA/readme.txt");
+    let whole = c.get(&raw).await;
+    assert_eq!(whole.headers[header::CACHE_CONTROL], "private, no-cache");
+    let etag = whole.headers[header::ETAG].to_str().unwrap().to_string();
+
+    let known = format!("\"other\", W/{etag}");
+    let known = [("if-none-match", known.as_str())];
+    let r = c.req(Method::GET, &raw, None, &known).await;
+    assert_eq!(
+        (r.status, r.body.len()),
+        (StatusCode::NOT_MODIFIED, 0),
+        "the copy is good"
+    );
+    // What a 304 says replaces what the browser remembers.
+    for h in [
+        header::ETAG,
+        header::CACHE_CONTROL,
+        header::CONTENT_TYPE,
+        header::CONTENT_SECURITY_POLICY,
+        header::X_FRAME_OPTIONS,
+    ] {
+        assert_eq!(r.headers[&h], whole.headers[&h], "{h}");
+    }
+
+    let rest = |version: &str| {
+        [
+            ("range", "bytes=6-".to_string()),
+            ("if-range", version.into()),
+        ]
+    };
+    let mut ask = async |headers: [(&str, String); 2]| {
+        let headers = headers.each_ref().map(|(k, v)| (*k, v.as_str()));
+        let r = c.req(Method::GET, &raw, None, &headers).await;
+        (r.status.as_u16(), String::from_utf8(r.body).unwrap())
+    };
+    assert_eq!(ask(rest(&etag)).await, (206, "world".into()));
+    for other in ["\"abc\"", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+        assert_eq!(ask(rest(other)).await, (200, "hello world".into()));
+    }
+    std::fs::write(format!("{}/GameA/readme.txt", env.root), "HELLO WORLD").unwrap();
+    assert_eq!(ask(rest(&etag)).await, (200, "HELLO WORLD".into()));
+
+    // Thumbnails, of a folder too: asked for each time, sent when changed.
+    for path in ["GameA/art/pic.png", "GameA/art/"] {
+        let url = format!("/api/storages/{sid}/thumbnail?path={path}");
+        std::fs::write(format!("{}/GameA/art/pic.png", env.root), png(40, 30)).unwrap();
+        let r = c.get(&url).await;
+        assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-cache");
+        let etag = r.headers[header::ETAG].to_str().unwrap().to_string();
+        let known = [("if-none-match", etag.as_str())];
+        let r = c.req(Method::GET, &url, None, &known).await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(r.headers[header::CACHE_CONTROL], "private, no-cache");
+        std::fs::write(format!("{}/GameA/art/pic.png", env.root), png(30, 40)).unwrap();
+        let r = c.req(Method::GET, &url, None, &known).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        assert_eq!(image::load_from_memory(&r.body).unwrap().height(), 40);
+    }
+}
+
+/// The list comes from the archive's index alone, and says if it is cut short.
+#[tokio::test]
+async fn long_and_damaged_archives_are_listed() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..10_500 {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(format!("{i}.txt"), options).unwrap();
+    }
+    let mut bytes = zip.finish().unwrap().into_inner();
+    bytes[..4].fill(0); // of the first file's own header
+    std::fs::write(format!("{}/many.zip", env.root), bytes).unwrap();
+    for (path, listed, total) in [("many.zip", 10_000, 10_500), ("GameA/bundle.zip", 2, 2)] {
+        let url = format!("/api/storages/{sid}/archive?path={path}");
+        let list = c.get(&url).await.json();
+        assert_eq!(list["entries"].as_array().unwrap().len(), listed);
+        assert_eq!(list["total"], total);
+    }
+}
+
+/// `.ts` is TypeScript, or what a TV recorder writes.
+#[tokio::test]
+async fn recordings_are_told_from_typescript() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let recording: Vec<u8> = (0..188 * 4)
+        .map(|i| if i % 188 == 0 { b'G' } else { 7 })
+        .collect();
+    for (name, content, kind) in [
+        ("a.TS", &recording[..], "video"),
+        ("b.ts", b"Good: string = 'G'", "text"),
+        ("c.ts", b"", "text"),
+        ("d.txt", &recording[..], "text"),
+    ] {
+        std::fs::write(format!("{}/{name}", env.root), content).unwrap();
+        let info = c
+            .get(&format!("/api/storages/{sid}/preview?path={name}"))
+            .await;
+        assert_eq!(info.json()["kind"], kind, "{name}");
+        let raw = c.get(&format!("/api/storages/{sid}/raw?path={name}")).await;
+        assert_eq!(raw.body, content, "{name}");
+        assert_eq!(
+            raw.headers[header::CONTENT_TYPE].to_str().unwrap(),
+            info.json()["mime"]
+        );
+    }
+}
+
+/// One request may not ask for so much that nobody else gets an answer.
+#[tokio::test]
+async fn lists_in_a_request_have_a_limit() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let sid = storage(&mut c, &env.root).await;
+    let mut field = async |name: &str, multi: bool| {
+        let body = json!({"name": name, "allow_multi": multi});
+        let ft = c.post("/api/field-types", body).await.json()["id"].clone();
+        let mut refs = Vec::new();
+        for i in 0..51 {
+            let body = json!({"field_type_id": ft, "value": format!("{name} {i}")});
+            let v = c.post("/api/field-values", body).await.json()["id"].clone();
+            refs.push(json!({"field_type_id": ft, "field_value_id": v}));
+        }
+        refs
+    };
+    let (many, one) = (field("many", true).await, field("one", false).await);
+
+    let targets = json!([{"storage_id": sid, "path": "GameA"}]);
+    let batch = |what: Value| {
+        let mut body = json!({"targets": targets});
+        body.as_object_mut()
+            .unwrap()
+            .extend(what.as_object().unwrap().clone());
+        body
+    };
+    let url = "/api/tags/batch";
+    for too_many in [
+        json!({"apply": many}),
+        json!({"remove_values": many}),
+        json!({"remove": (0..51).collect::<Vec<_>>()}),
+        json!({"apply": many[..30], "remove_values": many[30..]}),
+    ] {
+        let r = c.post(url, batch(too_many)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["error"], "at most 50 changes per batch");
+    }
+    let r = c.post(url, batch(json!({"apply": many[..50]}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    // Repeats do not count. Of a single-choice field, the last one stays.
+    let mut again: Vec<Value> = one[..2].iter().cycle().take(500).cloned().collect();
+    again.push(one[0].clone());
+    let r = c.post(url, batch(json!({"apply": again}))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let tags = c
+        .get(&format!("/api/storages/{sid}/tags?path=GameA"))
+        .await
+        .json();
+    let tags = tags.as_array().unwrap();
+    assert_eq!(tags.len(), 51);
+    let single = tags.iter().find(|t| t["field_type_name"] == "one");
+    assert_eq!(single.unwrap()["value"], "one 0");
+
+    let query = |refs: &mut dyn Iterator<Item = &Value>| {
+        let pair = |(i, r): (usize, &Value)| {
+            let (ft, v) = (&r["field_type_id"], &r["field_value_id"]);
+            format!(
+                "filters%5B{i}%5D%5Bfield_type_id%5D={ft}&filters%5B{i}%5D%5Bfield_value_id%5D={v}"
+            )
+        };
+        refs.enumerate().map(pair).collect::<Vec<_>>().join("&")
+    };
+    for url in [
+        "/api/search?",
+        "/api/search/facets?",
+        "/api/search/facets?inherit=1&",
+    ] {
+        let r = c
+            .get(&format!("{url}{}", query(&mut many[..21].iter())))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url}");
+        assert_eq!(r.json()["error"], "at most 20 filters");
+        let twenty = c
+            .get(&format!("{url}{}", query(&mut many[..20].iter())))
+            .await;
+        assert_eq!(twenty.status, StatusCode::OK, "{url}");
+        assert!(twenty.body.len() > 50, "{url}");
+        let repeated = query(&mut many[..20].iter().cycle().take(500));
+        let repeated = c.get(&format!("{url}{repeated}")).await;
+        assert_eq!(repeated.json(), twenty.json(), "{url}");
+    }
+}
+
+/// Nothing is called that, so there is no need to look for it for minutes.
+#[tokio::test]
+async fn looking_for_a_very_long_name_takes_no_time() {
+    let env = setup();
+    let mut c = admin(&env).await;
+    let body = json!({"name": "field"});
+    let ft = c.post("/api/field-types", body).await.json()["id"]
+        .as_i64()
+        .unwrap();
+    env.db
+        .write_tx_sync(move |c| {
+            for i in 0..2000 {
+                let name = format!("{}{i}", "a".repeat(190));
+                filetag_server::tags::create_value(c, ft, None, &name)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    for (len, found) in [(190, 50), (20_000, 0)] {
+        let url = format!("/api/field-values/search?q={}", "a".repeat(len));
+        let hits = c.get(&url).await.json();
+        assert_eq!(hits.as_array().unwrap().len(), found, "{len}");
+    }
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// A deleted folder can be forgotten together with what was in it: the missing
+/// items below it and nothing else, and never while it is there again.
+#[tokio::test]
+async fn forgetting_a_folder_with_what_is_below() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    for f in ["A_/1.txt", "A_/Sub/2.txt", "AB/3.txt", "A_2/4.txt"] {
+        std::fs::create_dir_all(lib.join(f).parent().unwrap()).unwrap();
+        std::fs::write(lib.join(f), f).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    let topic = a.post("/api/field-types", json!({"name": "主題"})).await;
+    let topic = topic.json()["id"].clone();
+    let v = json!({"field_type_id": topic, "value": "v"});
+    let v = a.post("/api/field-values", v).await.json()["id"].clone();
+    let body = json!({"targets": [{"storage_id": sid, "path": "A_/Sub/2.txt"}],
+        "apply": [{"field_type_id": topic, "field_value_id": v}]});
+    let r = a.post("/api/tags/batch", body).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for d in ["A_", "AB", "A_2"] {
+        std::fs::remove_dir_all(lib.join(d)).unwrap();
+    }
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    let list = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    assert_eq!(list["total"], 8);
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "A_/").unwrap();
+    let id = folder["file"]["id"].clone();
+    let forget = format!("/api/storages/{sid}/missing/forget");
+    let all = json!({"ids": [id], "below": true});
+
+    let ask = json!({"ids": [id], "below": true, "dry_run": true});
+    let r = a.post(&forget, ask).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(4)));
+    // Back since the last scan: whatever is remembered about it stays.
+    std::fs::create_dir_all(lib.join("A_/Sub")).unwrap();
+    let r = a.post(&forget, all.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    std::fs::remove_dir_all(lib.join("A_")).unwrap();
+    // Nor can one tell without the disk.
+    let away = lib.with_extension("away");
+    std::fs::rename(lib, &away).unwrap();
+    let r = a.post(&forget, all.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    std::fs::rename(&away, lib).unwrap();
+    let count = format!("/api/storages/{sid}/missing?count=1");
+    assert_eq!(a.get(&count).await.json()["total"], 8);
+
+    let r = a.post(&forget, all).await;
+    assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(4)));
+    let list = a.get(&format!("/api/storages/{sid}/missing")).await.json();
+    let left = list["items"].as_array().unwrap().iter();
+    let left: Vec<_> = left.map(|i| i["file"]["path"].as_str().unwrap()).collect();
+    assert_eq!(left, ["AB/", "AB/3.txt", "A_2/", "A_2/4.txt"]);
+    // Without the new field only the item itself goes.
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "AB/").unwrap();
+    let r = a
+        .post(&forget, json!({"ids": [folder["file"]["id"]]}))
+        .await;
+    assert_eq!(r.json()["count"], 1);
+    assert_eq!(a.get(&count).await.json()["total"], 3);
+}
+
+/// A folder may have moved to where no scan has been yet. What is in it is
+/// there as soon as it is relinked, whether or not a scan can start.
+#[tokio::test]
+async fn a_relinked_folder_is_there_with_what_is_in_it() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    std::fs::create_dir_all(lib.join("W/Alb/Sub")).unwrap();
+    for f in ["W/Alb/1.txt", "W/Alb/2.txt", "W/Alb/Sub/3.txt"] {
+        std::fs::write(lib.join(f), f).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    std::fs::create_dir(lib.join("V")).unwrap();
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    std::fs::remove_file(lib.join("V/Album/2.txt")).unwrap();
+    a.post(&scan, json!({"path": "W/"})).await;
+    wait_scan(&mut a, sid).await;
+    // Too deep for a scan from now on.
+    let r = a
+        .put(
+            &format!("/api/storages/{sid}"),
+            json!({"scan": {"max_depth": 0}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let missing = format!("/api/storages/{sid}/missing");
+    let list = a.get(&missing).await.json();
+    assert_eq!(list["total"], 5);
+    let mut items = list["items"].as_array().unwrap().iter();
+    let folder = items.find(|i| i["file"]["path"] == "W/Alb/").unwrap();
+    let r = a
+        .post(
+            &format!("/api/files/{}/relink", folder["file"]["id"]),
+            json!({"path": "V/Album/"}),
+        )
+        .await;
+    assert_eq!(r.json()["count"], 5);
+    let list = a.get(&missing).await.json();
+    let left = list["items"].as_array().unwrap().iter();
+    let left: Vec<_> = left.map(|i| i["file"]["path"].as_str().unwrap()).collect();
+    assert_eq!(left, ["V/Album/2.txt"]);
+}
+
+/// The same if the browser is gone before the answer: a page is easily reloaded
+/// while the folder is looked through.
+#[tokio::test(flavor = "multi_thread")]
+async fn relinking_goes_on_without_the_browser() {
+    let env = setup();
+    let lib = std::path::Path::new(&env.root);
+    std::fs::create_dir_all(lib.join("W/Alb")).unwrap();
+    for i in 0..3000 {
+        std::fs::write(lib.join(format!("W/Alb/{i}.txt")), "").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let scan = format!("/api/storages/{sid}/scan");
+    a.post(&scan, json!({})).await;
+    wait_scan(&mut a, sid).await;
+    std::fs::create_dir(lib.join("V")).unwrap();
+    std::fs::rename(lib.join("W/Alb"), lib.join("V/Album")).unwrap();
+    a.post(&scan, json!({"path": "W/"})).await;
+    wait_scan(&mut a, sid).await;
+    let count = |of: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM files WHERE {of}");
+        env.db
+            .read_sync(|c| Ok(c.query_row(&sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let id: i64 = env
+        .db
+        .read_sync(|c| {
+            Ok(c.query_row("SELECT id FROM files WHERE path='W/Alb/'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let relink = format!("/api/files/{id}/relink");
+    tokio::select! {
+        biased;
+        r = a.post(&relink, json!({"path": "V/Album/"})) => {
+            assert_eq!(r.status, StatusCode::OK, "too quick to be left");
+        }
+        _ = async {
+            while count("path='V/Album/'") == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        } => {}
+    }
+    for _ in 0..400 {
+        if count("path_status='missing'") == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{} are still missing", count("path_status='missing'"));
 }

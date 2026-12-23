@@ -17,6 +17,7 @@ use crate::db::Db;
 use crate::error::{Error, Result};
 use crate::ratelimit::Lockout;
 use filetag_shared::User;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -27,6 +28,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const BCRYPT_COST: u32 = bcrypt::DEFAULT_COST;
 #[cfg(test)]
 const BCRYPT_COST: u32 = 4;
+
+/// What somebody who is signed in hears about a wrong password.
+pub const WRONG_PASSWORD: &str = "current password is incorrect";
 
 /// A valid hash compared against when the username does not exist, so the
 /// response time does not reveal whether an account exists (§7.4).
@@ -131,11 +135,16 @@ impl Auth {
     /// Password login with per-account and per-IP throttling (§7.4). Failures
     /// are generic. bcrypt runs off the write lock.
     pub async fn login(&self, username: &str, password: &str, ip: &str) -> Result<LoginOutcome> {
+        let ip = &crate::ratelimit::limit_key(ip);
         // No account has such a name; refuse before it becomes a map key.
         if username.chars().count() > MAX_USERNAME {
+            if !self.ip_limiter.allowed(ip) {
+                return Err(Error::Locked);
+            }
+            self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
+                .await?;
             return Err(Error::InvalidCredentials);
         }
-        let ip = &crate::ratelimit::limit_key(ip);
         let pair = format!("{username}\u{0}{ip}");
         let locked = || {
             !self.limiter.allowed(&pair)
@@ -150,7 +159,7 @@ impl Auth {
         let cred = self.db.read(move |c| users::credentials(c, &uname)).await?;
         let hash = cred
             .as_ref()
-            .map(|c| c.1.clone())
+            .map(|c| c.hash.clone())
             .unwrap_or_else(|| DUMMY_HASH.clone());
         // Always run bcrypt so timing does not reveal whether the user exists.
         let ok = is_password(turn, hash, password).await?;
@@ -158,16 +167,48 @@ impl Auth {
             return Err(Error::Locked); // as in `throttled`
         }
         match cred {
-            Some((id, _, true)) if ok => {
+            Some(c) if ok && c.is_active => {
                 self.limiter.reset(&pair);
-                self.finish_login(id).await
+                self.finish_login(c.id, c.epoch).await
             }
             _ => {
-                self.limiter.fail(&pair);
-                self.ip_limiter.fail(ip);
-                self.account_limiter.fail(username);
+                let both = json!({"username": username, "ip": ip});
+                self.count_failure(&self.limiter, &pair, None, both).await?;
+                self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
+                    .await?;
+                let who = json!({ "username": username });
+                self.count_failure(&self.account_limiter, username, None, who)
+                    .await?;
                 Err(Error::InvalidCredentials)
             }
+        }
+    }
+
+    /// Counts a failure under `key`, and notes when that locks it: once, not
+    /// for every attempt it refuses from then on.
+    async fn count_failure(
+        &self,
+        limiter: &Lockout,
+        key: &str,
+        user: Option<i64>,
+        detail: serde_json::Value,
+    ) -> Result<()> {
+        use crate::audit::{log, LOGIN_LOCKED};
+        if limiter.fail(key) {
+            self.db
+                .write(move |c| log(c, user, LOGIN_LOCKED, None, None, Some(detail)))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the failures of an account whose password or second factor was
+    /// just reset: they say nothing about the new one.
+    pub fn unlock(&self, uid: i64, username: &str) {
+        self.limiter.reset_all(&format!("{username}\u{0}"));
+        self.account_limiter.reset(username);
+        for what in ["password", "2fa"] {
+            self.limiter.reset(&format!("{what}:{uid}"));
         }
     }
 
@@ -178,15 +219,17 @@ impl Auth {
         slots.acquire_owned().await.map_err(Error::internal)
     }
 
-    /// Runs `check` (of a password or code), and counts its failures under
-    /// `key`. Asked before and after: of many attempts made at the same time,
-    /// all start before the first one has failed. Those that end too late do
-    /// not learn whether they were right.
+    /// Runs `check` of a user's password (`what` = "password") or code
+    /// ("2fa"), and counts its failures. Asked before and after: of many
+    /// attempts made at the same time, all start before the first one has
+    /// failed. Those that end too late do not learn whether they were right.
     async fn throttled(
         &self,
-        key: &str,
+        what: &str,
+        uid: i64,
         check: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<bool> {
+        let key = &format!("{what}:{uid}");
         if !self.limiter.allowed(key) {
             return Err(Error::Locked);
         }
@@ -197,22 +240,25 @@ impl Auth {
         if ok {
             self.limiter.reset(key);
         } else {
-            self.limiter.fail(key);
+            let detail = json!({ "check": what });
+            self.count_failure(&self.limiter, key, Some(uid), detail)
+                .await?;
         }
         Ok(ok)
     }
 
-    /// Completes a verified first factor: pending 2FA, or tokens.
-    pub(crate) async fn finish_login(&self, user_id: i64) -> Result<LoginOutcome> {
+    /// Completes a first factor verified in session epoch `epoch`: pending
+    /// 2FA, or tokens.
+    pub(crate) async fn finish_login(&self, user_id: i64, epoch: i64) -> Result<LoginOutcome> {
         let user = self.db.read(move |c| users::get_user(c, user_id)).await?;
         if !user.is_active {
             return Err(Error::InvalidCredentials);
         }
         if self.twofa_enabled(user_id).await? {
-            let pending = self.jwt.issue_pending(user_id)?;
+            let pending = self.jwt.issue_pending(user_id, epoch)?;
             return Ok(LoginOutcome::TwoFaRequired { user, pending });
         }
-        let (access, refresh) = self.issue_tokens(user_id).await?;
+        let (access, refresh) = self.issue_tokens(user_id, epoch).await?;
         Ok(LoginOutcome::Tokens {
             user,
             access,
@@ -228,16 +274,13 @@ impl Auth {
             .verify_pending(pending)
             .map_err(|_| Error::InvalidCredentials)?;
         let uid = claims.uid;
-        let key = format!("2fa:{uid}");
-        if !self.throttled(&key, self.verify_twofa(uid, code)).await? {
+        let check = self.verify_twofa(uid, code);
+        if !self.throttled("2fa", uid, check).await? {
             return Err(Error::InvalidCredentials);
         }
         let user = self.db.read(move |c| users::get_user(c, uid)).await?;
-        // Deactivated between the password step and the code: refuse.
-        if !user.is_active {
-            return Err(Error::InvalidCredentials);
-        }
-        let (access, refresh) = self.issue_tokens(uid).await?;
+        // Refuses an account deactivated since the password step, too.
+        let (access, refresh) = self.issue_tokens(uid, claims.sep).await?;
         Ok(LoginOutcome::Tokens {
             user,
             access,
@@ -248,20 +291,18 @@ impl Auth {
 
 impl Auth {
     /// Has somebody who is signed in enter their password again (throttled like
-    /// a login).
-    pub async fn confirm_password(&self, uid: i64, password: &str) -> Result<()> {
-        let sql = "SELECT password_hash FROM users WHERE id=?";
-        let check = async {
-            let hash: String = self
-                .db
-                .read(move |c| Ok(c.query_row(sql, [uid], |r| r.get(0))?))
-                .await?;
-            is_password(self.password_turn().await?, hash, password).await
-        };
-        if !self.throttled(&format!("pw:{uid}"), check).await? {
-            return Err(Error::invalid("current password is incorrect"));
+    /// a login). Returns the session epoch the password was checked in.
+    pub async fn confirm_password(&self, uid: i64, password: &str) -> Result<i64> {
+        let sql = "SELECT password_hash, session_epoch FROM users WHERE id=?";
+        let (hash, epoch): (String, i64) = self
+            .db
+            .read(move |c| Ok(c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?))
+            .await?;
+        let check = async { is_password(self.password_turn().await?, hash, password).await };
+        if !self.throttled("password", uid, check).await? {
+            return Err(Error::invalid(WRONG_PASSWORD));
         }
-        Ok(())
+        Ok(epoch)
     }
 
     /// Self-service password change: verifies the current password (throttled
@@ -274,13 +315,18 @@ impl Auth {
         new: &str,
     ) -> Result<(String, String)> {
         validate_password(new)?;
-        self.confirm_password(uid, current).await?;
+        let epoch = self.confirm_password(uid, current).await?;
         let new = new.to_string();
         let new_hash = tokio::task::spawn_blocking(move || hash_password(&new))
             .await
             .map_err(Error::internal)??;
-        self.db
+        let epoch = self
+            .db
             .write_tx(move |c| {
+                // Reset by an admin in the meantime: theirs is to stay.
+                if !users::is_current(c, uid, epoch)? {
+                    return Err(Error::Unauthorized);
+                }
                 set_password_hash(c, uid, &new_hash)?;
                 revoke_sessions(c, uid)?;
                 crate::audit::log(
@@ -290,10 +336,11 @@ impl Auth {
                     Some("user"),
                     Some(uid),
                     None,
-                )
+                )?;
+                users::session_epoch(c, uid)
             })
             .await?;
-        self.issue_tokens(uid).await
+        self.issue_tokens(uid, epoch).await
     }
 }
 
@@ -353,7 +400,7 @@ mod lockout_tests {
         auth.setup_twofa(uid, "owner").await.unwrap();
         db.write_sync(|c| Ok(c.execute("UPDATE user_2fa SET is_enabled=TRUE", [])?))
             .unwrap();
-        let pending = auth.jwt.issue_pending(uid).unwrap();
+        let pending = auth.jwt.issue_pending(uid, 0).unwrap();
         let (mut logins, mut codes) = (tokio::task::JoinSet::new(), tokio::task::JoinSet::new());
         for i in 0..20 {
             let a = auth.clone();
@@ -365,6 +412,46 @@ mod lockout_tests {
             let answered = tries.join_all().await.into_iter();
             let answered = answered.filter(|r| matches!(r, Err(Error::InvalidCredentials)));
             assert_eq!(answered.count(), 3);
+        }
+    }
+
+    /// Signing in takes a moment. A session that starts after the password was
+    /// changed must not come from the old one.
+    #[tokio::test]
+    async fn what_was_checked_before_a_reset_no_longer_counts() {
+        let (_d, db) = test_db();
+        let auth = test_auth(&db);
+        let uid = db
+            .write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
+            .unwrap();
+        let reset = || db.write_sync(|c| revoke_sessions(c, uid)).unwrap();
+        let refused = |r| matches!(r, Err(Error::InvalidCredentials));
+        reset();
+        assert!(refused(auth.finish_login(uid, 0).await));
+        assert!(auth.finish_login(uid, 1).await.is_ok());
+
+        auth.setup_twofa(uid, "owner").await.unwrap();
+        db.write_sync(|c| {
+            c.execute("UPDATE user_2fa SET is_enabled=TRUE", [])?;
+            for code in ["aaaaa-aaaaa", "bbbbb-bbbbb"] {
+                c.execute(
+                    "INSERT INTO user_backup_codes(user_id, code_hash) VALUES (?,?)",
+                    crate::db::params![uid, tokens::hash_token(code)],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (code, late) in [("aaaaa-aaaaa", false), ("bbbbb-bbbbb", true)] {
+            let out = auth.login("owner", "owner-pass-1", "10.0.0.2").await;
+            let Ok(LoginOutcome::TwoFaRequired { pending, .. }) = out else {
+                panic!("2fa expected")
+            };
+            if late {
+                reset();
+            }
+            let out = auth.complete_twofa(&pending, code).await;
+            assert_eq!(refused(out), late, "{code}");
         }
     }
 

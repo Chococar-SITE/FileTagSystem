@@ -1,12 +1,13 @@
 //! Vocabulary (field types / values / aliases) and search endpoints.
-//! Reading the vocabulary needs only a login; changing it needs system
-//! `manage` (§5.11).
+//! Reading the vocabulary needs only a login; changing it, and seeing how much
+//! each value is used, needs system `manage` (§5.11).
 
 use super::error::ApiResult;
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
-use crate::error::Error;
+use crate::db::Connection;
+use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::search;
 use crate::tags;
@@ -14,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use filetag_shared::{
-    Alias, AliasRequest, CreateValueRequest, DryRun, Facet, FieldType, FieldTypeInput, FieldValue,
+    Alias, AliasRequest, CreateValueRequest, DryRun, Facets, FieldType, FieldTypeInput, FieldValue,
     MergeRequest, SearchQuery, SearchResponse, SearchResult, TreeNode, UpdateValueRequest, Usage,
     ValueHit,
 };
@@ -125,19 +126,24 @@ pub async fn root_values(
 
 pub async fn tree(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<TreeNode>>> {
+    let counts = state.can_system(&p, Action::Manage).await;
     Ok(axum::Json(
-        state.db.read(move |c| tags::value_tree(c, id)).await?,
+        state
+            .db
+            .read(move |c| tags::value_tree(c, id, counts))
+            .await?,
     ))
 }
 
 pub async fn unused(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<FieldValue>>> {
+    vocab_admin(&state, &p).await?;
     Ok(axum::Json(
         state.db.read(move |c| tags::unused_values(c, id)).await?,
     ))
@@ -196,11 +202,10 @@ pub async fn update_value(
     let v = state
         .db
         .write_tx(move |c| {
-            if let Some(v) = &req.value {
-                tags::rename_value(c, id, v)?;
-            }
-            if req.reparent {
-                tags::move_value(c, id, req.parent_id)?;
+            match &req.value {
+                v if req.reparent => tags::move_value_as(c, id, req.parent_id, v.as_deref())?,
+                Some(v) => tags::rename_value(c, id, v)?,
+                None => {}
             }
             tags::get_value(c, id)
         })
@@ -311,6 +316,11 @@ pub async fn merge(
     state
         .db
         .write_tx(move |c| {
+            let (from, into) = (tags::get_value(c, id)?, tags::get_value(c, req.target_id)?);
+            let field = tags::get_field_type(c, from.field_type_id)?;
+            // Two of the same name are told apart by what they are below.
+            let crumbs = tags::breadcrumbs(c, [&*from.path, &*into.path])?;
+            let name = |path: &String| crumbs.get(path).map(|names| names.join(" / "));
             tags::merge_value(c, id, req.target_id)?;
             audit::log(
                 c,
@@ -318,7 +328,8 @@ pub async fn merge(
                 audit::VALUE_MERGE,
                 Some("field_value"),
                 Some(id),
-                Some(json!({"into": req.target_id})),
+                Some(json!({"field": field.name, "value": name(&from.path),
+                    "into": into.id, "into_value": name(&into.path)})),
             )
         })
         .await?;
@@ -327,9 +338,10 @@ pub async fn merge(
 
 pub async fn usage(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Usage>> {
+    vocab_admin(&state, &p).await?;
     Ok(axum::Json(
         state.db.read(move |c| tags::value_usage(c, id)).await?,
     ))
@@ -337,15 +349,16 @@ pub async fn usage(
 
 // ── search ───────────────────────────────────────────────────────────────────
 
-/// How many hits in a row that the caller may not see one search request skips
-/// at most (it then returns an empty page with a cursor to continue from).
-const MAX_HIDDEN: i64 = 10_000;
+/// Conditions one search may have. Each takes about as long as a search with
+/// that one alone, and the planning of the database is on top.
+const MAX_FILTERS: usize = 20;
 
-/// The largest page `search::search` gives.
-const LARGEST_PAGE: i64 = 500;
-
-fn parse_search(pairs: &[(String, String)]) -> SearchQuery {
-    SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+fn parse_search(pairs: &[(String, String)]) -> Result<SearchQuery> {
+    let q = SearchQuery::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    if q.filters.len() > MAX_FILTERS {
+        return Err(Error::invalid(format!("at most {MAX_FILTERS} filters")));
+    }
+    Ok(q)
 }
 
 /// A search must be bounded by something readable: one storage, or system-wide.
@@ -358,56 +371,52 @@ async fn search_scope(state: &AppState, p: &Principal, q: &SearchQuery) -> ApiRe
     }
 }
 
+/// Which items may the caller read? Asked for every single one: there may be
+/// denied folders in a readable storage, and numbers must not give them away.
+fn readable(
+    c: &Connection,
+    p: &Principal,
+    storage: Option<i64>,
+) -> Result<impl FnMut(i64, &str) -> bool> {
+    let storages = match storage {
+        Some(sid) => vec![sid],
+        None => crate::catalog::list_storages(c)?
+            .iter()
+            .map(|s| s.id)
+            .collect(),
+    };
+    let mut rules = HashMap::new();
+    for sid in storages {
+        rules.insert(sid, p.rules(c, sid)?);
+    }
+    Ok(move |sid: i64, path: &str| rules.get(&sid).is_some_and(|r| r.check(path, Action::Read)))
+}
+
 pub async fn search(
     State(state): State<AppState>,
     p: Principal,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> ApiResult<axum::Json<SearchResponse>> {
-    let q = parse_search(&pairs);
+    let q = parse_search(&pairs)?;
     if q.filters.is_empty() {
         return Err(Error::invalid("at least one filter is required").into());
     }
     search_scope(&state, &p, &q).await?;
-    let (uid, groups) = (p.user_id, p.groups.clone());
     let resp = state
         .db
         .read(move |c| {
-            // Per-item read check: a storage-wide grant may still have denied subfolders.
-            let mut resolvers: HashMap<i64, crate::perm::Resolver> = HashMap::new();
-            let mut visible: Vec<search::Hit> = Vec::new();
-            let limit = q.limit.filter(|l| (1..=LARGEST_PAGE).contains(l));
-            let limit = limit.unwrap_or(50);
-            let mut next = q.cursor.or(Some(0));
-            // A page may consist entirely of items the caller cannot read (or
-            // that an override excludes); go on until there is something to
-            // show. Each page is a whole search, so the next ones are large.
-            let (mut size, mut skipped) = (limit, 0);
-            while let Some(cursor) = next.filter(|_| visible.is_empty() && skipped < MAX_HIDDEN) {
-                let hits;
-                (hits, next) =
-                    search::search(c, q.storage_id, &q.filters, q.inherit, size, cursor)?;
-                skipped += size;
-                size = LARGEST_PAGE;
-                for h in hits {
-                    let r = match resolvers.entry(h.storage_id) {
-                        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => {
-                            v.insert(crate::perm::Resolver::load(c, uid, &groups, h.storage_id)?)
-                        }
-                    };
-                    if !r.check(&h.path, Action::Read) {
-                        continue;
-                    }
-                    if visible.len() as i64 == limit {
-                        next = visible.last().map(|h| h.id);
-                        break;
-                    }
-                    visible.push(h);
-                }
-            }
-            let ids: Vec<i64> = visible.iter().map(|h| h.id).collect();
+            let (hits, next) = search::search(
+                c,
+                q.storage_id,
+                &q.filters,
+                q.inherit,
+                q.limit.unwrap_or(50),
+                q.cursor.unwrap_or(0),
+                &mut readable(c, &p, q.storage_id)?,
+            )?;
+            let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
             let mut chips = tags::direct_chips(c, &ids)?;
-            let results = visible
+            let results = hits
                 .into_iter()
                 .map(|h| SearchResult {
                     tags: chips.remove(&h.id).unwrap_or_default(),
@@ -417,6 +426,7 @@ pub async fn search(
                     is_dir: h.is_dir,
                     thumbnail_path: h.thumbnail_path,
                     via: h.via,
+                    missing: h.missing,
                 })
                 .collect();
             Ok(SearchResponse {
@@ -434,39 +444,20 @@ pub async fn facets(
     State(state): State<AppState>,
     p: Principal,
     Query(pairs): Query<Vec<(String, String)>>,
-) -> ApiResult<axum::Json<Vec<Facet>>> {
-    let q = parse_search(&pairs);
+) -> ApiResult<axum::Json<Facets>> {
+    let q = parse_search(&pairs)?;
     search_scope(&state, &p, &q).await?;
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;
-    let (uid, groups) = (p.user_id, p.groups.clone());
     let facets = state
         .db
         .read(move |c| {
-            // Count only items the caller may read, so denied subfolders do
-            // not leak through the numbers.
-            let storages = match q.storage_id {
-                Some(sid) => vec![sid],
-                None => crate::catalog::list_storages(c)?
-                    .iter()
-                    .map(|s| s.id)
-                    .collect(),
-            };
-            let mut resolvers = HashMap::new();
-            for sid in storages {
-                resolvers.insert(sid, crate::perm::Resolver::load(c, uid, &groups, sid)?);
-            }
-            let mut visible = |sid: i64, path: &str| -> bool {
-                resolvers
-                    .get(&sid)
-                    .is_some_and(|r| r.check(path, Action::Read))
-            };
             search::facets(
                 c,
                 q.storage_id,
                 &q.filters,
                 q.inherit,
                 per_field,
-                &mut visible,
+                &mut readable(c, &p, q.storage_id)?,
             )
         })
         .await?;

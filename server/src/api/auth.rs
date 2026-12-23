@@ -3,7 +3,7 @@ use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFR
 use super::middleware::client_ip;
 use super::AppState;
 use crate::audit;
-use crate::auth::LoginOutcome;
+use crate::auth::{LoginOutcome, WRONG_PASSWORD};
 use crate::error::Error;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -280,13 +280,11 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
     let can_manage = state.can_system(&p, crate::models::Action::Manage).await;
-    let admin_needs_2fa = state.cfg.require_admin_2fa && !twofa_enabled && {
+    let admin_needs_2fa = p.needs_2fa && {
         let groups = p.groups.clone();
         state
             .db
-            .read(move |c| {
-                crate::perm::resolve(c, uid, &groups, 0, "", crate::models::Action::Admin)
-            })
+            .read(move |c| crate::perm::admin_somewhere(c, uid, &groups))
             .await
             .unwrap_or(false)
     };
@@ -310,10 +308,15 @@ pub async fn change_password(
     jar: CookieJar,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
-    let (access, refresh) = state
+    let changed = state
         .auth
         .change_password(p.user_id, &req.current, &req.new)
-        .await?;
+        .await;
+    if matches!(&changed, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
+        let (uid, detail) = (Some(p.user_id), json!({"password_change": true}));
+        record(&state, uid, audit::LOGIN_FAIL, detail, (&headers, peer)).await?;
+    }
+    let (access, refresh) = changed?;
     describe(&state, &refresh, &headers, peer).await;
     let sec = secure(&state, &headers);
     Ok((
@@ -399,6 +402,8 @@ pub struct CallbackQuery {
     code: String,
     #[serde(default)]
     state: String,
+    #[serde(default)]
+    error: String,
 }
 
 pub async fn oauth_callback(
@@ -416,12 +421,19 @@ pub async fn oauth_callback(
     let jar = jar
         .add(removal(COOKIE_OAUTH_STATE, "/api/auth"))
         .add(removal(COOKIE_OAUTH_VERIFIER, "/api/auth"));
-    let (Some(st), Some(verifier)) = (st, verifier) else {
+    let ours = !q.state.is_empty() && st.is_some_and(|st| constant_eq(&st, &q.state));
+    let (true, false, Some(verifier)) = (ours, q.code.is_empty(), verifier) else {
+        if q.error.is_empty() {
+            tracing::warn!(
+                "oauth sign-in failed: no recent sign-in was started from this browser and address; \
+                 is the site opened under the host in *_OAUTH_REDIRECT_URL?"
+            );
+        } else {
+            let said: String = q.error.chars().take(100).collect();
+            tracing::warn!("oauth sign-in failed: the provider says {said:?}");
+        }
         return Ok((jar, Redirect::to("/login?error=oauth")).into_response());
     };
-    if q.code.is_empty() || q.state.is_empty() || !constant_eq(&st, &q.state) {
-        return Ok((jar, Redirect::to("/login?error=oauth")).into_response());
-    }
     let ou = match state
         .auth
         .exchange_and_fetch(&provider, &q.code, &verifier)
@@ -435,13 +447,15 @@ pub async fn oauth_callback(
     };
     let sec = secure(&state, &headers);
     let outcome = state.auth.login_with_oauth(&provider, ou).await;
-    if let Ok(o) = &outcome {
-        let (uid, action) = match o {
-            LoginOutcome::Tokens { user, .. } => (user.id, audit::LOGIN),
-            LoginOutcome::TwoFaRequired { user, .. } => (user.id, audit::LOGIN_PENDING),
-        };
+    let event = match &outcome {
+        Ok(LoginOutcome::Tokens { user, .. }) => Some((Some(user.id), audit::LOGIN)),
+        Ok(LoginOutcome::TwoFaRequired { user, .. }) => Some((Some(user.id), audit::LOGIN_PENDING)),
+        Err(Error::Forbidden(_) | Error::InvalidCredentials) => Some((None, audit::LOGIN_FAIL)),
+        Err(_) => None, // trouble here, not a refusal
+    };
+    if let Some((uid, action)) = event {
         let detail = json!({ "provider": provider });
-        record(&state, Some(uid), action, detail, (&headers, peer)).await?;
+        record(&state, uid, action, detail, (&headers, peer)).await?;
     }
     match outcome {
         Ok(LoginOutcome::Tokens {

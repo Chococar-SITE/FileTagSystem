@@ -1,13 +1,16 @@
 use super::error::{ApiError, ApiResult};
 use super::AppState;
+use crate::db::Connection;
 use crate::error::Error;
 use crate::models::Action;
+use crate::perm::Resolver;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
+use axum::http::StatusCode;
 use axum_extra::extract::CookieJar;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 pub const COOKIE_ACCESS: &str = "ft_access";
 pub const COOKIE_REFRESH: &str = "ft_refresh";
@@ -18,6 +21,8 @@ pub const COOKIE_PENDING: &str = "ft_pending";
 pub struct Principal {
     pub user_id: i64,
     pub groups: Vec<i64>,
+    /// `REQUIRE_ADMIN_2FA` is on and the account has no 2FA.
+    pub needs_2fa: bool,
 }
 
 impl FromRequestParts<AppState> for Principal {
@@ -36,7 +41,8 @@ impl FromRequestParts<AppState> for Principal {
         let claims = state.auth.jwt().verify(&token)?;
         let uid = claims.uid;
         let sid = claims.sid.clone();
-        let (active, epoch, signed_in, groups) = state
+        let require_2fa = state.cfg.require_admin_2fa;
+        let (active, epoch, signed_in, principal) = state
             .db
             .read(move |c| {
                 // The session must belong to this very account: SQLite may
@@ -54,7 +60,7 @@ impl FromRequestParts<AppState> for Principal {
                     active,
                     epoch,
                     signed_in,
-                    crate::auth::user_group_ids(c, uid)?,
+                    Principal::load(c, uid, require_2fa)?,
                 ))
             })
             .await
@@ -69,14 +75,30 @@ impl FromRequestParts<AppState> for Principal {
         if !active || claims.sep != epoch || !signed_in {
             return Err(Error::Unauthorized.into());
         }
-        Ok(Principal {
-            user_id: uid,
-            groups,
-        })
+        Ok(principal)
     }
 }
 
 impl Principal {
+    pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> crate::error::Result<Self> {
+        Ok(Principal {
+            user_id,
+            groups: crate::auth::user_group_ids(c, user_id)?,
+            needs_2fa: require_2fa && !crate::auth::Auth::has_2fa(c, user_id)?,
+        })
+    }
+
+    /// The rules that count for them on one storage. All checks go through
+    /// here, or an admin without the 2FA they need would keep some rights.
+    pub fn rules(&self, c: &Connection, storage: i64) -> crate::error::Result<Resolver> {
+        let rules = Resolver::load(c, self.user_id, &self.groups, storage)?;
+        Ok(if self.needs_2fa {
+            rules.without_admin()
+        } else {
+            rules
+        })
+    }
+
     pub async fn require(
         &self,
         state: &AppState,
@@ -100,13 +122,18 @@ impl Principal {
 /// It lets no NUL character in: PostgreSQL has no way to store one.
 pub struct Json<T>(pub T);
 
-fn has_nul(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.contains('\0'),
-        Value::Array(a) => a.iter().any(has_nul),
-        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
-        _ => false,
+/// Is there an escaped NUL in this JSON? A bare one is no JSON to begin with.
+fn has_nul(json: &str) -> bool {
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        rest = &rest[at + 1..];
+        if rest.starts_with("u0000") {
+            return true;
+        }
+        // What is escaped may be a backslash.
+        rest = rest.get(1..).unwrap_or_default();
     }
+    false
 }
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
@@ -114,13 +141,33 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let invalid = || Error::invalid("invalid request body");
-        match axum::Json::<Value>::from_request(req, state).await {
-            Ok(axum::Json(v)) if has_nul(&v) => Err(invalid().into()),
-            Ok(axum::Json(v)) => Ok(Json(serde_json::from_value(v).map_err(|_| invalid())?)),
+        // Not by way of `Value`: that takes up to 90 times the memory of the body,
+        // whatever is in it.
+        match axum::Json::<Box<RawValue>>::from_request(req, state).await {
+            Ok(axum::Json(v)) if has_nul(v.get()) => Err(invalid().into()),
+            Ok(axum::Json(v)) => Ok(Json(serde_json::from_str(v.get()).map_err(|_| invalid())?)),
             Err(JsonRejection::MissingJsonContentType(_)) => {
                 Err(Error::invalid("expected application/json").into())
             }
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(Error::invalid("too much at once").into())
+            }
             Err(_) => Err(invalid().into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_nul;
+
+    #[test]
+    fn escaped_nul() {
+        for json in [r#""\u0000""#, r#"{"a\\\u0000":1}"#, r#""\n\u0000""#] {
+            assert!(has_nul(json), "{json}");
+        }
+        for json in [r#""\\u0000""#, r#""\u0001 u0000""#, r#""長\\""#, r"\", ""] {
+            assert!(!has_nul(json), "{json}");
         }
     }
 }
