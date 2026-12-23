@@ -247,6 +247,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/2fa/disable", post(auth::twofa_disable))
         .route("/auth/passkey/start", post(passkeys::login_start))
         .route("/auth/passkey/login", post(passkeys::login))
+        .route("/auth/passkey/sign/start", post(passkeys::sign_start))
         .route("/auth/passkey/code/start", post(passkeys::code_start))
         .route("/auth/passkey/code", post(passkeys::code_use))
         .route("/auth/passkeys", get(passkeys::list).post(passkeys::add))
@@ -354,6 +355,8 @@ pub fn router(state: AppState) -> Router {
             "/users/{id}",
             delete(admin::delete_user).put(admin::update_user),
         )
+        .route("/users/{id}/passkey-code", post(passkeys::make_code))
+        .route("/admin-passkey", get(passkeys::of_admins))
         .route("/groups", get(admin::list_groups).post(admin::create_group))
         .route("/groups/{id}", delete(admin::delete_group))
         .route(

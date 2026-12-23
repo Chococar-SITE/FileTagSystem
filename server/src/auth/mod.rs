@@ -246,7 +246,7 @@ impl Auth {
     pub fn unlock(&self, uid: i64, username: &str) {
         self.limiter.reset_all(&format!("{username}\u{0}"));
         self.account_limiter.reset(username);
-        for what in ["password", "2fa"] {
+        for what in ["password", "2fa", "passkey"] {
             self.limiter.reset(&format!("{what}:{uid}"));
         }
     }

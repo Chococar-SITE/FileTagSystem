@@ -1,5 +1,6 @@
 //! Passkeys (§6.5): signing in with one, and one's own list of them.
 
+use super::admin::sys_admin;
 use super::auth::{record, welcome};
 use super::error::ApiResult;
 use super::extract::{Json, Principal, COOKIE_ACCESS};
@@ -8,13 +9,14 @@ use super::AppState;
 use crate::audit;
 use crate::auth::{self, Claims, LoginOutcome, WRONG_PASSWORD};
 use crate::error::{Error, Result};
+use crate::perm;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
-    CodeRequest, NameRequest, NewPasskey, PasskeyAssertion, PasskeyCodeStart, PasskeyCodeUse,
-    PasskeyInfo, PasskeyStart,
+    AdminPasskey, AdminPasskeys, CodeRequest, NameRequest, NewPasskey, PasskeyAssertion,
+    PasskeyCode, PasskeyCodeStart, PasskeyCodeUse, PasskeyInfo, PasskeyStart, SignFor,
 };
 use serde_json::json;
 use std::net::SocketAddr;
@@ -104,6 +106,59 @@ pub async fn code_use(
         }
         LoginOutcome::TwoFaRequired { .. } => Err(Error::InvalidCredentials.into()),
     }
+}
+
+/// The first step of what takes a passkey although one is signed in.
+pub async fn sign_start(
+    State(state): State<AppState>,
+    _: Principal,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(what): Json<SignFor>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    let by = session(&state, &jar)?;
+    let origin = origin(&headers)?;
+    let options = state.auth.ask_to_agree(origin, &by, what).await?;
+    Ok(axum::Json(options))
+}
+
+/// A one-time code for a system administrator, asked for by one.
+pub async fn make_code(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(signed): Json<PasskeyAssertion>,
+) -> ApiResult<(StatusCode, axum::Json<PasskeyCode>)> {
+    sys_admin(&state, &p).await?;
+    let by = session(&state, &jar)?;
+    let origin = origin(&headers)?;
+    let code = state.auth.code_for(origin, &by, id, signed).await?;
+    Ok((StatusCode::CREATED, axum::Json(PasskeyCode { code })))
+}
+
+/// The passkeys of all system administrators, so that they see one that does
+/// not belong there, and who has none.
+pub async fn of_admins(
+    State(state): State<AppState>,
+    p: Principal,
+) -> ApiResult<axum::Json<AdminPasskeys>> {
+    sys_admin(&state, &p).await?;
+    let admins = state.db.read(|c| {
+        let mut ids = perm::system_admins(c)?;
+        ids.sort_unstable();
+        let one = |id| {
+            Ok(AdminPasskey {
+                id,
+                username: auth::get_user(c, id)?.username,
+                passkeys: auth::list_passkeys(c, id)?,
+            })
+        };
+        ids.into_iter().map(one).collect::<Result<_>>()
+    });
+    let admins = admins.await?;
+    Ok(axum::Json(AdminPasskeys { admins }))
 }
 
 pub async fn list(
