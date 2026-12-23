@@ -651,8 +651,17 @@ impl Provider for LocalProvider {
         let seen = Seen::default();
         let mut out: Vec<FileInfo> = Vec::new();
         let mut full = at.canonical.clone();
+        let mut denied = None;
         for entry in rd.flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        denied = Some(e);
+                    }
+                    continue;
+                }
+            };
             let file = entry.file_name();
             full.push(&file);
             let private = is_private(&full);
@@ -676,6 +685,11 @@ impl Provider for LocalProvider {
                 to_info(child_rel, at.real.as_deref().map(below), &meta)
             };
             out.push(info);
+        }
+        // Names alone may be read without the right to enter the folder; it is
+        // not empty then.
+        if let Some(e) = denied.filter(|_| out.is_empty()) {
+            return Err(e.into());
         }
         out.sort_by(|a, b| {
             b.is_dir

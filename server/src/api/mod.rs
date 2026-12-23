@@ -320,7 +320,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/field-values/{id}/merge", post(tags::merge))
         .route("/field-values/{id}/usage", get(tags::usage))
-        .route("/tags/batch", post(files::batch))
+        .route(
+            "/tags/batch",
+            post(files::batch).layer(DefaultBodyLimit::max(16 << 20)),
+        )
         // search
         .route("/search", get(tags::search))
         .route("/search/facets", get(tags::facets))

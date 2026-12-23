@@ -7,6 +7,7 @@ use crate::perm::Resolver;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
+use axum::http::StatusCode;
 use axum_extra::extract::CookieJar;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -140,6 +141,9 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
             Ok(axum::Json(v)) => Ok(Json(serde_json::from_value(v).map_err(|_| invalid())?)),
             Err(JsonRejection::MissingJsonContentType(_)) => {
                 Err(Error::invalid("expected application/json").into())
+            }
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(Error::invalid("too much at once").into())
             }
             Err(_) => Err(invalid().into()),
         }

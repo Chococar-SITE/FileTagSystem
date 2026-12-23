@@ -31,7 +31,9 @@ pub fn MissingPage() -> impl IntoView {
         Some(Ok(m)) => m.items,
         _ => Vec::new(),
     });
-    let can_manage = Memo::new(move |_| matches!(list.get(), Some(Ok(m)) if m.can_manage));
+    // Unknown while loading, and after an error.
+    let may = Memo::new(move |_| list.get()?.ok().map(|m| m.can_manage));
+    let can_manage = Memo::new(move |_| may.get() == Some(true));
     let bump = move || version.update(|v| *v += 1);
     let forget_unused = move |_| {
         let unused = ForgetRequest {
@@ -55,11 +57,11 @@ pub fn MissingPage() -> impl IntoView {
                 <a class="btn ghost" href=move || browse_href(sid.get(), "")>"← 回到瀏覽"</a>
             </div>
             <p class="hint">"上次掃描時找不到這些檔案或資料夾（可能被搬移、改名或刪除）。它們的標籤、封面與權限都還保留著，但在對應之前不會用在新位置。"
-                {move || if can_manage.get() {
+                {move || may.get().map(|may| if may {
                     "如果只是搬家，按「對應」把它們接到新位置；確定不要了再清除。"
                 } else {
                     "要對應到新位置或清除，請聯絡管理員。"
-                }}
+                })}
             </p>
             {move || match list.get() {
                 None => view! { <p class="hint">"載入中…"</p> }.into_any(),

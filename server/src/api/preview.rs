@@ -8,7 +8,7 @@ use super::AppState;
 use crate::catalog;
 use crate::error::Error;
 use crate::models::Action;
-use crate::storage::{open_permitted, stat_permitted, FileInfo};
+use crate::storage::{open_permitted, FileInfo};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -260,12 +260,9 @@ async fn info_at(
     let (size, k) = state
         .files(sid, move |prov| {
             let may = |fi: &_| rules.check_item(fi, Action::Read);
-            Ok(if is_ts(&p2) {
-                let (mut file, fi) = open_permitted(prov, &p2, may)?;
-                (fi.size, kind_in(&p2, &mut file))
-            } else {
-                (stat_permitted(prov, &p2, may)?.size, kind_for(&p2))
-            })
+            // Also tells whether the server itself may read it.
+            let (mut file, fi) = open_permitted(prov, &p2, may)?;
+            Ok((fi.size, kind_in(&p2, &mut file)))
         })
         .await?;
     let transcode = if k.kind != "video" || state.transcoder().await.is_none() {
@@ -439,9 +436,10 @@ async fn raw_at(
     };
     let count = if len == 0 { 0 } else { end - start + 1 };
     file.seek(SeekFrom::Start(start))?;
-    let body = Body::from_stream(ReaderStream::new(
-        tokio::fs::File::from_std(file).take_async(count),
-    ));
+    // Each piece is a trip to another thread; by default they have only 4 KiB.
+    let piece = count.clamp(1, 256 << 10) as usize;
+    let file = tokio::fs::File::from_std(file).take_async(count);
+    let body = Body::from_stream(ReaderStream::with_capacity(file, piece));
 
     let mut res = res
         .status(status)

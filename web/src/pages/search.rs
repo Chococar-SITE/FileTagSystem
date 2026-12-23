@@ -3,7 +3,7 @@
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
-use crate::components::{more_hits, ChipList, PreviewDrawer, StorageSelect};
+use crate::components::{more_hits, ChipList, PreviewDrawer, StorageSelect, Thumb};
 use crate::focus::{focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
@@ -386,7 +386,6 @@ pub fn SearchPage() -> impl IntoView {
 
 #[component]
 fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoView {
-    let failed = RwSignal::new(false);
     let thumb = api::thumb_url(r.storage_id, &r.path, r.thumbnail_path.as_deref());
     let can_manage = expect_context::<Session>().can_manage;
     let open_href = if r.is_dir && !r.missing {
@@ -399,11 +398,7 @@ fn Card(r: SearchResult, preview: RwSignal<Option<(i64, String)>>) -> impl IntoV
         <div class="card result">
             // The name below is the same link.
             <a class="card-thumb" href=open_href.clone() tabindex="-1" aria-hidden="true">
-                {move || if failed.get() {
-                    view! { <span class="icon big">{if is_dir { "📁" } else { "📄" }}</span> }.into_any()
-                } else {
-                    view! { <img src=thumb.clone() loading="lazy" alt="" on:error=move |_| failed.set(true)/> }.into_any()
-                }}
+                <Thumb src=Some(thumb) is_dir=is_dir big=true/>
             </a>
             <div class="card-body">
                 <a class="card-name" href=open_href title=r.path.clone()>{file_name(&r.path).to_string()}</a>

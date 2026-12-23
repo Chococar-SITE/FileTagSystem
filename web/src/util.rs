@@ -252,6 +252,7 @@ pub fn zh_error(msg: &str) -> String {
         "unknown user or group" => "找不到這個使用者或群組",
         "username contains control characters" => "帳號含有不允許的字元",
         "username or email already exists" => "帳號或 Email 已經有人使用",
+        "too much at once" => "一次處理的項目太多，請分批進行",
         "too many levels (at most 32)" => "層數太多（最多 32 層）",
         "username required" => "請輸入帳號",
         "username too long" => "帳號太長（最多 64 字）",

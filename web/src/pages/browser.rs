@@ -2,7 +2,7 @@
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
-use crate::components::{Apply, Chip, ChipList, PreviewDrawer, ScanControl, TagPicker};
+use crate::components::{Apply, Chip, ChipList, PreviewDrawer, ScanControl, TagPicker, Thumb};
 use crate::focus::{focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
@@ -481,7 +481,6 @@ fn Row(
 ) -> impl IntoView {
     let path = entry.path.clone();
     let name = file_name(&path).to_string();
-    let thumb_failed = RwSignal::new(!(entry.is_dir || is_image(&path)));
     let is_sel = {
         let p = path.clone();
         move || selected.with(|s| s.contains(&p))
@@ -525,17 +524,14 @@ fn Row(
         let p = path.clone();
         move |_| preview.set(Some((sid, p.clone())))
     };
-    let thumb = api::thumb_url(sid, &path, entry.thumbnail_path.as_deref());
     let is_dir = entry.is_dir;
+    let thumb = (is_dir || is_image(&path))
+        .then(|| api::thumb_url(sid, &path, entry.thumbnail_path.as_deref()));
     view! {
         <div class="row-item" class:selected=is_sel_row class:focused=is_focus>
             <input type="checkbox" prop:checked=is_sel on:change=toggle aria-label=format!("選取 {name}")/>
             <span class="thumb">
-                {move || if thumb_failed.get() {
-                    view! { <span class="icon">{if is_dir { "📁" } else { "📄" }}</span> }.into_any()
-                } else {
-                    view! { <img src=thumb.clone() loading="lazy" alt="" on:error=move |_| thumb_failed.set(true)/> }.into_any()
-                }}
+                <Thumb src=thumb is_dir=is_dir/>
             </span>
             <button class="name link" on:click=open title=if is_dir { "開啟資料夾" } else { "查看標籤" }>{name.clone()}</button>
             <ChipList chips=entry.tags.clone() compact=true/>

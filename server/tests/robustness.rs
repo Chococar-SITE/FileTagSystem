@@ -74,6 +74,61 @@ fn unreadable_folder_is_not_reported_missing() {
     assert_eq!(missing(&db), ["gone.txt"]);
 }
 
+/// What the server may not read is no empty folder, nor a damaged picture.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_may_not_be_read_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = setup();
+    let root = Path::new(&env.root);
+    let mode = |of: &str, m| {
+        std::fs::set_permissions(root.join(of), std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    std::fs::create_dir(root.join("shut")).unwrap();
+    std::fs::write(root.join("shut/a.txt"), b"x").unwrap();
+    std::fs::write(root.join("secret.jpg"), b"x").unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    mode("shut", 0o644);
+    mode("secret.jpg", 0o000);
+    let ignored = std::fs::read(root.join("secret.jpg")).is_ok();
+    let list = a
+        .get(&format!("/api/files?storage_id={sid}&path=shut"))
+        .await;
+    let preview = format!("/api/storages/{sid}/preview?path=secret.jpg");
+    let preview = a.get(&preview).await;
+    mode("shut", 0o755);
+    if ignored {
+        eprintln!("SKIP: running with privileges that ignore permissions");
+        return;
+    }
+    let why = json!("the server has no permission to read this");
+    for r in [list, preview] {
+        assert_eq!(
+            (r.status, &r.json()["error"]),
+            (StatusCode::FORBIDDEN, &why)
+        );
+    }
+}
+
+/// Paths may be long: a full batch of them still fits. More is refused in words.
+#[tokio::test]
+async fn a_full_batch_of_long_paths() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let batch = |n: usize, long: usize| {
+        let path = "長".repeat(long);
+        let targets = vec![json!({"storage_id": sid, "path": path}); n];
+        json!({"targets": targets, "apply": [{"field_type_id": 1, "field_value_id": 1}]})
+    };
+    let r = a.post("/api/tags/batch", batch(2000, 1300)).await;
+    assert_ne!(r.json()["error"], "too much at once");
+    let r = a.post("/api/tags/batch", batch(2000, 3000)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "too much at once");
+}
+
 /// An unmounted disk leaves an empty mount point behind.
 #[test]
 fn empty_root_does_not_mark_the_library_missing() {

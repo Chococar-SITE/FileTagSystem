@@ -729,7 +729,7 @@ fn EffectiveCard(
                 </select>
                 <StorageSelect storages=storages label="範圍" none="系統層級"
                     value=sid on_pick=Callback::new(move |s| { sid.set(s); if s.is_none() { path.set(String::new()); } asked.set(None); })/>
-                <input class="grow" aria-label="路徑" placeholder=move || if sid.get().is_some() { "路徑（可留空）" } else { "要檢查資料夾或檔案，請先選儲存空間" }
+                <input class="long" aria-label="路徑" placeholder=move || if sid.get().is_some() { "路徑（可留空）" } else { "要檢查資料夾或檔案，請先選儲存空間" }
                     disabled=move || sid.get().is_none() prop:value=move || path.get() on:input=move |ev| { path.set(event_target_value(&ev)); asked.set(None); }/>
                 <button class="btn" type="submit">"檢查"</button>
             </div>

@@ -8,6 +8,7 @@ use filetag_server::database::{self, Place};
 use filetag_server::db::{self, Db};
 use filetag_server::error::{Error, Result};
 use filetag_server::storage::PrivatePaths;
+use socket2::{SockRef, TcpKeepalive};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -255,6 +256,10 @@ async fn run() -> Result<()> {
         // browser to confirm the part before.
         .tap_io(|connection| {
             let _ = connection.set_nodelay(true);
+            // A phone out of reach never says that it is gone. Without asking,
+            // its connections stay until there are too many open files.
+            let asking = TcpKeepalive::new().with_time(Duration::from_secs(300));
+            let _ = SockRef::from(&*connection).set_tcp_keepalive(&asking);
         });
     tracing::info!(
         "listening on {} (data dir {})",
