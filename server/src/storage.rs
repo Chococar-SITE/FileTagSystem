@@ -252,6 +252,7 @@ impl LocalProvider {
         let dir = self.locate(rel, &Seen::default())?;
         let entry = |e: std::io::Result<std::fs::DirEntry>| {
             let e = e?;
+            answers();
             let name = e.file_name();
             let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
             let plain =
@@ -291,6 +292,7 @@ impl Names {
         tests::READ.set(tests::READ.get() + 1);
         let (mut plain, mut odd) = (HashSet::new(), Vec::new());
         for entry in std::fs::read_dir(dir)?.flatten() {
+            answers();
             match entry.file_name().into_string() {
                 Ok(name) => {
                     plain.insert(hasher.hash_one(name.as_str()));

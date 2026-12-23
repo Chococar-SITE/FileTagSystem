@@ -366,13 +366,13 @@ async fn a_disk_that_hangs_is_left_alone() {
     let mut b = Client::new(&env);
     b.login("bob", "password-1").await;
 
-    let dead = std::sync::Arc::new(std::sync::Mutex::new(()));
-    let hanging = dead.lock().unwrap();
+    let (hanging, dead) = std::sync::mpsc::channel::<()>();
+    let dead = std::sync::Arc::new(std::sync::Mutex::new(dead));
     let mut viewers = tokio::task::JoinSet::new();
     for i in 0..80 {
         let (st, dead) = (env.state.clone(), dead.clone());
         let work = async move {
-            let look = st.files(sid, move |_| Ok(drop(dead.lock())));
+            let look = st.files(sid, move |_| Ok(dead.lock().unwrap().recv().is_ok()));
             if i < 40 {
                 // They have closed the page.
                 let left = tokio::time::timeout(std::time::Duration::from_millis(50), look);
