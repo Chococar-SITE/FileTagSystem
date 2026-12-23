@@ -250,6 +250,91 @@ async fn missing_items_respect_the_rules() {
     assert_eq!((&n["total"], &n["items"]), (&json!(1), &json!([])));
 }
 
+/// Files that nobody tagged are found by name, but no hint of those that one
+/// may not read: neither a name nor that there are more.
+#[tokio::test]
+async fn names_are_found_by_who_may_read_them() {
+    let mut w = world().await;
+    let sid = w.sid;
+    let paths = [
+        "GameA/Secret Plan.txt",
+        "GameB/secret plan.txt",
+        "GameB/secret 100%.txt",
+        "GameB/計畫_É.txt",
+        "GameB/plan/",
+        "GameB/plan/notes.txt",
+        "GameC/plan secret.txt",
+    ];
+    let insert = "INSERT INTO files(storage_id,path,is_dir) VALUES (?,?,?)";
+    w.env
+        .db
+        .write_sync(|c| {
+            for p in paths {
+                c.insert(
+                    insert,
+                    filetag_server::db::params![sid, p, p.ends_with('/')],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    w.rule(Some("GameB/"), false).await;
+    let url =
+        |name: &str, more: &str| format!("/api/search?name={}{more}", filetag_shared::enc(name));
+    for (name, all, readable) in [
+        ("PLAN secret", vec![0, 1, 6], vec![1]),
+        ("plan", vec![0, 1, 4, 6], vec![1, 4]),
+        ("畫", vec![3], vec![3]),
+        ("計畫_é", vec![3], vec![3]),
+        ("%", vec![2], vec![2]),
+        ("_", vec![3], vec![3]),
+        ("\"\\'", vec![], vec![]),
+        ("GameA", vec![], vec![]),
+    ] {
+        for (who, want) in [(&mut w.admin, all), (&mut w.bob, readable)] {
+            for more in ["", "&inherit=1", &format!("&storage_id={sid}")] {
+                let r = who.get(&url(name, more)).await.json();
+                let want: Vec<_> = want.iter().map(|i| paths[*i]).collect();
+                assert_eq!(names(&r["results"]), want, "{name} {more}");
+            }
+        }
+    }
+    let r = w.bob.get(&url("secret plan", "&limit=1")).await.json();
+    assert_eq!(names(&r["results"]), [paths[1]]);
+    assert_eq!(r["next_cursor"], Value::Null, "GameC/ is not for bob");
+
+    // Together with tags, which are counted for what bob may read.
+    for path in &paths[..4] {
+        std::fs::write(std::path::Path::new(&w.env.root).join(path), "").unwrap();
+    }
+    let (ft, v) = w.tag(paths[1]).await;
+    for path in [paths[0], paths[2], paths[3]] {
+        let body = json!({"path": path, "field_type_id": ft, "field_value_id": v});
+        let r = w
+            .admin
+            .post(&format!("/api/storages/{sid}/tags"), body)
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let r = w
+        .bob
+        .get(&url("secret", &format!("&{}", filter(ft, v))))
+        .await;
+    assert_eq!(names(&r.json()["results"]), [paths[1], paths[2]]);
+    for more in ["", "&inherit=1"] {
+        let facets = url("secret", more).replace("search?", "search/facets?");
+        let r = w.bob.get(&facets).await.json();
+        assert_eq!(r["fields"][0]["values"][0]["count"], 2, "{r}");
+    }
+
+    for name in [&*"a".repeat(101), "a\0b", " "] {
+        let r = w.bob.get(&url(name, "")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    let r = w.bob.get(&url(&"舟".repeat(100), "")).await;
+    assert_eq!(names(&r.json()["results"]), [""; 0]);
+}
+
 /// When everything on a page of hits is off limits, the search goes on to the
 /// next page instead of reporting "nothing found".
 #[tokio::test]

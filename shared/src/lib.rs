@@ -669,6 +669,8 @@ pub struct Facets {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchQuery {
     pub storage_id: Option<i64>,
+    /// Words that must all be in the name of the file or folder.
+    pub name: String,
     pub filters: Vec<SearchFilter>,
     pub inherit: bool,
     pub limit: Option<i64>,
@@ -676,11 +678,22 @@ pub struct SearchQuery {
 }
 
 impl SearchQuery {
+    /// The most characters of a name to look for.
+    pub const MAX_NAME: usize = 100;
+
+    /// Without any condition there is nothing to search for.
+    pub fn is_empty(&self) -> bool {
+        self.filters.is_empty() && self.name.is_empty()
+    }
+
     /// Encodes as `filters[i][field_type_id]=…` query pairs (§8.7).
     pub fn to_pairs(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         if let Some(s) = self.storage_id {
             out.push(("storage_id".into(), s.to_string()));
+        }
+        if !self.name.is_empty() {
+            out.push(("name".into(), self.name.clone()));
         }
         if let Some(l) = self.limit {
             out.push(("limit".into(), l.to_string()));
@@ -719,6 +732,7 @@ impl SearchQuery {
         };
         let mut q = SearchQuery {
             storage_id: num("storage_id"),
+            name: map.get("name").map_or("", |n| n.trim()).to_string(),
             limit: num("limit"),
             cursor: num("cursor"),
             inherit: matches!(map.get("inherit"), Some(&"1") | Some(&"true")),
@@ -905,6 +919,7 @@ mod tests {
     fn search_query_round_trip() {
         let q = SearchQuery {
             storage_id: Some(2),
+            name: "50%_ 舟".into(),
             filters: vec![
                 SearchFilter {
                     field_type_id: 1,

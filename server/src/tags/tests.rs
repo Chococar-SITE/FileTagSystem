@@ -3,7 +3,7 @@ use crate::db::{params, test_db, Connection};
 use crate::error::Error;
 use crate::search;
 use crate::storage::FileInfo;
-use filetag_shared::{FieldTypeInput, SearchFilter};
+use filetag_shared::{FieldTypeInput, SearchFilter, SearchQuery};
 
 fn ft(c: &Connection, name: &str, multi: bool) -> i64 {
     create_field_type(
@@ -45,9 +45,21 @@ fn find(
     limit: i64,
     cursor: i64,
 ) -> crate::error::Result<(Vec<search::Hit>, Option<i64>)> {
-    search::search(c, storage, filters, inherit, limit, cursor, &mut |_, _| {
-        true
-    })
+    let q = SearchQuery {
+        storage_id: storage,
+        limit: Some(limit),
+        cursor: Some(cursor),
+        ..by_tags(filters, inherit)
+    };
+    search::search(c, &q, &mut |_, _| true)
+}
+
+fn by_tags(filters: &[SearchFilter], inherit: bool) -> SearchQuery {
+    SearchQuery {
+        filters: filters.to_vec(),
+        inherit,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -491,7 +503,7 @@ fn search_modes_and_facets() {
         assert_eq!(p2.len(), 2);
 
         // facets: everything tagged; 動畫 rolls up 進擊的巨人 (AoT/ + Ark/other/)
-        let fs = search::facets(c, None, &[], false, 50, &mut |_, _| true)?;
+        let fs = search::facets(c, &by_tags(&[], false), 50, &mut |_, _| true)?;
         let works = fs.fields.iter().find(|x| x.field_type_id == work).unwrap();
         let count = |label: &str| {
             works
@@ -505,9 +517,7 @@ fn search_modes_and_facets() {
         // narrowed by a filter
         let fs = search::facets(
             c,
-            None,
-            &[f(chara, kal.id, false)],
-            false,
+            &by_tags(&[f(chara, kal.id, false)], false),
             50,
             &mut |_, _| true,
         )?;
@@ -521,9 +531,7 @@ fn search_modes_and_facets() {
         apply(c, fan, None, eren.id)?;
         let direct = search::facets(
             c,
-            None,
-            &[f(work, ark.id, false)],
-            false,
+            &by_tags(&[f(work, ark.id, false)], false),
             50,
             &mut |_, _| true,
         )?;
@@ -533,9 +541,12 @@ fn search_modes_and_facets() {
             .find(|x| x.field_type_id == chara)
             .unwrap();
         assert!(direct_chars.values.iter().all(|v| v.value != "艾連"));
-        let inh = search::facets(c, None, &[f(work, ark.id, false)], true, 50, &mut |_, _| {
-            true
-        })?;
+        let inh = search::facets(
+            c,
+            &by_tags(&[f(work, ark.id, false)], true),
+            50,
+            &mut |_, _| true,
+        )?;
         let chars = inh
             .fields
             .iter()
@@ -744,7 +755,7 @@ fn facets_say_how_many_values_they_leave_out() {
         }];
         for (filters, inherit) in [(&f[..0], false), (&f, false), (&f, true)] {
             for (most, want) in [(4, (4, 2)), (6, (6, 0))] {
-                let fs = search::facets(c, None, filters, inherit, most, &mut |_, _| true)?;
+                let fs = search::facets(c, &by_tags(filters, inherit), most, &mut |_, _| true)?;
                 let f = &fs.fields[0];
                 assert_eq!(
                     (f.values.len(), f.more, fs.only_first),
@@ -782,7 +793,7 @@ fn facets_say_that_they_looked_at_some_only() {
             (2, (5000, None)),
         ] {
             let mut see = |_, p: &str| !(1..=hidden).any(|i| p == format!("G/{i}"));
-            let fs = search::facets(c, None, &f, true, 30, &mut see)?;
+            let fs = search::facets(c, &by_tags(&f, true), 30, &mut see)?;
             assert_eq!((fs.fields[0].values[0].count, fs.only_first), want);
         }
         Ok(())
@@ -846,7 +857,7 @@ fn random_searches_agree_with_a_simple_model() {
             }
 
             // Names around the end of the range that stands for a folder.
-            let names = ["A", "A-", "A0", "A_", "a", "漫"];
+            let names = ["A", "A-", "A0", "A_", "a", "漫", "é%", "É A"];
             let mut items: Vec<Item> = Vec::new();
             let storages = [storage(c), storage(c)];
             for sid in storages {
@@ -883,7 +894,9 @@ fn random_searches_agree_with_a_simple_model() {
             }
 
             for _ in 0..25 {
-                let n = rng.random_range(1..4);
+                let words = ["", "", "a", "_", "% É", "漫", "-", "A é", "0/"];
+                let name = *words.choose(rng).unwrap();
+                let n = rng.random_range(i64::from(name.is_empty())..4) as usize;
                 let filters: Vec<SearchFilter> = values
                     .sample(rng, n)
                     .map(|(field, value, _)| SearchFilter {
@@ -904,17 +917,25 @@ fn random_searches_agree_with_a_simple_model() {
                 let visible = |sid: i64, path: &str| {
                     hidden.is_none_or(|(s, p)| s != sid || !path.starts_with(p.as_str()))
                 };
-                let what = format!("seed {seed}: {filters:?} {inherit} {scope:?} {hidden:?}");
+                let what =
+                    format!("seed {seed}: {filters:?} {name} {inherit} {scope:?} {hidden:?}");
 
                 let matches = |f: &SearchFilter, value: &i64| {
                     let (_, id, line) = values.iter().find(|v| v.1 == *value).unwrap();
                     *id == f.field_value_id || (!f.strict && line.contains(&f.field_value_id))
+                };
+                let named = |path: &str| {
+                    let last = path.trim_end_matches('/').rsplit('/').next().unwrap();
+                    let last = format!("{last}{}", if path.ends_with('/') { "/" } else { "" });
+                    let mut words = name.split(' ');
+                    words.all(|w| last.to_lowercase().contains(&w.to_lowercase()))
                 };
                 let mut want: Vec<(i64, Option<&str>)> = Vec::new();
                 let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
                 for item in &items {
                     if scope.is_some_and(|s| s != item.storage)
                         || !visible(item.storage, &item.path)
+                        || !named(&item.path)
                     {
                         continue;
                     }
@@ -939,28 +960,33 @@ fn random_searches_agree_with_a_simple_model() {
                 }
                 want.sort();
 
-                let (limit, mut cursor) = (rng.random_range(1..20), Some(0));
+                let limit = rng.random_range(1..20);
+                let mut q = SearchQuery {
+                    storage_id: scope,
+                    name: name.into(),
+                    limit: Some(limit),
+                    ..by_tags(&filters, inherit)
+                };
                 let mut got = Vec::new();
-                while let Some(from) = cursor {
-                    let hits;
+                loop {
                     let mut may = |s: i64, p: &str| visible(s, p);
-                    (hits, cursor) =
-                        search::search(c, scope, &filters, inherit, limit, from, &mut may)?;
-                    assert!(hits.len() <= limit as usize, "{what}");
-                    // Pages are full, but for what is hidden or overridden.
-                    let least = if inherit || hidden.is_some() {
-                        1
-                    } else {
-                        limit
-                    };
-                    assert!(cursor.is_none() || hits.len() >= least as usize, "{what}");
+                    let (hits, next) = search::search(c, &q, &mut may)?;
+                    // Pages are full, and more is only promised if there is more.
+                    let full = hits.len() == limit as usize;
+                    let last = next.is_none() && hits.len() < limit as usize;
+                    assert!(full || last, "{what}");
+                    assert!(q.cursor.is_none() || !hits.is_empty(), "{what}");
+                    q.cursor = next;
                     got.extend(hits.into_iter().map(|h| (h.id, h.via)));
+                    if next.is_none() {
+                        break;
+                    }
                 }
                 let got: Vec<_> = got.iter().map(|(id, v)| (*id, v.as_deref())).collect();
                 assert_eq!(got, want, "{what}");
 
                 let mut may = |s: i64, p: &str| visible(s, p);
-                let facets = search::facets(c, scope, &filters, inherit, 99, &mut may)?;
+                let facets = search::facets(c, &q, 99, &mut may)?;
                 let got = facets.fields.iter().flat_map(|f| &f.values);
                 let got: BTreeMap<i64, i64> = got.map(|v| (v.value_id, v.count)).collect();
                 assert_eq!(got, counts, "{what}");
