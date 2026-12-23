@@ -247,6 +247,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/2fa/disable", post(auth::twofa_disable))
         .route("/auth/passkey/start", post(passkeys::login_start))
         .route("/auth/passkey/login", post(passkeys::login))
+        .route("/auth/passkey/code/start", post(passkeys::code_start))
+        .route("/auth/passkey/code", post(passkeys::code_use))
         .route("/auth/passkeys", get(passkeys::list).post(passkeys::add))
         .route("/auth/passkeys/start", post(passkeys::add_start))
         .route(

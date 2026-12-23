@@ -129,7 +129,8 @@ pub fn set_password_hash(c: &Connection, id: i64, hash: &str) -> Result<()> {
 
 /// Ends every session of a user: revokes all refresh tokens and moves the
 /// user's session epoch, which the request extractor checks on every access
-/// token.
+/// token. One-time codes they made end too; one that somebody else made for
+/// them does not, or a thief who knows the password could end it.
 pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
     c.execute(
         "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=? AND revoked_at IS NULL",
@@ -144,6 +145,7 @@ pub fn revoke_sessions(c: &Connection, id: i64) -> Result<()> {
         "UPDATE users SET session_epoch = session_epoch + 1 WHERE id=?",
         [id],
     )?;
+    c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [id])?;
     Ok(())
 }
 
@@ -172,6 +174,7 @@ pub fn set_active(c: &Connection, id: i64, active: bool) -> Result<()> {
     if active {
         Ok(())
     } else {
+        c.execute("DELETE FROM passkey_codes WHERE user_id=?", [id])?;
         crate::perm::ensure_admin_remains(c)
     }
 }

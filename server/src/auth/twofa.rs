@@ -11,7 +11,7 @@ use totp_rs::{Algorithm, Builder, Secret, Totp};
 /// What people type for a code, reduced to its characters: apps show
 /// `123 456`, backup codes have a dash, and some keyboards add full-width
 /// digits or capitals.
-fn plain_code(code: &str) -> String {
+pub(super) fn plain_code(code: &str) -> String {
     code.chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
         .map(|c| match c {
@@ -225,7 +225,7 @@ fn audit_change(c: &crate::db::Connection, uid: i64, enabled: bool) -> Result<()
 }
 
 /// 80 random bits: too many to try them all against a stolen hash.
-fn random_backup_code() -> String {
+pub(super) fn random_backup_code() -> String {
     let mut b = [0u8; 10];
     crate::crypto::fill_random(&mut b);
     in_groups(&hex::encode(b))
@@ -233,7 +233,7 @@ fn random_backup_code() -> String {
 
 /// `1357e-0b074-…`: how backup codes are shown and hashed. Those made before
 /// they got longer have two groups.
-fn in_groups(code: &str) -> String {
+pub(super) fn in_groups(code: &str) -> String {
     let chars: Vec<char> = code.chars().collect();
     let groups: Vec<String> = chars.chunks(5).map(String::from_iter).collect();
     groups.join("-")

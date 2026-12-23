@@ -139,6 +139,24 @@ pub struct PasskeyAssertion {
     pub user_handle: String,
 }
 
+/// What a one-time code is good for, asked before it is used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PasskeyCodeStart {
+    pub username: String,
+    /// The passkeys there are stay; otherwise the new one replaces them all.
+    pub adds: bool,
+    /// For `navigator.credentials.create()`.
+    pub options: serde_json::Value,
+}
+
+/// A one-time code, and the passkey made with it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PasskeyCodeUse {
+    pub code: String,
+    #[serde(flatten)]
+    pub new: NewPasskey,
+}
+
 /// The name that passkeys made at `origin` belong to (the relying party id).
 /// `None` where browsers allow none: with http, except on this very computer,
 /// and with an IP address instead of a name.
