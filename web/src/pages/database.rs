@@ -1,10 +1,11 @@
 //! Administration: the database in use, and moving to another one (§2.4).
 
 use crate::api;
+use crate::app::Session;
 use crate::components::{DatabaseForm, DatabaseKind, PostgresFields};
 use crate::pages::sleep;
 use crate::util::{is_local_database, zh_error};
-use filetag_shared::{DatabaseStatus, MoveRequest, MoveStatus};
+use filetag_shared::{AdminPasskey, DatabaseStatus, MoveRequest, MoveStatus};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -130,12 +131,16 @@ fn Moving(m: Signal<MoveStatus>) -> impl IntoView {
 
 #[component]
 fn MoveForm(from_postgres: bool, running: Memo<bool>, started: Callback<()>) -> impl IntoView {
+    let session = expect_context::<Session>();
     let f = DatabaseForm::new(!from_postgres);
     let password = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let submit = move |ev: SubmitEvent| {
         ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
         let req = MoveRequest {
             password: password.get_untracked(),
             database: untrack(|| f.choice()),
@@ -170,10 +175,14 @@ fn MoveForm(from_postgres: bool, running: Memo<bool>, started: Callback<()>) -> 
                 <Show when=move || f.postgres.get()>
                     <PostgresFields f=f/>
                 </Show>
-                <label>"您在這個網站的密碼"<input type="password" autocomplete="current-password" required
-                    prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
+                // Otherwise the passkey is asked for in its place.
+                <Show when=move || session.admin_passkey.get() != AdminPasskey::Yes>
+                    <label>"您在這個網站的密碼"<input type="password" autocomplete="current-password" required
+                        prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
+                </Show>
                 {move || error.get().map(|e| view! { <p class="error" role="alert">{e}</p> })}
-                <div><button class="btn primary" type="submit" disabled=move || busy.get()>"開始搬移"</button></div>
+                // Not `disabled`: it could not get the focus back from the dialog.
+                <div><button class="btn primary" type="submit" aria-disabled=move || busy.get().to_string()>"開始搬移"</button></div>
             </form>
         </Show>
     }
