@@ -1914,6 +1914,32 @@ fn rules_left_behind() {
     ui.see("已暫時鎖定");
 }
 
+/// Pictures of a folder that was left are no longer loaded: the next one would
+/// wait for them.
+#[test]
+fn a_left_folder_loads_no_more() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let st = ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let folder = "%E4%BD%9C%E5%93%81A%2F%E8%A7%92%E8%89%B2%E7%94%B2%2F"; // 作品A/角色甲/
+    ui.go(&format!("/browser?s={}&p={folder}", st["id"]));
+    ui.wait_count(".row-item img[src]", 2);
+    ui.run("window.left = document.querySelector('.row-item img')");
+    ui.click_text("button", "根目錄");
+    ui.see("作品B");
+    let left = "`${window.left.isConnected} ${window.left.hasAttribute('src')}`";
+    assert_eq!(ui.text_of(left), "false false");
+}
+
 /// The device list follows a password change, and a tag is not offered for
 /// deletion before it is known what that would remove.
 #[test]
