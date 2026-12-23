@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 const NOTE: &str = "沒有下載到的項目.txt";
@@ -352,4 +354,79 @@ async fn it_ends_with_the_right_to_it() {
         // The connection breaks: half an archive must not look like a whole one.
         assert!(r.into_body().collect().await.is_err(), "{change}");
     }
+}
+
+/// Somebody who reads slowly, or not at all for a while, takes nothing of the
+/// disk from the others, and gets the whole archive, also if a file elsewhere
+/// on the disk hangs meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reader_holds_up_nobody() {
+    let (env, mut a, sid, _) = two_disks().await;
+    large(&env.root);
+    let url = url(&prepare(&mut a, sid, &["GameB"]).await);
+    let mut body = a.open(Method::GET, &url, None, &[]).await.into_body();
+    let first = body.frame().await.unwrap().unwrap();
+    let mut archive = first.into_data().unwrap().to_vec();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // That was the reader's silence, not the disk's.
+    let list = format!("/api/files?storage_id={sid}");
+    assert_eq!(at_once(&mut a, &list).await.status, StatusCode::OK);
+
+    // All 16 places are there for others.
+    let (release, dead) = mpsc::channel::<()>();
+    let (dead, there) = (Arc::new(Mutex::new(dead)), Arc::new(AtomicUsize::new(0)));
+    for _ in 0..16 {
+        let (st, dead, there) = (env.state.clone(), dead.clone(), there.clone());
+        tokio::spawn(async move {
+            let hang = move |_: &dyn filetag_server::storage::Provider| {
+                there.fetch_add(1, Ordering::Relaxed);
+                Ok(dead.lock().unwrap().recv().is_ok())
+            };
+            st.files(sid, hang).await.is_ok()
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(there.load(Ordering::Relaxed), 16);
+    while let Some(frame) = body.frame().await {
+        archive.extend(frame.unwrap().into_data().unwrap());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let hangs = at_once(&mut a, &list).await.status;
+    assert_eq!(hangs, StatusCode::SERVICE_UNAVAILABLE);
+    drop(release);
+    let all = unpack(archive);
+    assert_eq!(names(&all), ["GameB/", "GameB/1", "GameB/2", "GameB/3"]);
+    assert!(all.values().skip(1).all(|data| data.len() == 2 << 20));
+}
+
+/// A disk that hangs in the middle of an archive breaks the connection, is
+/// known to hang, and keeps none of the places for archives.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_hangs_ends_its_archives() {
+    let (env, mut a, sid, other) = two_disks().await;
+    large(&env.root);
+    let lease = hold_up(&Path::new(&env.root).join("GameB/2"));
+    let mut open = Vec::new();
+    for _ in 0..2 {
+        let url = url(&prepare(&mut a, sid, &["GameB"]).await);
+        open.push(a.open(Method::GET, &url, None, &[]).await.into_body());
+    }
+    let list = format!("/api/files?storage_id={sid}");
+    assert_eq!(at_once(&mut a, &list).await.status, StatusCode::OK);
+    for body in open {
+        let ended = tokio::time::timeout(Duration::from_secs(5), body.collect());
+        assert!(ended.await.expect("does not wait for ever").is_err());
+    }
+    let hangs = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(at_once(&mut a, &list).await.status, hangs);
+    assert_eq!(prepare(&mut a, sid, &["GameB"]).await.status, hangs);
+    // Both places are free again.
+    for _ in 0..2 {
+        let r = prepare(&mut a, other, &["pic.png"]).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    drop(lease);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(at_once(&mut a, &list).await.status, StatusCode::OK);
 }

@@ -329,33 +329,6 @@ async fn hung_storage_does_not_block_the_rest() {
     assert_eq!(me.status, StatusCode::OK);
 }
 
-/// Two storages, `env.root` and `other`; a disk that is silent for two seconds
-/// counts as hanging.
-async fn two_disks() -> (Env, Client, i64, i64) {
-    let patience = std::time::Duration::from_secs(2);
-    let env = setup_state(
-        |_| {},
-        |s| {
-            s.disks = std::sync::Arc::new(filetag_server::disk::Disks::new(patience));
-            s.thumb_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        },
-    );
-    let other = env._dir.path().join("other");
-    std::fs::create_dir(&other).unwrap();
-    std::fs::write(other.join("pic.png"), png(600, 300)).unwrap();
-    let mut a = admin(&env).await;
-    let sid = storage(&mut a, &env.root).await;
-    let other = json!({"name": "other", "type": "local", "root_path": other});
-    let other = a.post("/api/storages", other).await.json()["id"].as_i64();
-    (env, a, sid, other.unwrap())
-}
-
-/// The answer, which must not take long.
-async fn at_once(c: &mut Client, url: &str) -> Resp {
-    let answer = tokio::time::timeout(std::time::Duration::from_millis(1500), c.get(url));
-    answer.await.expect("answers at once")
-}
-
 /// However often a dead disk is asked for something, all others go on. It is
 /// refused at once itself, until it answers again.
 #[tokio::test(flavor = "multi_thread")]
@@ -452,21 +425,12 @@ async fn a_slow_disk_does_not_hang() {
 }
 
 /// A picture that cannot be read holds up no thumbnails but those of its disk.
-/// Opening a file on which somebody has a lease waits until that is given back.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn pictures_on_a_disk_that_hangs_hold_up_no_others() {
-    use std::os::fd::AsRawFd;
     let (env, mut a, sid, other) = two_disks().await;
     let pic = Path::new(&env.root).join("GameA/art/pic.png");
-    let lease = std::fs::File::options().write(true).open(pic).unwrap();
-    // SAFETY: neither touches any memory. The kernel asks for the lease back
-    // with a signal, which would end this program.
-    let leased = unsafe {
-        libc::signal(libc::SIGIO, libc::SIG_IGN);
-        libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
-    };
-    assert_eq!(leased, 0, "{}", std::io::Error::last_os_error());
+    let lease = hold_up(&pic);
     let url = format!("/api/storages/{sid}/thumbnail?path=GameA/art/pic.png");
     let mut viewers = tokio::task::JoinSet::new();
     for _ in 0..6 {

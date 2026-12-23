@@ -5,6 +5,7 @@
 //! Our own few lines rather than the `zip` crate: that takes many times the
 //! memory for the index, and finishes the archive when the reader has gone.
 
+use crate::disk::look;
 use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::perm::Resolver;
@@ -71,7 +72,7 @@ pub fn pack(
         let rules = rules()?;
         let may_read = |fi: &FileInfo| rules.check_item(fi, Action::Read);
         if !item.is_dir {
-            match open_permitted(prov, &item.path, may_read) {
+            match look(|| open_permitted(prov, &item.path, may_read)) {
                 Ok((mut file, fi)) => {
                     let size = fi.size.max(0) as u64;
                     if !zip.file(&place, fi.modified, &mut file, size)? {
@@ -93,7 +94,7 @@ pub fn pack(
                 continue;
             }
         }
-        match prov.list_dir(&item.path) {
+        match look(|| prov.list_dir(&item.path)) {
             Ok(mut items) => {
                 items.retain(|e| rules.can_see_item(e));
                 open.push(Folder {
@@ -248,7 +249,7 @@ impl<W: Write> Zip<W> {
         let mut left = size;
         while left > 0 {
             let most = left.min(self.buf.len() as u64) as usize;
-            let n = match data.read(&mut self.buf[..most]) {
+            let n = match look(|| data.read(&mut self.buf[..most])) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,

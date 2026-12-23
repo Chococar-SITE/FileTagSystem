@@ -2,7 +2,7 @@
 //! it is one request, whose errors the page can show; it answers with the
 //! address of the archive, for an ordinary download by the browser.
 
-use super::error::{ApiError, ApiResult};
+use super::error::ApiResult;
 use super::extract::{Json, Principal};
 use super::files::MAX_BATCH;
 use super::preview::content_disposition;
@@ -10,6 +10,7 @@ use super::AppState;
 use crate::auth::Claims;
 use crate::bundle::pack;
 use crate::catalog;
+use crate::disk::look;
 use crate::error::{Error, Result};
 use crate::storage::{clean_rel, stat_permitted, FileInfo};
 use axum::body::{Body, Bytes};
@@ -184,8 +185,11 @@ pub async fn send(
     tokio::spawn(async move {
         let (db, require_2fa) = (state.db.clone(), state.cfg.require_admin_2fa);
         let (sid, storage) = (job.storage.id, job.storage);
-        let made = state.files(sid, move |prov| {
-            let _place = job.place;
+        // Not `state.files`: a reader may take hours, and none of the places
+        // for all that others do on this disk.
+        let disk = state.disks.at(&storage.root_path);
+        let made = disk.run_beside(move || {
+            let prov = look(|| catalog::provider(&storage))?;
             let load = || -> Result<_> {
                 // One that was moved away from hears of no change any more.
                 db.must_be_open()?;
@@ -209,9 +213,19 @@ pub async fn send(
                 }
                 Ok(known.1.clone())
             };
-            pack(prov, job.items, &storage.name, job.offset, rules, out)
+            pack(
+                prov.as_ref(),
+                job.items,
+                &storage.name,
+                job.offset,
+                rules,
+                out,
+            )
         });
-        if let Err(ApiError(e)) = made.await {
+        let made = made.await;
+        // Also if its thread hangs: nobody can begin another on that disk.
+        drop(job.place);
+        if let Err(e) = made {
             if !tx.is_closed() {
                 tracing::warn!("a ZIP download was broken off: {e}");
             }
