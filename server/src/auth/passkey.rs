@@ -295,6 +295,7 @@ impl Auth {
         if self.twofa_enabled(uid).await? {
             self.confirm_twofa(uid, &with.code).await?;
         }
+        let here = origin.to_string();
         let (name, created_at, ids) = self
             .db
             .read(move |c| {
@@ -302,10 +303,10 @@ impl Auth {
                 let (name, at): (String, String) =
                     c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 has_room(c, uid)?;
-                let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=?";
+                let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=? AND origin=?";
                 let ids: Vec<String> = c
                     .prepare(sql)?
-                    .query_map([uid], |r| r.get(0))?
+                    .query_map(params![uid, here], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok((name, at, ids))
             })
@@ -321,7 +322,8 @@ impl Auth {
             "challenge": self.challenges.issue(&to_add(origin, by)),
             "pubKeyCredParams": ALGORITHMS.map(|alg| json!({ "type": "public-key", "alg": alg })),
             "timeout": TTL * 1000,
-            // Not twice on the same device.
+            // Not twice on the same device. One made at another port does not
+            // work here, so the device may replace it.
             "excludeCredentials": ids.into_iter().map(entry).collect::<Vec<_>>(),
             "authenticatorSelection": {
                 "residentKey": "required",

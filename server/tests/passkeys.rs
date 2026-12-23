@@ -131,6 +131,10 @@ async fn what_the_browser_is_asked() {
     let offered: Vec<_> = q["pubKeyCredParams"].as_array().unwrap().iter().collect();
     let numbers: Vec<_> = offered.iter().map(|p| p["alg"].as_i64().unwrap()).collect();
     assert_eq!(numbers, [-48, -49, -50, -8, -7]);
+    // The device has one, but it does not work at this port: may be replaced.
+    assert_eq!(q["excludeCredentials"], json!([]));
+    let with = json!({ "password": ADMIN_PASS });
+    let q = post_from(&mut a, HERE, START, with).await.json();
     let known = common::authenticator::b64(&device.id);
     assert_eq!(q["excludeCredentials"][0]["id"], known);
 

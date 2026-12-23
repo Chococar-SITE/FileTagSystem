@@ -1062,7 +1062,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 以 Web Authentication Level 3 的驗證步驟自行實作(`auth/webauthn.rs`;CBOR 在 `auth/cbor.rs`,挑戰值與儲存在 `auth/passkey.rs`),密碼學由既有的 `aws-lc-rs` 提供。
 
-**何時能用**:瀏覽器只允許 `https` 加網域名稱,以及 `http://localhost`;`http` 與 IP 位址都不行。前後端以同一個函式判斷(`filetag_shared::passkey_domain`):不能用時登入頁沒有按鈕,「我的帳號」說明原因。網址取自瀏覽器送出的 `Origin`,它必須先通過既有的 `Origin` 檢查(§6.4,含 `TRUST_PROXY` 時的 `X-Forwarded-Host`),沒有另外的設定。RP ID 是其中的網域。Passkey 只在新增時的網址(含連接埠)有效,換網域或連接埠後要重新新增。
+**何時能用**:瀏覽器只允許 `https` 加網域名稱,以及 `http://localhost`;`http` 與 IP 位址都不行。前後端以同一個函式判斷(`filetag_shared::passkey_domain`):不能用時登入頁沒有按鈕,「我的帳號」說明原因。網址取自瀏覽器送出的 `Origin`,它必須先通過既有的 `Origin` 檢查(§6.4,含 `TRUST_PROXY` 時的 `X-Forwarded-Host`),沒有另外的設定。RP ID 是其中的網域。Passkey 只在新增時的網址(含連接埠)有效,換網域或連接埠後要重新新增。裝置對同一個網域、同一個帳號只留一個:換連接埠後在同一個裝置上新增,會取代舊的,清單裡舊網址的那一筆可以移除。
 
 **驗證**(任何一步不符就拒絕;原因只寫進伺服器的 log):
 
