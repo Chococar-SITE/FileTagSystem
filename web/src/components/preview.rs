@@ -36,6 +36,10 @@ fn record(shown: &(i64, String)) {
     };
 }
 
+/// Fetched ahead only up to this size: nobody asked for it yet, and it stays
+/// in the browser's memory.
+const AHEAD_LIMIT: i64 = 50 << 20;
+
 /// The rest of a list that is loaded in pages.
 #[derive(Clone, Copy)]
 pub struct More {
@@ -84,10 +88,22 @@ pub fn PreviewDrawer(
     // The next picture, fetched once this one is there.
     let ahead = RwSignal::new(None::<(i64, String)>);
     let fetch_next = move |_| {
-        if let Some(at) = at.try_get_untracked().flatten() {
-            let next = files.with_untracked(|f| f.get(at + 1).cloned());
-            ahead.set(next.filter(|(_, path)| is_image(path)));
-        }
+        let Some(at) = at.try_get_untracked().flatten() else {
+            return;
+        };
+        let shown = target.get_untracked();
+        let next = files.with_untracked(|f| f.get(at + 1).cloned());
+        let Some((sid, path)) = next.filter(|(_, path)| is_image(path)) else {
+            return;
+        };
+        spawn_local(async move {
+            let info = api::preview_info(sid, &path).await;
+            let small = info.is_ok_and(|i| i.size <= AHEAD_LIMIT);
+            // Otherwise closed or at another file by now, or the page is gone.
+            if small && target.try_get_untracked() == Some(shown) {
+                ahead.set(Some((sid, path)));
+            }
+        });
     };
     let fetched = move || {
         ahead.get().map(|(sid, path)| {

@@ -2764,6 +2764,10 @@ fn previous_and_next() {
     for name in ["1.png", "2.png", "3.png", "6.jpg"] {
         std::fs::write(mix.join(name), png()).unwrap();
     }
+    std::fs::write(mix.join("folder/7.png"), png()).unwrap();
+    let mut big = png();
+    big.resize((50 << 20) + 1, 0);
+    std::fs::write(mix.join("folder/8.png"), big).unwrap();
     std::fs::write(mix.join("4.mp3"), b"no sound").unwrap();
     std::fs::write(mix.join("5.txt"), "text\n".repeat(200)).unwrap();
     let Some(browser) = browser() else { return };
@@ -2844,7 +2848,23 @@ fn previous_and_next() {
     ui.wait_preview("6.jpg", "6 / 6");
     key("Escape");
     ui.wait_followed(".listing", "6.jpg");
-    ui.run("history.back()");
+
+    // A huge picture is not fetched before it is asked for.
+    ui.open("folder");
+    ui.row_button("7.png", "預覽").click().unwrap();
+    ui.wait_preview("7.png", "1 / 2");
+    let asked = "String(performance.getEntriesByType('resource')
+        .some(e => e.name.includes('/preview') && e.name.endsWith('8.png')))";
+    ui.wait_text(asked, "true");
+    std::thread::sleep(Duration::from_millis(300));
+    ui.wait_count(".drawer img", 1);
+    ui.wait_text(&format!("String({fetched}.includes('8.png'))"), "false");
+    key("ArrowRight");
+    ui.wait_preview("8.png", "2 / 2");
+    ui.wait_text(&format!("String({fetched}.includes('8.png'))"), "true");
+    key("Escape");
+    ui.wait_followed(".listing", "8.png");
+    ui.run("history.go(-2)");
     ui.wait_count(".row-item", 4);
 
     // As sorted and filtered; also beyond the rows shown.
