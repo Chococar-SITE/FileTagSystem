@@ -14,7 +14,7 @@ path = "src/main.rs"
 filetag-shared.workspace = true
 filetag-scanner.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 axum = "0.8"
 axum-extra = { version = "0.12", features = ["cookie"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }

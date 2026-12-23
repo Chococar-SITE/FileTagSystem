@@ -10,7 +10,7 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum_extra::extract::CookieJar;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 pub const COOKIE_ACCESS: &str = "ft_access";
 pub const COOKIE_REFRESH: &str = "ft_refresh";
@@ -122,13 +122,18 @@ impl Principal {
 /// It lets no NUL character in: PostgreSQL has no way to store one.
 pub struct Json<T>(pub T);
 
-fn has_nul(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.contains('\0'),
-        Value::Array(a) => a.iter().any(has_nul),
-        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
-        _ => false,
+/// Is there an escaped NUL in this JSON? A bare one is no JSON to begin with.
+fn has_nul(json: &str) -> bool {
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        rest = &rest[at + 1..];
+        if rest.starts_with("u0000") {
+            return true;
+        }
+        // What is escaped may be a backslash.
+        rest = rest.get(1..).unwrap_or_default();
     }
+    false
 }
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
@@ -136,9 +141,11 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let invalid = || Error::invalid("invalid request body");
-        match axum::Json::<Value>::from_request(req, state).await {
-            Ok(axum::Json(v)) if has_nul(&v) => Err(invalid().into()),
-            Ok(axum::Json(v)) => Ok(Json(serde_json::from_value(v).map_err(|_| invalid())?)),
+        // Not by way of `Value`: that takes up to 90 times the memory of the body,
+        // whatever is in it.
+        match axum::Json::<Box<RawValue>>::from_request(req, state).await {
+            Ok(axum::Json(v)) if has_nul(v.get()) => Err(invalid().into()),
+            Ok(axum::Json(v)) => Ok(Json(serde_json::from_str(v.get()).map_err(|_| invalid())?)),
             Err(JsonRejection::MissingJsonContentType(_)) => {
                 Err(Error::invalid("expected application/json").into())
             }
@@ -146,6 +153,21 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
                 Err(Error::invalid("too much at once").into())
             }
             Err(_) => Err(invalid().into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_nul;
+
+    #[test]
+    fn escaped_nul() {
+        for json in [r#""\u0000""#, r#"{"a\\\u0000":1}"#, r#""\n\u0000""#] {
+            assert!(has_nul(json), "{json}");
+        }
+        for json in [r#""\\u0000""#, r#""\u0001 u0000""#, r#""長\\""#, r"\", ""] {
+            assert!(!has_nul(json), "{json}");
         }
     }
 }

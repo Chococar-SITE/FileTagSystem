@@ -127,6 +127,9 @@ async fn a_full_batch_of_long_paths() {
     let r = a.post("/api/tags/batch", batch(2000, 3000)).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(r.json()["error"], "too much at once");
+    let nonsense = json!({"targets": vec![json!({"a": 0}); 1000], "apply": []});
+    let r = a.post("/api/tags/batch", nonsense).await;
+    assert_eq!(r.json()["error"], "invalid request body");
 }
 
 /// An unmounted disk leaves an empty mount point behind.

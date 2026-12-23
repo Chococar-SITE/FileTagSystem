@@ -258,7 +258,9 @@ async fn run() -> Result<()> {
             let _ = connection.set_nodelay(true);
             // A phone out of reach never says that it is gone. Without asking,
             // its connections stay until there are too many open files.
-            let asking = TcpKeepalive::new().with_time(Duration::from_secs(300));
+            let asking = TcpKeepalive::new()
+                .with_time(Duration::from_secs(300))
+                .with_interval(Duration::from_secs(30));
             let _ = SockRef::from(&*connection).set_tcp_keepalive(&asking);
         });
     tracing::info!(
