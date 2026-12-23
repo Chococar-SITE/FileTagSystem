@@ -258,6 +258,14 @@ pub fn zh_error(msg: &str) -> String {
         "unknown user or group" => "找不到這個使用者或群組",
         "username contains control characters" => "帳號含有不允許的字元",
         "username or email already exists" => "帳號或 Email 已經有人使用",
+        "text required" => "請輸入要比對的文字",
+        "text too long" => "要比對的文字太長（最多 200 字）",
+        "text contains control characters" => "要比對的文字含有不允許的字元",
+        "this is not a folder" => "這不是資料夾",
+        "too many rules (at most 200)" => "規則最多 200 條，請先刪除不需要的",
+        "nobody with the rights for it is behind this rule" => {
+            "這條規則目前沒有作用：建立它的人已停用、已刪除，或不再有權限"
+        }
         "too much at once" => "一次處理的項目太多，請分批進行",
         "too many levels (at most 32)" => "層數太多（最多 32 層）",
         "username required" => "請輸入帳號",

@@ -141,7 +141,17 @@ pub fn field_type_influence(c: &Connection, id: i64) -> Result<DryRun> {
         [id],
         |r| r.get(0),
     )?;
-    Ok(DryRun { values, files })
+    let rules = c.query_row(
+        "SELECT count(*) FROM tag_rules
+         WHERE field_value_id IN (SELECT id FROM field_values WHERE field_type_id=?)",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(DryRun {
+        values,
+        files,
+        rules,
+    })
 }
 
 /// Deletes a field type; values and applications cascade (§4.3).
@@ -374,7 +384,17 @@ pub fn value_influence(c: &Connection, id: i64) -> Result<DryRun> {
         [&path],
         |r| r.get(0),
     )?;
-    Ok(DryRun { values, files })
+    let rules = c.query_row(
+        "SELECT count(*) FROM tag_rules
+         WHERE field_value_id IN (SELECT id FROM field_values WHERE path LIKE ? || '%')",
+        [&path],
+        |r| r.get(0),
+    )?;
+    Ok(DryRun {
+        values,
+        files,
+        rules,
+    })
 }
 
 /// Deletes a value and its subtree; aliases and applications cascade (§4.3).

@@ -270,7 +270,10 @@ async fn searches_skip_past_unreadable_pages() {
                     "INSERT INTO files(storage_id,path,is_dir) VALUES (?,?,FALSE)",
                     filetag_server::db::params![sid, p],
                 )?;
-                c.execute("INSERT INTO file_fields VALUES (?,?,?)", [id, ft, v])?;
+                c.execute(
+                    "INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (?,?,?)",
+                    [id, ft, v],
+                )?;
             }
             Ok(())
         })
