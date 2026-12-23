@@ -6,7 +6,7 @@ use crate::app::{notice, Session};
 use crate::focus::{focus_in, pass_focus};
 use crate::latest::latest;
 use crate::passkey::{self, Failed, WhileHere};
-use filetag_shared::{PasskeyInfo, PasskeyStart, SessionInfo, TwoFaSetup};
+use filetag_shared::{AdminPasskey, PasskeyInfo, PasskeyStart, SessionInfo, TwoFaSetup};
 use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -203,20 +203,12 @@ fn QrCode(data: String) -> impl IntoView {
     .into_any()
 }
 
+/// Makes a passkey for the account that is signed in; then `made`. `failed`
+/// hears of an attempt that led to none, and whether that was in the browser.
 #[component]
-fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
+pub(super) fn PasskeyForm(made: Callback<()>, failed: Callback<bool>) -> impl IntoView {
     let session = expect_context::<Session>();
     let notice = notice();
-    let version = RwSignal::new(0u32);
-    let answer = latest(
-        || (),
-        version,
-        move |()| async move { api::passkeys().await.map_err(|e| notice.err(e)) },
-    );
-    let list = Memo::new(move |old: Option<&Vec<PasskeyInfo>>| match answer.get() {
-        Some(Ok(new)) => new,
-        _ => old.cloned().unwrap_or_default(),
-    });
     let device = window().navigator().user_agent().ok();
     let name = RwSignal::new(device_label(device.as_deref()));
     let password = RwSignal::new(String::new());
@@ -247,37 +239,65 @@ fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
                 Ok(Ok(())) => {
                     notice.ok("已新增 Passkey，下次可以用它登入");
                     let _ = password.try_set(String::new());
-                    version.try_update(|v| *v += 1);
+                    // Administrators may need one from now on (§6.5).
+                    session.refresh();
+                    made.try_run(());
                 }
-                Ok(Err(Failed::Cancelled)) => {}
-                Ok(Err(Failed::Because(why))) => notice.err(why),
-                Err(e) => notice.err(e),
+                Ok(Err(why)) => {
+                    if let Failed::Because(why) = why {
+                        notice.err(why);
+                    }
+                    failed.try_run(true);
+                }
+                Err(e) => {
+                    notice.err(e);
+                    failed.try_run(false);
+                }
             }
         });
     };
-    let form = move || {
-        view! {
-            <form class="stack narrow" on:submit=add>
-                <label>"名稱（方便之後辨認）"<input required maxlength="200"
-                    prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
-                <label>"目前密碼"<input type="password" autocomplete="current-password" required
-                    prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
-                {move || session.twofa.get().then(|| view! {
-                    <label>"兩步驟驗證碼（或備用碼）"<input autocomplete="one-time-code" autocapitalize="none" required
-                        prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/></label>
-                })}
-                <p class="hint">"以第三方登入建立、沒有密碼的帳號，要先請管理員設定密碼。"</p>
-                <div><button class="btn primary" type="submit" disabled=move || busy.get()>
-                    {move || if busy.get() { "請依瀏覽器的指示操作…" } else { "新增 Passkey" }}
-                </button></div>
-            </form>
-        }
-    };
+    view! {
+        <form class="stack narrow" on:submit=add>
+            <label>"名稱（方便之後辨認）"<input required maxlength="200"
+                prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
+            <label>"目前密碼"<input type="password" autocomplete="current-password" required
+                prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
+            {move || session.twofa.get().then(|| view! {
+                <label>"兩步驟驗證碼（或備用碼）"<input autocomplete="one-time-code" autocapitalize="none" required
+                    prop:value=move || code.get() on:input=move |ev| code.set(event_target_value(&ev))/></label>
+            })}
+            <p class="hint">"以第三方登入建立、沒有密碼的帳號，要先請管理員設定密碼。"</p>
+            <div><button class="btn primary" type="submit" disabled=move || busy.get()>
+                {move || if busy.get() { "請依瀏覽器的指示操作…" } else { "新增 Passkey" }}
+            </button></div>
+        </form>
+    }
+}
+
+#[component]
+fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
+    let session = expect_context::<Session>();
+    let notice = notice();
+    let version = RwSignal::new(0u32);
+    let answer = latest(
+        || (),
+        version,
+        move |()| async move { api::passkeys().await.map_err(|e| notice.err(e)) },
+    );
+    let list = Memo::new(move |old: Option<&Vec<PasskeyInfo>>| match answer.get() {
+        Some(Ok(new)) => new,
+        _ => old.cloned().unwrap_or_default(),
+    });
     view! {
         <div class="card stack passkeys">
             <h3 tabindex="-1">"Passkey"</h3>
             <p class="hint">"用手機、電腦或密碼管理器裡的 Passkey 登入，以指紋、臉部或 PIN 確認是您本人，"
-                "不必輸入密碼與驗證碼；密碼仍然可以登入。"</p>
+                "不必輸入密碼與驗證碼；"
+                {move || if session.admin_passkey.get() == AdminPasskey::Yes {
+                    "系統管理員只能這樣登入，密碼不行。"
+                } else {
+                    "密碼仍然可以登入。"
+                }}</p>
             <p class="hint">"看到不認得的 Passkey，請變更密碼並移除它（移除時會登出其他裝置）；只變更密碼或登出其他裝置，它仍然能登入。"</p>
             <Show when=move || !list.with(Vec::is_empty)>
                 <table class="table">
@@ -289,9 +309,17 @@ fn PasskeysCard(devices: RwSignal<u32>) -> impl IntoView {
                     </tbody>
                 </table>
             </Show>
+            {move || (session.admin_passkey.get() == AdminPasskey::Yes && list.with(Vec::len) == 1).then(|| view! {
+                <p><b>"只有一個 Passkey，裝置遺失就進不來了。請在另一個裝置再新增一個。"</b></p>
+            })}
             {match passkey::unavailable() {
                 Some(why) => view! { <p>{why}</p> }.into_any(),
-                None => form().into_any(),
+                None => view! {
+                    // The banner says what to do instead.
+                    <Show when=move || session.admin_passkey.get() != AdminPasskey::Needed>
+                        <PasskeyForm made=Callback::new(move |()| { version.try_update(|v| *v += 1); }) failed=Callback::new(|_| ())/>
+                    </Show>
+                }.into_any(),
             }}
         </div>
     }

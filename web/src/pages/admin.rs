@@ -11,8 +11,8 @@ use crate::pages::rules::describe;
 use crate::util::clear_sent;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
-    AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage, StorageImpact,
-    StorageInput, UpdateUserRequest, User,
+    AdminPasskey, AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage,
+    StorageImpact, StorageInput, UpdateUserRequest, User,
 };
 use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
@@ -511,6 +511,7 @@ enum Scope {
 
 #[component]
 fn PermsTab(ctx: AdminCtx) -> impl IntoView {
+    let session = expect_context::<Session>();
     let notice = notice();
     let local = RwSignal::new(0u32);
     let perms = LocalResource::new(move || {
@@ -654,6 +655,11 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                     }
                 }).collect_view()}
             </div>
+            // Whoever sees this page while it is in force has proven a passkey.
+            {move || (session.admin_passkey.get() == AdminPasskey::Yes
+                && scope.get() == Scope::System && grant.get().admin && !deny.get()).then(|| view! {
+                <p class="hint">"對方要用一次性代碼建立 Passkey 後才能管理：到「使用者」分頁發給他。"</p>
+            })}
             <div class="row">
                 <label class="check"><input type="radio" name="effect" prop:checked=move || !deny.get() on:change=move |_| deny.set(false)/>"允許"</label>
                 <label class="check"><input type="radio" name="effect" prop:checked=move || deny.get() on:change=move |_| deny.set(true)/>"拒絕"</label>
@@ -787,6 +793,7 @@ fn action_label(a: &str) -> &str {
         "passkey.remove" => "移除 Passkey",
         "passkey.code" => "發出一次性代碼",
         "passkey.recover" => "以一次性代碼建立 Passkey",
+        "admin.passkey" => "系統管理員只能用 Passkey 登入",
         "database.move" => "搬移資料庫",
         other => other,
     }
@@ -806,6 +813,11 @@ fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
         ),
         "passkey.add" | "passkey.recover" => format!("{}（{}）", text("name")?, text("origin")?),
         "passkey.remove" => text("name")?.to_string(),
+        "admin.passkey" => match text("state")? {
+            "on" => "啟用".to_string(),
+            "off" => "停用（在伺服器上）".to_string(),
+            _ => return None,
+        },
         "tag.rule" => {
             let ids = d["rules"].as_array()?.iter().map(|id| format!("#{id}"));
             let ids: Vec<String> = ids.collect();

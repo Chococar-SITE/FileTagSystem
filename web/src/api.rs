@@ -297,10 +297,8 @@ pub async fn revoke_other_sessions() -> ApiResult<CountResponse> {
     json(M::Post, "/api/auth/sessions/revoke-others", None).await
 }
 
-pub async fn providers() -> ApiResult<Vec<String>> {
-    json::<ProvidersResponse>(M::Get, "/api/auth/providers", None)
-        .await
-        .map(|p| p.providers)
+pub async fn providers() -> ApiResult<ProvidersResponse> {
+    json(M::Get, "/api/auth/providers", None).await
 }
 
 // ── storages / files ─────────────────────────────────────────────────────────
