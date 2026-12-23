@@ -1,0 +1,494 @@
+//! Signing in with a passkey (§6.5): the challenges, what is stored, and what
+//! it takes to add one. What the browser sends is checked in `webauthn`.
+
+use super::cbor::Checked;
+use super::tokens::{hash_token, is_signed_in, revoke_other_sessions};
+use super::webauthn::{self, Credential, ALGORITHMS};
+use super::{Auth, Claims, LoginOutcome};
+use crate::db::{params, Connection, Row};
+use crate::error::{Error, Result};
+use crate::{audit, crypto};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use base64::Engine;
+use filetag_shared::{passkey_domain, NewPasskey, PasskeyAssertion, PasskeyInfo, PasskeyStart};
+use hmac::{Hmac, KeyInit, Mac};
+use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// For one account.
+const MAX_PASSKEYS: i64 = 20;
+const MAX_NAME: usize = 200;
+/// Seconds a challenge is good for.
+const TTL: u64 = 300;
+
+/// The challenges we give out. Nothing is kept of them before they are used, or
+/// anybody could fill the memory by asking for many: a challenge is 16 random
+/// bytes and when it ends, with a MAC over these and what it is for.
+pub(super) struct Challenges {
+    /// Of this process: none survives a restart.
+    key: [u8; 32],
+    /// Those used, until they end. Each took a passkey to get here.
+    used: Mutex<HashMap<Vec<u8>, u64>>,
+}
+
+impl Challenges {
+    pub fn new() -> Self {
+        Challenges {
+            key: crypto::generate_key(),
+            used: Mutex::default(),
+        }
+    }
+
+    fn mac(&self, start: &[u8], purpose: &str) -> Hmac<Sha256> {
+        let mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("any key length");
+        mac.chain_update(start).chain_update(purpose)
+    }
+
+    fn issue_at(&self, purpose: &str, now: u64) -> Vec<u8> {
+        let mut challenge = vec![0; 16];
+        crypto::fill_random(&mut challenge);
+        challenge.extend((now + TTL).to_be_bytes());
+        let tag = self.mac(&challenge, purpose).finalize().into_bytes();
+        challenge.extend(tag);
+        challenge
+    }
+
+    /// Is this one of ours, for this purpose, in time, and used for the first
+    /// time? It is used up then. Asked last, once all the rest is right.
+    fn redeem_at(&self, challenge: &[u8], purpose: &str, now: u64) -> bool {
+        let Some((start, tag)) = challenge.split_at_checked(24) else {
+            return false;
+        };
+        if self.mac(start, purpose).verify_slice(tag).is_err() {
+            return false;
+        }
+        let ends = u64::from_be_bytes(start[16..].try_into().expect("8 bytes"));
+        // Too far ahead: the clock was set back.
+        if !(now..=now + TTL).contains(&ends) {
+            return false;
+        }
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.retain(|_, ends| *ends >= now);
+        used.insert(start.to_vec(), ends).is_none()
+    }
+
+    fn issue(&self, purpose: &str) -> String {
+        B64URL.encode(self.issue_at(purpose, now()))
+    }
+
+    fn redeem(&self, challenge: &[u8], purpose: &str) -> bool {
+        self.redeem_at(challenge, purpose, now())
+    }
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| d.as_secs())
+}
+
+fn to_sign_in(origin: &str) -> String {
+    format!("sign in at {origin}")
+}
+
+/// Bound to the session, and with its epoch to the password as well.
+fn to_add(origin: &str, by: &Claims) -> String {
+    format!("add for {} {} {} at {origin}", by.uid, by.sep, by.sid)
+}
+
+/// What stands for the account on the device: the same for all its passkeys,
+/// and saying nothing about it. Not the id, or a passkey made at another server
+/// with the same name (`localhost`) would be overwritten by ours.
+fn user_handle(uid: i64, created_at: &str) -> Vec<u8> {
+    Sha256::digest(format!("filetag passkey user {uid} {created_at}")).to_vec()
+}
+
+/// A passkey, whose it is, and what else counts when it is used.
+struct Known {
+    row: i64,
+    uid: i64,
+    epoch: i64,
+    handle: Vec<u8>,
+    credential: Credential,
+}
+
+fn known(c: &Connection, credential_id: &str) -> Result<Option<Known>> {
+    let sql =
+        "SELECT p.id, p.user_id, u.session_epoch, COALESCE(u.created_at, ''), p.credential_id,
+                      p.algorithm, p.public_key, p.origin, p.backup_eligible, p.sign_count
+               FROM user_passkeys p JOIN users u ON u.id = p.user_id
+               WHERE p.credential_id=? AND u.is_active";
+    let read = |r: &Row| {
+        let uid = r.get(1)?;
+        Ok(Known {
+            row: r.get(0)?,
+            uid,
+            epoch: r.get(2)?,
+            handle: user_handle(uid, &r.get::<_, String>(3)?),
+            credential: Credential {
+                id: r.get(4)?,
+                algorithm: r.get(5)?,
+                public_key: r.get(6)?,
+                origin: r.get(7)?,
+                backup_eligible: r.get(8)?,
+                sign_count: r.get(9)?,
+            },
+        })
+    };
+    Ok(c.query_row(sql, [credential_id], read).optional()?)
+}
+
+pub fn list_passkeys(c: &Connection, uid: i64) -> Result<Vec<PasskeyInfo>> {
+    let mut st = c.prepare(
+        "SELECT id, name, origin, created_at, last_used_at FROM user_passkeys
+         WHERE user_id=? ORDER BY id",
+    )?;
+    let rows = st.query_map([uid], |r| {
+        Ok(PasskeyInfo {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            origin: r.get(2)?,
+            created_at: r.get(3)?,
+            last_used_at: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn valid_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::invalid("name required"));
+    }
+    if name.chars().count() > MAX_NAME {
+        return Err(Error::invalid("name too long"));
+    }
+    Ok(name)
+}
+
+/// `NotFound` for anybody else's, as with [`remove_passkey`].
+pub fn rename_passkey(c: &Connection, uid: i64, id: i64, name: &str) -> Result<()> {
+    let sql = "UPDATE user_passkeys SET name=? WHERE id=? AND user_id=?";
+    match c.execute(sql, params![valid_name(name)?, id, uid])? {
+        0 => Err(Error::NotFound),
+        _ => Ok(()),
+    }
+}
+
+/// Signs out the other devices too: if the passkey was somebody else's, they may
+/// be signed in with it.
+pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
+    let uid = by.uid;
+    let sql = "SELECT name FROM user_passkeys WHERE id=? AND user_id=?";
+    let name: String = c.query_row(sql, [id, uid], |r| r.get(0))?;
+    c.execute("DELETE FROM user_passkeys WHERE id=?", [id])?;
+    revoke_other_sessions(c, uid, Some(&by.sid))?;
+    let detail = Some(json!({ "name": name }));
+    audit::log(
+        c,
+        Some(uid),
+        audit::PASSKEY_REMOVE,
+        Some("user"),
+        Some(uid),
+        detail,
+    )
+}
+
+/// Removes all of an account's, for whoever gets it back to its owner: one of
+/// them may be somebody else's. Returns how many there were.
+pub fn clear_passkeys(c: &Connection, uid: i64) -> Result<usize> {
+    Ok(c.execute("DELETE FROM user_passkeys WHERE user_id=?", [uid])?)
+}
+
+impl Auth {
+    /// Asks for any passkey of this site; the device shows which there are. We
+    /// name none, as that would tell who has an account.
+    pub fn ask_for_passkey(&self, origin: &str) -> Result<Value> {
+        Ok(json!({
+            "challenge": self.challenges.issue(&to_sign_in(origin)),
+            "rpId": domain(origin)?,
+            "timeout": TTL * 1000,
+            "userVerification": "required",
+        }))
+    }
+
+    /// Signs in without a password. The device has checked who uses it (by PIN
+    /// or fingerprint), so it stands for both factors. Limits and lockouts are
+    /// those of [`Auth::login`], with the passkey in place of the user name.
+    pub async fn login_with_passkey(
+        &self,
+        origin: &str,
+        signed: PasskeyAssertion,
+        ip: &str,
+    ) -> Result<LoginOutcome> {
+        let ip = &crate::ratelimit::limit_key(ip);
+        // Longer than any user name.
+        let which = &format!("passkey {}", hash_token(&signed.id));
+        if self.locked(which, ip) {
+            return Err(Error::Locked);
+        }
+        let done = match self.check_passkey(origin, signed).await? {
+            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Some(id)).await,
+            Err(why) => {
+                tracing::info!("passkey refused: {why}");
+                Err(Error::InvalidCredentials)
+            }
+        };
+        match &done {
+            Ok(_) => self.not_failed(which, ip),
+            Err(Error::InvalidCredentials) => {
+                self.failed(which, ip, json!({ "passkey": true })).await?
+            }
+            Err(_) => {}
+        }
+        done
+    }
+
+    /// Whose it is, in which session epoch, and its credential id.
+    async fn check_passkey(
+        &self,
+        origin: &str,
+        signed: PasskeyAssertion,
+    ) -> Result<Checked<(i64, i64, String)>> {
+        let id = signed.id.clone();
+        let Some(k) = self.db.read(move |c| known(c, &id)).await? else {
+            return Ok(Err("not known, or the account is deactivated"));
+        };
+        let answer = match webauthn::assertion(&signed, origin, &k.credential, &k.handle) {
+            Ok(answer) => answer,
+            Err(why) => return Ok(Err(why)),
+        };
+        if !self
+            .challenges
+            .redeem(&answer.challenge, &to_sign_in(origin))
+        {
+            return Ok(Err("challenge: too old, used before, or not ours"));
+        }
+        // Again: it may have been used, or removed, at the same time.
+        let used = self
+            .db
+            .write(move |c| {
+                Ok(c.execute(
+                    "UPDATE user_passkeys SET sign_count=?1, last_used_at=CURRENT_TIMESTAMP
+                     WHERE id=?2 AND (sign_count < ?1 OR (sign_count = 0 AND ?1 = 0))",
+                    params![answer.about, k.row],
+                )?)
+            })
+            .await?;
+        Ok(match used {
+            0 => Err("used or removed meanwhile"),
+            _ => Ok((k.uid, k.epoch, k.credential.id)),
+        })
+    }
+
+    /// The first step of adding a passkey: checks the password, and the second
+    /// factor if that is on. A passkey replaces both, so without them somebody
+    /// else's session is not enough to get one.
+    pub async fn ask_for_new_passkey(
+        &self,
+        origin: &str,
+        by: &Claims,
+        with: &PasskeyStart,
+        ip: &str,
+    ) -> Result<Value> {
+        let domain = domain(origin)?;
+        let uid = by.uid;
+        self.confirm_password(uid, &with.password, ip).await?;
+        if self.twofa_enabled(uid).await? {
+            self.confirm_twofa(uid, &with.code).await?;
+        }
+        let here = origin.to_string();
+        let (name, created_at, ids) = self
+            .db
+            .read(move |c| {
+                let sql = "SELECT username, COALESCE(created_at, '') FROM users WHERE id=?";
+                let (name, at): (String, String) =
+                    c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                has_room(c, uid)?;
+                let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=? AND origin=?";
+                let ids: Vec<String> = c
+                    .prepare(sql)?
+                    .query_map(params![uid, here], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((name, at, ids))
+            })
+            .await?;
+        let entry = |id: String| json!({ "type": "public-key", "id": id });
+        Ok(json!({
+            "rp": { "id": domain, "name": "FileTag" },
+            "user": {
+                "id": B64URL.encode(user_handle(uid, &created_at)),
+                "name": name,
+                "displayName": name,
+            },
+            "challenge": self.challenges.issue(&to_add(origin, by)),
+            "pubKeyCredParams": ALGORITHMS.map(|alg| json!({ "type": "public-key", "alg": alg })),
+            "timeout": TTL * 1000,
+            // Not twice on the same device. One made at another port does not
+            // work here, so the device may replace it.
+            "excludeCredentials": ids.into_iter().map(entry).collect::<Vec<_>>(),
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": true,
+                "userVerification": "required",
+            },
+            "attestation": "none",
+        }))
+    }
+
+    pub async fn add_passkey(&self, origin: &str, by: &Claims, new: &NewPasskey) -> Result<()> {
+        let name = valid_name(&new.name)?.to_string();
+        let refused = |why| {
+            tracing::info!("new passkey refused: {why}");
+            Error::invalid("the passkey could not be checked; try again")
+        };
+        let answer = webauthn::registration(new, origin).map_err(refused)?;
+        if !self
+            .challenges
+            .redeem(&answer.challenge, &to_add(origin, by))
+        {
+            return Err(refused("challenge: too old, used before, or not ours"));
+        }
+        let (by, key) = (by.clone(), answer.about);
+        self.db
+            .write_tx(move |c| {
+                // The password was reset, the account deactivated, or this
+                // device signed out, just now.
+                if !is_signed_in(c, &by)? {
+                    return Err(Error::Unauthorized);
+                }
+                let uid = by.uid;
+                has_room(c, uid)?;
+                c.insert(
+                    "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
+                                               origin, backup_eligible, sign_count, name)
+                     VALUES (?,?,?,?,?,?,?,?)",
+                    params![
+                        uid,
+                        key.id,
+                        key.algorithm,
+                        key.public_key,
+                        key.origin,
+                        key.backup_eligible,
+                        key.sign_count,
+                        name
+                    ],
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::SqliteFailure(f, _)
+                        if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                    {
+                        Error::conflict("this passkey exists already")
+                    }
+                    e => e.into(),
+                })?;
+                let detail = Some(json!({ "name": name, "origin": key.origin }));
+                audit::log(
+                    c,
+                    Some(uid),
+                    audit::PASSKEY_ADD,
+                    Some("user"),
+                    Some(uid),
+                    detail,
+                )
+            })
+            .await
+    }
+}
+
+fn domain(origin: &str) -> Result<&str> {
+    passkey_domain(origin)
+        .ok_or_else(|| Error::invalid("passkeys need https and a name instead of an IP address"))
+}
+
+fn has_room(c: &Connection, uid: i64) -> Result<()> {
+    let sql = "SELECT count(*) FROM user_passkeys WHERE user_id=?";
+    if c.query_row(sql, [uid], |r| r.get::<_, i64>(0))? >= MAX_PASSKEYS {
+        return Err(Error::conflict("at most 20 passkeys per account"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webauthn::authenticator::Authenticator;
+    use super::*;
+    use crate::auth::{create_user, test_auth};
+    use crate::db::test_db;
+
+    #[test]
+    fn a_challenge_works_once_in_time_and_for_its_purpose() {
+        let (c, other) = (Challenges::new(), Challenges::new());
+        let t = 1_800_000_000;
+        let a = c.issue_at("a", t);
+        assert_ne!(a, c.issue_at("a", t));
+        assert!(!c.redeem_at(&a, "b", t));
+        assert!(!other.redeem_at(&a, "a", t));
+        assert!(!c.redeem_at(&a, "a", t + TTL + 1), "too late");
+        assert!(!c.redeem_at(&a, "a", t - 1), "from the future");
+        for i in 0..a.len() {
+            let mut bad = a.clone();
+            bad[i] ^= 1;
+            assert!(!c.redeem_at(&bad, "a", t), "byte {i}");
+            assert!(!c.redeem_at(&a[..i], "a", t), "the first {i} bytes");
+        }
+        assert!(c.redeem_at(&a, "a", t + TTL));
+        assert!(!c.redeem_at(&a, "a", t + TTL), "again");
+        // What has ended is forgotten.
+        assert!(c.redeem_at(&c.issue_at("a", t + 1000), "a", t + 1000));
+        assert_eq!(c.used.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_user_handle_says_nothing_and_stays() {
+        let h = user_handle(1, "2026-01-01 00:00:00");
+        assert_eq!(h.len(), 32); // 64 at most
+        assert_eq!(h, user_handle(1, "2026-01-01 00:00:00"));
+        assert_ne!(h, user_handle(1, "2026-01-01 00:00:01"));
+        assert_ne!(h, user_handle(2, "2026-01-01 00:00:00"));
+    }
+
+    /// Of a passkey removed while somebody signs in with it, no session is left.
+    #[tokio::test]
+    async fn one_checked_before_it_was_removed_no_longer_counts() {
+        const HERE: &str = "https://files.example";
+        let (_d, db) = test_db();
+        let auth = test_auth(&db);
+        let uid = db
+            .write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
+            .unwrap();
+        let (access, _) = auth.issue_tokens(uid, 0, None).await.unwrap();
+        let by = auth.jwt.verify(&access).unwrap();
+        let with = PasskeyStart {
+            password: "owner-pass-1".into(),
+            ..Default::default()
+        };
+        let mut device = Authenticator::new(HERE, -7);
+        for removed in [false, true] {
+            let options = auth
+                .ask_for_new_passkey(HERE, &by, &with, "::1")
+                .await
+                .unwrap();
+            device.id[0] ^= 1;
+            let new = serde_json::from_value(device.create(&options)).unwrap();
+            auth.add_passkey(HERE, &by, &new).await.unwrap();
+            let signed = device.get(&auth.ask_for_passkey(HERE).unwrap());
+            let signed = serde_json::from_value(signed).unwrap();
+            let checked = auth.check_passkey(HERE, signed).await.unwrap();
+            let (uid, epoch, id) = checked.unwrap();
+            if removed {
+                let last = |c: &Connection| Ok(list_passkeys(c, uid)?.pop().unwrap().id);
+                let id = db.read_sync(last).unwrap();
+                db.write_tx_sync(|c| remove_passkey(c, &by, id)).unwrap();
+            }
+            let out = auth.signed_in(uid, epoch, Some(id)).await;
+            let refused = matches!(out, Err(Error::InvalidCredentials));
+            assert_eq!(refused, removed);
+        }
+        let left = db.read_sync(|c| crate::auth::list_sessions(c, uid, None));
+        assert_eq!(left.unwrap().len(), 1, "the one that removed it");
+    }
+}

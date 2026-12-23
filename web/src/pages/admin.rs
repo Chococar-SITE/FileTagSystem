@@ -282,7 +282,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             .await
             {
                 Ok(()) => {
-                    notice.ok("已重設密碼，該使用者的登入已全部登出");
+                    notice.ok("已重設密碼並移除 Passkey，該使用者的登入已全部登出");
                     clear_sent(pw, &p);
                     // Otherwise the next one is being typed.
                     if pw.try_with_untracked(String::is_empty) == Some(true) {
@@ -301,7 +301,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
             };
             match api::update_user(id, &req).await {
                 Ok(()) => {
-                    notice.ok("已移除該使用者的兩步驟驗證，並登出所有裝置");
+                    notice.ok("已移除該使用者的兩步驟驗證與 Passkey，並登出所有裝置");
                     answered(Ask::Reset2fa);
                 }
                 Err(e) => notice.err(e),
@@ -332,6 +332,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                 {move || match asking.get() {
                     Some(Ask::Password) => view! {
                         <form class="row" on:submit=reset>
+                            "Passkey 會一併移除。"
                             <input type="password" placeholder="新密碼" autocomplete="new-password" required minlength="8"
                                 prop:value=move || pw.get() on:input=move |ev| pw.set(event_target_value(&ev))/>
                             <button class="btn small primary" type="submit">"確定"</button>
@@ -339,7 +340,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                         </form>
                     }.into_any(),
                     Some(Ask::Reset2fa) => view! {
-                        <span class="row">"用於對方遺失手機與備用碼時；之後只需密碼即可登入。"
+                        <span class="row">"用於對方遺失手機與備用碼時；Passkey 也會移除，之後只需密碼即可登入。"
                             <button class="btn small danger" on:click=reset_2fa>"確定移除"</button>
                             <button class="btn small ghost" on:click=move |_| asking.set(None)>"取消"</button></span>
                     }.into_any(),
@@ -782,6 +783,8 @@ fn action_label(a: &str) -> &str {
         "file.relink" => "重新對應路徑",
         "cover.set" => "設定封面",
         "2fa.change" => "兩步驟驗證異動",
+        "passkey.add" => "新增 Passkey",
+        "passkey.remove" => "移除 Passkey",
         "database.move" => "搬移資料庫",
         other => other,
     }
@@ -799,6 +802,8 @@ fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
             text("value")?,
             text("into_value")?
         ),
+        "passkey.add" => format!("{}（{}）", text("name")?, text("origin")?),
+        "passkey.remove" => text("name")?.to_string(),
         "tag.rule" => {
             let ids = d["rules"].as_array()?.iter().map(|id| format!("#{id}"));
             let ids: Vec<String> = ids.collect();

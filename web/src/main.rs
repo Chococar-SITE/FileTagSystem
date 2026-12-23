@@ -7,6 +7,7 @@ mod components;
 mod focus;
 mod latest;
 mod pages;
+mod passkey;
 mod places;
 mod player;
 mod util;

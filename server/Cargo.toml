@@ -41,6 +41,8 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider"] }
 # AWS-LC, for the post-quantum key exchange (`tls.rs`); `ring` has none.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The same library, for the signatures of passkeys (`auth/webauthn.rs`).
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 webpki-roots = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 crc32fast = "1"

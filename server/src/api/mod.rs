@@ -8,6 +8,7 @@ mod error;
 mod extract;
 mod files;
 mod middleware;
+mod passkeys;
 mod preview;
 mod rules;
 mod site;
@@ -248,6 +249,14 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/2fa/setup", post(auth::twofa_setup))
         .route("/auth/2fa/enable", post(auth::twofa_enable))
         .route("/auth/2fa/disable", post(auth::twofa_disable))
+        .route("/auth/passkey/start", post(passkeys::login_start))
+        .route("/auth/passkey/login", post(passkeys::login))
+        .route("/auth/passkeys", get(passkeys::list).post(passkeys::add))
+        .route("/auth/passkeys/start", post(passkeys::add_start))
+        .route(
+            "/auth/passkeys/{id}",
+            put(passkeys::rename).delete(passkeys::remove),
+        )
         .route("/auth/providers", get(auth::providers))
         .route("/auth/oauth/{provider}", get(auth::oauth_start))
         .route("/auth/oauth/{provider}/callback", get(auth::oauth_callback))

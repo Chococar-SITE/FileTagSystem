@@ -1,6 +1,7 @@
 use super::error::ApiResult;
 use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFRESH};
 use super::middleware::client_ip;
+use super::passkeys::session;
 use super::AppState;
 use crate::audit;
 use crate::auth::{LoginOutcome, WRONG_PASSWORD};
@@ -12,7 +13,7 @@ use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
     CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse, PasswordChange,
-    ProvidersResponse, SessionInfo,
+    ProvidersResponse, SessionInfo, User,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -103,7 +104,7 @@ async fn describe(state: &AppState, refresh: &str, headers: &HeaderMap, peer: So
 }
 
 /// Audits a sign-in attempt and where it came from.
-async fn record(
+pub(super) async fn record(
     state: &AppState,
     user: Option<i64>,
     action: &'static str,
@@ -115,6 +116,30 @@ async fn record(
         .db
         .write(move |c| audit::log(c, user, action, None, None, Some(detail)))
         .await?)
+}
+
+/// The answer to somebody who has signed in without a step left to do.
+pub(super) async fn welcome(
+    state: &AppState,
+    jar: CookieJar,
+    user: User,
+    access: String,
+    refresh: String,
+    detail: serde_json::Value,
+    (headers, peer): (&HeaderMap, SocketAddr),
+) -> ApiResult<Response> {
+    let uid = Some(user.id);
+    record(state, uid, audit::LOGIN, detail, (headers, peer)).await?;
+    describe(state, &refresh, headers, peer).await;
+    let jar = with_tokens(jar, state, secure(state, headers), access, refresh);
+    Ok((
+        jar,
+        axum::Json(LoginResponse {
+            user: Some(user),
+            twofa_required: false,
+        }),
+    )
+        .into_response())
 }
 
 fn clear_all(jar: CookieJar) -> CookieJar {
@@ -212,25 +237,9 @@ pub async fn twofa_login(
             access,
             refresh,
         } => {
-            let (uid, detail) = (Some(user.id), json!({"twofa": true}));
-            record(&state, uid, audit::LOGIN, detail, (&headers, peer)).await?;
-            describe(&state, &refresh, &headers, peer).await;
-            let sec = secure(&state, &headers);
-            let jar = with_tokens(
-                jar.add(removal(COOKIE_PENDING, "/api/auth")),
-                &state,
-                sec,
-                access,
-                refresh,
-            );
-            Ok((
-                jar,
-                axum::Json(LoginResponse {
-                    user: Some(user),
-                    twofa_required: false,
-                }),
-            )
-                .into_response())
+            let jar = jar.add(removal(COOKIE_PENDING, "/api/auth"));
+            let (detail, from) = (json!({"twofa": true}), (&headers, peer));
+            welcome(&state, jar, user, access, refresh, detail, from).await
         }
         LoginOutcome::TwoFaRequired { .. } => Err(Error::InvalidCredentials.into()),
     }
@@ -308,10 +317,11 @@ pub async fn change_password(
     jar: CookieJar,
     Json(req): Json<PasswordChange>,
 ) -> ApiResult<Response> {
+    let by = session(&state, &jar)?;
     let ip = client_ip(&state.cfg, &headers, Some(peer));
     let changed = state
         .auth
-        .change_password(p.user_id, &req.current, &req.new, &ip)
+        .change_password(by, &req.current, &req.new, &ip)
         .await;
     if matches!(&changed, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
         let (uid, detail) = (Some(p.user_id), json!({"password_change": true}));
@@ -551,13 +561,7 @@ pub async fn revoke_other_sessions(
                 Some(r) => crate::auth::session_of_refresh(c, r)?,
                 None => None,
             };
-            let mut n: i64 = 0;
-            for s in crate::auth::list_sessions(c, uid, None)? {
-                if Some(&s.id) != keep.as_ref() {
-                    crate::auth::revoke_session(c, uid, &s.id)?;
-                    n += 1;
-                }
-            }
+            let n = crate::auth::revoke_other_sessions(c, uid, keep.as_deref())?;
             audit::log(
                 c,
                 Some(uid),

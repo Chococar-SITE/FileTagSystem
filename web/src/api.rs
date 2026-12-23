@@ -90,6 +90,7 @@ fn is_sign_in(url: &str) -> bool {
     [
         "/api/auth/login",
         "/api/auth/2fa/verify",
+        "/api/auth/passkey/login",
         "/api/auth/refresh",
         "/api/auth/logout",
     ]
@@ -241,6 +242,36 @@ pub async fn verify_2fa(code: &str) -> ApiResult<LoginResponse> {
 
 pub async fn logout() -> ApiResult<()> {
     empty(M::Post, "/api/auth/logout", None).await
+}
+
+/// What to ask the browser for, to sign in with a passkey.
+pub async fn ask_for_passkey() -> ApiResult<Value> {
+    json(M::Post, "/api/auth/passkey/start", None).await
+}
+
+pub async fn login_with_passkey(signed: &PasskeyAssertion) -> ApiResult<LoginResponse> {
+    json(M::Post, "/api/auth/passkey/login", to_value(signed)).await
+}
+
+pub async fn passkeys() -> ApiResult<Vec<PasskeyInfo>> {
+    json(M::Get, "/api/auth/passkeys", None).await
+}
+
+pub async fn ask_for_new_passkey(who: &PasskeyStart) -> ApiResult<Value> {
+    json(M::Post, "/api/auth/passkeys/start", to_value(who)).await
+}
+
+pub async fn add_passkey(new: &NewPasskey) -> ApiResult<()> {
+    empty(M::Post, "/api/auth/passkeys", to_value(new)).await
+}
+
+pub async fn rename_passkey(id: i64, name: &str) -> ApiResult<()> {
+    let body = NameRequest { name: name.into() };
+    empty(M::Put, &format!("/api/auth/passkeys/{id}"), to_value(&body)).await
+}
+
+pub async fn remove_passkey(id: i64) -> ApiResult<()> {
+    empty(M::Delete, &format!("/api/auth/passkeys/{id}"), None).await
 }
 
 pub async fn sessions() -> ApiResult<Vec<SessionInfo>> {
