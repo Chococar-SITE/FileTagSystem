@@ -156,6 +156,7 @@ pub fn zh_error(msg: &str) -> String {
             "至少要保留一位啟用中的系統管理員"
         }
         "at least one filter is required" => "請至少選一個條件",
+        "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
         "at most 200 excluded names" => "略過的名稱最多 200 個",
         "at most 20 filters" => "條件最多 20 個，請先移除幾個",
         "at most 50 changes per batch" => "一次最多套用或移除 50 個標籤",

@@ -1,5 +1,5 @@
-//! Tag search (§5.3–§5.7). The URL is the state, so every search is linkable
-//! (chips elsewhere link here). Facets drive drill-down.
+//! Search by tags and names (§5.3–§5.7, §5.14). The URL is the state, so every
+//! search is linkable (chips elsewhere link here). Facets drive drill-down.
 
 use crate::api;
 use crate::app::{notice, vocab, Session};
@@ -125,7 +125,7 @@ pub fn SearchPage() -> impl IntoView {
         newest.set_value(turn);
         let mut query = q.get_untracked();
         failed.set(None);
-        if query.filters.is_empty() {
+        if query.is_empty() {
             results.set(Vec::new());
             next.set(None);
             loading.set(false);
@@ -224,6 +224,34 @@ pub fn SearchPage() -> impl IntoView {
         }
     });
 
+    // Looked for when it is sent: every search is a step in the history.
+    let name = RwSignal::new(String::new());
+    let searched = Memo::new(move |_| q.with(|q| q.name.clone()));
+    Effect::new(move |_| name.set(searched.get()));
+    let find_name = {
+        let set_q = set_q.clone();
+        move |ev: web_sys::SubmitEvent| {
+            ev.prevent_default();
+            let mut nq = q.get_untracked();
+            let new = name.with_untracked(|n| n.trim().to_string());
+            if nq.name != new {
+                nq.name = new;
+                set_q(nq);
+            }
+        }
+    };
+    // Of what is searched, the storages that the database knows little about.
+    let unscanned = move || {
+        let all = storages.get().and_then(Result::ok).unwrap_or_default();
+        let only = q.with(|q| q.storage_id);
+        let names = all
+            .into_iter()
+            .filter(|s| s.last_scan_at.is_none() && only.is_none_or(|id| id == s.id));
+        let names: Vec<_> = names.map(|s| format!("「{}」", s.name)).collect();
+        (!names.is_empty()).then(|| names.join(""))
+    };
+    let can_manage = expect_context::<Session>().can_manage;
+
     // On a phone the results come below the facets: with a condition chosen
     // those are folded up, for the results to be seen.
     let narrow = || {
@@ -232,7 +260,7 @@ pub fn SearchPage() -> impl IntoView {
     };
     let facet_box = NodeRef::<html::Details>::new();
     Effect::new(move |_| {
-        let browsing = q.with(|q| q.filters.is_empty());
+        let browsing = q.with(SearchQuery::is_empty);
         if let Some(d) = facet_box.get() {
             if narrow() {
                 d.set_open(browsing);
@@ -244,6 +272,27 @@ pub fn SearchPage() -> impl IntoView {
         <div class="search" node_ref=page
             on:scroll=scrolled>
             <aside class="search-side">
+                <form on:submit=find_name>
+                    <h2>"找檔名"</h2>
+                    <div class="row">
+                        <input type="search" class="grow" aria-label="找檔名" aria-describedby="about-names"
+                            placeholder="檔案或資料夾名稱的一部分" maxlength=SearchQuery::MAX_NAME.to_string()
+                            prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                        <button class="btn">"搜尋"</button>
+                    </div>
+                    <div id="about-names">
+                        <p class="hint">"可輸入幾個詞，以空白分開。只找得到掃描過或貼過標籤的項目。"</p>
+                        {move || unscanned().map(|names| view! {
+                            <p class="hint">{names}"還沒有完整掃描過，有些檔案會找不到。"
+                                {move || if can_manage.get() {
+                                    view! { <a href="/admin?tab=storages">"前往掃描"</a> }.into_any()
+                                } else {
+                                    "請管理員掃描。".into_any()
+                                }}
+                            </p>
+                        })}
+                    </div>
+                </form>
                 <section>
                     <h2>"找標籤"</h2>
                     <input type="search" aria-label="找標籤" placeholder="例如：凱爾希、明日方舟…"
@@ -279,12 +328,23 @@ pub fn SearchPage() -> impl IntoView {
                         let set_q = set_q.clone();
                         move || {
                             let query = q.get();
-                            if query.filters.is_empty() {
+                            if query.is_empty() {
                                 return view! { <p class="hint">"尚未選擇條件。可從上方搜尋，或點下方的分類。"</p> }.into_any();
                             }
+                            let name = (!query.name.is_empty()).then(|| {
+                                let label = format!("檔名：{}", query.name);
+                                let set_q = set_q.clone();
+                                view! {
+                                    <div class="filter">
+                                        <span class="grow">{label.clone()}</span>
+                                        <button class="chip-x" title="移除條件" aria-label=format!("移除條件 {label}")
+                                            on:click=move |ev| { pass_focus(&ev, ".filter .chip-x", ".facets > summary"); let mut nq = q.get_untracked(); nq.name.clear(); set_q(nq); }>"×"</button>
+                                    </div>
+                                }
+                            });
                             // By id: they may still be those of the conditions before.
                             let lbls = labels.get().unwrap_or_default();
-                            query.filters.iter().enumerate().map(|(i, f)| {
+                            let tags = query.filters.iter().enumerate().map(|(i, f)| {
                                 let label = lbls.iter().flatten().find(|h| h.value.id == f.field_value_id)
                                     .map(|h| format!("{}：{}", h.field_type_name, crumb_label(&h.breadcrumb, &h.value.value)))
                                     .unwrap_or_else(|| format!("{}：#{}", vocab.name_of(f.field_type_id), f.field_value_id));
@@ -302,7 +362,8 @@ pub fn SearchPage() -> impl IntoView {
                                             on:click=move |ev| { pass_focus(&ev, ".filter .chip-x", ".facets > summary"); let mut nq = q.get_untracked(); nq.filters.remove(i); set_b(nq); }>"×"</button>
                                     </div>
                                 }
-                            }).collect_view().into_any()
+                            }).collect_view();
+                            view! { {name}{tags} }.into_any()
                         }
                     }
                     <label class="check">
@@ -317,7 +378,7 @@ pub fn SearchPage() -> impl IntoView {
                     </label>
                 </section>
                 <details class="facets" node_ref=facet_box open>
-                    <summary><h2>{move || if q.get().filters.is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h2></summary>
+                    <summary><h2>{move || if q.get().is_empty() { "依分類瀏覽" } else { "縮小範圍" }}</h2></summary>
                     {
                         let add_filter = add_filter.clone();
                         move || match facets.get() {
@@ -363,7 +424,7 @@ pub fn SearchPage() -> impl IntoView {
             <section class="results" node_ref=list
                 on:scroll=scrolled>
                 <p class="muted small" role="status">
-                    {move || if q.get().filters.is_empty() || failed.get().is_some() {
+                    {move || if q.get().is_empty() || failed.get().is_some() {
                         String::new()
                     } else if loading.get() {
                         "搜尋中…".into()
@@ -376,16 +437,16 @@ pub fn SearchPage() -> impl IntoView {
                         <button class="btn small" on:click=move |_| load(None)>"重試"</button></p>
                 })}
                 {move || {
-                    if q.get().filters.is_empty() {
+                    if q.get().is_empty() {
                         return view! { <div class="empty">
-                            <p>"選擇一個或多個標籤來搜尋。"</p>
+                            <p>"輸入檔名，或選擇一個或多個標籤來搜尋。"</p>
                             <p class="hint">"不同欄位的條件會同時成立（AND），例如「作品＝明日方舟」且「角色＝凱爾希」。"</p>
                         </div> }.into_any();
                     }
                     let rs = results.get();
                     if rs.is_empty() && next.get().is_none() {
                         return (!loading.get() && failed.with(Option::is_none)).then(|| view! { <div class="empty"><p>"沒有符合的項目"</p>
-                            {(!q.get().inherit).then(|| view! { <p class="hint">"資料夾裡的檔案只繼承標籤；可勾選「包含繼承」把它們也列出來。"</p> })}
+                            {q.with(|q| !q.inherit && !q.filters.is_empty()).then(|| view! { <p class="hint">"資料夾裡的檔案只繼承標籤；可勾選「包含繼承」把它們也列出來。"</p> })}
                         </div> }).into_any();
                     }
                     view! {
