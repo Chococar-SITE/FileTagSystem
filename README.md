@@ -24,7 +24,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 
 - **完全自訂標籤**:欄位種類 + 無限層樹狀欄位值,系統不預設任何 schema。
 - **路徑式繼承**:標籤只存直接套用的節點,子內容查詢時動態繼承(不寫死、不膨脹)。
-- **強大搜尋**:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
+- **強大搜尋**:依檔名(掃描過的檔案,不必貼標籤)或標籤:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
 - **分類管理**:整棵標籤樹、使用次數(給管理分類的人)、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
 - **多儲存來源抽象**:`local` 首發;`SMB` / `FTP` / `S3` 預留擴充。
 - **多人 + 細粒度權限**:user / group 主體,6 種 action,「最具體優先 + deny 優先」逐 action 判定。
@@ -232,7 +232,7 @@ Unlike a plain file browser, this system lets users **define their own field typ
 
 - **Fully custom tags** — field types + unlimited-depth value trees; no built-in schema.
 - **Path-based inheritance** — tags live only on the node they're applied to; descendants inherit dynamically at query time (no write amplification).
-- **Powerful search** — fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
+- **Powerful search** — by file name (of scanned files, tagged or not) or by tag: fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
 - **Classification management** — full value tree with usage counts (for those who manage the classification), field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
 - **Storage provider abstraction** — `local` first; `SMB` / `FTP` / `S3` reserved.
 - **Multi-user, fine-grained permissions** — user/group principals, 6 actions, most-specific-wins + deny-wins per action.
