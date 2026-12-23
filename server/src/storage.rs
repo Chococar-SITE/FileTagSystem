@@ -2,6 +2,7 @@
 //! single `resolve()` choke point (§7.3); callers must STILL enforce `read`
 //! (or stronger) permission on top (§6.3).
 
+use crate::disk::answers;
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
 use std::cell::RefCell;
@@ -208,6 +209,7 @@ impl LocalProvider {
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
+        answers();
         let mut at = Located {
             abs: self.root.clone(),
             canonical: self.real_root.clone(),
@@ -653,6 +655,7 @@ impl Provider for LocalProvider {
         let mut full = at.canonical.clone();
         let mut denied = None;
         for entry in rd.flatten() {
+            answers();
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(e) => {

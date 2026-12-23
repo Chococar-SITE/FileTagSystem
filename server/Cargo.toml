@@ -60,3 +60,4 @@ tikv-jemallocator = "0.7"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
 http-body-util = "0.1"
+libc = "0.2"

@@ -2,7 +2,7 @@
 //! HTTP server; everything else lives here so it can be tested directly.
 //!
 //! Layering (no cycles): `models`/`error` → `crypto`/`tls`/`config` → `db` →
-//! `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` →
+//! `disk` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` →
 //! `api`.
 
 pub mod api;
@@ -14,6 +14,7 @@ pub mod config;
 pub mod crypto;
 pub mod database;
 pub mod db;
+pub mod disk;
 pub mod error;
 pub mod ingest;
 pub mod maintenance;

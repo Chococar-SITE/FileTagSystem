@@ -1158,6 +1158,7 @@ dependencies = [
 name = "filetag-e2e"
 version = "0.2.0"
 dependencies = [
+ "filetag-shared",
  "headless_chrome",
  "serde_json",
  "tempfile",
@@ -1195,6 +1196,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "image",
+ "libc",
  "postgres-protocol",
  "rand 0.10.5",
  "rcgen",
