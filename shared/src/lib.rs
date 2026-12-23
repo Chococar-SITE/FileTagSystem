@@ -572,6 +572,9 @@ pub struct MergeRequest {
 pub struct DryRun {
     pub values: i64,
     pub files: i64,
+    /// Rules that set one of the values, and go with it.
+    #[serde(default)]
+    pub rules: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +626,86 @@ pub struct BatchTagRequest {
     /// Individual values to remove (multi-value fields).
     #[serde(default)]
     pub remove_values: Vec<FieldRef>,
+}
+
+// ── automatic tagging rules (§5.13) ──────────────────────────────────────────
+
+/// What a rule looks for in an item's name, regardless of case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameTest {
+    #[default]
+    Contains,
+    StartsWith,
+    EndsWith,
+    /// One of several extensions, separated by commas.
+    Extension,
+}
+
+impl NameTest {
+    pub const ALL: [NameTest; 4] = [
+        NameTest::Contains,
+        NameTest::StartsWith,
+        NameTest::EndsWith,
+        NameTest::Extension,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameTest::Contains => "contains",
+            NameTest::StartsWith => "starts_with",
+            NameTest::EndsWith => "ends_with",
+            NameTest::Extension => "extension",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+}
+
+/// Items with such a name get this value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagRuleInput {
+    /// `None` = every storage.
+    #[serde(default)]
+    pub storage_id: Option<i64>,
+    /// Only what is below this folder (`""` = anywhere).
+    #[serde(default)]
+    pub folder: String,
+    pub files: bool,
+    pub folders: bool,
+    pub test: NameTest,
+    pub text: String,
+    pub field_value_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagRule {
+    pub id: i64,
+    #[serde(flatten)]
+    pub rule: TagRuleInput,
+    pub storage_name: Option<String>,
+    pub value: ValueHit,
+    /// Is there still somebody behind it who may tag there? Otherwise it does
+    /// nothing.
+    pub works: bool,
+}
+
+/// What a rule would find among the items known so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulePreview {
+    pub count: i64,
+    /// Of these, how many would get the value: the others have it, or another
+    /// one that stays.
+    pub new: i64,
+    pub first: Vec<RuleMatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleMatch {
+    pub storage: String,
+    pub path: String,
 }
 
 // ── search (§5.3, §5.7, §8.7) ────────────────────────────────────────────────
@@ -873,6 +956,9 @@ pub const SETUP_REQUIRED: &str = "this server has not been set up yet";
 
 /// Error message for changes while everything is moved to another database.
 pub const MOVING: &str = "nothing can be changed while the database is being moved";
+
+/// Error message for files on a disk that hangs.
+pub const NOT_ANSWERING: &str = "the storage does not answer";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetupRequest {

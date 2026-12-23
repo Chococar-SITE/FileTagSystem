@@ -9,7 +9,7 @@ use crate::ingest;
 use crate::models::{Action, Permission};
 use crate::perm::{self, Resolver};
 use crate::relink;
-use crate::storage::{smb, Place};
+use crate::storage::smb;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -99,9 +99,8 @@ async fn check_share(
     };
     let stored = smb::Stored { settings, password };
     let place = state.shares.unsaved(&stored)?;
-    tokio::task::spawn_blocking(move || Place::open(&place)?.stat(""))
-        .await
-        .map_err(Error::internal)??;
+    let disk = state.disks.at(&smb::shown(&stored.settings));
+    disk.run(move || place.open()?.stat("")).await?;
     Ok(stored)
 }
 
@@ -211,6 +210,7 @@ pub async fn update(
         .map(catalog::validate_scan_settings)
         .transpose()?;
     let uid = p.user_id;
+    let moved = root.is_some() || share.is_some();
     let st = state
         .db
         .write_tx(move |c| {
@@ -233,6 +233,10 @@ pub async fn update(
             catalog::get_storage(c, id)
         })
         .await?;
+    if moved {
+        // One cancelled while it waits for the old disk is not in the way.
+        state.jobs.forget(id);
+    }
     Ok(axum::Json(st))
 }
 
@@ -277,6 +281,7 @@ pub async fn set_root(
             )
         })
         .await?;
+    state.jobs.forget(id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -345,7 +350,7 @@ pub async fn scan(
     if !fi.is_dir && !fi.path.is_empty() {
         return Err(Error::invalid("only folders can be scanned").into());
     }
-    let place = state.place(id).await?;
+    let (place, _) = state.place(id).await?;
     let st = state.db.read(move |c| catalog::get_storage(c, id)).await?;
     state
         .jobs
@@ -545,7 +550,7 @@ pub async fn relink_file(
         }
         if is_dir && !state.jobs.is_running(sid) {
             let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
-            if let Ok(place) = state.place(sid).await {
+            if let Ok((place, _)) = state.place(sid).await {
                 let _ = state.jobs.start(state.db.clone(), sid, place, to, st.scan);
             }
         }

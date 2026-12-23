@@ -1343,6 +1343,7 @@ dependencies = [
 name = "filetag-e2e"
 version = "0.2.0"
 dependencies = [
+ "filetag-shared",
  "headless_chrome",
  "serde_json",
  "smb-server",
@@ -1382,12 +1383,16 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "image",
+ "libc",
  "postgres-protocol",
  "rand 0.10.5",
  "rcgen",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

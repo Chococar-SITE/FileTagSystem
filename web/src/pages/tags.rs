@@ -1,6 +1,7 @@
 //! Classification management (§5, §5.11): fields (facets) and their value
 //! trees, with usage counts, aliases, move, merge and safe deletes.
 
+use super::rules::Rules;
 use crate::api;
 use crate::app::{notice, vocab, Session};
 use crate::focus::{focus_in, focus_lost, focus_on};
@@ -63,6 +64,7 @@ pub fn TagsPage() -> impl IntoView {
             </aside>
             <section class="tags-main">
                 <Guide/>
+                <Show when=can_manage><Rules/></Show>
                 {move || match current() {
                     Some(ft) if can_manage() => view! { <FieldEditor ft=ft.clone()/><ValueTree ft=ft/> }.into_any(),
                     Some(ft) => view! {
@@ -73,6 +75,14 @@ pub fn TagsPage() -> impl IntoView {
                 }}
             </section>
         </div>
+    }
+}
+
+/// What else goes with a value, before it is deleted.
+fn rules_too(n: i64) -> String {
+    match n {
+        0 => String::new(),
+        n => format!("用到它的 {n} 條自動貼標籤規則也會一起刪除。"),
     }
 }
 
@@ -253,7 +263,7 @@ fn FieldEditor(ft: FieldType) -> impl IntoView {
                 let do_delete = do_delete.clone();
                 view! {
                     <div class="confirm">
-                        <p>{format!("將刪除 {} 個標籤值，並從 {} 個項目移除此欄位。無法復原。", d.values, d.files)}</p>
+                        <p>{format!("將刪除 {} 個標籤值，並從 {} 個項目移除此欄位。{}無法復原。", d.values, d.files, rules_too(d.rules))}</p>
                         <button class="btn danger" type="button" on:click=do_delete>"確定刪除"</button>
                         <button class="btn ghost" type="button" on:click=move |_| close()>"取消"</button>
                     </div>
@@ -681,7 +691,7 @@ fn NodeAction(id: i64, value: String, act: Act, ctx: TreeCtx) -> impl IntoView {
                 None => view! { <p class="hint">"載入中…"</p> }.into_any(),
                 Some(Err(e)) => view! { <p class="error">{e.to_string()}</p> }.into_any(),
                 Some(Ok(d)) => view! {
-                    {d.map(|d| view! { <p>{format!("將刪除 {} 個值（含子值），並從 {} 個項目移除。無法復原。", d.values, d.files)}</p> })}
+                    {d.map(|d| view! { <p>{format!("將刪除 {} 個值（含子值），並從 {} 個項目移除。{}無法復原。", d.values, d.files, rules_too(d.rules))}</p> })}
                     <button class="btn danger" type="submit">"確定刪除"</button>
                 }.into_any(),
             }}

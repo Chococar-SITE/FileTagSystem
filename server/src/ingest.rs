@@ -9,6 +9,7 @@ use crate::catalog;
 use crate::db::{params, params_from_iter, Connection, Db, Param};
 use crate::error::{Error, Result};
 use crate::storage::{Place, Provider};
+use crate::tags::RuleRun;
 use filetag_scanner::ndjson::FileRecord;
 use filetag_scanner::scan::{walk, ScanOptions, WalkReport};
 use filetag_shared::paths::{ancestor_paths, file_name, parent_dir};
@@ -41,6 +42,9 @@ pub struct Ingestor<'a> {
     /// Of these, how many could not be stored.
     left_out: usize,
     settings: ScanSettings,
+    cancel: &'a AtomicBool,
+    /// Tags what is new.
+    rules: RuleRun,
 }
 
 /// Whether the settings keep `path` (storage-relative) out of scans — such
@@ -61,8 +65,20 @@ pub fn excluded_by(settings: &ScanSettings, path: &str) -> bool {
         .is_some_and(|d| segs.len() as u32 > d + 1)
 }
 
+/// One transaction, unless the scan was cancelled: by the time it is its turn
+/// to write, the storage may have another folder, or be gone.
+fn write<T>(db: &Db, cancel: &AtomicBool, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    db.write_tx_sync(|tx| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict("cancelled"));
+        }
+        f(tx)
+    })
+}
+
 impl<'a> Ingestor<'a> {
     pub fn new(db: &'a Db, storage_id: i64, prefix: &str) -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
         Self::with_settings(
             db,
             storage_id,
@@ -71,6 +87,7 @@ impl<'a> Ingestor<'a> {
                 exclude: Vec::new(),
                 ..ScanSettings::default()
             },
+            &NEVER,
         )
     }
 
@@ -79,6 +96,7 @@ impl<'a> Ingestor<'a> {
         storage_id: i64,
         prefix: &str,
         settings: ScanSettings,
+        cancel: &'a AtomicBool,
     ) -> Self {
         Ingestor {
             db,
@@ -89,6 +107,8 @@ impl<'a> Ingestor<'a> {
             done: 0,
             left_out: 0,
             settings,
+            cancel,
+            rules: RuleRun::default(),
         }
     }
 
@@ -111,14 +131,14 @@ impl<'a> Ingestor<'a> {
             return Ok(());
         }
         let (sid, prefix, start) = (self.storage_id, &self.prefix, &self.scan_start);
-        let batch = &self.buf;
-        let left_out = self.db.write_tx_sync(|tx| {
+        let (batch, rules) = (&self.buf, &mut self.rules);
+        let left_out = write(self.db, self.cancel, |tx| {
             let paths = batch.iter().map(|r| (r, format!("{prefix}{}", r.path)));
             let (fits, too_long): (Vec<_>, Vec<_>) = paths.partition(|(_, path)| tx.fits(path));
             for (_, path) in &too_long {
                 tracing::warn!("too long for PostgreSQL, left out: {path:?}");
             }
-            let rows = fits.into_iter().map(|(r, path)| {
+            let rows = fits.iter().map(|(r, path)| {
                 [
                     sid.value(),
                     path.value(),
@@ -138,6 +158,9 @@ impl<'a> Ingestor<'a> {
                    last_scanned=excluded.last_scanned, path_status='ok'",
                 rows.map(params_from_iter),
             )?;
+            // At once: a cancelled scan would leave them known, but not tagged.
+            let paths: Vec<&str> = fits.iter().map(|(_, path)| &**path).collect();
+            rules.tag_found(tx, sid, start, &paths)?;
             Ok(too_long.len())
         })?;
         self.done += self.buf.len() as i64;
@@ -173,10 +196,12 @@ impl<'a> Ingestor<'a> {
                 .iter()
                 .any(|u| path == u || u.is_empty() || (u.ends_with('/') && path.starts_with(u)))
         };
+        // Seen rows carry exactly `start`; a later time is from when the clock
+        // was ahead.
         let unseen = |c: &Connection| -> Result<Vec<Known>> {
             let mut st = c.prepare(
                 "SELECT id, path, path_status = 'missing' FROM files
-                 WHERE storage_id=? AND (last_scanned IS NULL OR last_scanned < ?)
+                 WHERE storage_id=? AND (last_scanned IS NULL OR last_scanned <> ?)
                    AND substr(path, 1, length(?)) = ? AND path <> ?",
             )?;
             let rows = st.query_map(params![sid, start, prefix, prefix, prefix], |r| {
@@ -192,7 +217,7 @@ impl<'a> Ingestor<'a> {
         rows.retain(|r| r.missing || !(excluded_by(&settings, &r.path) || unknown(&r.path)));
         // This touches the disk, so not while holding a connection.
         let wrong: HashSet<Known> = wrong(rows)?.into_iter().collect();
-        self.db.write_tx_sync(|tx| {
+        write(self.db, self.cancel, |tx| {
             if !wrong.is_empty() {
                 correct(tx, unseen(tx)?, &wrong)?;
             }
@@ -258,6 +283,8 @@ pub fn correct(c: &Connection, mut rows: Vec<Known>, wrong: &HashSet<Known>) -> 
     Ok(())
 }
 
+const EMPTY: &str = "the storage folder is empty; nothing was marked missing";
+
 /// Which of `rows` are flagged wrongly: as missing though they are there, or the
 /// reverse. A row whose folder cannot be read is right for all one can tell.
 fn wrong(prov: &dyn Provider, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<Known>> {
@@ -302,6 +329,10 @@ fn wrong(prov: &dyn Provider, mut rows: Vec<Known>, cancel: &AtomicBool) -> Resu
         }
     }
     prov.stat("")?; // The storage itself may be gone.
+                    // A disk that was unmounted meanwhile leaves an empty folder behind.
+    if out.iter().any(|r| !r.missing) && prov.entries("")?.is_empty() {
+        return Err(Error::conflict(EMPTY));
+    }
     Ok(out)
 }
 
@@ -392,6 +423,8 @@ fn walk_remote(
 }
 
 /// Walks the folder `prefix` of the storage at `place` and ingests as it goes.
+/// `require_2fa` is the policy for administrators, who may have made rules.
+#[allow(clippy::too_many_arguments)]
 pub fn run_scan(
     db: &Db,
     storage_id: i64,
@@ -400,6 +433,7 @@ pub fn run_scan(
     settings: &ScanSettings,
     cancel: &AtomicBool,
     progress: &AtomicI64,
+    require_2fa: bool,
 ) -> Result<Scanned> {
     // Depth is relative to the storage root, so shrink it for a subfolder.
     let depth = prefix.matches('/').count() as u32;
@@ -410,7 +444,8 @@ pub fn run_scan(
         ));
     }
 
-    let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone());
+    let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone(), cancel);
+    ing.rules = RuleRun::new(require_2fa, None);
     let mut failure: Option<Error> = None;
     let visit = |r| {
         if cancel.load(Ordering::Relaxed) {
@@ -450,8 +485,7 @@ pub fn run_scan(
         return Err(e);
     }
     if !report.completed || cancel.load(Ordering::Relaxed) {
-        // Keep what was ingested, but never sweep after a partial walk.
-        ing.flush()?;
+        // Keep what was saved, but never sweep after a partial walk.
         return Err(Error::conflict("cancelled"));
     }
     if report.unread.iter().any(String::is_empty) {
@@ -460,9 +494,7 @@ pub fn run_scan(
     // An unmounted disk leaves an empty folder where the library was. Better
     // to stop than to declare every single item missing.
     if prefix.is_empty() && ing.processed() == 0 && has_known_items(db, storage_id, settings)? {
-        return Err(Error::invalid(
-            "the storage folder is empty; nothing was marked missing",
-        ));
+        return Err(Error::invalid(EMPTY));
     }
     let scanned = ing.finish(&report.unread, |rows| wrong(&*prov, rows, cancel))?;
     progress.store(scanned.items, Ordering::Relaxed);
@@ -476,13 +508,29 @@ struct Job {
     finished: Option<Instant>,
 }
 
+impl Job {
+    /// Cancelled, but its thread is still there: it may wait for a dead disk.
+    fn hangs(&self) -> bool {
+        self.status.state == "cancelled" && Arc::strong_count(&self.cancel) > 1
+    }
+}
+
 /// At most one running scan per storage.
 #[derive(Default, Clone)]
 pub struct Jobs {
     inner: Arc<Mutex<HashMap<i64, Job>>>,
+    /// `REQUIRE_ADMIN_2FA`
+    require_2fa: bool,
 }
 
 impl Jobs {
+    pub fn new(require_2fa: bool) -> Self {
+        Jobs {
+            require_2fa,
+            ..Default::default()
+        }
+    }
+
     /// The table is only ever changed by single assignments, so it is still
     /// sound after another thread panicked while holding the lock.
     fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Job>> {
@@ -505,10 +553,15 @@ impl Jobs {
         let progress = Arc::new(AtomicI64::new(0));
         {
             let mut g = self.jobs();
-            if g.get(&storage_id)
-                .is_some_and(|j| j.status.state == "scanning")
-            {
-                return Err(Error::conflict("a scan is already running"));
+            match g.get(&storage_id) {
+                Some(j) if j.status.state == "scanning" => {
+                    return Err(Error::conflict("a scan is already running"));
+                }
+                // Each that waits for a dead disk keeps a thread.
+                Some(j) if j.hangs() => {
+                    return Err(Error::conflict("the cancelled scan has not ended yet"));
+                }
+                _ => {}
             }
             g.insert(
                 storage_id,
@@ -534,7 +587,14 @@ impl Jobs {
             // against further scans) until the next restart.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_scan(
-                    &db, storage_id, place, &prefix, &settings, &cancel, &progress,
+                    &db,
+                    storage_id,
+                    place,
+                    &prefix,
+                    &settings,
+                    &cancel,
+                    &progress,
+                    jobs.require_2fa,
                 )
             }))
             .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
@@ -544,19 +604,24 @@ impl Jobs {
                     tracing::warn!("PostgreSQL cannot look at its data: {e}");
                 }
             }
-            jobs.finish(storage_id, result, cancel.load(Ordering::Relaxed));
+            jobs.finish(storage_id, result, &cancel);
         });
         Ok(())
     }
 
-    fn finish(&self, id: i64, result: Result<Scanned>, cancelled: bool) {
+    /// Records how the scan with this `cancel` flag ended, unless it no longer
+    /// counts: it was cancelled, or its storage forgotten.
+    fn finish(&self, id: i64, result: Result<Scanned>, cancel: &Arc<AtomicBool>) {
         {
             let mut g = self.jobs();
-            if let Some(j) = g.get_mut(&id) {
+            let current =
+                |j: &&mut Job| j.status.state == "scanning" && Arc::ptr_eq(&j.cancel, cancel);
+            if let Some(j) = g.get_mut(&id).filter(current) {
                 j.finished = Some(Instant::now());
                 j.status.processed = j.progress.load(Ordering::Relaxed);
                 match result {
-                    _ if cancelled => {
+                    // The server is stopping.
+                    _ if cancel.load(Ordering::Relaxed) => {
                         j.status.state = "cancelled".into();
                         j.status.phase = "cancelled".into();
                     }
@@ -603,6 +668,11 @@ impl Jobs {
             .is_some_and(|j| j.status.state == "scanning")
     }
 
+    /// Does the thread of a cancelled scan still wait, perhaps for a dead disk?
+    pub fn hangs(&self, id: i64) -> bool {
+        self.jobs().get(&id).is_some_and(Job::hangs)
+    }
+
     pub fn any_running(&self) -> bool {
         self.jobs().values().any(|j| j.status.state == "scanning")
     }
@@ -617,16 +687,25 @@ impl Jobs {
         })
     }
 
-    /// Drops what is known about scans of a deleted storage.
+    /// Drops what is known about scans of a storage that is deleted, or gets
+    /// another folder. One that has only just begun ends, too.
     pub fn forget(&self, id: i64) {
-        self.jobs().remove(&id);
+        if let Some(j) = self.jobs().remove(&id) {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
+    /// The scan is over at once: its thread may wait for a dead network disk
+    /// forever, and changes nothing should it wake up.
     pub fn cancel(&self, id: i64) -> bool {
-        let g = self.jobs();
-        match g.get(&id) {
+        let mut g = self.jobs();
+        match g.get_mut(&id) {
             Some(j) if j.status.state == "scanning" => {
                 j.cancel.store(true, Ordering::Relaxed);
+                j.finished = Some(Instant::now());
+                j.status.processed = j.progress.load(Ordering::Relaxed);
+                j.status.state = "cancelled".into();
+                j.status.phase = "cancelled".into();
                 true
             }
             _ => false,
@@ -761,18 +840,30 @@ mod tests {
         .unwrap();
         let settings = ScanSettings::default();
         let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
-        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p).unwrap();
+        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false).unwrap();
         assert_eq!(n.items, 6, "node_modules excluded by default");
         // A pre-cancelled rescan ingests nothing and sweeps nothing.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let yes = AtomicBool::new(true);
-        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p).is_err());
+        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p, false).is_err());
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Subfolder scan maps paths back and respects depth relative to root.
         std::fs::remove_file(root.join("A/deep/2.txt")).unwrap();
-        let n = run_scan(&db, 1, root.clone(), "A/", &settings, &no, &p).unwrap();
+        let n = run_scan(&db, 1, root.clone(), "A/", &settings, &no, &p, false).unwrap();
         assert_eq!(n.items, 2);
         assert_eq!(status(&db, "A/deep/2.txt"), "missing");
+        assert_eq!(status(&db, "B/3.txt"), "ok");
+        // A clock that was ahead during the last scan does not hide a deletion.
+        db.write_sync(|c| {
+            Ok(c.execute(
+                "UPDATE files SET last_scanned='2999-01-01T00:00:00.000000Z'",
+                [],
+            )?)
+        })
+        .unwrap();
+        std::fs::remove_file(root.join("A/1.txt")).unwrap();
+        run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false).unwrap();
+        assert_eq!(status(&db, "A/1.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Excluding a folder after it was indexed does not make it "missing".
         let no_b = ScanSettings {
@@ -780,7 +871,7 @@ mod tests {
             ..ScanSettings::default()
         };
         std::thread::sleep(std::time::Duration::from_millis(2));
-        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p).unwrap();
+        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p, false).unwrap();
         assert_eq!(status(&db, "B/3.txt"), "ok");
         assert_eq!(status(&db, "B/"), "ok");
         assert!(excluded_by(&no_b, "x/B/y.txt"));
@@ -796,6 +887,64 @@ mod tests {
             max_depth: Some(0),
             ..ScanSettings::default()
         };
-        assert!(run_scan(&db, 1, root.clone(), "A/deep/", &shallow, &no, &p).is_err());
+        assert!(run_scan(&db, 1, root.clone(), "A/deep/", &shallow, &no, &p, false).is_err());
+    }
+
+    /// A scan that waits (here for the database, elsewhere for a dead network
+    /// disk) is over as soon as it is cancelled, and changes nothing later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_scan_that_hangs_is_over() {
+        let (dir, db) = test_db();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        for (root, files) in [(&old, 0..1500), (&new, 2000..2001)] {
+            std::fs::create_dir(root).unwrap();
+            for i in files {
+                std::fs::write(root.join(i.to_string()), b"").unwrap();
+            }
+        }
+        db.write_sync(|c| {
+            Ok(c.execute(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r')",
+                [],
+            )?)
+        })
+        .unwrap();
+        let jobs = Jobs::default();
+        let start = |root: &std::path::PathBuf| {
+            jobs.start(db.clone(), 1, root.clone(), "".into(), Default::default())
+        };
+        let flag = db
+            .write_sync(|_| {
+                start(&old)?;
+                while jobs.status(1).processed < BATCH as i64 - 1 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let flag = jobs.jobs()[&1].cancel.clone();
+                assert!(jobs.cancel(1));
+                assert_eq!(jobs.status(1).state, "cancelled");
+                assert!(!jobs.is_running(1) && !jobs.any_running());
+                assert!(jobs.hangs(1) && jobs.gave_up_within(1, Duration::from_secs(60)));
+                assert!(!jobs.cancel(1), "there is nothing left to cancel");
+                // Its thread is still there, and must not get company...
+                assert!(start(&old).is_err());
+                // ...except when the storage gets another folder.
+                jobs.forget(1);
+                start(&new)?;
+                Ok(flag)
+            })
+            .unwrap();
+        while jobs.is_running(1) || Arc::strong_count(&flag) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs.status(1).state, "done");
+        assert!(!jobs.hangs(1));
+        let paths: Vec<String> = db
+            .read_sync(|c| {
+                let mut st = c.prepare("SELECT path FROM files")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(paths, ["2000"]);
     }
 }

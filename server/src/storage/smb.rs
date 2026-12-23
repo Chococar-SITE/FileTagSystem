@@ -3,6 +3,7 @@
 //! can, or else signed; nothing here writes to the share.
 
 use super::{clean_rel, in_order, Content, FileInfo, NameCache, Names, Provider, Remote};
+use crate::disk::answers;
 use crate::error::{Error, Result};
 use filetag_shared::paths::normalize_dir;
 use filetag_shared::SmbSettings;
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use smb2::client::connection::Connection;
 use smb2::client::stream::FileReader;
 use smb2::{ClientConfig, ErrorKind, ListOptions, SmbClient, Tree};
+use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
@@ -18,7 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
 
 /// For the TCP connection to one address.
 const CONNECT: Duration = Duration::from_secs(5);
@@ -30,8 +31,6 @@ const PAUSE: Duration = Duration::from_secs(10);
 /// The same after it refused the password: many of them block an address or an
 /// account that keeps trying.
 const REFUSED_PAUSE: Duration = Duration::from_secs(300);
-/// Calls in progress at once, per storage.
-const AT_ONCE: usize = 8;
 /// Entries of one folder. They are held in memory to be sorted.
 const MAX_ENTRIES: usize = 500_000;
 /// The most one read asks for.
@@ -40,6 +39,14 @@ const PIECE: usize = 1 << 20;
 const UNREACHABLE: &str = "the NAS cannot be reached";
 const REFUSED: &str = "the NAS refused the account or its password";
 const NO_FOLDER: &str = "the storage's folder is not available";
+
+/// One thing the NAS is asked for. It ends in time, whatever comes of it, so
+/// that a call always gets on (see [`crate::disk`]) and tells what is wrong.
+async fn step<T>(asked: impl Future<Output = T>) -> T {
+    let done = asked.await;
+    answers();
+    done
+}
 
 /// `storage_providers.config` → `"smb"`.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -147,9 +154,6 @@ pub struct Share {
     settings: SmbSettings,
     password: String,
     link: tokio::sync::Mutex<Link>,
-    slots: Arc<Semaphore>,
-    /// See [`super::Place::thumb_slots`].
-    pub thumb_slots: Arc<Semaphore>,
     names: Mutex<NameCache>,
     hasher: RandomState,
 }
@@ -172,16 +176,9 @@ impl Share {
             settings,
             password,
             link: Default::default(),
-            slots: Arc::new(Semaphore::new(AT_ONCE)),
-            thumb_slots: Arc::new(Semaphore::new(AT_ONCE / 2)),
             names: Default::default(),
             hasher: Default::default(),
         }
-    }
-
-    /// See [`Remote::slots`].
-    pub fn slots(&self) -> Arc<Semaphore> {
-        self.slots.clone()
     }
 
     async fn connect(&self) -> Result<Up, &'static str> {
@@ -251,7 +248,7 @@ impl Share {
 
     async fn up(&self) -> Result<Arc<Up>> {
         // The others wait here while one connects.
-        let mut link = self.link.lock().await;
+        let mut link = step(self.link.lock()).await;
         let alive = |up: &&Arc<Up>| {
             !up.lost.load(Ordering::Relaxed) && !up.client.connection().is_disconnected()
         };
@@ -264,7 +261,7 @@ impl Share {
                 return Err(Error::conflict(why));
             }
         }
-        let made = tokio::time::timeout(CONNECT + ANSWER, self.connect()).await;
+        let made = step(tokio::time::timeout(CONNECT + ANSWER, self.connect())).await;
         match made.unwrap_or(Err(UNREACHABLE)) {
             Ok(up) => {
                 let up = Arc::new(up);
@@ -324,8 +321,8 @@ impl Share {
 
     /// The item itself, not what a link leads to.
     async fn look(&self, up: &Up, at: &str) -> Result<(smb2::FileInfo, Option<u64>)> {
-        let found = up.tree.stat_with_identity(&mut up.conn(), at).await;
-        match found {
+        let mut conn = up.conn();
+        match step(up.tree.stat_with_identity(&mut conn, at)).await {
             // Some have no numbers and send zeros.
             Ok((info, id)) => Ok((info, id.map(|i| i.index_number).filter(|&i| i != 0))),
             Err(e) => Err(self.failed(up, e).await),
@@ -336,7 +333,8 @@ impl Share {
     /// not mention it, but this gives away those on the way (not one at the
     /// end). `None` if the NAS does not tell, as many do before SMB 3.1.1.
     async fn named(&self, up: &Up, at: &str) -> Result<Option<String>> {
-        match up.tree.resolve(&mut up.conn(), at).await {
+        let mut conn = up.conn();
+        match step(up.tree.resolve(&mut conn, at)).await {
             Ok(found) => Ok(Some(found.path)),
             Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
             Err(e) => Err(self.failed(up, e).await),
@@ -373,13 +371,13 @@ impl Share {
     ) -> Result<(Vec<smb2::DirectoryEntry>, Arc<Names>)> {
         let options = ListOptions::new().index_numbers(true);
         let reader = up.tree.open_directory_reader_with(up.conn(), at, options);
-        let mut reader = match reader.await {
+        let mut reader = match step(reader).await {
             Ok(reader) => reader,
             Err(e) => return Err(self.failed(up, e).await),
         };
         let mut out = Vec::new();
         loop {
-            match reader.next_batch().await {
+            match step(reader.next_batch()).await {
                 Ok(Some(batch)) => out.extend(batch),
                 Ok(None) => break,
                 Err(e) => return Err(self.failed(up, e).await),
@@ -495,7 +493,8 @@ impl Share {
         if found.info.is_directory {
             return Err(Error::IsDir);
         }
-        let reader = match up.tree.open_file_reader(up.conn(), &found.at).await {
+        let reader = up.tree.open_file_reader(up.conn(), &found.at);
+        let reader = match step(reader).await {
             Ok(reader) => reader,
             Err(e) => return Err(self.failed(up, e).await),
         };
@@ -584,7 +583,7 @@ impl Read for SmbFile {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let len = buf.len().min(PIECE);
         let got = self.rt.block_on(async {
-            match self.reader.read_at(self.at, len as u64).await {
+            match step(self.reader.read_at(self.at, len as u64)).await {
                 Ok(got) => Ok(got),
                 Err(e) => Err(self.share.failed(&self.up, e).await),
             }
@@ -609,11 +608,7 @@ impl Seek for SmbFile {
     }
 }
 
-impl Remote for SmbFile {
-    fn slots(&self) -> Arc<Semaphore> {
-        self.share.slots()
-    }
-}
+impl Remote for SmbFile {}
 
 #[cfg(test)]
 mod tests {

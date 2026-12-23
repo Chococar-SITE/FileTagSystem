@@ -46,7 +46,7 @@ pub fn ScanControl(
                                 });
                                 on_done.try_run(());
                             }
-                            "cancelled" => notice.ok("已取消掃描（已掃到的部分會保留）"),
+                            "cancelled" => notice.ok("已取消掃描（先前存下的部分會保留）"),
                             // It knows of no scan: the server was restarted.
                             "idle" => notice.err("伺服器重新啟動，掃描中斷了，請重新掃描"),
                             _ => notice.err(format!(

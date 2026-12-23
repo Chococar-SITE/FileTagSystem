@@ -1575,3 +1575,57 @@ async fn forgetting_a_folder_leaves_what_is_off_limits() {
     let r = a.post(&forget, below("Ruled/", false)).await;
     assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(2)));
 }
+
+/// Password checks wait in one queue. One client signing in again and again,
+/// even rightly, must not fill it.
+#[tokio::test]
+async fn one_client_cannot_fill_the_queue_for_signing_in() {
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let mut signed_in = Client::new(&env);
+    assert_eq!(
+        signed_in.login("admin", ADMIN_PASS).await.status,
+        StatusCode::OK
+    );
+    let mut tries = tokio::task::JoinSet::new();
+    let mut start = |uri: &'static str, body: serde_json::Value, ip: &'static str| {
+        let mut c = Client::new(&env);
+        c.cookies = signed_in.cookies.clone();
+        tries.spawn(async move {
+            let from = [("x-forwarded-for", ip)];
+            (ip, c.req(Method::POST, uri, Some(body), &from).await.status)
+        });
+    };
+    let right = json!({"username": "admin", "password": ADMIN_PASS});
+    for _ in 0..8 {
+        start("/api/auth/login", right.clone(), "10.0.0.1");
+    }
+    start("/api/auth/login", right, "10.0.0.2");
+    // The same queue.
+    let change = json!({"current": "wrong", "new": "password-1"});
+    for _ in 0..6 {
+        start("/api/auth/password", change.clone(), "10.0.0.3");
+    }
+    let done = tries.join_all().await;
+    let count = |ip, status| done.iter().filter(|d| **d == (ip, status)).count();
+    assert_eq!(count("10.0.0.1", StatusCode::OK), 5);
+    assert_eq!(count("10.0.0.1", StatusCode::TOO_MANY_REQUESTS), 3);
+    assert_eq!(count("10.0.0.2", StatusCode::OK), 1);
+    assert_eq!(count("10.0.0.3", StatusCode::TOO_MANY_REQUESTS), 1);
+}
+
+/// Anybody can send these, so the server keeps little of them in memory.
+#[tokio::test]
+async fn requests_for_signing_in_are_small() {
+    let env = setup();
+    let mut c = Client::new(&env);
+    let r = c.login("admin", &"x".repeat(17 << 10)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "too much at once");
+    // The others may be longer.
+    let mut a = admin(&env).await;
+    let body = json!({"name": "g", "description": "x".repeat(17 << 10)});
+    assert_eq!(
+        a.post("/api/groups", body).await.status,
+        StatusCode::CREATED
+    );
+}

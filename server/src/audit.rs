@@ -14,6 +14,10 @@ pub const LOGIN_LOCKED: &str = "login.locked";
 pub const TAG_APPLY: &str = "tag.apply";
 pub const TAG_REMOVE: &str = "tag.remove";
 pub const TAG_BATCH: &str = "tag.batch";
+/// What rules set in one scan, or when one was applied to everything known.
+pub const TAG_RULE: &str = "tag.rule";
+pub const TAG_RULE_CREATE: &str = "tag_rule.create";
+pub const TAG_RULE_DELETE: &str = "tag_rule.delete";
 pub const VALUE_DELETE: &str = "field_value.delete";
 pub const VALUE_MERGE: &str = "field_value.merge";
 pub const FIELD_TYPE_DELETE: &str = "field_type.delete";

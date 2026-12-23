@@ -6,6 +6,7 @@ pub mod smb;
 
 use crate::catalog::Source;
 use crate::crypto::KeyRing;
+use crate::disk::answers;
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
 use std::cell::RefCell;
@@ -17,7 +18,6 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::sync::Semaphore;
 
 /// A directory entry. `path` is root-relative, forward-slash, and directories
 /// end with `/` (§4.0).
@@ -125,12 +125,8 @@ pub enum Content {
 }
 
 /// An open file on another machine. Each read may wait for the network, so it
-/// belongs on a blocking thread.
-pub trait Remote: Read + Seek + Send {
-    /// To be held during work on this storage: that many calls may wait for it
-    /// at once, so that one which does not answer leaves threads for the rest.
-    fn slots(&self) -> Arc<Semaphore>;
-}
+/// belongs on a blocking thread (see [`crate::disk::Disk::run`]).
+pub trait Remote: Read + Seek + Send {}
 
 impl Read for Content {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -166,8 +162,9 @@ impl From<PathBuf> for Place {
 
 impl Place {
     /// Everything a provider does — even creating it — may wait for a disk or
-    /// the network, so use it on a blocking thread, and never while holding a
-    /// database connection: one hung mount would tie up the whole server.
+    /// the network, so use it on a blocking thread (see [`crate::disk`]), and
+    /// never while holding a database connection: one hung mount would tie up
+    /// the whole server.
     pub fn open(&self) -> Result<Box<dyn Provider>> {
         Ok(match self {
             Place::Local(root) => Box::new(LocalProvider::new(root)?),
@@ -175,23 +172,6 @@ impl Place {
                 share: share.clone(),
             }),
         })
-    }
-
-    /// See [`Remote::slots`].
-    pub fn slots(&self) -> Option<Arc<Semaphore>> {
-        match self {
-            Place::Local(_) => None,
-            Place::Smb(share) => Some(share.slots()),
-        }
-    }
-
-    /// For the pictures thumbnails are made of, if they come from another
-    /// machine: fewer than [`Place::slots`], to leave some for browsing.
-    pub fn thumb_slots(&self) -> Option<Arc<Semaphore>> {
-        match self {
-            Place::Local(_) => None,
-            Place::Smb(share) => Some(share.thumb_slots.clone()),
-        }
     }
 }
 
@@ -352,6 +332,7 @@ impl LocalProvider {
         if !self.root.is_dir() {
             return Err(Error::conflict("the storage's folder is not available"));
         }
+        answers();
         let mut at = Located {
             abs: self.root.clone(),
             canonical: self.real_root.clone(),
@@ -416,6 +397,7 @@ impl Names {
         tests::READ.set(tests::READ.get() + 1);
         let (mut plain, mut odd) = (HashSet::new(), Vec::new());
         for entry in std::fs::read_dir(dir)?.flatten() {
+            answers();
             match entry.file_name().into_string() {
                 Ok(name) => {
                     plain.insert(hasher.hash_one(name.as_str()));
@@ -791,6 +773,7 @@ impl Provider for LocalProvider {
         let mut full = at.canonical.clone();
         let mut denied = None;
         for entry in rd.flatten() {
+            answers();
             let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(e) => {
@@ -855,6 +838,7 @@ impl Provider for LocalProvider {
         let dir = self.locate(rel, &Seen::default())?;
         let entry = |e: std::io::Result<std::fs::DirEntry>| {
             let e = e?;
+            answers();
             let name = e.file_name();
             let kind = e.file_type().ok().filter(|_| name.to_str().is_some());
             let plain =

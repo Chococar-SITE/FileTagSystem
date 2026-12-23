@@ -25,9 +25,15 @@ pub enum Error {
     InvalidCredentials,
     #[error("too many attempts, try again later")]
     Locked,
+    /// The client has too much going on at once.
+    #[error("rate limit exceeded")]
+    Busy,
     /// Everything is being moved to another database (§2.4).
     #[error("{}", filetag_shared::MOVING)]
     Moving,
+    /// The disk of a storage hangs (see [`crate::disk`]).
+    #[error("{}", filetag_shared::NOT_ANSWERING)]
+    NotAnswering,
     #[error("path escapes root")]
     PathEscape,
     #[error("is a directory")]

@@ -14,8 +14,8 @@ use crate::db::Db;
 use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::{audit, auth};
-use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
 use filetag_shared::{
@@ -25,6 +25,7 @@ use filetag_shared::{
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::json;
 use sha2::Sha256;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::task::{spawn_blocking, JoinHandle};
@@ -160,6 +161,8 @@ impl Site {
         let api = Router::new()
             .route("/setup", post(set_up))
             .route("/setup/check", post(check_for_setup))
+            // As for signing in, with room for a certificate.
+            .layer(DefaultBodyLimit::max(64 << 10))
             .route("/health", get(super::health))
             .fallback(|| async { error_response(StatusCode::SERVICE_UNAVAILABLE, SETUP_REQUIRED) });
         let app = web::attach(Router::new().nest("/api", api), &self.cfg.web_dist);
@@ -292,7 +295,9 @@ pub async fn check(
 /// `POST /api/database/move`: starts moving; [`status`] tells how it goes.
 pub async fn start_move(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     p: Principal,
+    headers: HeaderMap,
     Json(req): Json<MoveRequest>,
 ) -> ApiResult<StatusCode> {
     super::admin::sys_admin(&state, &p).await?;
@@ -303,9 +308,10 @@ pub async fn start_move(
     if matches!(req.database, DatabaseChoice::Sqlite) && !state.db.is_postgres() {
         return Err(Error::conflict("that is the database in use").into());
     }
+    let ip = middleware::client_ip(&state.cfg, &headers, Some(peer));
     state
         .auth
-        .confirm_password(p.user_id, &req.password)
+        .confirm_password(p.user_id, &req.password, &ip)
         .await?;
     if state.jobs.any_running() {
         return Err(Error::conflict("a scan is running; cancel it first").into());

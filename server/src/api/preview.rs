@@ -6,6 +6,7 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
+use crate::disk::{answers, finished, Disk};
 use crate::error::Error;
 use crate::models::Action;
 use crate::storage::{open_permitted, Content, FileInfo, Remote};
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
+use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
 const THUMB_MAX_DIM: u32 = 256;
@@ -38,6 +40,7 @@ struct Metered<R> {
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
+        answers();
         match self.left.get().checked_sub(n as u64) {
             Some(rest) if rest > 0 => {
                 self.left.set(rest);
@@ -445,7 +448,10 @@ async fn raw_at(
             let file = tokio::fs::File::from_std(file).take_async(count);
             Body::from_stream(ReaderStream::with_capacity(file, piece))
         }
-        Content::Remote(file) => Body::from_stream(pieces(file, count, piece)),
+        Content::Remote(file) => {
+            let (_, disk) = state.place(sid).await?;
+            Body::from_stream(pieces(disk, file, count, piece))
+        }
     };
 
     let mut res = res
@@ -465,26 +471,27 @@ async fn raw_at(
 
 /// The next `left` bytes of a file on another machine.
 fn pieces(
+    disk: Arc<Disk>,
     file: Box<dyn Remote>,
     left: u64,
     piece: usize,
 ) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
-    futures_util::stream::try_unfold((file, left), move |(mut file, left)| async move {
+    futures_util::stream::try_unfold((disk, file, left), move |(disk, file, left)| async move {
         if left == 0 {
             return Ok(None);
         }
-        let slot = file.slots().acquire_owned().await;
-        let read = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+        let mut file = file;
+        let read = disk.run(move || {
             let mut buf = vec![0; left.min(piece as u64) as usize];
             let n = file.read(&mut buf)?;
             if n == 0 {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
+                return Err(Error::internal("the file ended early"));
             }
             buf.truncate(n);
-            Ok((Bytes::from(buf), (file, left - n as u64)))
+            Ok((Bytes::from(buf), file, left - n as u64))
         });
-        read.await.map_err(std::io::Error::other)?.map(Some)
+        let (bytes, file, left) = read.await.map_err(std::io::Error::other)?;
+        Ok(Some((bytes, (disk, file, left))))
     })
 }
 
@@ -672,6 +679,7 @@ async fn archive_at(
                     is_dir: e.is_dir(),
                 });
             }
+            finished();
             for (e, name) in out.iter_mut().zip(crate::text::decode_names(names)) {
                 e.name.reserve(name.len());
                 let parts = name.split(['/', '\\']);
@@ -790,44 +798,40 @@ async fn thumb_for(
         return Ok(thumb_response(etag, data));
     }
     let rules = state.resolver(p, sid).await?;
-    // One slot for the picture in memory. Another machine may not answer, and
-    // the other storages must not wait for that: its pictures have slots of
-    // their own, and take one of those for all only to be decoded.
-    let own = state.place(sid).await?.thumb_slots();
-    let remote = own.is_some();
-    let slot = own.unwrap_or(state.thumb_slots.clone()).acquire_owned();
-    let slot = slot.await.map_err(Error::internal)?;
-    let (buf, unchanged, slot) = state
+    let (_, disk) = state.place(sid).await?;
+    let size = (source.size.max(0) as u64).min(THUMB_INPUT_LIMIT);
+    let picture = disk.picture(size).await?;
+    let (buf, same, picture) = state
         .files(sid, move |prov| {
             let may = |fi: &_| rules.check_item(fi, Action::Read);
             let (file, fi) = open_permitted(prov, &source.path, may)?;
-            let mut buf = Vec::new();
-            file.take(THUMB_INPUT_LIMIT).read_to_end(&mut buf)?;
-            Ok((buf, fi == source, slot))
+            let mut buf = Vec::with_capacity(size as usize);
+            let mut file = file.take(size);
+            while file.by_ref().take(1 << 20).read_to_end(&mut buf)? > 0 {
+                answers();
+            }
+            Ok((buf, fi == source, picture))
         })
         .await?;
-    let decoding = match remote {
-        true => {
-            let slot = state.thumb_slots.clone().acquire_owned().await;
-            Some(slot.map_err(Error::internal)?)
-        }
-        false => None,
-    };
+    // Not before: a disk that hangs must not hold up the pictures of others.
+    let slot = state.thumb_slots.clone().acquire_owned().await;
+    let slot = slot.map_err(Error::internal)?;
     let thumb = tokio::task::spawn_blocking(move || {
         // Held until the work is done, also if the viewer has gone.
-        let _slots = (slot, decoding);
+        let _held = (picture, slot);
         // Somebody may have asked for the same one meanwhile.
         if let Ok(data) = std::fs::read(&cache) {
             return Ok(data);
         }
         let thumb = crate::thumbnail::generate(&buf, THUMB_MAX_DIM).map_err(|_| Error::NotFound)?;
         // Not another picture that has taken its place just now.
-        if unchanged {
+        if same {
             keep(&cache, &thumb);
         }
         Ok::<_, Error>(thumb)
-    });
-    let thumb = thumb.await.map_err(Error::internal)??;
+    })
+    .await
+    .map_err(Error::internal)??;
     Ok(thumb_response(etag, thumb))
 }
 

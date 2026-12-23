@@ -109,7 +109,10 @@ impl Nas {
 
 /// The NAS has the test library and a few more items; it is storage `id`.
 async fn with_nas() -> (Env, Client, Nas, i64) {
-    let env = setup();
+    with_nas_in(setup()).await
+}
+
+async fn with_nas_in(env: Env) -> (Env, Client, Nas, i64) {
     let root = PathBuf::from(&env.root);
     std::fs::create_dir_all(root.join("Secret")).unwrap();
     std::fs::write(root.join("Secret/plan.txt"), b"hidden").unwrap();
@@ -187,6 +190,47 @@ async fn used_like_a_local_one() {
     std::fs::remove_dir_all(format!("{}/GameB", env.root)).unwrap();
     assert_eq!(scan(&mut a, id).await["state"], "done");
     assert_eq!(missing(&mut a, id).await, 2);
+
+    // An empty share is one whose disk is gone: nothing more is missing, and
+    // what is stays remembered.
+    for item in std::fs::read_dir(&env.root).unwrap() {
+        std::fs::remove_dir_all(item.unwrap().path()).unwrap();
+    }
+    let s = scan(&mut a, id).await;
+    let why = "the storage folder is empty; nothing was marked missing";
+    assert_eq!((&s["state"], &s["error"]), (&json!("error"), &json!(why)));
+    assert_eq!(missing(&mut a, id).await, 2);
+    let r = a.get(&format!("/api/storages/{id}/missing")).await.json();
+    let folder = &r["items"].as_array().unwrap()[0]["file"];
+    assert_eq!(folder["path"], "GameB/");
+    let forget = json!({"ids": [folder["id"]], "below": true});
+    let url = format!("/api/storages/{id}/missing/forget");
+    let r = a.post(&url, forget).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.json());
+    nas.stop().await;
+}
+
+/// Work on many items takes its time; the NAS answers all the while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_nas_does_not_hang() {
+    let disks = filetag_server::disk::Disks::new(Duration::from_secs(1));
+    let env = setup_state(|_| {}, |s| s.disks = std::sync::Arc::new(disks));
+    let (env, mut a, nas, id) = with_nas_in(env).await;
+    let st = env.state.clone();
+    let long = tokio::spawn(async move {
+        let looks = st.files(id, |prov| {
+            for _ in 0..12 {
+                std::thread::sleep(Duration::from_millis(200));
+                prov.stat("GameA/readme.txt")?;
+            }
+            Ok(())
+        });
+        looks.await.is_ok()
+    });
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let r = a.get(&format!("/api/files?storage_id={id}")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(long.await.unwrap());
     nas.stop().await;
 }
 
@@ -439,7 +483,7 @@ async fn a_nas_that_is_off_or_hangs() {
     drop(silent);
     let r = a.post(&format!("/api/storages/{id}/scan"), json!({})).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
-    let place = env.state.place(id).await.ok().unwrap();
+    let place = env.state.place(id).await.ok().unwrap().0;
     let start = env
         .state
         .jobs

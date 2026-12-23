@@ -109,7 +109,7 @@ async fn large_changes_take_few_statements() {
                    SELECT {sid}, 'Gone/' || i || '/', TRUE, 'missing' FROM generate_series(1,{ITEMS}) AS i;
                  INSERT INTO files(storage_id,path,is_dir,path_status)
                    SELECT {sid}, 'Gone/' || i || '/x', FALSE, 'missing' FROM generate_series(1,{ITEMS}) AS i;
-                 INSERT INTO file_fields SELECT id, 2, 2 FROM files WHERE storage_id={sid};"
+                 INSERT INTO file_fields(file_id,field_type_id,field_value_id) SELECT id, 2, 2 FROM files WHERE storage_id={sid};"
             ))?)
         })
         .unwrap();

@@ -8,6 +8,7 @@ mod extract;
 mod files;
 mod middleware;
 mod preview;
+mod rules;
 mod site;
 mod storages;
 mod tags;
@@ -21,6 +22,7 @@ use crate::auth::{Auth, OAuthProvider};
 use crate::config::Config;
 use crate::crypto::KeyRing;
 use crate::db::Db;
+use crate::disk::{Disk, Disks};
 use crate::error::{Error, Result};
 use crate::ingest::Jobs;
 use crate::models::{Action, PermSet, Permission, PrincipalType, ResourceType};
@@ -44,9 +46,11 @@ pub struct AppState {
     /// Caps concurrent thumbnail decodes: each may allocate a few hundred MiB
     /// (pixel-limited), so unbounded parallelism is a memory-exhaustion lever.
     pub thumb_slots: Arc<tokio::sync::Semaphore>,
-    /// Caps concurrent work on storages. File calls may hang (a dead network
+    /// Caps concurrent work on each storage. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
-    pub io_slots: Arc<tokio::sync::Semaphore>,
+    pub disks: Arc<Disks>,
+    /// Going through everything known for a tagging rule: one at a time.
+    rule_slot: Arc<tokio::sync::Semaphore>,
     /// See [`AppState::transcoder`].
     transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
@@ -98,45 +102,38 @@ impl AppState {
         }
         Ok(AppState {
             site: None,
+            jobs: Jobs::new(cfg.require_admin_2fa),
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),
-            jobs: Jobs::default(),
             shares,
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
-            io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            disks: Arc::new(Disks::new(crate::disk::PATIENCE)),
+            rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             transcoder: Arc::default(),
         })
     }
 
-    pub async fn place(&self, sid: i64) -> ApiResult<Place> {
+    /// Where storage `sid` is, and the disk that is.
+    pub async fn place(&self, sid: i64) -> ApiResult<(Place, Arc<Disk>)> {
         let source = self.db.read(move |c| crate::catalog::get_source(c, sid));
-        Ok(self.shares.place(sid, &source.await?)?)
+        let source = source.await?;
+        let disk = self.disks.at(&source.root_path);
+        Ok((self.shares.place(sid, &source)?, disk))
     }
 
     /// Runs file work on storage `sid` on a blocking thread, holding no
-    /// database connection (see [`Place::open`]).
+    /// database connection (see [`Place::open`]). Fails while the disk of that
+    /// storage hangs (see [`crate::disk`]).
     pub async fn files<T, F>(&self, sid: i64, f: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&dyn Provider) -> Result<T> + Send + 'static,
     {
-        let place = self.place(sid).await?;
-        // Its own first: waiting for a slow storage must not keep one of those
-        // that all storages share.
-        let own = match place.slots() {
-            Some(slots) => Some(slots.acquire_owned().await),
-            None => None,
-        };
-        let slot = self.io_slots.clone().acquire_owned().await;
-        Ok(tokio::task::spawn_blocking(move || {
-            let _slots = (own, slot); // held until the call really returns
-            f(place.open()?.as_ref())
-        })
-        .await
-        .map_err(Error::internal)??)
+        let (place, disk) = self.place(sid).await?;
+        Ok(disk.run(move || f(place.open()?.as_ref())).await?)
     }
 
     /// What converts videos on this machine, if anything can. The first call
@@ -255,6 +252,9 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/providers", get(auth::providers))
         .route("/auth/oauth/{provider}", get(auth::oauth_start))
         .route("/auth/oauth/{provider}/callback", get(auth::oauth_callback))
+        // For the routes above: anybody can send these, and what has come of
+        // an unfinished one is kept in memory.
+        .layer(DefaultBodyLimit::max(16 << 10))
         // storages
         .route("/storages", get(storages::list).post(storages::create))
         .route(
@@ -335,6 +335,10 @@ pub fn router(state: AppState) -> Router {
             "/tags/batch",
             post(files::batch).layer(DefaultBodyLimit::max(2 << 20)),
         )
+        .route("/tag-rules", get(rules::list).post(rules::create))
+        .route("/tag-rules/preview", post(rules::preview))
+        .route("/tag-rules/{id}", delete(rules::remove))
+        .route("/tag-rules/{id}/apply", post(rules::apply))
         // search
         .route("/search", get(tags::search))
         .route("/search/facets", get(tags::facets))

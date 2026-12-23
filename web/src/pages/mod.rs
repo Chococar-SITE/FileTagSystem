@@ -4,6 +4,7 @@ mod browser;
 mod database;
 mod login;
 mod missing;
+mod rules;
 mod search;
 mod setup;
 mod tags;
