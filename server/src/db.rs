@@ -66,11 +66,20 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0009_indexes.sql",
         include_str!("db/migrations/0009_indexes.sql"),
     ),
+    (
+        10,
+        "0010_passkeys.sql",
+        include_str!("db/migrations/0010_passkeys.sql"),
+    ),
 ];
 
 /// The versions after [`PG_FIRST`], for PostgreSQL. Numbers and meaning are the
 /// same as in `MIGRATIONS`.
-const PG_MIGRATIONS: &[(i64, &str, &str)] = &[];
+const PG_MIGRATIONS: &[(i64, &str, &str)] = &[(
+    10,
+    "0010_passkeys.sql",
+    include_str!("db/postgres/0010_passkeys.sql"),
+)];
 
 /// PostgreSQL starts here, not with version 1.
 const PG_FIRST: (i64, &str, &str) = (
