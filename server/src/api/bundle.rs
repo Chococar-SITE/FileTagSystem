@@ -175,6 +175,8 @@ pub async fn send(
         Entry::Occupied(e) if e.get().place.0 == p.user_id => e.remove(),
         _ => return Err(Error::NotFound.into()),
     };
+    // If this is another storage by now, `load` below will tell.
+    let (at, disk) = state.place(job.storage.id).await?;
     let name = content_disposition("attachment", &job.name);
     let (tx, mut rx) = mpsc::channel(2);
     let out = Pipe {
@@ -187,9 +189,8 @@ pub async fn send(
         let (sid, storage) = (job.storage.id, job.storage);
         // Not `state.files`: a reader may take hours, and none of the places
         // for all that others do on this disk.
-        let disk = state.disks.at(&storage.root_path);
         let made = disk.run_beside(move || {
-            let prov = look(|| catalog::provider(&storage))?;
+            let prov = look(|| at.open())?;
             let load = || -> Result<_> {
                 // One that was moved away from hears of no change any more.
                 db.must_be_open()?;

@@ -2004,6 +2004,73 @@ fn storage_settings_survive_a_scan() {
     assert_eq!(ui.text_of("document.querySelector('form input').value"), "");
 }
 
+/// A share of a NAS is added, looked at and changed, also on a phone. What
+/// goes wrong is said in the form, which stays as it is.
+#[test]
+fn storage_on_a_nas() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    // The server refuses to look for a NAS on its own loopback address.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").expect("no network");
+    let host = probe.local_addr().unwrap().ip();
+    let folder = smb_server::LocalFsBackend::new(&server.library).unwrap();
+    let share = smb_server::Share::new("media", folder).user("tags", smb_server::Access::Read);
+    let nas = smb_server::SmbServer::builder()
+        .listen((host, 0).into())
+        .user("tags", "nas-pass")
+        .share(share)
+        .build()
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let port = runtime.block_on(nas.bind()).unwrap().port();
+    runtime.spawn(nas.serve());
+
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 360, "height": 740, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/admin?tab=storages");
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.answer("名稱", "NAS 影片");
+    ui.click_text("label", "NAS 的網路分享");
+    for (label, value) in [
+        ("NAS 的位址", "127.0.0.1"),
+        ("連接埠", &port.to_string()),
+        ("分享的名稱", "media"),
+        ("NAS 的帳號", "tags"),
+        ("密碼", "nas-pass"),
+    ] {
+        ui.answer(label, value);
+    }
+    ui.click_text("button", "新增並掃描");
+    ui.see("不能使用這個位址");
+    let fits = "String(document.documentElement.scrollWidth <= innerWidth)";
+    assert_eq!(ui.text_of(fits), "true");
+    ui.answer("NAS 的位址", &host.to_string());
+    ui.click_text("button", "新增並掃描");
+    ui.xpath("//h2[contains(., 'NAS 影片')]");
+    ui.wait_count("form", 0);
+    ui.see(&format!("smb://{host}:{port}/media"));
+
+    // The password is not shown again, and does not have to be typed again.
+    ui.card_button("NAS 影片", "設定").click().unwrap();
+    let typed =
+        "[...document.querySelectorAll('form label.grow > input')].map(e => e.value).join()";
+    ui.wait_text(typed, &format!("{host},media,,tags,,"));
+    ui.answer("分享裡的資料夾", "作品A");
+    ui.card_button("NAS 影片", "儲存").click().unwrap();
+    ui.see(&format!("smb://{host}:{port}/media/作品A"));
+    ui.click_text("a", "瀏覽");
+    ui.see("readme.txt");
+}
+
 /// Clearing one missing item keeps the path being typed for another.
 #[test]
 fn missing_items_keep_input() {
