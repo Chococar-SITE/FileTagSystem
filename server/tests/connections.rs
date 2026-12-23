@@ -1,29 +1,42 @@
 //! Real connections, some of which never get to the point (`serve.rs`).
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::ConnectInfo;
+use axum::http::header::CONTENT_LENGTH;
 use axum::routing::{get, post};
 use axum::Router;
 use filetag_server::serve::{serve, Limits};
+use futures_util::{stream, StreamExt};
+use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 const SHORT: Duration = Duration::from_millis(600);
 const LONG: Duration = Duration::from_secs(60);
-const BIG: usize = 30 << 20;
+const PART: usize = 64 << 10;
+const PARTS: usize = 480;
 
 struct Server {
     addr: SocketAddr,
     stop: oneshot::Sender<()>,
     ended: JoinHandle<()>,
+    /// How many parts of `/big` the server has taken so far.
+    taken: Arc<AtomicUsize>,
+    /// Lets `/held` give the last part of its answer.
+    last: Arc<Notify>,
 }
 
 async fn start(head: Duration, body: Duration, connections: usize) -> Server {
+    let taken = Arc::new(AtomicUsize::new(0));
+    let last = Arc::new(Notify::new());
+    let (count, held) = (taken.clone(), last.clone());
     let app = Router::new()
         .route(
             "/who",
@@ -33,7 +46,30 @@ async fn start(head: Duration, body: Duration, connections: usize) -> Server {
             "/count",
             post(|b: Bytes| async move { b.len().to_string() }),
         )
-        .route("/big", get(|| async { vec![b'x'; BIG] }));
+        // In parts: Windows takes a single one as a whole, whatever its size.
+        .route(
+            "/big",
+            get(|| async move {
+                let part = Bytes::from(vec![b'x'; PART]);
+                let parts = stream::iter(0..PARTS).map(move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, Infallible>(part.clone())
+                });
+                let length = (PART * PARTS).to_string();
+                ([(CONTENT_LENGTH, length)], Body::from_stream(parts))
+            }),
+        )
+        .route(
+            "/held",
+            get(|| async move {
+                let first = stream::iter([Ok::<_, Infallible>("first")]);
+                let parts = first.chain(stream::once(async move {
+                    held.notified().await;
+                    Ok("last")
+                }));
+                ([(CONTENT_LENGTH, "9")], Body::from_stream(parts))
+            }),
+        );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let limits = Limits {
@@ -45,7 +81,13 @@ async fn start(head: Duration, body: Duration, connections: usize) -> Server {
     let ended = tokio::spawn(serve(listener, app, limits, async {
         let _ = stopped.await;
     }));
-    Server { addr, stop, ended }
+    Server {
+        addr,
+        stop,
+        ended,
+        taken,
+        last,
+    }
 }
 
 impl Server {
@@ -114,9 +156,11 @@ async fn an_answer_may_take_any_time() {
     let server = start(SHORT, SHORT, 100).await;
     let mut paused = server.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n").await;
     sleep(SHORT * 3).await;
+    // The server still has some of it, so it has waited for the client.
+    assert!(server.taken.load(Ordering::SeqCst) < PARTS);
     // Closed only as it should be: for want of a next request.
     let said = rest(&mut paused).await;
-    assert_eq!(said.split_once("\r\n\r\n").unwrap().1.len(), BIG);
+    assert_eq!(said.split_once("\r\n\r\n").unwrap().1.len(), PART * PARTS);
 }
 
 #[tokio::test]
@@ -156,15 +200,19 @@ async fn stopping_lets_answers_finish() {
     let server = start(LONG, LONG, 100).await;
     let mut idle = server.send(WHO).await;
     answer(&mut idle).await;
-    let mut busy = server.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n").await;
-    let mut first = [0; 12];
-    busy.read_exact(&mut first).await.unwrap();
+    let mut busy = server.send("GET /held HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let mut said = String::new();
+    while !said.ends_with("\r\n\r\nfirst") {
+        let more = answer(&mut busy).await;
+        assert!(!more.is_empty(), "closed after {said}");
+        said += &more;
+    }
     server.stop.send(()).unwrap();
     assert_eq!(rest(&mut idle).await, "");
+    assert!(TcpStream::connect(server.addr).await.is_err());
     assert!(!server.ended.is_finished());
-    let said = rest(&mut busy).await;
-    assert_eq!(said.split_once("\r\n\r\n").unwrap().1.len(), BIG);
+    server.last.notify_one();
+    assert_eq!(rest(&mut busy).await, "last");
     let ended = timeout(Duration::from_secs(20), server.ended).await;
     ended.expect("ends").unwrap();
-    assert!(TcpStream::connect(server.addr).await.is_err());
 }
