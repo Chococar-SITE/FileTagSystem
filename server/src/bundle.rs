@@ -73,9 +73,9 @@ pub fn pack(
         let may_read = |fi: &FileInfo| rules.check_item(fi, Action::Read);
         if !item.is_dir {
             match look(|| open_permitted(prov, &item.path, may_read)) {
-                Ok((mut file, fi)) => {
+                Ok((file, fi)) => {
                     let size = fi.size.max(0) as u64;
-                    if !zip.file(&place, fi.modified, &mut file, size)? {
+                    if !zip.file(&place, fi.modified, file, size)? {
                         missed.add(&place, "讀取中斷，內容不完整");
                     }
                 }
@@ -108,7 +108,7 @@ pub fn pack(
     }
     if let Some(text) = missed.text() {
         let now = Some(OffsetDateTime::now_utc());
-        zip.file(&note, now, &mut text.as_bytes(), text.len() as u64)?;
+        zip.file(&note, now, text.as_bytes(), text.len() as u64)?;
     }
     zip.finish()
 }
@@ -236,6 +236,19 @@ impl<W: Write> Zip<W> {
     /// Adds the first `size` bytes of `data`: what is appended meanwhile might
     /// never end. Were they all there?
     fn file(
+        &mut self,
+        name: &str,
+        modified: Option<OffsetDateTime>,
+        mut data: impl Read,
+        size: u64,
+    ) -> io::Result<bool> {
+        let whole = self.copy(name, modified, &mut data, size);
+        // A network disk may hang here as well.
+        look(|| drop(data));
+        whole
+    }
+
+    fn copy(
         &mut self,
         name: &str,
         modified: Option<OffsetDateTime>,
@@ -402,7 +415,11 @@ impl<'a> Entry<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::Disks;
     use std::io::{Seek, SeekFrom};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+    use tokio::time::timeout;
 
     fn archive(at: u64, fill: impl FnOnce(&mut Zip<&mut std::fs::File>)) -> std::fs::File {
         let mut file = tempfile::tempfile().unwrap();
@@ -419,12 +436,12 @@ mod tests {
         // As if so much had been written before, and with a file that was so
         // large when it was opened.
         let file = archive(5 << 30, |zip| {
-            let whole = zip.file("large", None, &mut &b"cut short"[..], 5 << 30);
+            let whole = zip.file("large", None, &b"cut short"[..], 5 << 30);
             assert!(!whole.unwrap());
             for i in 0..70_000 {
                 zip.folder(&format!("資料夾{i}/"), None).unwrap();
             }
-            assert!(zip.file("last", None, &mut &b"all"[..], 3).unwrap());
+            assert!(zip.file("last", None, &b"all"[..], 3).unwrap());
         });
         let mut zip = zip::ZipArchive::new(io::BufReader::new(file)).unwrap();
         assert_eq!(zip.len(), 70_002);
@@ -439,6 +456,60 @@ mod tests {
                 .read_to_string(&mut text)
                 .unwrap();
             assert_eq!(text, content);
+        }
+    }
+
+    /// A file on a disk that stops answering, until its sender is dropped.
+    struct Stuck {
+        reading: bool,
+        dead: Receiver<()>,
+    }
+
+    impl Read for Stuck {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.reading {
+                let _ = self.dead.recv();
+            }
+            Ok(buf.len())
+        }
+    }
+
+    impl Drop for Stuck {
+        fn drop(&mut self) {
+            let _ = self.dead.recv();
+        }
+    }
+
+    /// Somebody who takes only so much, and then is gone.
+    struct Leaves(usize);
+
+    impl Write for Leaves {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = (self.0.checked_sub(data.len())).ok_or(ErrorKind::BrokenPipe)?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Reading a file and closing it are looks at the disk, also when nobody
+    /// takes the archive any more.
+    #[tokio::test]
+    async fn a_file_that_hangs() {
+        let disk = Disks::new(Duration::from_millis(300)).at("");
+        for (reading, takes) in [(true, 1 << 20), (false, 1 << 20), (false, 1000), (false, 0)] {
+            let (release, dead) = channel();
+            let file = Stuck { reading, dead };
+            let packed = disk.run_beside(move || {
+                let mut zip = Zip::new(Leaves(takes), UtcOffset::UTC);
+                Ok(zip.file("x", None, file, 100_000)?)
+            });
+            let packed = timeout(Duration::from_secs(5), packed).await;
+            drop(release);
+            let hangs = matches!(packed, Ok(Err(Error::NotAnswering)));
+            assert!(hangs, "reading: {reading}, takes: {takes}, {packed:?}");
         }
     }
 

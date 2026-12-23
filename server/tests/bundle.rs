@@ -385,8 +385,14 @@ async fn a_slow_reader_holds_up_nobody() {
             st.files(sid, hang).await.is_ok()
         });
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(there.load(Ordering::Relaxed), 16);
+    // Each has to ask the database first.
+    let all_there = async {
+        while there.load(Ordering::Relaxed) < 16 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let all_there = tokio::time::timeout(Duration::from_secs(10), all_there).await;
+    assert!(all_there.is_ok(), "only {there:?}");
     while let Some(frame) = body.frame().await {
         archive.extend(frame.unwrap().into_data().unwrap());
         tokio::time::sleep(Duration::from_millis(150)).await;

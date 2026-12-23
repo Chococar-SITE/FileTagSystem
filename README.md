@@ -193,6 +193,7 @@ location / {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_buffering off;            # 影片串流
+    proxy_http_version 1.1;         # 用 1.0 時,中斷的 ZIP 下載看起來像已完成 / with 1.0, a broken-off ZIP looks complete
 }
 ```
 
