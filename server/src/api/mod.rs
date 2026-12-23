@@ -8,6 +8,7 @@ mod extract;
 mod files;
 mod middleware;
 mod preview;
+mod rules;
 mod site;
 mod storages;
 mod tags;
@@ -46,6 +47,8 @@ pub struct AppState {
     /// Caps concurrent work on storages. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub io_slots: Arc<tokio::sync::Semaphore>,
+    /// Going through everything known for a tagging rule: one at a time.
+    rule_slot: Arc<tokio::sync::Semaphore>,
     /// See [`AppState::transcoder`].
     transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
@@ -96,14 +99,15 @@ impl AppState {
         }
         Ok(AppState {
             site: None,
+            jobs: Jobs::new(cfg.require_admin_2fa),
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),
-            jobs: Jobs::default(),
             thumb_slots: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
             )),
             io_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             transcoder: Arc::default(),
         })
     }
@@ -324,6 +328,10 @@ pub fn router(state: AppState) -> Router {
             "/tags/batch",
             post(files::batch).layer(DefaultBodyLimit::max(2 << 20)),
         )
+        .route("/tag-rules", get(rules::list).post(rules::create))
+        .route("/tag-rules/preview", post(rules::preview))
+        .route("/tag-rules/{id}", delete(rules::remove))
+        .route("/tag-rules/{id}/apply", post(rules::apply))
         // search
         .route("/search", get(tags::search))
         .route("/search/facets", get(tags::facets))

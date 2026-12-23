@@ -121,17 +121,21 @@ pub fn batch(
     Ok(ids)
 }
 
-struct AppliedRow {
-    ft: i64,
+pub(super) struct AppliedRow {
+    pub(super) ft: i64,
     ft_name: String,
-    value_id: i64,
+    pub(super) value_id: i64,
     value: String,
     value_path: String,
-    src_path: String,
+    pub(super) src_path: String,
 }
 
 /// All applications on any of `paths` in one storage (one query, chunked).
-fn applied_on(c: &Connection, storage_id: i64, paths: &[&str]) -> Result<Vec<AppliedRow>> {
+pub(super) fn applied_on(
+    c: &Connection,
+    storage_id: i64,
+    paths: &[&str],
+) -> Result<Vec<AppliedRow>> {
     let mut out = Vec::new();
     for chunk in paths.chunks(500) {
         if chunk.is_empty() {

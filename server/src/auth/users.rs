@@ -2,6 +2,7 @@ use super::hash_password;
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::models::{Group, PrincipalType};
+use crate::perm::Resolver;
 use filetag_shared::User;
 use rusqlite::OptionalExtension;
 
@@ -12,6 +13,36 @@ fn user_from_row(r: &Row) -> rusqlite::Result<User> {
         email: r.get(2)?,
         is_active: r.get(3)?,
     })
+}
+
+/// Somebody whose rights count, such as the caller, plus group memberships (§6.3.1).
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub user_id: i64,
+    pub groups: Vec<i64>,
+    /// `REQUIRE_ADMIN_2FA` is on and the account has no 2FA.
+    pub needs_2fa: bool,
+}
+
+impl Principal {
+    pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> Result<Self> {
+        Ok(Principal {
+            user_id,
+            groups: user_group_ids(c, user_id)?,
+            needs_2fa: require_2fa && !super::Auth::has_2fa(c, user_id)?,
+        })
+    }
+
+    /// The rules that count for them on one storage. All checks go through
+    /// here, or an admin without the 2FA they need would keep some rights.
+    pub fn rules(&self, c: &Connection, storage: i64) -> Result<Resolver> {
+        let rules = Resolver::load(c, self.user_id, &self.groups, storage)?;
+        Ok(if self.needs_2fa {
+            rules.without_admin()
+        } else {
+            rules
+        })
+    }
 }
 
 /// Longest accepted user name; also bounds what a login attempt may send.

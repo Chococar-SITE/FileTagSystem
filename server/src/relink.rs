@@ -530,6 +530,14 @@ pub fn relink(
         merge(c, &old.path, &target.path, &merged, &stay)?;
     }
     rename(c, &old.path, &target.path, &renamed)?;
+    // Rules for the folder, or one below it, go along.
+    if old.is_dir {
+        c.execute(
+            "UPDATE tag_rules SET folder=?1 || substr(folder, length(?2) + 1)
+             WHERE storage_id=?3 AND substr(folder, 1, length(?2)) = ?2",
+            params![target.path, old.path, old.storage_id],
+        )?;
+    }
     // The item itself was just seen there; what is below it is looked for later.
     c.execute(
         "UPDATE files SET path_status='ok' WHERE storage_id=? AND path=?",
@@ -575,11 +583,19 @@ fn merge(c: &Connection, old: &str, new: &str, merged: &[i64], stay: &[i64]) -> 
     const PAIRS: &str = "files f JOIN files t
         ON t.storage_id=f.storage_id AND t.path=?1 || substr(f.path, length(?2) + 1)";
     let gone = id_list(merged);
+    // A scan found the new place first, so rules may have been at work there.
+    // They do not know what was remembered about these items, or taken off them.
+    c.execute(
+        "DELETE FROM file_fields WHERE by_rule AND file_id IN (SELECT value FROM json_each(?))
+           AND field_type_id IN (SELECT field_type_id FROM file_fields
+                                 WHERE file_id IN (SELECT value FROM json_each(?)))",
+        [&id_list(stay), &gone],
+    )?;
     // Multi-value fields: add; single-value: keep the target's own value.
     c.execute(
         &format!(
-            "INSERT INTO file_fields(file_id, field_type_id, field_value_id)
-             SELECT t.id, ff.field_type_id, ff.field_value_id FROM {PAIRS}
+            "INSERT INTO file_fields(file_id, field_type_id, field_value_id, by_rule)
+             SELECT t.id, ff.field_type_id, ff.field_value_id, ff.by_rule FROM {PAIRS}
              JOIN file_fields ff ON ff.file_id=f.id
              JOIN field_types ft ON ft.id=ff.field_type_id
              WHERE f.id IN (SELECT value FROM json_each(?))
@@ -687,7 +703,7 @@ mod tests {
                  INSERT INTO files(id,storage_id,path,is_dir,path_status) VALUES
                    (10,1,'Old/',TRUE,'missing'),(11,1,'Old/a.png',FALSE,'missing'),(12,1,'Old/sub/',TRUE,'missing'),
                    (20,1,'New/',TRUE,'ok'),(21,1,'New/a.png',FALSE,'ok'),(30,1,'Other/',TRUE,'ok');
-                 INSERT INTO file_fields VALUES (10,1,1),(10,2,3),(11,2,4),(20,1,2);
+                 INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (10,1,1),(10,2,3),(11,2,4),(20,1,2);
                  INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES ('user',5,'file',10,TRUE);
                  UPDATE files SET thumbnail_path='file:11' WHERE id=30;",
             )?;
@@ -735,7 +751,7 @@ mod tests {
                    (10,1,'A/B/',TRUE,'missing'),(11,1,'A/B/B/',TRUE,'missing'),(12,1,'A/B/B/B/',TRUE,'missing'),
                    (13,1,'A/B/B/x.png',FALSE,'missing'),(14,1,'A/B/y.png',FALSE,'missing'),
                    (20,1,'A/',TRUE,'ok'),(21,1,'A/y.png',FALSE,'ok'),(22,1,'A/C/',TRUE,'ok');
-                 INSERT INTO file_fields VALUES (10,1,1),(11,1,1),(14,1,1),(14,2,3),(21,1,2),(21,2,3),(21,2,4),(13,2,4);
+                 INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (10,1,1),(11,1,1),(14,1,1),(14,2,3),(21,1,2),(21,2,3),(21,2,4),(13,2,4);
                  INSERT INTO permissions(principal_type,principal_id,resource_type,resource_id,can_read) VALUES
                    ('user',1,'file',10,TRUE),('user',2,'file',14,TRUE),('user',3,'file',11,TRUE),('user',4,'storage',14,TRUE);
                  UPDATE files SET thumbnail_path='file:14' WHERE id IN (10,11,22);
@@ -850,7 +866,7 @@ mod tests {
                  INSERT INTO field_types(id,name) VALUES (1,'t');
                  INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'v','/1/');
                  INSERT INTO files(id,storage_id,path,path_status) VALUES (1,1,'gone.txt','missing'),(2,1,'tagged.txt','missing'),(3,1,'here.txt','ok');
-                 INSERT INTO file_fields VALUES (2,1,1);
+                 INSERT INTO file_fields(file_id,field_type_id,field_value_id) VALUES (2,1,1);
                  INSERT INTO files(id,storage_id,path,is_dir,thumbnail_path) VALUES (8,1,'A/',TRUE,'file:1'),(9,1,'B/',TRUE,'file:3');",
             )?;
             assert_eq!(forget_all(c, &[3], true)?, 1); // here.txt untouched; gone.txt removed
@@ -926,7 +942,7 @@ mod tests {
                 "INSERT INTO files(storage_id,path,is_dir,path_status) VALUES (1,?,FALSE,'missing')",
                 (0..600).map(|i| [format!("Trip/{i:03}")]),
             )?;
-            c.execute("INSERT INTO file_fields SELECT id,1,1 FROM files WHERE NOT is_dir", [])?;
+            c.execute("INSERT INTO file_fields(file_id,field_type_id,field_value_id) SELECT id,1,1 FROM files WHERE NOT is_dir", [])?;
             let m = missing_items(c, 1, &|_| true, false)?;
             assert_eq!((m.total, m.items.len()), (603, LIST_CAP));
             assert_eq!(m.items[0].file.path, "Trip/");

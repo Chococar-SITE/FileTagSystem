@@ -1,9 +1,8 @@
 use super::error::{ApiError, ApiResult};
 use super::AppState;
-use crate::db::Connection;
+pub use crate::auth::Principal;
 use crate::error::Error;
 use crate::models::Action;
-use crate::perm::Resolver;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -15,15 +14,6 @@ use serde_json::value::RawValue;
 pub const COOKIE_ACCESS: &str = "ft_access";
 pub const COOKIE_REFRESH: &str = "ft_refresh";
 pub const COOKIE_PENDING: &str = "ft_pending";
-
-/// The authenticated caller plus group memberships (§6.3.1).
-#[derive(Debug, Clone)]
-pub struct Principal {
-    pub user_id: i64,
-    pub groups: Vec<i64>,
-    /// `REQUIRE_ADMIN_2FA` is on and the account has no 2FA.
-    pub needs_2fa: bool,
-}
 
 impl FromRequestParts<AppState> for Principal {
     type Rejection = ApiError;
@@ -80,25 +70,6 @@ impl FromRequestParts<AppState> for Principal {
 }
 
 impl Principal {
-    pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> crate::error::Result<Self> {
-        Ok(Principal {
-            user_id,
-            groups: crate::auth::user_group_ids(c, user_id)?,
-            needs_2fa: require_2fa && !crate::auth::Auth::has_2fa(c, user_id)?,
-        })
-    }
-
-    /// The rules that count for them on one storage. All checks go through
-    /// here, or an admin without the 2FA they need would keep some rights.
-    pub fn rules(&self, c: &Connection, storage: i64) -> crate::error::Result<Resolver> {
-        let rules = Resolver::load(c, self.user_id, &self.groups, storage)?;
-        Ok(if self.needs_2fa {
-            rules.without_admin()
-        } else {
-            rules
-        })
-    }
-
     pub async fn require(
         &self,
         state: &AppState,

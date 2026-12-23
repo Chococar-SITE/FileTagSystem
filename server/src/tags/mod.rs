@@ -8,10 +8,12 @@
 //!   inherited by everything below at query time (§4.2).
 
 mod governance;
+mod rules;
 mod tagging;
 mod vocab;
 
 pub use governance::*;
+pub use rules::*;
 pub use tagging::*;
 pub use vocab::*;
 
