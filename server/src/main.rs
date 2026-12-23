@@ -130,7 +130,7 @@ fn recover_admin(username: Option<String>) -> i32 {
     };
     match run() {
         Ok((password, left)) => {
-            println!("user {username:?}: new password {password:?}; two-step verification removed, system admin rights restored. Change the password after signing in.");
+            println!("user {username:?}: new password {password:?}; two-step verification and passkeys removed, system admin rights restored. Change the password after signing in.");
             if !left.is_empty() {
                 println!("Taken out of the groups that are denied admin rights: {left:?}.");
             }

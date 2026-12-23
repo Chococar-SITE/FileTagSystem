@@ -12,7 +12,7 @@ use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
     CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse, PasswordChange,
-    ProvidersResponse, SessionInfo,
+    ProvidersResponse, SessionInfo, User,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -103,7 +103,7 @@ async fn describe(state: &AppState, refresh: &str, headers: &HeaderMap, peer: So
 }
 
 /// Audits a sign-in attempt and where it came from.
-async fn record(
+pub(super) async fn record(
     state: &AppState,
     user: Option<i64>,
     action: &'static str,
@@ -115,6 +115,30 @@ async fn record(
         .db
         .write(move |c| audit::log(c, user, action, None, None, Some(detail)))
         .await?)
+}
+
+/// The answer to somebody who has signed in without a step left to do.
+pub(super) async fn welcome(
+    state: &AppState,
+    jar: CookieJar,
+    user: User,
+    access: String,
+    refresh: String,
+    detail: serde_json::Value,
+    (headers, peer): (&HeaderMap, SocketAddr),
+) -> ApiResult<Response> {
+    let uid = Some(user.id);
+    record(state, uid, audit::LOGIN, detail, (headers, peer)).await?;
+    describe(state, &refresh, headers, peer).await;
+    let jar = with_tokens(jar, state, secure(state, headers), access, refresh);
+    Ok((
+        jar,
+        axum::Json(LoginResponse {
+            user: Some(user),
+            twofa_required: false,
+        }),
+    )
+        .into_response())
 }
 
 fn clear_all(jar: CookieJar) -> CookieJar {
@@ -212,25 +236,9 @@ pub async fn twofa_login(
             access,
             refresh,
         } => {
-            let (uid, detail) = (Some(user.id), json!({"twofa": true}));
-            record(&state, uid, audit::LOGIN, detail, (&headers, peer)).await?;
-            describe(&state, &refresh, &headers, peer).await;
-            let sec = secure(&state, &headers);
-            let jar = with_tokens(
-                jar.add(removal(COOKIE_PENDING, "/api/auth")),
-                &state,
-                sec,
-                access,
-                refresh,
-            );
-            Ok((
-                jar,
-                axum::Json(LoginResponse {
-                    user: Some(user),
-                    twofa_required: false,
-                }),
-            )
-                .into_response())
+            let jar = jar.add(removal(COOKIE_PENDING, "/api/auth"));
+            let (detail, from) = (json!({"twofa": true}), (&headers, peer));
+            welcome(&state, jar, user, access, refresh, detail, from).await
         }
         LoginOutcome::TwoFaRequired { .. } => Err(Error::InvalidCredentials.into()),
     }

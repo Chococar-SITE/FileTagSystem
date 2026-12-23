@@ -4,6 +4,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use common::authenticator::Authenticator;
 use common::*;
 use filetag_server::api::Site;
 use filetag_server::config::Config;
@@ -324,6 +325,17 @@ async fn a_site_can_move_there_and_back() {
         let users = c.get("/api/users").await.json();
         (found.json(), users)
     };
+    // The passkey works wherever the site has gone.
+    let mut phone = Authenticator::new("https://files.example", -7);
+    phone.count = 1;
+    let r = add_passkey(&mut c, ADMIN_PASS, &mut phone).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", text(&r));
+    let mut passkey_works = async || {
+        phone.count += 1;
+        let r = passkey_login(&mut new.client(), &phone).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", text(&r));
+    };
+    passkey_works().await;
     let before = look(&mut c).await;
     assert!(before.0.to_string().contains("A/"), "{}", before.0);
 
@@ -360,6 +372,7 @@ async fn a_site_can_move_there_and_back() {
     assert_eq!(s["postgres"], true);
     assert_eq!(s["moving"]["done"], s["moving"]["total"]);
     assert_eq!(look(&mut c).await, before);
+    passkey_works().await;
     let r = c
         .post(
             "/api/field-types",
@@ -383,6 +396,7 @@ async fn a_site_can_move_there_and_back() {
     assert_eq!(s["moving"]["error"], Value::Null, "{s}");
     assert_eq!(s["postgres"], false);
     assert_eq!(look(&mut c).await, before);
+    passkey_works().await;
     let types = c.get("/api/field-types").await.json();
     assert_eq!(types.as_array().unwrap().len(), 2, "{types}");
     let next = database::configured(&new.cfg, &new.keys).unwrap();

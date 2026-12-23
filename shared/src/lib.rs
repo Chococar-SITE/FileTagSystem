@@ -99,6 +99,61 @@ pub struct PasswordChange {
     pub new: String,
 }
 
+/// A passkey of the current user (§6.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    pub id: i64,
+    pub name: String,
+    /// The only address it works at, like `https://files.example`.
+    pub origin: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+/// Before a passkey is added: who is asking?
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PasskeyStart {
+    pub password: String,
+    /// Of the second factor, if that is on.
+    #[serde(default)]
+    pub code: String,
+}
+
+/// What the browser made. The binary parts are base64url without padding, here
+/// and in [`PasskeyAssertion`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewPasskey {
+    pub name: String,
+    pub client_data: String,
+    pub attestation: String,
+}
+
+/// What a passkey has signed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PasskeyAssertion {
+    pub id: String,
+    pub client_data: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: String,
+}
+
+/// The name that passkeys made at `origin` belong to (the relying party id).
+/// `None` where browsers allow none: with http, except on this very computer,
+/// and with an IP address instead of a name.
+pub fn passkey_domain(origin: &str) -> Option<&str> {
+    let (scheme, address) = origin.split_once("://")?;
+    let host = match address.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => address,
+    };
+    let secure = scheme == "https" || (scheme, host) == ("http", "localhost");
+    // One in brackets is IPv6.
+    let ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
+    (secure && !ip && !host.is_empty()).then_some(host)
+}
+
 // ── administration (§6.3, §7.5, §8.8) ────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -971,5 +1026,27 @@ mod tests {
         let v = serde_json::to_value(&h).unwrap();
         assert_eq!(v["id"], 1);
         assert_eq!(v["field_type_name"], "t");
+    }
+
+    #[test]
+    fn where_passkeys_work() {
+        for (origin, want) in [
+            ("https://files.example", Some("files.example")),
+            ("https://files.example:8443", Some("files.example")),
+            ("https://nas", Some("nas")),
+            ("http://localhost:8080", Some("localhost")),
+            ("https://localhost", Some("localhost")),
+            ("http://files.example", None),
+            ("http://localhost.example", None),
+            ("http://127.0.0.1:8080", None),
+            ("https://192.168.1.5", None),
+            ("https://192.168.1.5:8443", None),
+            ("https://[::1]:8443", None),
+            ("https://[2001:db8::1]", None),
+            ("https://", None),
+            ("null", None),
+        ] {
+            assert_eq!(passkey_domain(origin), want, "{origin}");
+        }
     }
 }
