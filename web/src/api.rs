@@ -264,6 +264,21 @@ pub async fn use_code(with: &PasskeyCodeUse) -> ApiResult<LoginResponse> {
     json(M::Post, "/api/auth/passkey/code", to_value(with)).await
 }
 
+/// What to ask the browser for, to agree to `what` with a passkey.
+pub async fn ask_to_sign(what: &SignFor) -> ApiResult<Value> {
+    json(M::Post, "/api/auth/passkey/sign/start", to_value(what)).await
+}
+
+/// A one-time code for another administrator, or oneself.
+pub async fn make_code(id: i64, signed: &PasskeyAssertion) -> ApiResult<PasskeyCode> {
+    let url = format!("/api/users/{id}/passkey-code");
+    json(M::Post, &url, to_value(signed)).await
+}
+
+pub async fn admin_passkeys() -> ApiResult<AdminPasskeys> {
+    json(M::Get, "/api/admin-passkey", None).await
+}
+
 pub async fn passkeys() -> ApiResult<Vec<PasskeyInfo>> {
     json(M::Get, "/api/auth/passkeys", None).await
 }

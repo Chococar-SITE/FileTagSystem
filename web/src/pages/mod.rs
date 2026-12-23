@@ -1,5 +1,6 @@
 mod account;
 mod admin;
+mod admin_passkey;
 mod browser;
 mod code;
 mod database;

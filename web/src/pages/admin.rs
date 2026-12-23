@@ -6,6 +6,7 @@ use crate::app::{notice, Session};
 use crate::components::{ScanControl, StorageSelect};
 use crate::focus::{focus_in, when_gone};
 use crate::latest::latest;
+use crate::pages::admin_passkey::AdminPasskeysCard;
 use crate::pages::database::DatabaseTab;
 use crate::pages::rules::describe;
 use crate::util::clear_sent;
@@ -208,6 +209,7 @@ fn UsersTab(ctx: AdminCtx) -> impl IntoView {
                 </For>
             </tbody>
         </table>
+        <AdminPasskeysCard version=ctx.version/>
     }
 }
 
@@ -288,6 +290,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                     if pw.try_with_untracked(String::is_empty) == Some(true) {
                         answered(Ask::Password);
                     }
+                    ctx.bump();
                 }
                 Err(e) => notice.err(e),
             }
@@ -303,6 +306,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                 Ok(()) => {
                     notice.ok("已移除該使用者的兩步驟驗證與 Passkey，並登出所有裝置");
                     answered(Ask::Reset2fa);
+                    ctx.bump();
                 }
                 Err(e) => notice.err(e),
             }
