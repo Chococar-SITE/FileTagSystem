@@ -1631,6 +1631,11 @@ async fn forgetting_a_folder_with_what_is_below() {
     std::fs::rename(lib, &away).unwrap();
     let r = a.post(&forget, all.clone()).await;
     assert_eq!(r.status, StatusCode::CONFLICT);
+    // Where it was mounted there is an empty folder.
+    std::fs::create_dir(lib).unwrap();
+    let r = a.post(&forget, all.clone()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    std::fs::remove_dir(lib).unwrap();
     std::fs::rename(&away, lib).unwrap();
     let count = format!("/api/storages/{sid}/missing?count=1");
     assert_eq!(a.get(&count).await.json()["total"], 8);

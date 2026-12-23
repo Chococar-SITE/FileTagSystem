@@ -260,6 +260,8 @@ pub fn correct(c: &Connection, mut rows: Vec<Known>, wrong: &HashSet<Known>) -> 
     Ok(())
 }
 
+const EMPTY: &str = "the storage folder is empty; nothing was marked missing";
+
 /// Which of `rows` are flagged wrongly, in the storage whose folder is `root`:
 /// as missing though they are there, or the reverse. A row whose folder cannot
 /// be read is right for all one can tell.
@@ -307,6 +309,11 @@ fn wrong(root: &Path, mut rows: Vec<Known>, cancel: &AtomicBool) -> Result<Vec<K
     }
     if !root.is_dir() {
         return Err(Error::conflict("the storage's folder is not available"));
+    }
+    // A disk that was unmounted meanwhile leaves an empty folder behind.
+    let empty = || std::fs::read_dir(root).map_or(true, |mut d| d.next().is_none());
+    if out.iter().any(|r| !r.missing) && empty() {
+        return Err(Error::conflict(EMPTY));
     }
     Ok(out)
 }
@@ -415,9 +422,7 @@ pub fn run_scan(
     // An unmounted disk leaves an empty folder where the library was. Better
     // to stop than to declare every single item missing.
     if prefix.is_empty() && ing.processed() == 0 && has_known_items(db, storage_id, settings)? {
-        return Err(Error::invalid(
-            "the storage folder is empty; nothing was marked missing",
-        ));
+        return Err(Error::invalid(EMPTY));
     }
     let scanned = ing.finish(&report.unread, |rows| wrong(&top, rows, cancel))?;
     progress.store(scanned.items, Ordering::Relaxed);
