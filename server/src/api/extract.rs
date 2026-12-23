@@ -2,13 +2,16 @@ use super::error::{ApiError, ApiResult};
 use super::AppState;
 use crate::auth::policy::IN_FORCE;
 pub use crate::auth::Principal;
+use crate::clock;
 use crate::error::Error;
 use crate::models::Action;
+use crate::perm::is_system_admin;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum_extra::extract::CookieJar;
+use filetag_shared::CONFIRM;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 
@@ -85,6 +88,23 @@ impl Principal {
 
     pub async fn require_system(&self, state: &AppState, action: Action) -> ApiResult<()> {
         self.require(state, 0, "", action).await
+    }
+
+    /// Before an important change, a session left open, or a stolen cookie, is
+    /// not enough: where system administrators need a passkey, they confirm
+    /// with it, if they have not just done so. Nobody else is ever asked.
+    ///
+    /// To be called after the check of the rights and before anything is done.
+    /// Which endpoints do is in the table of `tests/admin_passkey.rs`.
+    pub async fn require_fresh(&self, state: &AppState) -> ApiResult<()> {
+        if !self.in_force || self.is_fresh(clock::now()) {
+            return Ok(());
+        }
+        let uid = self.user_id;
+        match state.db.read(move |c| is_system_admin(c, uid)).await? {
+            true => Err(Error::Forbidden(CONFIRM.into()).into()),
+            false => Ok(()),
+        }
     }
 }
 

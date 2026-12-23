@@ -7,7 +7,7 @@ use super::webauthn::{self, Credential, ALGORITHMS};
 use super::{policy, Auth, Claims, LoginOutcome, Proof};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
-use crate::{audit, crypto, perm};
+use crate::{audit, clock, crypto, perm};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use filetag_shared::{passkey_domain, NewPasskey, PasskeyAssertion, PasskeyInfo, PasskeyStart};
@@ -353,9 +353,11 @@ impl Auth {
                 // an administrator, since it was asked for.
                 policy::password_is_enough_to_add(c, uid)?;
                 insert_passkey(c, uid, &key, &name)?;
+                // By our clock, which it is compared with: PostgreSQL may run
+                // on another machine.
                 c.execute(
-                    "UPDATE user_sessions SET passkey_at=CURRENT_TIMESTAMP WHERE id=?",
-                    [&by.sid],
+                    "UPDATE user_sessions SET passkey_at=? WHERE id=?",
+                    params![clock::sqlite(clock::now()), by.sid],
                 )?;
                 let detail = Some(json!({ "name": name, "origin": key.origin }));
                 audit::log(

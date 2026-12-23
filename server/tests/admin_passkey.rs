@@ -7,8 +7,11 @@ use axum::http::{Method, StatusCode};
 use common::authenticator::Authenticator;
 use common::*;
 use filetag_server::auth::{policy, OAuthUser};
+use filetag_server::clock::{self, Duration};
 use filetag_server::error::Error;
+use filetag_shared::CONFIRM;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 const HERE: &str = "https://files.example";
 const LOCAL: &str = "http://localhost:8080";
@@ -533,6 +536,8 @@ async fn a_new_password_keeps_the_proof() {
         .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(at.as_deref(), Some(then));
+    let r = a.post("/api/groups", json!({"name": "crew"})).await;
+    assert_eq!(r.json()["error"], CONFIRM);
     assert_eq!(
         unproven.get("/api/auth/me").await.status,
         StatusCode::UNAUTHORIZED
@@ -591,4 +596,345 @@ async fn an_upgrade_changes_nothing() {
     assert_eq!(is, policy::State::Off);
     let r = state.auth.login("admin", ADMIN_PASS, "10.0.0.1").await;
     assert!(matches!(r, Ok(auth::LoginOutcome::Tokens { .. })));
+}
+
+/// All routes that change something, as `api/mod.rs` has them.
+fn changing_routes() -> BTreeSet<(&'static str, &'static str)> {
+    let mut found = BTreeSet::new();
+    let source = include_str!("../src/api/mod.rs");
+    let part_of_a_name = |c: char| c.is_alphanumeric() || c == '_';
+    for route in source.split(".route(").skip(1) {
+        let path = route.split('"').nth(1).unwrap();
+        for method in ["post", "put", "patch", "delete", "any"] {
+            let call = format!("{method}(");
+            let mut calls = route.match_indices(&call);
+            if calls.any(|(at, _)| !route[..at].ends_with(part_of_a_name)) {
+                found.insert((method, path));
+            }
+        }
+    }
+    found
+}
+
+/// Which changes ask for the passkey again once the proof is old. A new
+/// endpoint fails this test until it is in the table: with `true` and
+/// `require_fresh`, or with `false` and without it.
+#[tokio::test]
+async fn important_changes_take_a_fresh_proof() {
+    let env = setup();
+    let (mut a, _) = admin_by_passkey(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let other = json!({"name": "other", "root_path": env.root});
+    let other = a.post("/api/storages", other).await.json()["id"].clone();
+    let bob = new_user(&mut a, "bob").await;
+    let eve = new_user(&mut a, "eve").await;
+    let rule = json!({"files": true, "folders": true, "test": "contains", "text": "pic",
+                      "field_value_id": 201});
+    env.db
+        .write_sync(|c| {
+            Ok(c.execute_batch(&format!(
+                "INSERT INTO user_passkeys(id,user_id,credential_id,algorithm,public_key,origin,
+                                           backup_eligible,sign_count,name)
+                   VALUES (101,1,'other',-7,'key','{HERE}',TRUE,0,'old phone');
+                 INSERT INTO groups(id,name) VALUES (101,'crew');
+                 INSERT INTO user_groups(user_id,group_id) VALUES ({bob},101);
+                 INSERT INTO permissions(id,principal_type,principal_id,resource_type,resource_id,
+                                         can_read,is_deny)
+                   VALUES (101,'user',{bob},'storage',{sid},TRUE,FALSE);
+                 INSERT INTO files(id,storage_id,path,is_dir,path_status) VALUES
+                   (101,{sid},'gone.zip',FALSE,'missing'),(102,{sid},'lost.zip',FALSE,'missing'),
+                   (103,{sid},'GameA/readme.txt',FALSE,'ok'),(104,{sid},'GameA/',TRUE,'ok');
+                 INSERT INTO field_types(id,name,allow_multi) VALUES
+                   (101,'one',TRUE),(102,'two',TRUE);
+                 INSERT INTO field_values(id,field_type_id,value,path) VALUES
+                   (201,101,'x','/201/'),(202,101,'y','/202/'),(203,101,'z','/203/');
+                 INSERT INTO field_value_aliases(id,field_value_id,alias) VALUES (101,201,'ex');"
+            ))?)
+        })
+        .unwrap();
+    let made = a.post("/api/tag-rules", rule.clone()).await.json()["id"].clone();
+    let (other, made) = (other.as_i64().unwrap(), made.as_i64().unwrap());
+    let tag = json!({"path": "GameA/", "field_type_id": 101, "field_value_id": 201});
+    let batch = json!({"targets": [{"storage_id": sid, "path": "GameA/"}],
+                       "apply": [{"field_type_id": 101, "field_value_id": 201}]});
+    let grant = json!({"principal_type": "user", "principal_id": eve, "resource_type": "storage",
+                       "resource_id": sid, "grant": {"read": true}});
+    let code = json!({"code": "000000"});
+    let new_passkey = json!({"name": "n", "client_data": "", "attestation": "", "code": ""});
+    let signed = json!({"id": "", "client_data": "", "authenticator_data": "", "signature": "",
+                        "user_handle": ""});
+    let picture = "GameA/art/pic.png";
+    let none = Value::Null;
+
+    // In the order they are sent. Each finds what it needs, so that only the
+    // proof can be missing.
+    #[rustfmt::skip]
+    let table: Vec<(&str, &str, Vec<i64>, Value, bool)> = vec![
+        // tags, fields, values, covers
+        ("post", "/field-types", vec![], json!({"name": "new"}), false),
+        ("put", "/field-types/{id}", vec![101], json!({"name": "1"}), false),
+        ("delete", "/field-types/{id}", vec![102], none.clone(), false),
+        ("post", "/field-values", vec![], json!({"field_type_id": 101, "value": "new"}), false),
+        ("put", "/field-values/{id}", vec![202], json!({"value": "why"}), false),
+        ("post", "/field-values/{id}/aliases", vec![201], json!({"alias": "iks"}), false),
+        ("delete", "/field-values/{id}/aliases/{aid}", vec![201, 101], none.clone(), false),
+        ("post", "/field-values/{id}/merge", vec![202], json!({"target_id": 201}), false),
+        ("delete", "/field-values/{id}", vec![203], none.clone(), false),
+        ("post", "/tags/batch", vec![], batch, false),
+        ("post", "/storages/{id}/tags", vec![sid], tag.clone(), false),
+        ("post", "/files/{id}/fields", vec![103], tag, false),
+        ("delete", "/files/{id}/fields/{ftid}", vec![103, 101], none.clone(), false),
+        ("post", "/tag-rules/preview", vec![], rule.clone(), false),
+        ("post", "/tag-rules", vec![], rule, false),
+        ("post", "/tag-rules/{id}/apply", vec![made], none.clone(), false),
+        ("delete", "/tag-rules/{id}", vec![made], none.clone(), false),
+        ("put", "/files/{id}/thumbnail", vec![104], json!({"thumbnail_path": picture}), false),
+        ("put", "/storages/{id}/cover", vec![sid], json!({"folder": "GameA/"}), false),
+        // users, groups, rights
+        ("post", "/users", vec![], json!({"username": "ann", "password": PASS}), true),
+        ("put", "/users/{id}", vec![bob], json!({"is_active": false}), true),
+        ("post", "/groups", vec![], json!({"name": "new"}), true),
+        ("post", "/groups/{id}/members", vec![101], json!({"user_id": eve}), true),
+        ("delete", "/groups/{id}/members/{uid}", vec![101, bob], none.clone(), true),
+        ("post", "/permissions", vec![], grant, true),
+        ("delete", "/permissions/{id}", vec![101], none.clone(), true),
+        ("delete", "/groups/{id}", vec![101], none.clone(), true),
+        ("delete", "/users/{id}", vec![bob], none.clone(), true),
+        // storages and what is missing there
+        ("post", "/storages", vec![], json!({"name": "new", "root_path": env.root}), true),
+        ("put", "/storages/{id}", vec![sid], json!({"name": "renamed"}), true),
+        ("put", "/storages/{id}/root", vec![sid], json!({"root_path": env.root}), true),
+        ("delete", "/storages/{id}", vec![other], none.clone(), true),
+        ("post", "/files/{id}/relink", vec![101], json!({"path": "GameA/bundle.zip"}), true),
+        ("post", "/storages/{id}/missing/forget", vec![sid], json!({"ids": [102]}), true),
+        // the database; what it takes to move is in tests/database.rs
+        ("post", "/database/check", vec![], json!({"kind": "sqlite"}), false),
+        ("post", "/database/move", vec![], json!({"database": {"kind": "sqlite"}}), true),
+        // one's own account
+        ("put", "/auth/passkeys/{id}", vec![101], json!({"name": "phone"}), false),
+        ("delete", "/auth/passkeys/{id}", vec![101], none.clone(), true),
+        ("post", "/auth/passkeys/start", vec![], json!({"password": "wrong"}), false),
+        ("post", "/auth/passkeys", vec![], new_passkey.clone(), false),
+        ("post", "/auth/password", vec![], json!({"current": "wrong", "new": PASS}), false),
+        ("post", "/auth/2fa/setup", vec![], none.clone(), false),
+        ("post", "/auth/2fa/enable", vec![], code.clone(), false),
+        ("post", "/auth/2fa/disable", vec![], code.clone(), false),
+        ("delete", "/auth/sessions/{id}", vec![0], none.clone(), false),
+        ("post", "/auth/sessions/revoke-others", vec![], none.clone(), false),
+        // scans, last of what is in a storage: they go on in the background
+        ("post", "/storages/{id}/scan", vec![sid], json!({}), false),
+        ("post", "/storages/{id}/verify", vec![sid], json!({}), false),
+        ("post", "/storages/{id}/scan/cancel", vec![sid], none.clone(), false),
+        // signing in and out
+        ("post", "/auth/login", vec![], json!({"username": "eve", "password": PASS}), false),
+        ("post", "/auth/2fa/verify", vec![], code.clone(), false),
+        ("post", "/auth/passkey/start", vec![], none.clone(), false),
+        ("post", "/auth/passkey/login", vec![], signed, false),
+        ("post", "/auth/passkey/code/start", vec![], code, false),
+        ("post", "/auth/passkey/code", vec![], new_passkey, false),
+        ("post", "/auth/refresh", vec![], none.clone(), false),
+        ("post", "/auth/logout", vec![], none, false),
+    ];
+    let decided: BTreeSet<_> = table.iter().map(|row| (row.0, row.1)).collect();
+    let routes = changing_routes();
+    let undecided: Vec<_> = decided.symmetric_difference(&routes).collect();
+    assert!(
+        undecided.is_empty(),
+        "only here or in api/mod.rs: {undecided:?}"
+    );
+
+    let everything = async |a: &mut Client| {
+        let missing = format!("storages/{sid}/missing");
+        let mut seen = Vec::new();
+        for what in [
+            "users",
+            "groups",
+            "groups/101/members",
+            "permissions",
+            "storages",
+            &missing,
+            "auth/passkeys",
+            "audit",
+        ] {
+            seen.push(a.get(&format!("/api/{what}")).await.json());
+        }
+        seen
+    };
+    for (method, path, ids, body, asks) in table {
+        let mut uri = format!("/api{path}");
+        for id in ids {
+            let (start, rest) = uri.split_once('{').unwrap();
+            uri = format!("{start}{id}{}", rest.split_once('}').unwrap().1);
+        }
+        let which = format!("{method} {uri}");
+        let send = async |a: &Client| {
+            // Not its cookies: some of these sign in as somebody else.
+            let (app, cookies) = (a.app.clone(), a.cookies.clone());
+            let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+            let body = Some(body.clone()).filter(|b| !b.is_null());
+            Client { app, cookies }.req(method, &uri, body, &[]).await
+        };
+        age_proof(&env);
+        if asks {
+            let before = everything(&mut a).await;
+            let r = send(&a).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{which}");
+            assert_eq!(r.json()["error"], CONFIRM, "{which}");
+            assert_eq!(everything(&mut a).await, before, "{which}");
+            proof_at(&env, clock::now());
+        }
+        let r = send(&a).await;
+        let error = r.json()["error"].clone();
+        assert_ne!(error, CONFIRM, "{which}");
+        // It got as far as where it would have been asked.
+        assert_ne!(error, "invalid request body", "{which}");
+        let expected = r.status.is_success()
+            || path.starts_with("/auth/")
+            || [
+                "/database/move",
+                "/storages/{id}/verify",
+                "/storages/{id}/scan/cancel",
+            ]
+            .contains(&path);
+        assert!(expected, "{which}: {} {error}", r.status);
+    }
+}
+
+/// Only counting what would go changes nothing.
+#[tokio::test]
+async fn a_dry_run_asks_nothing() {
+    let env = setup();
+    let (mut a, _) = admin_by_passkey(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    age_proof(&env);
+    let uri = format!("/api/storages/{sid}");
+    let r = a.delete(&format!("{uri}?dry_run=1")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let count = json!({"all_unused": true, "dry_run": true});
+    let r = a.post(&format!("{uri}/missing/forget"), count).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+/// Not only missing items can be relinked, and their rules go along: that would
+/// take a deny off a folder.
+#[tokio::test]
+async fn relinking_a_folder_with_a_rule_takes_a_fresh_proof() {
+    let env = setup();
+    let (mut a, _) = admin_by_passkey(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob = new_user(&mut a, "bob").await;
+    let deny = json!({"principal_type": "user", "principal_id": bob, "resource_type": "file",
+                      "storage_id": sid, "path": "GameA/", "grant": {"read": true},
+                      "is_deny": true});
+    let r = a.post("/api/permissions", deny).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let place = || {
+        let sql = "SELECT f.id, f.path FROM files f JOIN permissions p
+                   ON p.resource_type='file' AND p.resource_id=f.id AND p.is_deny";
+        let row = |c: &filetag_server::db::Connection| {
+            Ok(c.query_row(sql, [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?)
+        };
+        env.db.read_sync(row).unwrap()
+    };
+    let (id, path) = place();
+    assert_eq!(path, "GameA/");
+    age_proof(&env);
+    let relink = format!("/api/files/{id}/relink");
+    let r = a.post(&relink, json!({"path": "GameB/"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], CONFIRM);
+    assert_eq!(place(), (id, path));
+}
+
+#[tokio::test]
+async fn a_proof_lasts_five_minutes() {
+    let env = setup();
+    let (mut a, _) = admin_by_passkey(&env).await;
+    // To the second in `auth/users.rs`.
+    for (i, (age, passes)) in [(290, true), (310, false), (-60, false), (0, true)]
+        .into_iter()
+        .enumerate()
+    {
+        proof_at(&env, clock::now() - Duration::seconds(age));
+        let r = a
+            .post("/api/groups", json!({"name": format!("g{i}")}))
+            .await;
+        assert_eq!(r.status == StatusCode::CREATED, passes, "{age}");
+        assert_eq!(r.json()["error"] == CONFIRM, !passes, "{age}");
+    }
+}
+
+/// Neither where passkeys are not in force, nor anybody but a system
+/// administrator, nor for something they may not do in any case.
+#[tokio::test]
+async fn nobody_else_is_asked() {
+    for from in [policy::State::Off, policy::State::New] {
+        let env = setup();
+        set_state(&env, from);
+        let mut a = admin(&env).await;
+        let r = a.post("/api/groups", json!({"name": "crew"})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{from:?}");
+    }
+
+    let env = setup();
+    let mut unproven = admin(&env).await;
+    let (mut a, _) = admin_by_passkey(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob = new_user(&mut a, "bob").await;
+    let stef = new_user(&mut a, "stef").await;
+    new_user(&mut a, "eve").await;
+    let manage = json!({"principal_type": "user", "principal_id": bob, "resource_type": "system",
+                        "grant": {"read": true, "manage": true}});
+    let r = a.post("/api/permissions", manage).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    grant_admin(&mut a, ("user", stef), ("storage", Some(sid))).await;
+
+    let mut b = by_password(&env, "bob", PASS).await;
+    let new = json!({"name": "his", "root_path": env.root});
+    let r = b.post("/api/storages", new).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let uri = format!("/api/storages/{sid}");
+    let r = b.put(&uri, json!({"name": "renamed"})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let forget = json!({"all_unused": true});
+    let r = b
+        .post(&format!("{uri}/missing/forget"), forget.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let mut s = by_password(&env, "stef", PASS).await;
+    let rule = json!({"principal_type": "user", "principal_id": bob, "resource_type": "storage",
+                      "resource_id": sid, "grant": {"read": true}});
+    let r = s.post("/api/permissions", rule.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let r = s
+        .delete(&format!("/api/permissions/{}", r.json()["id"]))
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    let mut eve = by_password(&env, "eve", PASS).await;
+    // An administrator who has not proven a passkey has no such rights either.
+    for c in [&mut eve, &mut unproven] {
+        for (path, body) in [
+            ("/api/groups", json!({"name": "crew"})),
+            ("/api/storages", json!({"name": "x", "root_path": env.root})),
+            (
+                "/api/database/move",
+                json!({"database": {"kind": "sqlite"}}),
+            ),
+            (&format!("{uri}/missing/forget"), forget.clone()),
+        ] {
+            let r = c.post(path, body).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(r.json()["error"], "forbidden", "{path}");
+        }
+        let r = c.post("/api/permissions", rule.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_ne!(r.json()["error"], CONFIRM);
+        assert_eq!(c.delete(&uri).await.json()["error"], "forbidden");
+    }
+    let r = s.delete(&uri).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
 }

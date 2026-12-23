@@ -165,10 +165,11 @@ pub async fn rename(
 
 pub async fn remove(
     State(state): State<AppState>,
-    _: Principal,
+    p: Principal,
     jar: CookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
+    p.require_fresh(&state).await?;
     let by = session(&state, &jar)?;
     state
         .db

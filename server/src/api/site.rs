@@ -300,6 +300,7 @@ pub async fn start_move(
     Json(req): Json<MoveRequest>,
 ) -> ApiResult<StatusCode> {
     super::admin::sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     let site = site(&state)?.clone();
     if !site.cfg.database_url.is_empty() {
         return Err(Error::conflict("the database is set with DATABASE_URL").into());
@@ -307,11 +308,14 @@ pub async fn start_move(
     if matches!(req.database, DatabaseChoice::Sqlite) && !state.db.is_postgres() {
         return Err(Error::conflict("that is the database in use").into());
     }
-    let ip = middleware::client_ip(&state.cfg, &headers, Some(peer));
-    state
-        .auth
-        .confirm_password(p.user_id, &req.password, &ip)
-        .await?;
+    // Otherwise the passkey, above, was in its place.
+    if !p.in_force {
+        let ip = middleware::client_ip(&state.cfg, &headers, Some(peer));
+        state
+            .auth
+            .confirm_password(p.user_id, &req.password, &ip)
+            .await?;
+    }
     if state.jobs.any_running() {
         return Err(Error::conflict("a scan is running; cancel it first").into());
     }

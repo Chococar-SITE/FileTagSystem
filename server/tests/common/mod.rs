@@ -10,6 +10,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use filetag_server::api::{router, AppState};
 use filetag_server::auth::policy;
+use filetag_server::clock::{self, Duration, OffsetDateTime};
 use filetag_server::config::Config;
 use filetag_server::crypto::{generate_key, KeyRing};
 use filetag_server::db::Db;
@@ -256,6 +257,19 @@ pub async fn admin_by_passkey(env: &Env) -> (Client, authenticator::Authenticato
     let r = passkey_login(&mut c, &device).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json());
     (c, device)
+}
+
+/// Has all sessions that have proven a passkey do so at `when`.
+pub fn proof_at(env: &Env, when: OffsetDateTime) {
+    let sql = "UPDATE user_sessions SET passkey_at=? WHERE passkey_at IS NOT NULL";
+    env.db
+        .write_sync(|c| Ok(c.execute(sql, [clock::sqlite(when)])?))
+        .unwrap();
+}
+
+/// Too long ago for important changes.
+pub fn age_proof(env: &Env) {
+    proof_at(env, clock::now() - Duration::minutes(6));
 }
 
 /// The current code for a base32 TOTP secret.

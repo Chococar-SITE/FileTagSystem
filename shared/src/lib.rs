@@ -1057,7 +1057,9 @@ pub struct SetupRequest {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MoveRequest {
-    /// The caller's own, once more.
+    /// The caller's own, once more. Not looked at where administrators need a
+    /// passkey (§6.5), which they have proven just now.
+    #[serde(default)]
     pub password: String,
     pub database: DatabaseChoice,
 }
