@@ -27,7 +27,7 @@ const MAX_NAME: usize = 200;
 /// Seconds a challenge is good for.
 const TTL: u64 = 300;
 
-const NOT_CHECKED: &str = "the passkey could not be checked; try again";
+pub(super) const NOT_CHECKED: &str = "the passkey could not be checked; try again";
 
 /// The challenges we give out. Nothing is kept of them before they are used, or
 /// anybody could fill the memory by asking for many: a challenge is 16 random
@@ -201,7 +201,6 @@ pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
     let name: String = c.query_row(sql, [id, uid], |r| r.get(0))?;
     c.execute("DELETE FROM user_passkeys WHERE id=?", [id])?;
     revoke_other_sessions(c, uid, Some(&by.sid))?;
-    c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [uid])?;
     let detail = Some(json!({ "name": name }));
     audit::log(
         c,
@@ -211,6 +210,12 @@ pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
         Some(uid),
         detail,
     )
+}
+
+/// Is it still there? `id`: the credential id of one that was checked.
+pub(super) fn has_passkey(c: &Connection, uid: i64, id: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM user_passkeys WHERE credential_id=? AND user_id=?)";
+    Ok(c.query_row(sql, params![id, uid], |r| r.get(0))?)
 }
 
 /// Removes all of an account's, for whoever gets it back to its owner: one of
@@ -252,14 +257,16 @@ impl Auth {
     }
 
     /// Has the caller agreed to `what`, just now? Failures are counted like
-    /// those of a password.
+    /// those of a password. Returns the credential id: what is written then has
+    /// to ask again whether the passkey is still there ([`has_passkey`]).
     pub(super) async fn agreed(
         &self,
         origin: &str,
         by: &Claims,
         what: SignFor,
         signed: PasskeyAssertion,
-    ) -> Result<()> {
+    ) -> Result<String> {
+        let id = signed.id.clone();
         let purpose = to_agree(origin, by, what);
         let check = async {
             let checked = self.check_passkey(origin, signed, &purpose, Some(by.uid));
@@ -272,7 +279,7 @@ impl Auth {
         if !self.throttled("passkey", by.uid, check).await? {
             return Err(Error::invalid(NOT_CHECKED));
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Signs in without a password. The device has checked who uses it (by PIN
@@ -512,6 +519,7 @@ fn has_room(c: &Connection, uid: i64) -> Result<()> {
 mod tests {
     use super::webauthn::authenticator::Authenticator;
     use super::*;
+    use crate::auth::codes::issue_agreed;
     use crate::auth::{create_user, test_auth};
     use crate::db::test_db;
 
@@ -547,14 +555,21 @@ mod tests {
         assert_ne!(h, user_handle(2, "2026-01-01 00:00:00"));
     }
 
-    /// Of a passkey removed while somebody signs in with it, no session is left.
+    /// Of a passkey removed while somebody uses it, no session is left, nor a
+    /// one-time code.
     #[tokio::test]
     async fn one_checked_before_it_was_removed_no_longer_counts() {
         const HERE: &str = "https://files.example";
         let (_d, db) = test_db();
         let auth = test_auth(&db);
         let uid = db
-            .write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
+            .write_sync(|c| {
+                c.execute_batch(
+                    "INSERT INTO permissions(principal_type, principal_id, resource_type, can_admin)
+                     VALUES ('user', 1, 'system', TRUE)",
+                )?;
+                create_user(c, "owner", "o@x", "owner-pass-1")
+            })
             .unwrap();
         let (access, _) = auth.issue_tokens(uid, 0, None).await.unwrap();
         let by = auth.jwt.verify(&access).unwrap();
@@ -578,6 +593,10 @@ mod tests {
                 .await
                 .unwrap();
             let (uid, epoch, id) = checked.unwrap();
+            let what = SignFor::Code { user: uid };
+            let signed = device.get(&auth.ask_to_agree(HERE, &by, what).await.unwrap());
+            let signed = serde_json::from_value(signed).unwrap();
+            let agreed = auth.agreed(HERE, &by, what, signed).await.unwrap();
             if removed {
                 let last = |c: &Connection| Ok(list_passkeys(c, uid)?.pop().unwrap().id);
                 let id = db.read_sync(last).unwrap();
@@ -585,6 +604,9 @@ mod tests {
             }
             let out = auth.signed_in(uid, epoch, Some(id)).await;
             let refused = matches!(out, Err(Error::InvalidCredentials));
+            assert_eq!(refused, removed);
+            let code = db.write_tx_sync(|c| issue_agreed(c, &by, &agreed, uid));
+            let refused = matches!(code, Err(Error::Invalid(why)) if why == NOT_CHECKED);
             assert_eq!(refused, removed);
         }
         let left = db.read_sync(|c| crate::auth::list_sessions(c, uid, None));

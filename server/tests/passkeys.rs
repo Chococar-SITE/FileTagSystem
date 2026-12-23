@@ -1205,23 +1205,54 @@ async fn a_code_asked_for_too_late() {
     assert_eq!(codes(&env), 0);
 }
 
-/// Whoever has planted a passkey can make codes with it. Its owner removes it,
-/// and with it those codes.
+/// Whoever has planted a passkey can make codes with it. They go with it, and
+/// with the devices the owner signs out, but not one that somebody else made.
 #[tokio::test]
-async fn removing_a_passkey_ends_the_codes_made_with_it() {
+async fn whoever_is_put_out_has_no_codes_left() {
     let env = setup();
     let (mut a, _) = first_admin(&env).await;
     let (ann, mut owner, planted) = second_admin(&env, &mut a).await;
-    let mut thief = Client::new(&env);
-    passkey_login(&mut thief, &planted).await;
-    let r = code_from(&mut thief, &planted, ann).await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let code = r.json()["code"].clone();
-    let id = owner.get(LIST).await.json()[0]["id"].clone();
-    let r = owner.delete(&format!("{LIST}/{id}")).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let with = json!({ "code": code });
-    assert_no_code(&post_from(&mut Client::new(&env), HERE, CODE_START, with).await);
+    let sessions = "/api/auth/sessions";
+    for what in ["the others", "that device", "the passkey"] {
+        let mut thief = Client::new(&env);
+        passkey_login(&mut thief, &planted).await;
+        let mut made = Vec::new();
+        for id in [ann, 1] {
+            let r = code_from(&mut thief, &planted, id).await;
+            assert_eq!(r.status, StatusCode::CREATED);
+            made.push(r.json());
+        }
+        let r = match what {
+            "the others" => {
+                let uri = format!("{sessions}/revoke-others");
+                owner.post(&uri, json!({})).await
+            }
+            "that device" => {
+                let list = owner.get(sessions).await.json();
+                let mut list = list.as_array().unwrap().iter();
+                let id = &list.find(|s| s["current"] == false).unwrap()["id"];
+                let uri = format!("{sessions}/{}", id.as_str().unwrap());
+                owner.delete(&uri).await
+            }
+            _ => {
+                let id = owner.get(LIST).await.json()[0]["id"].clone();
+                owner.delete(&format!("{LIST}/{id}")).await
+            }
+        };
+        assert!(r.status.is_success(), "{what}");
+        let out = thief.get("/api/auth/me").await.status;
+        assert_eq!(out, StatusCode::UNAUTHORIZED, "{what}");
+        for code in made {
+            println!("{what}");
+            assert_no_code(&post_from(&mut Client::new(&env), HERE, CODE_START, code).await);
+        }
+    }
+    for by in [None, Some(1)] {
+        let code = code_for(&env, ann, by);
+        let uri = format!("{sessions}/revoke-others");
+        owner.post(&uri, json!({})).await;
+        begin(&env, &code, &mut phone()).await;
+    }
 }
 
 #[tokio::test]
