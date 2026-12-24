@@ -50,13 +50,15 @@ pub fn TagsPage() -> impl IntoView {
     let selected =
         Memo::new(move |_| query.with(|q| q.get("ft").and_then(|s| s.parse::<i64>().ok())));
     let select = move |id: i64| navigate(&format!("/tags?ft={id}"), Default::default());
-    let current = move || {
+    // They are loaded again after any change: the open one is drawn again only
+    // if it is another one now, or what is typed there would be lost.
+    let current = Memo::new(move |_| {
         selected.get().and_then(|id| {
             vocab
                 .types
                 .with(|ts| ts.iter().find(|t| t.id == id).cloned())
         })
-    };
+    });
     view! {
         <div class="tags-page">
             <aside class="tags-side">
@@ -65,7 +67,7 @@ pub fn TagsPage() -> impl IntoView {
             <section class="tags-main">
                 <Guide/>
                 <Show when=can_manage><Rules/></Show>
-                {move || match current() {
+                {move || match current.get() {
                     Some(ft) if can_manage() => view! { <FieldEditor ft=ft.clone()/><ValueTree ft=ft/> }.into_any(),
                     Some(ft) => view! {
                         <div class="card"><h2>{ft.name.clone()}</h2><p class="hint">{ft.description.clone()}</p></div>
