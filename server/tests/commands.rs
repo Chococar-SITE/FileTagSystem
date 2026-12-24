@@ -134,6 +134,20 @@ impl Server {
         (status, set.collect::<Vec<_>>().join("; "))
     }
 
+    /// The status, and everything that was said.
+    fn get(&self, path: &str, cookies: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(&self.addr).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookies}\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).unwrap();
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        (answer.split(' ').nth(1).unwrap().parse().unwrap(), answer)
+    }
+
     fn sign_in(&self, password: &str) -> (u16, String) {
         self.sign_in_as("admin", password)
     }
@@ -432,6 +446,53 @@ fn it_may_have_many_open_files() {
         .collect();
     assert!(healthy(&server.addr));
     drop(open);
+}
+
+/// Backups and the database may be symlinks to a bigger disk. Whoever may read
+/// that disk must not find them there.
+#[cfg(unix)]
+#[test]
+fn what_is_the_servers_own_is_not_served_through_links() {
+    let linked = || {
+        let mut c = Command::new("sh");
+        let links = "mkdir -p data big/backups && echo 1 > big/film.txt &&
+            ln -s ../big/backups data/backups && ln -s ../big/site.db data/filetag.db &&
+            exec \"$0\"";
+        c.args(["-c", links, PROGRAM]);
+        c
+    };
+    let server = start_by(linked, String::new());
+    let big = server.dir.path().join("big");
+    let start = Instant::now();
+    let backup = loop {
+        let mut found = std::fs::read_dir(big.join("backups")).unwrap().flatten();
+        let name = found.find_map(|e| e.file_name().into_string().ok());
+        if let Some(name) = name.filter(|n| n.ends_with(".db")) {
+            break name;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no backup");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(big.join("site.db").is_file());
+
+    let (_, cookies) = server.sign_in(PASSWORD);
+    let body = json!({"name": "big", "type": "local", "root_path": big});
+    assert_eq!(server.post("/api/storages", &cookies, body).0, 201);
+    let list = |path: &str| server.get(&format!("/api/files?storage_id=1&path={path}"), &cookies);
+    let raw = |path: &str| {
+        let url = format!("/api/storages/1/raw?path={path}");
+        server.get(&url, &cookies).0
+    };
+    let (status, all) = list("");
+    assert_eq!(status, 200);
+    assert!(all.contains("film.txt"), "{all}");
+    assert!(!all.contains("site.db"), "{all}");
+    assert!(!all.contains("backups"), "{all}");
+    assert_eq!(raw("film.txt"), 200);
+    for p in ["site.db", "site.db-wal", &format!("backups/{backup}")] {
+        assert_eq!(raw(p), 404, "{p}");
+    }
+    assert_eq!(list("backups/").0, 404);
 }
 
 /// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards

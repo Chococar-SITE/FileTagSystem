@@ -43,38 +43,77 @@ pub struct PrivatePaths {
     /// The data folder: the files right in it, which may be earlier databases
     /// and exports of any name. Not the folders, which may be someone's library.
     data_dir: Option<PathBuf>,
-    /// The database: also its `-wal`, `-shm` and `.bak-v*` siblings.
-    db: Option<PathBuf>,
+    /// The database: also its `-wal`, `-shm` and `.bak-v*` siblings. Several
+    /// places if it is a symlink: SQLite puts some beside where that leads.
+    db: Vec<PathBuf>,
+}
+
+/// Where `p` is: under its own name in the real folder, whether it exists or
+/// not; if it is a symlink, also where that leads, by way of other links or not.
+fn places(p: &Path) -> Vec<PathBuf> {
+    /// The real folder. What does not exist yet is made below what does.
+    fn folder(dir: &Path) -> Option<PathBuf> {
+        let dir = match dir.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => dir,
+        };
+        let below = || Some(folder(dir.parent()?)?.join(dir.file_name()?));
+        std::fs::canonicalize(dir).ok().or_else(below)
+    }
+    let mut found: Vec<_> = std::fs::canonicalize(p).into_iter().collect();
+    let mut at = p.to_path_buf();
+    // Linux follows as many; more, and they lead in a circle.
+    for _ in 0..40 {
+        let Some((dir, name)) = at.parent().and_then(folder).zip(at.file_name()) else {
+            break;
+        };
+        let place = dir.join(name);
+        let link = std::fs::read_link(&place);
+        found.push(place);
+        match link {
+            Ok(to) => at = dir.join(to),
+            Err(_) => break,
+        }
+    }
+    found
+}
+
+/// Is `p` the database at `db`, or one of the files beside it?
+fn belongs_to(db: &Path, p: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    p.parent() == db.parent()
+        && matches!((name(p), name(db)), (Some(p), Some(db)) if p.starts_with(&db))
 }
 
 impl PrivatePaths {
     pub fn new(db: &Path, data_dir: &Path, paths: &[PathBuf]) -> Self {
-        // Resolve the parent, so files that do not exist yet are covered too.
-        let real = |p: &Path| -> Option<PathBuf> {
-            let name = p.file_name()?;
-            let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
-            let dir = std::fs::canonicalize(dir.unwrap_or(Path::new("."))).ok()?;
-            Some(dir.join(name))
-        };
+        let mut db = places(db);
+        // An earlier database is set aside by its name: if that was a symlink,
+        // the file is still where it leads.
+        for at in db.clone() {
+            let beside = at.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+            for e in beside.into_iter().flatten().flatten() {
+                let is_link = e.file_type().is_ok_and(|t| t.is_symlink());
+                if is_link && belongs_to(&at, &e.path()) {
+                    db.extend(places(&e.path()));
+                }
+            }
+        }
         PrivatePaths {
-            paths: paths.iter().filter_map(|p| real(p)).collect(),
+            paths: paths.iter().flat_map(|p| places(p)).collect(),
             data_dir: std::fs::canonicalize(data_dir).ok(),
-            db: real(db),
+            db,
         }
     }
 
     /// Is the canonical path `p` one of them?
     pub fn contains(&self, p: &Path) -> bool {
-        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
         let kind = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type());
         self.paths.iter().any(|x| p.starts_with(x))
             || self.data_dir.as_deref().is_some_and(|dir| {
                 p.parent() == Some(dir) && !kind(p).is_ok_and(|k| k.is_dir() || k.is_symlink())
             })
-            || self.db.as_deref().is_some_and(|db| {
-                p.parent() == db.parent()
-                    && matches!((name(p), name(db)), (Some(p), Some(db)) if p.starts_with(&db))
-            })
+            || self.db.iter().any(|db| belongs_to(db, p))
     }
 }
 
@@ -918,6 +957,57 @@ mod tests {
         // Where a link leads is what counts.
         #[cfg(unix)]
         assert!(!private.contains(&root.join("link")));
+    }
+
+    /// Kept on a bigger disk by a symlink, they are as private there.
+    #[cfg(unix)]
+    #[test]
+    fn the_servers_own_files_are_private_where_links_lead() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        for dir in ["data", "big", "key", "old"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("big/k"), "").unwrap();
+        for (to, link) in [
+            // Neither of the folders exists yet.
+            (root.join("big/new/backups"), "data/backups"),
+            ("../big/thumbs".into(), "data/thumbnails"),
+            // One link leads to the next.
+            ("../key/second".into(), "data/master.key"),
+            ("third".into(), "key/second"),
+            (root.join("big/k"), "key/third"),
+            ("../big/site.db".into(), "data/filetag.db"),
+            ("../old/first.db".into(), "data/filetag.db.old-1"),
+            ("around".into(), "data/around"),
+        ] {
+            symlink(to, root.join(link)).unwrap();
+        }
+        let data = d.path().join("data");
+        let own = ["backups", "thumbnails", "master.key", "around"].map(|p| data.join(p));
+        let private = PrivatePaths::new(&data.join("filetag.db"), &data, &own);
+        for p in [
+            "data/backups",
+            "big/new/backups/filetag-1.db",
+            "data/thumbnails",
+            "big/thumbs/ab/x.png",
+            "data/master.key",
+            "key/second",
+            "key/third",
+            "big/k",
+            "data/filetag.db",
+            "data/filetag.db.bak-v4",
+            "big/site.db",
+            "big/site.db-wal",
+            "data/filetag.db.old-1",
+            "old/first.db",
+        ] {
+            assert!(private.contains(&root.join(p)), "{p}");
+        }
+        for p in ["big", "big/new", "big/film.mkv", "big/k2", "key", "old/x"] {
+            assert!(!private.contains(&root.join(p)), "{p}");
+        }
     }
 
     #[cfg(target_os = "linux")]
