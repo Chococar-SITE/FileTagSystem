@@ -50,12 +50,12 @@ fn options(question: &Value, binary: &[&str]) -> Result<Object, Failed> {
         };
         to_bytes(&parent.map_err(unexpected)?, key)?;
     }
-    if let Some(list) = Reflect::get(&object, &"excludeCredentials".into())
-        .ok()
-        .and_then(|l| l.dyn_into::<Array>().ok())
-    {
-        for known in list.iter() {
-            to_bytes(&known, "id")?;
+    for key in ["excludeCredentials", "allowCredentials"] {
+        let list = Reflect::get(&object, &key.into()).ok();
+        if let Some(list) = list.and_then(|l| l.dyn_into::<Array>().ok()) {
+            for known in list.iter() {
+                to_bytes(&known, "id")?;
+            }
         }
     }
     Ok(object.unchecked_into())
@@ -133,7 +133,7 @@ pub async fn make(
     })
 }
 
-/// Has the user sign in with a passkey of their choice.
+/// Has the user sign with a passkey, to sign in or to agree to something.
 pub async fn sign(question: &Value, signal: AbortSignal) -> Result<PasskeyAssertion, Failed> {
     let ask = CredentialRequestOptions::new();
     ask.set_signal(&signal);

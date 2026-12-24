@@ -166,6 +166,12 @@ pub fn zh_error(msg: &str) -> String {
         "this code is not valid (any more)" => {
             "這個代碼無效：可能打錯、已經用過、超過 30 分鐘，或已經被新的代碼取代"
         }
+        "you have no passkey for this address" => {
+            "您在這個網址還沒有 Passkey，請先到「我的帳號」新增"
+        }
+        "one-time codes are for active system administrators" => {
+            "只能為啟用中的系統管理員發出一次性代碼"
+        }
         "this passkey exists already" => "這個 Passkey 已經登記過了",
         "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
         "at most 200 excluded names" => "略過的名稱最多 200 個",

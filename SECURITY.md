@@ -43,10 +43,12 @@ This project is in early development; only the latest `main` is supported.
 
 - A passkey signs in without password and code, so adding one takes the current password, and a code if two-step verification is on. It is an extra way in: the password still works. `REQUIRE_ADMIN_2FA` therefore still asks for the authenticator app.
   Passkey 登入時不需要密碼與驗證碼,因此新增時要輸入目前的密碼(與兩步驟驗證碼)。它是另外的登入方式,密碼照常可用,所以 `REQUIRE_ADMIN_2FA` 仍然要求驗證器 App。
-- If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys. To get an account back by yourself, change the password **and** remove every passkey you do not know under 我的帳號 (My account); removing one also signs out all other devices.
-  帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey。要自己收回帳號,請變更密碼,**並**到「我的帳號」移除不認得的 Passkey;移除時也會登出其他所有裝置。
+- If somebody else had access to an account, have an administrator reset its password: that removes all of its passkeys and ends its sessions, and so do resetting two-step verification and `recover-admin`. Changing one's own password or signing out other devices does **not** remove passkeys. To get an account back by yourself, change the password **and** remove every passkey you do not know under 我的帳號 (My account); removing one also signs out all other devices. For an administrator account, look at the list again afterwards: until it was removed, that passkey could add more of them.
+  帳號可能被他人使用過時,請管理員重設密碼:這會移除該帳號所有的 Passkey 並登出所有裝置;重設兩步驟驗證與 `recover-admin` 也會。自己變更密碼或登出其他裝置**不會**移除 Passkey。要自己收回帳號,請變更密碼,**並**到「我的帳號」移除不認得的 Passkey;移除時也會登出其他所有裝置。若是管理員帳號,移除後請再看一次清單:那個 Passkey 在移除之前可能又加了別的。
 - `recover-admin` with the address of the site prints a **one-time code**. Whoever has it can take over that administrator account within 30 minutes, so do not leave it on a screen or in a log, and open the link only if the address is yours. It works once; the server keeps only its hash. Using it removes all other passkeys of the account and ends its sessions.
+  An administrator can make such a code for another one under 管理 → 使用者 (Admin → Users), and has to confirm with a passkey of their own each time: give it only to somebody you see or whose voice you know. A code for oneself only adds a passkey. Signing out other devices or removing a passkey also ends the codes that account has made.
   `recover-admin` 加上網站的網址時會印出**一次性代碼**。30 分鐘內拿到它的人就能接管那個管理員帳號,請不要留在螢幕或紀錄檔裡,並先確認網址是您的網站再開啟連結。它只能用一次,伺服器只保存雜湊;使用後,該帳號其他的 Passkey 全部移除,所有裝置都會登出。
+  管理員也能在「管理 → 使用者」為另一位管理員發出代碼,每次都要用自己的 Passkey 確認:只在當面或以電話確認是本人時才交給他。為自己發出的代碼只新增 Passkey。登出其他裝置或移除 Passkey 時,該帳號發出的代碼也一併失效。
 
 ## Video Conversion · 影片轉檔
 

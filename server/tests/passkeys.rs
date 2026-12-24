@@ -940,3 +940,337 @@ async fn wrong_codes_lock_the_address_only() {
     }
     assert_eq!(from("2.2.2.2", CODE_START, &code).await, 200);
 }
+
+const SIGN: &str = "/api/auth/passkey/sign/start";
+const ADMINS: &str = "/api/admin-passkey";
+
+fn code_uri(id: i64) -> String {
+    format!("/api/users/{id}/passkey-code")
+}
+
+/// What to sign for a code for the account `id`.
+async fn ask_for_code(c: &mut Client, id: i64) -> Value {
+    let r = post_from(c, HERE, SIGN, json!({"for": "code", "user": id})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    r.json()
+}
+
+/// The way the page gets one.
+async fn code_from(c: &mut Client, device: &Authenticator, id: i64) -> Resp {
+    let signed = device.get(&ask_for_code(c, id).await);
+    post_from(c, HERE, &code_uri(id), signed).await
+}
+
+fn codes(env: &Env) -> i64 {
+    let sql = "SELECT count(*) FROM passkey_codes";
+    let count = |c: &filetag_server::db::Connection| Ok(c.query_row(sql, [], |r| r.get(0))?);
+    env.db.read_sync(|c| count(c)).unwrap()
+}
+
+/// The administrator from the start, with a passkey.
+async fn first_admin(env: &Env) -> (Client, Authenticator) {
+    let (mut a, mut device) = (admin(env).await, phone());
+    let r = add_passkey(&mut a, ADMIN_PASS, &mut device).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    (a, device)
+}
+
+#[tokio::test]
+async fn administrators_give_each_other_codes() {
+    let env = setup();
+    let (mut a, mine) = first_admin(&env).await;
+    user_with(&env, &mut a, "bob").await;
+    let (ann, mut lost, old) = second_admin(&env, &mut a).await;
+    let list = a.get(ADMINS).await.json()["admins"].clone();
+    let names = |list: &Value| {
+        let one = |a: &Value| (a["id"].as_i64().unwrap(), a["username"].clone());
+        list.as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+    };
+    let want = [(1, json!("admin")), (ann, json!("ann"))];
+    assert_eq!(names(&list), want, "and not bob");
+    assert_eq!(list[1]["passkeys"], lost.get(LIST).await.json());
+
+    let options = ask_for_code(&mut a, ann).await;
+    let known = json!([{"type": "public-key", "id": common::authenticator::b64(&mine.id)}]);
+    assert_eq!(options["allowCredentials"], known);
+    assert_eq!(options["userVerification"], "required");
+    // Of a device that was asked for one by its id, as phones do.
+    let mut signed = mine.get(&options);
+    signed["user_handle"] = "".into();
+    let r = post_from(&mut a, HERE, &code_uri(ann), signed).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let code = r.json()["code"].as_str().unwrap().to_string();
+    let log = &a.get("/api/audit?limit=1").await.json()[0];
+    let who = (&log["action"], &log["user_id"], &log["resource_id"]);
+    assert_eq!(who, (&json!("passkey.code"), &json!(1), &json!(ann)));
+
+    // Nothing goes before it is used.
+    let mut new = phone();
+    let (about, made) = begin(&env, &code, &mut new).await;
+    assert_eq!(about["adds"], false);
+    assert_eq!(login_status(&env, &old).await, StatusCode::OK);
+    assert_eq!(lost.get("/api/auth/me").await.status, StatusCode::OK);
+    let (mut c, r) = finish(&env, &made, &new).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    assert_eq!(login_status(&env, &old).await, StatusCode::UNAUTHORIZED);
+    let me = lost.get("/api/auth/me").await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(c.get(ADMINS).await.status, StatusCode::OK);
+
+    // For oneself: another address, and the first passkey stays.
+    let r = code_from(&mut a, &mine, 1).await;
+    let mut there = Authenticator::new("https://new.example", -7);
+    let code = r.json()["code"].as_str().unwrap().to_string();
+    let (about, made) = begin(&env, &code, &mut there).await;
+    assert_eq!(about["adds"], true);
+    assert_eq!(finish(&env, &made, &there).await.1.status, StatusCode::OK);
+    for device in [&mine, &there] {
+        assert_eq!(login_status(&env, device).await, StatusCode::OK);
+    }
+}
+
+/// A session alone, such as a stolen cookie, gets no code, and nobody but a
+/// system administrator, whatever they sign.
+#[tokio::test]
+async fn who_gets_no_code() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let (ann, _, anns) = second_admin(&env, &mut a).await;
+    // An administrator without a passkey, or with one for another address.
+    for _ in 0..2 {
+        let r = post_from(&mut a, HERE, SIGN, json!({"for": "code", "user": ann})).await;
+        assert_eq!(r.status, StatusCode::CONFLICT);
+        assert_eq!(r.json()["error"], "you have no passkey for this address");
+        let mut elsewhere = Authenticator::new("https://files.example:8443", -7);
+        add_passkey(&mut a, ADMIN_PASS, &mut elsewhere).await;
+    }
+    let (bob, mut b, bobs) = user_with(&env, &mut a, "bob").await;
+    let rule = json!({"principal_type": "user", "principal_id": bob,
+        "resource_type": "storage", "resource_id": sid, "grant": {"admin": true}});
+    let r = a.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    for id in [ann, bob, 1, 999] {
+        let r = code_from(&mut b, &bobs, id).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{id}");
+        assert_eq!(r.json(), json!({"error": "forbidden"}));
+    }
+    assert_eq!(b.get(ADMINS).await.status, StatusCode::FORBIDDEN);
+    let mut nobody = Client::new(&env);
+    let what = json!({"for": "code", "user": ann});
+    let signed = anns.get(&ask(&mut nobody).await);
+    for r in [
+        nobody.get(ADMINS).await,
+        post_from(&mut nobody, HERE, SIGN, what).await,
+        post_from(&mut nobody, HERE, &code_uri(ann), signed).await,
+    ] {
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(codes(&env), 0);
+}
+
+/// `REQUIRE_ADMIN_2FA`: without the app there are no such rights.
+#[tokio::test]
+async fn no_code_without_the_second_factor_admins_need() {
+    let env = setup_with(|c| c.require_admin_2fa = true);
+    let (mut a, device) = first_admin(&env).await;
+    let r = code_from(&mut a, &device, 1).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(a.get(ADMINS).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(codes(&env), 0);
+}
+
+#[tokio::test]
+async fn codes_are_for_active_administrators() {
+    let env = setup();
+    let (mut a, device) = first_admin(&env).await;
+    let (bob, ..) = user_with(&env, &mut a, "bob").await;
+    let (ann, ..) = second_admin(&env, &mut a).await;
+    let off = json!({"is_active": false});
+    a.put(&format!("/api/users/{ann}"), off).await;
+    for id in [bob, ann, 999] {
+        let r = code_from(&mut a, &device, id).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        let error = "one-time codes are for active system administrators";
+        assert_eq!(r.json()["error"], error);
+    }
+    assert_eq!(codes(&env), 0);
+}
+
+/// The signature has to be one's own, for this account, in this session, new.
+#[tokio::test]
+async fn a_code_takes_a_signature_for_exactly_that() {
+    let env = setup_with(|c| c.login_max_fails = 1000);
+    let (mut a, mut device) = first_admin(&env).await;
+    let (ann, mut anns, other) = second_admin(&env, &mut a).await;
+    let mut elsewhere = admin(&env).await;
+    let refused = async |a: &mut Client, what: &str, signed: Value| {
+        let r = post_from(a, HERE, &code_uri(ann), signed).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        let error = "the passkey could not be checked; try again";
+        assert_eq!(r.json()["error"], error, "{what}");
+        assert_eq!(codes(&env), 0, "{what}");
+    };
+    let q = device.get(&ask_for_code(&mut a, 1).await);
+    refused(&mut a, "for another account", q).await;
+    let q = device.get(&ask(&mut a).await);
+    refused(&mut a, "for signing in", q).await;
+    let with = json!({ "password": ADMIN_PASS });
+    let q = post_from(&mut a, HERE, START, with).await.json();
+    refused(&mut a, "for adding one", device.get(&q)).await;
+    let q = device.get(&ask_for_code(&mut elsewhere, ann).await);
+    refused(&mut a, "in another session", q).await;
+    let q = device.get(&ask_for_code(&mut anns, ann).await);
+    refused(&mut a, "asked by somebody else", q).await;
+    // With somebody else's passkey, also if it does not say so.
+    let mut q = other.get(&ask_for_code(&mut a, ann).await);
+    refused(&mut a, "signed by somebody else", q.clone()).await;
+    q["user_handle"] = "".into();
+    refused(&mut a, "signed by nobody in particular", q).await;
+    let mut q = device.get(&ask_for_code(&mut a, ann).await);
+    q["signature"] = other.get(&ask_for_code(&mut a, ann).await)["signature"].clone();
+    refused(&mut a, "another signature", q).await;
+    device.flags ^= 0b100;
+    let q = device.get(&ask_for_code(&mut a, ann).await);
+    refused(&mut a, "nobody verified", q).await;
+    device.flags ^= 0b100;
+
+    // Nor does it sign anybody in; and it is good for one code.
+    let signed = device.get(&ask_for_code(&mut a, ann).await);
+    let r = post_from(&mut Client::new(&env), HERE, LOGIN, signed.clone()).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = post_from(&mut a, HERE, &code_uri(ann), signed.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    env.db
+        .write_sync(|c| Ok(c.execute("DELETE FROM passkey_codes", [])?))
+        .unwrap();
+    refused(&mut a, "used before", signed).await;
+}
+
+/// The signature is right, but what counted when the request began no longer
+/// does when all of it has arrived.
+#[tokio::test]
+async fn a_code_asked_for_too_late() {
+    let env = setup();
+    let (mut a, _) = first_admin(&env).await;
+    for (what, want) in [
+        ("signed out", 401),
+        ("no administrator", 403),
+        ("the other is none", 400),
+    ] {
+        let name = what.replace(' ', "");
+        let (id, mut eve, device) = user_with(&env, &mut a, &name).await;
+        make_admin(&mut a, id).await;
+        let target = match what {
+            "the other is none" => second_admin(&env, &mut a).await.0,
+            _ => id,
+        };
+        let body = device.get(&ask_for_code(&mut eve, target).await);
+        let mut same = Client {
+            app: eve.app.clone(),
+            cookies: eve.cookies.clone(),
+        };
+        let db = env.db.clone();
+        let rest = async move {
+            if what == "signed out" {
+                same.post("/api/auth/logout", json!({})).await;
+            } else {
+                let sql = "DELETE FROM permissions WHERE principal_id=?";
+                db.write_sync(|c| Ok(c.execute(sql, [target])?)).unwrap();
+            }
+            Ok::<_, std::convert::Infallible>(body.to_string())
+        };
+        let access = &eve.cookies["ft_access"];
+        let request = axum::http::Request::post(code_uri(target))
+            .header("host", "files.example")
+            .header("origin", HERE)
+            .header("cookie", format!("ft_access={access}"))
+            .header("content-type", "application/json")
+            .body(Body::from_stream(futures_util::stream::once(rest)))
+            .unwrap();
+        let r = env.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(r.status(), want, "{what}");
+        assert_eq!(codes(&env), 0, "{what}");
+    }
+    // The rights gone just after the request was let in: asked again with the
+    // code.
+    let (id, mut eve, device) = user_with(&env, &mut a, "eve").await;
+    let signed = device.get(&ask_for_code(&mut eve, 1).await);
+    let signed = serde_json::from_value(signed).unwrap();
+    let auth = &env.state.auth;
+    let by = auth.jwt().verify(&eve.cookies["ft_access"]).unwrap();
+    assert_eq!(by.uid, id);
+    let r = auth.code_for(HERE, &by, 1, signed).await;
+    assert!(matches!(r, Err(filetag_server::error::Error::Forbidden(_))));
+    assert_eq!(codes(&env), 0);
+}
+
+/// Whoever has planted a passkey can make codes with it. They go with it, and
+/// with the devices the owner signs out, but not one that somebody else made.
+#[tokio::test]
+async fn whoever_is_put_out_has_no_codes_left() {
+    let env = setup();
+    let (mut a, _) = first_admin(&env).await;
+    let (ann, mut owner, planted) = second_admin(&env, &mut a).await;
+    let sessions = "/api/auth/sessions";
+    for what in ["the others", "that device", "the passkey"] {
+        let mut thief = Client::new(&env);
+        passkey_login(&mut thief, &planted).await;
+        let mut made = Vec::new();
+        for id in [ann, 1] {
+            let r = code_from(&mut thief, &planted, id).await;
+            assert_eq!(r.status, StatusCode::CREATED);
+            made.push(r.json());
+        }
+        let r = match what {
+            "the others" => {
+                let uri = format!("{sessions}/revoke-others");
+                owner.post(&uri, json!({})).await
+            }
+            "that device" => {
+                let list = owner.get(sessions).await.json();
+                let mut list = list.as_array().unwrap().iter();
+                let id = &list.find(|s| s["current"] == false).unwrap()["id"];
+                let uri = format!("{sessions}/{}", id.as_str().unwrap());
+                owner.delete(&uri).await
+            }
+            _ => {
+                let id = owner.get(LIST).await.json()[0]["id"].clone();
+                owner.delete(&format!("{LIST}/{id}")).await
+            }
+        };
+        assert!(r.status.is_success(), "{what}");
+        let out = thief.get("/api/auth/me").await.status;
+        assert_eq!(out, StatusCode::UNAUTHORIZED, "{what}");
+        for code in made {
+            println!("{what}");
+            assert_no_code(&post_from(&mut Client::new(&env), HERE, CODE_START, code).await);
+        }
+    }
+    for by in [None, Some(1)] {
+        let code = code_for(&env, ann, by);
+        let uri = format!("{sessions}/revoke-others");
+        owner.post(&uri, json!({})).await;
+        begin(&env, &code, &mut phone()).await;
+    }
+}
+
+#[tokio::test]
+async fn failed_signatures_lock_the_account_for_codes_only() {
+    let env = setup_with(|c| c.login_max_fails = 2);
+    let (mut a, mut device) = first_admin(&env).await;
+    device.flags ^= 0b100;
+    for want in [400, 400, 429] {
+        assert_eq!(code_from(&mut a, &device, 1).await.status, want);
+    }
+    device.flags ^= 0b100;
+    let r = code_from(&mut a, &device, 1).await;
+    assert_eq!(
+        r.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "though it is right"
+    );
+    assert_eq!(login_status(&env, &device).await, StatusCode::OK);
+    let locked = ("login.locked".into(), json!({"check": "passkey"}));
+    assert!(audited(&mut a, 5).await.contains(&locked));
+}
