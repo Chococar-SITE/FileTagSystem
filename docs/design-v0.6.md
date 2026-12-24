@@ -1717,6 +1717,7 @@ GET /api/zip/:id                              上面取得的網址:邊打包邊
 
 - 下載也使用 `raw`。以上端點(`video` 除外,它只有依路徑的)另有 `GET /api/storages/:id/…?path=` 的版本(§8.9),預覽不會為此建立 `files` 列。
 - `archive` 最多列 10000 項,`total` 是實際項數。只讀 central directory,不碰各檔案的 local header。
+- `archive` 的記憶體有上限:central directory 最多讀 16 MiB、其中的 extra field 最多 50 萬個,超過回 400;每個名稱最多列 1000 字(截斷處加 `…`),名稱合計最多 2 MiB(以 JSON 的長度計),超過就只列到那裡,和超過 10000 項一樣由 `total` 看出。每個儲存空間同時最多列 2 個壓縮檔,其餘的等待,全部合計 32 個;卡住的磁碟因此不會擋住其他儲存空間(§7.4)。
 
 ### 9.7 現況與預留
 

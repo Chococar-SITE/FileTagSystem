@@ -35,6 +35,12 @@ const ALL_PICTURES_MIB: usize = 400;
 const PROGRAMS: usize = 2;
 const ALL_PROGRAMS: usize = 32;
 
+/// Lists of what is in a ZIP file that one disk may make at a time, and all
+/// together, with those that hang: the index of a crafted one takes up to about
+/// 100 MiB of memory.
+const LISTINGS: usize = 2;
+const ALL_LISTINGS: usize = 32;
+
 /// The disks in use, by the root folder of the storage: one that is moved
 /// elsewhere does not wait for its old place.
 pub struct Disks {
@@ -42,6 +48,7 @@ pub struct Disks {
     places: Arc<Semaphore>,
     pictures: Arc<Semaphore>,
     programs: Arc<Semaphore>,
+    listings: Arc<Semaphore>,
     by_root: Mutex<HashMap<String, Arc<Disk>>>,
 }
 
@@ -51,6 +58,7 @@ pub struct Disk {
     places: Share,
     pictures: Share,
     programs: Share,
+    listings: Share,
     /// How many of them hang.
     hanging: AtomicUsize,
     running: Mutex<Vec<Call>>,
@@ -187,6 +195,7 @@ impl Disks {
             places: Arc::new(Semaphore::new(ALL_PLACES)),
             pictures: Arc::new(Semaphore::new(ALL_PICTURES_MIB)),
             programs: Arc::new(Semaphore::new(ALL_PROGRAMS)),
+            listings: Arc::new(Semaphore::new(ALL_LISTINGS)),
             by_root: Mutex::default(),
         }
     }
@@ -199,6 +208,7 @@ impl Disks {
                 places: Share::new(PLACES, &self.places),
                 pictures: Share::new(PICTURES, &self.pictures),
                 programs: Share::new(PROGRAMS, &self.programs),
+                listings: Share::new(LISTINGS, &self.listings),
                 hanging: AtomicUsize::new(0),
                 running: Mutex::default(),
             })
@@ -253,6 +263,11 @@ impl Disk {
         let mib = u32::try_from(size.div_ceil(1 << 20)).map_err(Error::internal)?;
         self.wait(self.pictures.take(mib), || self.silence())
             .await?
+    }
+
+    /// Leave to have the index of one more ZIP file on this disk in memory.
+    pub async fn listing(&self) -> Result<Taken> {
+        self.wait(self.listings.take(1), || self.silence()).await?
     }
 
     /// Leave to have one more program make a thumbnail of a file on this disk.
