@@ -1125,6 +1125,92 @@ async fn an_archive_cannot_claim_more_than_it_has() {
     }
 }
 
+/// A ZIP file that is only its index: of `count` files, each with this name and
+/// these extra fields.
+fn index_only(count: usize, name: impl Fn(usize) -> Vec<u8>, extra: &[u8]) -> Vec<u8> {
+    let mut out = b"nothing in here".to_vec();
+    let start = out.len() as u32;
+    for i in 0..count {
+        let name = name(i);
+        let mut header = [0; 46];
+        header[..4].copy_from_slice(b"PK\x01\x02");
+        header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        header[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend(header);
+        out.extend(name);
+        out.extend(extra);
+    }
+    let size = out.len() as u32 - start;
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend([count as u16; 2].map(u16::to_le_bytes).concat());
+    out.extend([size, start].map(u32::to_le_bytes).concat());
+    out.extend([0, 0]);
+    out
+}
+
+/// A list of what is in an archive takes only so much memory, whatever the
+/// archive is made of. Large ones are still listed.
+#[tokio::test]
+async fn an_archive_cannot_fill_the_memory() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let mut list = async |bytes: Vec<u8>| {
+        std::fs::write(Path::new(&env.root).join("a.zip"), bytes).unwrap();
+        let url = format!("/api/storages/{sid}/archive?path=a.zip");
+        a.get(&url).await
+    };
+    let numbered = |i: usize| format!("folder/{i}.txt").into_bytes();
+
+    // Each empty extra field takes 4 bytes there, and many times that here.
+    let r = list(index_only(40, numbered, &[0; 64_000])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], "archive too large to list");
+    // As zip programs write them: times, owner, and one more.
+    let usual = [
+        &b"UT\x05\0\x03\0\0\0\0"[..],
+        b"ux\x0b\0\x01\x04\0\0\0\0\x04\0\0\0\0",
+        b"xx\0\0",
+    ];
+    let r = list(index_only(65_000, numbered, &usual.concat())).await;
+    assert_eq!(r.json()["total"], 65_000);
+    assert_eq!(r.json()["entries"].as_array().unwrap().len(), 10_000);
+    assert_eq!(r.json()["entries"][9_999]["name"], "folder/9999.txt");
+
+    // Long names are cut, but not inside a character.
+    let r = list(index_only(1, |_| "字".repeat(1001).into_bytes(), &[])).await;
+    assert_eq!(r.json()["entries"][0]["name"], "字".repeat(1000) + "…");
+    let r = list(index_only(1, |_| "字".repeat(1000).into_bytes(), &[])).await;
+    assert_eq!(r.json()["entries"][0]["name"], "字".repeat(1000));
+    // And so is the list, by what it takes as JSON.
+    for (long, listed) in [("x", 2097), ("\x01", 349)] {
+        let name = |i: usize| format!("{i:03}{}", long.repeat(997)).into_bytes();
+        let r = list(index_only(10_000, name, &[])).await;
+        assert!(r.body.len() < 3 << 20, "{}", r.body.len());
+        assert_eq!(r.json()["total"], 10_000);
+        let entries = r.json()["entries"].as_array().unwrap().len();
+        assert!(entries.abs_diff(listed) < 10, "{entries}");
+    }
+}
+
+/// Only a few archives are looked into at a time, on each disk by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn archives_wait_for_each_other() {
+    let (env, mut a, sid, other) = two_disks().await;
+    let zip = Path::new(&env.root).join("GameA/bundle.zip");
+    std::fs::copy(zip, env._dir.path().join("other/bundle.zip")).unwrap();
+    let disk = env.state.disks.at(&env.root);
+    let busy = (disk.listing().await.unwrap(), disk.listing().await.unwrap());
+    let here = format!("/api/storages/{sid}/archive?path=GameA/bundle.zip");
+    let there = format!("/api/storages/{other}/archive?path=bundle.zip");
+    let moment = std::time::Duration::from_millis(500);
+    let waits = tokio::time::timeout(moment, a.get(&here)).await;
+    assert!(waits.is_err());
+    assert_eq!(at_once(&mut a, &there).await.json()["total"], 2);
+    drop(busy);
+    assert_eq!(at_once(&mut a, &here).await.json()["total"], 2);
+}
+
 /// Somebody else deletes what a request is about while it waits its turn to
 /// write: it is not there, which is no failure of the server.
 #[tokio::test]

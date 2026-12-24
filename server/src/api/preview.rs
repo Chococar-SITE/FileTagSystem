@@ -43,6 +43,14 @@ const ARCHIVE_MAX_ENTRIES: usize = 10_000;
 /// Bytes of a zip's index read before giving up. Every entry is kept in
 /// memory, so a crafted archive that is nothing but index would exhaust it.
 const ARCHIVE_INDEX_LIMIT: u64 = 16 << 20;
+/// Extra fields in such an index: one of 4 bytes takes many times that in
+/// memory. An ordinary archive, with two or three for each file, reaches the
+/// limit above first.
+const ARCHIVE_MAX_FIELDS: usize = 500_000;
+/// Characters of one name that are listed, and bytes that all of them may take
+/// in the answer: it stays in memory until the viewer has taken it.
+const ARCHIVE_NAME_LIMIT: usize = 1000;
+const ARCHIVE_NAMES_LIMIT: usize = 2 << 20;
 
 /// Fails reads once `left` bytes have been handed out.
 struct Metered<R> {
@@ -76,10 +84,34 @@ impl<R: Seek> Seek for Metered<R> {
 /// Refuses the end record of a zip64 archive if it claims a larger index than
 /// we would read, and sets `left` to 0. The zip crate reserves memory for whatever that
 /// record claims, before it reads on, and a program that cannot get the memory
-/// it asks for ends at once.
+/// it asks for ends at once. The same for too many extra fields.
 struct Plausible<R> {
     inner: R,
     left: Rc<Cell<u64>>,
+    /// The lengths of the name, the extra fields and the comment that follow
+    /// the header just read, until each of them has been read.
+    parts: [u16; 3],
+    fields: usize,
+}
+
+impl<R> Plausible<R> {
+    fn too_large(&self) -> std::io::Result<()> {
+        self.left.set(0);
+        Err(std::io::Error::other("archive index too large"))
+    }
+}
+
+/// How many extra fields there are in `part`: each is a kind, a length, and
+/// that many bytes.
+fn count_fields(mut part: &[u8]) -> usize {
+    let mut n = 0;
+    while let [_, _, a, b, rest @ ..] = part {
+        n += 1;
+        part = rest
+            .get(usize::from(u16::from_le_bytes([*a, *b]))..)
+            .unwrap_or_default();
+    }
+    n
 }
 
 impl<R: Read> Read for Plausible<R> {
@@ -87,7 +119,7 @@ impl<R: Read> Read for Plausible<R> {
         self.inner.read(buf)
     }
 
-    /// The crate reads each record in one go.
+    /// The crate reads each record in one go, and each part that follows it.
     fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
         self.inner.read_exact(buf)?;
         let number = |at: usize| {
@@ -99,9 +131,19 @@ impl<R: Read> Read for Plausible<R> {
         {
             // No entry takes less than 46 bytes.
             if length.max(entries.saturating_mul(46)) > ARCHIVE_INDEX_LIMIT {
-                self.left.set(0);
-                return Err(std::io::Error::other("archive index too large"));
+                return self.too_large();
             }
+        }
+        if let Some(part) = self.parts.iter().position(|length| *length > 0) {
+            self.parts[part] = 0;
+            if part == 1 {
+                self.fields += count_fields(buf);
+            }
+        } else if buf.len() == 46 && buf.starts_with(b"PK\x01\x02") {
+            self.parts = [28, 30, 32].map(|at| u16::from_le_bytes([buf[at], buf[at + 1]]));
+        }
+        if self.fields > ARCHIVE_MAX_FIELDS {
+            return self.too_large();
         }
         Ok(())
     }
@@ -109,6 +151,8 @@ impl<R: Read> Read for Plausible<R> {
 
 impl<R: Seek> Seek for Plausible<R> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        // It starts anew, maybe after a header that was cut off.
+        self.parts = [0; 3];
         self.inner.seek(pos)
     }
 }
@@ -631,7 +675,7 @@ async fn text_at(
 }
 
 /// Lists a zip's central directory without extracting (§9.3). Names are
-/// normalized for display (zip-slip neutral); the entry count is capped.
+/// normalized for display (zip-slip neutral); their number and length are capped.
 pub async fn archive(
     State(state): State<AppState>,
     p: Principal,
@@ -660,8 +704,12 @@ async fn archive_at(
         return Err(Error::invalid("archive listing supports zip only").into());
     }
     let rules = state.resolver(p, sid).await?;
+    let (_, disk) = state.place(sid).await?;
+    let listing = disk.listing().await?;
     let (entries, total) = state
         .files(sid, move |prov| {
+            // Held until the work is done, also if the viewer has gone.
+            let _listing = listing;
             let (file, _) = open_permitted(prov, &path, |fi| rules.check_item(fi, Action::Read))?;
             let left = Rc::new(Cell::new(ARCHIVE_INDEX_LIMIT));
             let reader = Plausible {
@@ -670,6 +718,8 @@ async fn archive_at(
                     left: left.clone(),
                 }),
                 left: left.clone(),
+                parts: [0; 3],
+                fields: 0,
             };
             let zip = zip::ZipArchive::new(reader).map_err(|_| {
                 Error::invalid(if left.get() == 0 {
@@ -691,21 +741,47 @@ async fn archive_at(
                     is_dir: e.is_dir(),
                 });
             }
+            let total = zip.len();
+            drop(zip);
             finished();
+            let mut room = ARCHIVE_NAMES_LIMIT;
+            let mut listed = 0;
+            // Cut only now: half a character would make a name look like one
+            // in an older encoding.
             for (e, name) in out.iter_mut().zip(crate::text::decode_names(names)) {
-                e.name.reserve(name.len());
-                let parts = name.split(['/', '\\']);
-                for part in parts.filter(|s| !matches!(*s, "" | "." | "..")) {
-                    if !e.name.is_empty() {
-                        e.name.push('/');
-                    }
-                    e.name.push_str(part);
-                }
+                e.name = shown(&name);
+                // JSON writes a control character as `\u0001`.
+                let control = e.name.bytes().filter(u8::is_ascii_control).count();
+                let Some(rest) = room.checked_sub(e.name.len() + 5 * control) else {
+                    break;
+                };
+                room = rest;
+                listed += 1;
             }
-            Ok((out, zip.len()))
+            out.truncate(listed);
+            Ok((out, total))
         })
         .await?;
     Ok(axum::Json(ArchiveListing { entries, total }))
+}
+
+/// The name of an entry as it is listed: no way out of the archive, and no
+/// longer than anybody reads.
+fn shown(name: &str) -> String {
+    let mut out = String::new();
+    let parts = name.split(['/', '\\']);
+    for part in parts.filter(|s| !matches!(*s, "" | "." | "..")) {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    if let Some((end, _)) = out.char_indices().nth(ARCHIVE_NAME_LIMIT) {
+        out.truncate(end);
+        out.push('…');
+        out.shrink_to_fit();
+    }
+    out
 }
 
 // ── thumbnails (§9.8) ────────────────────────────────────────────────────────
