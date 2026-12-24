@@ -7,6 +7,12 @@ use filetag_shared::ScanStatus;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+/// Whether the server gave the details: not of a scan of a folder that one may
+/// neither read nor manage, nor stop.
+fn told(st: &ScanStatus) -> bool {
+    st.started_at.is_some()
+}
+
 /// A scan button that shows live progress and can cancel. `path` is the
 /// folder to scan (`""` = whole storage). `on_done` runs after a completed scan.
 #[component]
@@ -36,7 +42,9 @@ pub fn ScanControl(
                     Ok(st) => {
                         match st.state.as_str() {
                             "done" => {
-                                notice.ok(if st.unread == 0 {
+                                notice.ok(if !told(&st) {
+                                    "掃描完成".to_string()
+                                } else if st.unread == 0 {
                                     format!("掃描完成：{} 個項目", st.processed)
                                 } else {
                                     format!(
@@ -49,6 +57,7 @@ pub fn ScanControl(
                             "cancelled" => notice.ok("已取消掃描（先前存下的部分會保留）"),
                             // It knows of no scan: the server was restarted.
                             "idle" => notice.err("伺服器重新啟動，掃描中斷了，請重新掃描"),
+                            _ if !told(&st) => notice.err("掃描失敗"),
                             _ => notice.err(format!(
                                 "掃描失敗：{}",
                                 crate::util::zh_error(st.error.as_deref().unwrap_or_default())
@@ -107,6 +116,12 @@ pub fn ScanControl(
     };
     view! {
         {move || match status.get() {
+            Some(st) if !told(&st) => view! {
+                <span class="scan-progress">
+                    <span class="spinner" aria-hidden="true"></span>
+                    "掃描中…"
+                </span>
+            }.into_any(),
             Some(st) => view! {
                 <span class="scan-progress">
                     <span class="spinner" aria-hidden="true"></span>

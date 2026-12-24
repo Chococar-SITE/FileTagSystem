@@ -368,8 +368,10 @@ pub async fn status(
 ) -> ApiResult<axum::Json<ScanStatus>> {
     let rules = require_visible(&state, &p, id).await?;
     let mut st = state.jobs.status(id);
-    if !rules.can_see(&st.path) {
-        // Somewhere they do not know of: just that a scan is, or was, running.
+    let may = |action| rules.check(&st.path, action);
+    if !(may(Action::Read) || may(Action::Manage)) {
+        // Just that a scan is, or was, running: to be on the way to something
+        // they may read, as the root always is, does not entitle to a count.
         st = ScanStatus {
             state: st.state,
             phase: st.phase,
