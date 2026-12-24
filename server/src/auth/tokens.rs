@@ -294,9 +294,11 @@ impl Auth {
             return Err(Error::Unauthorized);
         }
         if !retry {
+            // By our clock, as `just_rotated` compares it: PostgreSQL may run
+            // on another machine.
             tx.execute(
-                "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE id=?",
-                [id],
+                "UPDATE refresh_tokens SET revoked_at=? WHERE id=?",
+                params![clock::sqlite(clock::now()), id],
             )?;
             self.insert_refresh(&tx, uid, &family, &new_refresh)?;
         }
