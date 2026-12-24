@@ -98,12 +98,12 @@ impl Session {
     }
 
     fn set_flags(&self, m: &MeResponse) {
-        self.is_admin.set(m.is_admin);
-        self.twofa.set(m.twofa_enabled);
-        self.admin_needs_2fa.set(m.admin_needs_2fa);
-        self.admin_passkey.set(m.admin_passkey);
-        self.can_manage.set(m.can_manage);
-        self.access_ttl.set(m.access_ttl_secs);
+        set_if_new(self.is_admin, m.is_admin);
+        set_if_new(self.twofa, m.twofa_enabled);
+        set_if_new(self.admin_needs_2fa, m.admin_needs_2fa);
+        set_if_new(self.admin_passkey, m.admin_passkey);
+        set_if_new(self.can_manage, m.can_manage);
+        set_if_new(self.access_ttl, m.access_ttl_secs);
     }
 
     /// Renews the access token at two thirds of its life while signed in.
@@ -131,6 +131,16 @@ impl Session {
             }
         });
     }
+}
+
+/// A signal that is set is news even with the same value: what depends on it
+/// would be drawn again, and forms lose what is typed there.
+fn set_if_new<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>, new: T) {
+    signal.maybe_update(|now| {
+        let changed = *now != new;
+        *now = new;
+        changed
+    });
 }
 
 /// Field types, shared by every page; reloaded after vocabulary edits.

@@ -1357,6 +1357,75 @@ fn classification_forms_keep_the_focus() {
     ui.wait_text("document.activeElement.className", "tree");
 }
 
+/// Coming back to the tab asks who is signed in, and saving one field loads all
+/// of them again. Neither takes away what is being typed.
+#[test]
+fn what_is_typed_stays() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let asked = "String(window.asked)";
+    let come_back = || {
+        ui.run(
+            "window.asked = 0; window.answer ??= fetch;
+             window.fetch = async (r, how) => {
+                 const a = await answer(r, how);
+                 if (r.url?.endsWith('/auth/me')) asked += 1;
+                 return a;
+             };
+             document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))",
+        );
+        ui.wait_text(asked, "1");
+        // The answer is read and shown after that.
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let value = |css: &str| ui.text_of(&format!("document.querySelector(\"{css}\").value"));
+
+    let root = "form.setup input[placeholder='/srv/library']";
+    ui.fill(root, "/srv/half");
+    come_back();
+    assert_eq!(value(root), "/srv/half");
+
+    let [work, role] = ["作品", "角色"].map(|name| {
+        let field = serde_json::json!({"name": name, "allow_multi": false});
+        let field = ui.api("POST", "/api/field-types", field);
+        field["id"].as_i64().expect("field type")
+    });
+    ui.go(&format!("/tags?ft={work}"));
+    let about = ".field-editor input[aria-label='欄位說明']";
+    ui.fill(about, "half a sentence");
+    ui.fill(".tags-main input[type=search]", "half a word");
+    come_back();
+    assert_eq!(value(about), "half a sentence");
+    assert_eq!(value(".tags-main input[type=search]"), "half a word");
+
+    // Saved, but the answer comes only when another field is being edited.
+    ui.run(
+        "window.fetch = async (r, how) => {
+             if (r.method === 'PUT') await new Promise(go => window.go = go);
+             const a = await answer(r, how);
+             if (r.url?.endsWith('/field-types') && r.method === 'GET') asked += 1;
+             return a;
+         };
+         window.asked = 0",
+    );
+    ui.click_text("button", "儲存");
+    ui.wait_text("typeof window.go", "function");
+    ui.click_text("button", "角色");
+    ui.wait_text("location.search", &format!("?ft={role}"));
+    let name = ".field-editor .title-input";
+    ui.wait_text(&format!("document.querySelector('{name}').value"), "角色");
+    ui.fill(about, "another sentence");
+    ui.run("window.go()");
+    ui.wait_text(asked, "1");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(value(about), "another sentence");
+}
+
 /// A rule is tried out before it can be saved, and takes only changes that are
 /// tried out as well. It can be used from the keyboard and on a phone.
 #[test]
