@@ -507,6 +507,50 @@ async fn a_move_can_be_tried_again() {
         .execute_batch(&format!("DROP ROLE IF EXISTS {admin}"));
 }
 
+/// Somebody whom only a superuser may send away is in the new database, but
+/// about to leave, like autovacuum when it is asked to.
+#[test]
+fn what_was_made_is_removed_while_autovacuum_is_there() {
+    let Some(pg) = postgres() else { return };
+    let name = pg.new["database"].as_str().unwrap();
+    let admin = format!("{name}_admin");
+    pg.admin()
+        .execute_batch(&format!(
+            "CREATE ROLE {admin} LOGIN CREATEROLE CREATEDB PASSWORD 'x'"
+        ))
+        .unwrap();
+    let mut make = pg.new.clone();
+    make["admin"] = json!({"username": admin, "password": "x"});
+    let made = database::prepare(&serde_json::from_value(make).unwrap()).unwrap();
+    assert!(pg.exists("database") && pg.exists("role"));
+
+    let mut inside = pg.target.clone();
+    inside.config.dbname(name);
+    let inside = db::connection(inside);
+    inside.query_row("SELECT 1", [], |_| Ok(())).unwrap();
+    let undo = std::thread::spawn(move || made.undo());
+    let waiting = "SELECT count(*) FROM pg_stat_activity
+                   WHERE state = 'active' AND query = CAST(? AS TEXT)";
+    let plain = format!("DROP DATABASE IF EXISTS \"{name}\"");
+    let watch = pg.admin();
+    while !undo.is_finished() {
+        let n: i64 = watch.query_row(waiting, [&plain], |r| r.get(0)).unwrap();
+        if n > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(inside);
+    undo.join().unwrap();
+    assert!(!pg.exists("database"), "the database is still there");
+    assert!(!pg.exists("role"), "the account is still there");
+    drop(pg); // with the role that its administrator made
+    let _ = postgres()
+        .unwrap()
+        .admin()
+        .execute_batch(&format!("DROP ROLE IF EXISTS {admin}"));
+}
+
 /// With `DATABASE_URL` set for the first time, what the server used until now
 /// comes along: the file, or the database chosen in the web UI.
 #[tokio::test(flavor = "multi_thread")]

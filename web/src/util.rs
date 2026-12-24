@@ -148,7 +148,7 @@ pub fn zh_error(msg: &str) -> String {
             "您已有 2 個 ZIP 下載在進行中，請等其中一個完成或取消後再試"
         }
         "this server cannot convert videos" => "這台伺服器無法轉檔",
-        "this video cannot be converted" => "這部影片無法轉檔（檔案可能已損壞）",
+        "this video cannot be converted" => "這部影片無法轉檔（檔案可能已損壞，或畫面太大）",
         "you may not have videos converted" => "您沒有使用伺服器轉檔的權限",
         "archive listing supports zip only" => "只支援列出 zip 的內容",
         "archive too large to list" => "壓縮檔太大，無法列出內容",

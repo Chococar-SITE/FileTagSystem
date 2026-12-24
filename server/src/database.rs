@@ -473,7 +473,14 @@ fn belong(c: &Connection, user: &str, member: bool) -> Result<()> {
 fn remove(c: &Connection, server: &PostgresServer) -> Result<()> {
     let (name, user) = (quoted(&server.database), quoted(&server.user));
     belong(c, &user, true)?;
-    c.execute_batch(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))?;
+    let drop = |how| c.execute_batch(&format!("DROP DATABASE IF EXISTS {name}{how}"));
+    // Only a superuser may end the autovacuum that may be at work in it, so
+    // FORCE is refused then, before it ends anything. Without FORCE PostgreSQL
+    // has autovacuum leave, and waits 5 seconds for everybody else. Those left
+    // after that are our own connections, for which FORCE is needed.
+    drop(" WITH (FORCE)")
+        .or_else(|_| drop(""))
+        .or_else(|_| drop(" WITH (FORCE)"))?;
     c.execute_batch(&format!("DROP ROLE IF EXISTS {user}"))?;
     Ok(())
 }
