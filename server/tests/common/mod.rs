@@ -10,7 +10,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use filetag_server::api::{router, AppState};
 use filetag_server::auth::policy;
-use filetag_server::clock::{self, Duration, OffsetDateTime};
+use filetag_server::clock::{self, OffsetDateTime};
 use filetag_server::config::Config;
 use filetag_server::crypto::{generate_key, KeyRing};
 use filetag_server::db::Db;
@@ -272,7 +272,7 @@ pub fn proof_at(env: &Env, when: OffsetDateTime) {
 
 /// Too long ago for important changes.
 pub fn age_proof(env: &Env) {
-    proof_at(env, clock::now() - Duration::minutes(6));
+    proof_at(env, clock::now() - clock::Duration::minutes(6));
 }
 
 /// The current code for a base32 TOTP secret.

@@ -3498,7 +3498,7 @@ fn important_changes_ask_for_the_passkey() {
     server.forget_proofs();
     create("bob");
     ui.see("這項操作需要確認是您本人");
-    ui.click_text("dialog button", "取消");
+    ui.click_text("dialog//button", "取消");
     ui.see("已取消，沒有做任何變更");
     ui.wait_count(dialog, 0);
     let name = "document.querySelector('input[placeholder=帳號]').value";
@@ -3508,10 +3508,10 @@ fn important_changes_ask_for_the_passkey() {
     ui.click_text("button", "建立");
     ui.wait_count(dialog, 1);
     ui.finger(&device, false);
-    ui.click_text("dialog button", "以 Passkey 確認");
+    ui.click_text("dialog//button", "以 Passkey 確認");
     ui.see("沒有完成確認");
     ui.finger(&device, true);
-    ui.click_text("dialog button", "以 Passkey 確認");
+    ui.click_text("dialog//button", "以 Passkey 確認");
     ui.see("已建立 bob");
     ui.wait_count(dialog, 0);
     ui.wait_count(".table tbody tr", 3);
