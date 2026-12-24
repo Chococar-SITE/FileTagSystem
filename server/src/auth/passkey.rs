@@ -7,7 +7,7 @@ use super::webauthn::{self, Credential, ALGORITHMS};
 use super::{policy, Auth, Claims, LoginOutcome, Proof};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
-use crate::{audit, crypto, perm};
+use crate::{audit, clock, crypto, perm};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use filetag_shared::{
@@ -27,7 +27,7 @@ const MAX_NAME: usize = 200;
 /// Seconds a challenge is good for.
 const TTL: u64 = 300;
 
-pub(super) const NOT_CHECKED: &str = "the passkey could not be checked; try again";
+const NOT_CHECKED: &str = "the passkey could not be checked; try again";
 
 /// The challenges we give out. Nothing is kept of them before they are used, or
 /// anybody could fill the memory by asking for many: a challenge is 16 random
@@ -232,6 +232,18 @@ pub(super) fn has_passkey(c: &Connection, uid: i64, id: &str) -> Result<bool> {
     Ok(c.query_row(sql, params![id, uid], |r| r.get(0))?)
 }
 
+/// `by` has signed with `passkey` (see [`Auth::agreed`]): are they still signed
+/// in, and is it still there? For the transaction that writes what they agreed to.
+pub(super) fn still_agreed(c: &Connection, by: &Claims, passkey: &str) -> Result<()> {
+    if !is_signed_in(c, by)? {
+        return Err(Error::Unauthorized);
+    }
+    if !has_passkey(c, by.uid, passkey)? {
+        return Err(Error::invalid(NOT_CHECKED));
+    }
+    Ok(())
+}
+
 /// Removes all of an account's, for whoever gets it back to its owner: one of
 /// them may be somebody else's. Returns how many there were. The one-time code
 /// first: with PostgreSQL, one being used just now is waited for, and its
@@ -272,7 +284,7 @@ impl Auth {
 
     /// Has the caller agreed to `what`, just now? Failures are counted like
     /// those of a password. Returns the credential id: what is written then has
-    /// to ask again whether the passkey is still there ([`has_passkey`]).
+    /// to ask again whether the passkey is still there ([`still_agreed`]).
     pub(super) async fn agreed(
         &self,
         origin: &str,
@@ -467,28 +479,25 @@ impl Auth {
         by: &Claims,
         signed: PasskeyAssertion,
     ) -> Result<()> {
-        self.agreed(origin, by, SignFor::TurnOn, signed).await?;
+        let passkey = self.agreed(origin, by, SignFor::TurnOn, signed).await?;
         let by = by.clone();
         self.db
             .write_tx(move |c| {
-                if !is_signed_in(c, &by)? {
-                    return Err(Error::Unauthorized);
-                }
+                still_agreed(c, &by, &passkey)?;
                 if !perm::is_system_admin(c, by.uid)? {
                     return Err(Error::forbidden());
                 }
                 policy::turn_on(c, by.uid)?;
-                // The passkey may just have been removed.
-                perm::ensure_admin_remains(c)?;
                 now_proven(c, &by.sid)
             })
             .await
     }
 }
 
+/// By our clock, not the database's: PostgreSQL may run on another machine.
 fn now_proven(c: &Connection, sid: &str) -> Result<()> {
-    let sql = "UPDATE user_sessions SET passkey_at=CURRENT_TIMESTAMP WHERE id=?";
-    c.execute(sql, [sid])?;
+    let sql = "UPDATE user_sessions SET passkey_at=? WHERE id=?";
+    c.execute(sql, params![clock::sqlite(clock::now()), sid])?;
     Ok(())
 }
 
