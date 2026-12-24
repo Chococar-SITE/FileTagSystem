@@ -143,7 +143,13 @@ fn new_storage(smb: Value) -> Value {
 
 /// The status of the scan once it is over.
 async fn scan(c: &mut Client, id: i64) -> Value {
-    let r = c.post(&format!("/api/storages/{id}/scan"), json!({})).await;
+    scan_folder(c, id, "").await
+}
+
+async fn scan_folder(c: &mut Client, id: i64, path: &str) -> Value {
+    let r = c
+        .post(&format!("/api/storages/{id}/scan"), json!({"path": path}))
+        .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json());
     loop {
         let s = c.get(&format!("/api/storages/{id}/status")).await.json();
@@ -172,6 +178,11 @@ async fn used_like_a_local_one() {
     let s = scan(&mut a, id).await;
     assert_eq!((&s["state"], &s["unread"]), (&json!("done"), &json!(0)));
     assert_eq!(s["processed"], 9);
+    let s = scan_folder(&mut a, id, "GameA").await;
+    assert_eq!(
+        (&s["state"], &s["path"]),
+        (&json!("done"), &json!("GameA/"))
+    );
 
     // What is read arrives whole, in parts, and as something else.
     let r = a

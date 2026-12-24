@@ -1239,6 +1239,10 @@ async fn links_do_not_lead_around_a_deny() {
     assert_eq!(names(bob.get(&public).await.json()), ["Public/game/"]);
     let game = bob.get(&format!("{public}/game")).await.json();
     assert_eq!(names(game.clone()).len(), 3);
+    // But not even who may manage both can scan through it.
+    let r = bob.post(&scan, json!({"path": "Public/game/art"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"], filetag_server::ingest::BEHIND_LINK);
     assert_eq!(game["can"]["write_meta"], true);
     let explain = "/api/permissions/effective?resource_type=file";
     let url = format!("{explain}&user_id={bob_id}&storage_id={sid}&path=Public/link");

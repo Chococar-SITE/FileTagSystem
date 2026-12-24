@@ -353,6 +353,9 @@ pub async fn scan(
     if !fi.is_dir && !fi.path.is_empty() {
         return Err(Error::invalid("only folders can be scanned").into());
     }
+    if fi.real.is_some() {
+        return Err(Error::invalid(ingest::BEHIND_LINK).into());
+    }
     let (place, _) = state.place(id).await?;
     let st = state.db.read(move |c| catalog::get_storage(c, id)).await?;
     state
@@ -511,7 +514,8 @@ fn forgotten(c: &Connection, sid: i64, gone: &[i64]) -> Result<serde_json::Value
     Ok(detail)
 }
 
-/// Relinks a remembered item to its new path; a relinked folder is rescanned.
+/// Relinks a remembered item to its new path; a relinked folder is rescanned,
+/// unless it is behind a link.
 /// Takes `manage` on both places, and for each permission rule that moves along
 /// the right to revoke it in the one and grant it in the other: otherwise a
 /// manager could take a deny off one folder or put a grant on another.
@@ -541,7 +545,7 @@ pub async fn relink_file(
     } else {
         None
     };
-    let is_dir = target.is_dir;
+    let (is_dir, linked) = (target.is_dir, target.real.is_some());
     // Also to its end if nobody waits for the answer any more: the items would
     // stay listed as missing.
     let moved = tokio::spawn(async move {
@@ -578,7 +582,7 @@ pub async fn relink_file(
                 tracing::warn!("checking the relinked folder: {e}");
             }
         }
-        if is_dir && !state.jobs.is_running(sid) {
+        if is_dir && !linked && !state.jobs.is_running(sid) {
             let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
             if let Ok((place, _)) = state.place(sid).await {
                 let _ = state.jobs.start(state.db.clone(), sid, place, to, st.scan);
