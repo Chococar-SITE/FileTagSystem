@@ -7,9 +7,9 @@ use crate::db::Connection;
 use crate::error::Error;
 use crate::ingest;
 use crate::models::{Action, Permission};
-use crate::perm::{self, Resolver};
+use crate::perm::{self, At, Resolver};
 use crate::relink;
-use crate::storage::smb;
+use crate::storage::{self, smb};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -458,7 +458,9 @@ pub async fn forget_missing(
     let targets = move |c: &Connection| {
         let see = |path: &str| rules.check(path, Action::Read);
         let manage = |path: &str| rules.check(path, Action::Manage);
-        let may = |rule: &Permission, path: &str| admin && rules.may_drop(rule, path);
+        // It is gone, so where a symlink led is not known.
+        let may =
+            |rule: &Permission, path: &str| admin && rules.may_drop(rule, At { path, real: None });
         let below: Option<&dyn Fn(&str) -> bool> = if req.below { Some(&see) } else { None };
         relink::forgettable(c, id, &req.ids, req.all_unused, below, &manage, &may)
     };
@@ -529,6 +531,16 @@ pub async fn relink_file(
     let admin = state.admin_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
+    // Where the item really is, if it is still there. Only matters to whom it
+    // could stop: a system administrator may move every rule, and whoever
+    // administers neither the item nor anything in it none.
+    let none = rules.throughout(&f.path, |path| !rules.check(path, Action::Admin));
+    let real_from = if admin && !rules.system_admin() && !none {
+        let find = move |prov: &dyn storage::Provider| storage::real_place(prov, &f.path);
+        state.files(sid, find).await?
+    } else {
+        None
+    };
     let is_dir = target.is_dir;
     // Also to its end if nobody waits for the answer any more: the items would
     // stay listed as missing.
@@ -536,8 +548,17 @@ pub async fn relink_file(
         let count = state
             .db
             .write_tx(move |c| {
-                let may = |rule: &Permission, from: &str, to: &str| {
-                    admin && rules.may_move(rule, from, to)
+                let may = |rule: &Permission, old: &str, new: &str| {
+                    // Of what is below the item, the same part is below its
+                    // real place. An item that has moved since is another one.
+                    let Some(below) = old.strip_prefix(&from) else {
+                        return false;
+                    };
+                    let real = |top: &Option<String>| Some(format!("{}{below}", top.as_ref()?));
+                    let (real_old, real_new) = (real(&real_from), real(&target.real));
+                    let at = |path, real| At { path, real };
+                    let old = at(old, real_old.as_deref());
+                    admin && rules.may_move(rule, old, at(new, real_new.as_deref()))
                 };
                 let n = relink::relink(c, fid, &target, &may)? as i64;
                 audit::log(

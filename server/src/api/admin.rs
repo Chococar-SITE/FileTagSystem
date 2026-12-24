@@ -9,7 +9,8 @@ use crate::catalog;
 use crate::db::Connection;
 use crate::error::Error;
 use crate::models::{Action, Group, PermSet, Permission, PrincipalType, ResourceType};
-use crate::perm;
+use crate::perm::{self, At};
+use crate::storage::{self, Provider};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use filetag_shared::{
@@ -317,6 +318,43 @@ fn rule_detail(c: &Connection, p: &Permission) -> Result<Option<serde_json::Valu
     Ok(rule_details(c, std::slice::from_ref(p), place)?.pop())
 }
 
+/// The path of the item that the rule `p` is about, and where that really is
+/// ([`crate::storage::FileInfo::real`]), as [`perm::grant`] and [`perm::revoke`]
+/// need it. The disk is asked only if the answer matters to the caller.
+async fn place_of(
+    state: &AppState,
+    caller: &Principal,
+    p: Permission,
+) -> ApiResult<Option<(String, Option<String>)>> {
+    if p.resource_type != ResourceType::File {
+        return Ok(None);
+    }
+    let caller = caller.clone();
+    let known = state.db.read(move |c| {
+        // What is wrong with it is reported later, along with the rest. Until
+        // then it must not come into being: nobody would have looked it up.
+        let Ok((sid, path)) = perm::resource_context(c, &p) else {
+            return Ok((0, String::new(), false));
+        };
+        let rules = caller.rules(c, sid)?;
+        let matters = rules.check(&path, Action::Admin) && !rules.system_admin();
+        Ok((sid, path, matters))
+    });
+    let (sid, path, matters) = known.await?;
+    if !matters {
+        return Ok(Some((path, None)));
+    }
+    let find = move |prov: &dyn Provider| Ok((storage::real_place(prov, &path)?, path));
+    let (real, path) = state.files(sid, find).await?;
+    Ok(Some((path, real)))
+}
+
+fn found(place: &Option<(String, Option<String>)>) -> Option<At<'_>> {
+    let (path, real) = place.as_ref()?;
+    let real = real.as_deref();
+    Some(At { path, real })
+}
+
 /// Grants (or denies) on behalf of the caller with anti-escalation (§6.3.1).
 /// An item given by its path must exist, and is remembered from then on.
 pub async fn grant(
@@ -334,6 +372,20 @@ pub async fn grant(
             Some((sid, state.stat_for(&p, sid, raw, Action::Admin).await?))
         }
         _ => None,
+    };
+    let mut rule = Permission {
+        id: 0,
+        principal_type: req.principal_type,
+        principal_id: req.principal_id,
+        resource_type: req.resource_type,
+        resource_id: req.resource_id,
+        grant: req.grant,
+        is_deny: req.is_deny,
+    };
+    let place = match &target {
+        Some((_, fi)) => Some((fi.path.clone(), fi.real.clone())),
+        None if rule.is_deny => None,
+        None => place_of(&state, &p, rule.clone()).await?,
     };
     p.require_fresh(&state).await?;
     let (uid, groups) = (p.user_id, p.groups.clone());
@@ -355,27 +407,17 @@ pub async fn grant(
             }
             // Assigning a permission materializes the row (§5.9); a refused
             // grant rolls the materialization back with the transaction.
-            let resource_id = match &target {
-                Some((sid, fi)) => Some(catalog::materialize(c, *sid, fi)?),
-                None => req.resource_id,
-            };
-            let req = Permission {
-                id: 0,
-                principal_type: req.principal_type,
-                principal_id: req.principal_id,
-                resource_type: req.resource_type,
-                resource_id,
-                grant: req.grant,
-                is_deny: req.is_deny,
-            };
-            let id = perm::grant(c, uid, &groups, &req)?;
+            if let Some((sid, fi)) = &target {
+                rule.resource_id = Some(catalog::materialize(c, *sid, fi)?);
+            }
+            let id = perm::grant(c, uid, &groups, &rule, found(&place))?;
             audit::log(
                 c,
                 Some(uid),
                 audit::PERM_GRANT,
-                Some(req.resource_type.as_str()),
-                req.resource_id,
-                rule_detail(c, &req)?,
+                Some(rule.resource_type.as_str()),
+                rule.resource_id,
+                rule_detail(c, &rule)?,
             )?;
             Ok(id)
         })
@@ -390,12 +432,18 @@ pub async fn revoke(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     state.admin_gate(&p).await?;
+    let rule = state.db.read(move |c| perm::permission_target(c, id));
+    let rule = rule.await?;
+    let place = match rule.is_deny {
+        true => place_of(&state, &p, rule).await?,
+        false => None,
+    };
     p.require_fresh(&state).await?;
     let (uid, groups) = (p.user_id, p.groups.clone());
     state
         .db
         .write_tx(move |c| {
-            let removed = perm::revoke(c, uid, &groups, id)?;
+            let removed = perm::revoke(c, uid, &groups, id, found(&place))?;
             audit::log(
                 c,
                 Some(uid),
