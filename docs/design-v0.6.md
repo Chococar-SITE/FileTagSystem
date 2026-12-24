@@ -1755,7 +1755,7 @@ GET /api/zip/:id                              上面取得的網址:邊打包邊
 - **輸出**:H.264 + AAC 的 fragmented MP4,最高 1080p,HDR 轉為 SDR(ffmpeg 需有 `zscale`),最多每秒 60 格,去交錯、依旋轉資訊轉正。邊轉邊送,不落地、不快取。回應帶 `Content-Type`(含 codecs)與 `X-Duration`。
 - **播放**(`web/src/player.rs`):以 Media Source Extensions 餵給 `<video>`,時間軸就是整部影片;跳到還沒載入的位置時,以 `start=` 開新的連線。預先載入 45 秒後停止讀取,靠背壓讓 ffmpeg 停下來等。檔案的聲音比畫面早結束(或中間斷開)時,伺服器在那一段補靜音、每次只送 10 秒(即往前檢查過的長度),播放器再接著要——瀏覽器只播放聲音與畫面都有的部分,少了一邊就會卡住。檢查聲音的區間相對於檔案本身的開頭(`-read_intervals +start`),錄影檔的時間不從 0 起算也正確。重新連線失敗與讀取中斷同樣計次,緩衝還有內容時會繼續嘗試;同一處失敗超過 3 次且已無可播放的內容才顯示訊息,按「重試」從原位置繼續。
 - **資源**:同時轉檔數以 `TRANSCODE_MAX`(預設 2)為限,滿了等 5 秒後回 409。連線一斷就終止 ffmpeg;同一個播放器(`player`,由前端隨機產生)再次請求時,直接頂替它先前的轉檔——有些瀏覽器與代理要好幾秒才會真的關閉舊連線,等它會讓跳轉撞上名額上限。60 秒沒有讀取(暫停、失聯)也終止並**中斷連線**(不是正常結束,否則播放器會以為影片播完了),播放器需要時從緩衝的末端接續。反向代理不可緩衝此回應(`X-Accel-Buffering: no`)。
-- **安全**:ffmpeg 處理的是不可信的檔案。交給它的是已通過 `verify_opened` 的檔案(Unix 上經由標準輸入)而非路徑;`-protocol_whitelist file` 與 `-format_whitelist`(只含一般容器格式)擋掉 HLS / concat 之類會引用其他檔案或網址的「影片」;子程序的環境變數移除我們的密鑰(`config::SECRETS`)。ffmpeg 以伺服器的身分執行,請保持更新。
+- **安全**:ffmpeg 處理的是不可信的檔案。交給它的是已通過 `verify_opened` 的檔案(Unix 上經由標準輸入)而非路徑;`-protocol_whitelist file` 與 `-format_whitelist`(只含一般容器格式)擋掉 HLS / concat 之類會引用其他檔案或網址的「影片」;子程序的環境變數移除我們的密鑰(`config::SECRETS`)。幾 MB 的影片也能裝著極大的畫面,解碼要用好幾 GB 記憶體,所以超過 5000 萬像素(與縮圖相同,8K 是 3300 萬)的不轉檔,ffprobe 與 ffmpeg 也都帶 `-max_pixels`,因為畫面大小可以中途改變。ffmpeg 以伺服器的身分執行,請保持更新。
 - **Docker 映像**:預設以 Debian slim 為基底,內含 ffmpeg、ffprobe 與 Intel / AMD 的 VA-API 驅動(NVIDIA 的由它的 container toolkit 提供),交給容器 GPU 就能轉檔。因此映像裡有 shell、libc 與許多套件,安全性更新只隨新映像而來:發佈時以每次不同的 `APT_STAMP` 重新安裝套件,不使用建置快取裡的舊版;推送的就是啟動測試過的那一份。伺服器仍是靜態執行檔、以 65532 執行,不需要 Debian 的任何東西。`--build-arg BASE=scratch` 建置不含 ffmpeg 的小映像(也就沒有影片縮圖)。
 
 ### 9.10 資料夾與選取項目的 ZIP 下載
