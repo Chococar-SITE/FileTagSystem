@@ -276,7 +276,8 @@ pub fn zh_error(msg: &str) -> String {
         "this item has permission rules; only an administrator can move or forget it" => {
             "這個項目（或它裡面）設有權限規則，需要管理員才能對應或清除"
         }
-        "the cover must be an image file" => "封面必須是圖片檔",
+        "on a NAS the cover must be a picture" => "NAS 儲存空間的封面必須是圖片",
+        "the cover must be a picture, a PDF or a video" => "封面必須是圖片、PDF 或影片",
         "several names in this folder are not valid Unicode and look the same; rename them on the server" => {
             "這個資料夾裡有多個檔名無法辨識且看起來相同，請先在伺服器上重新命名"
         }

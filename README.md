@@ -135,7 +135,7 @@ docker compose logs filetag     # 首次設定要用的設定碼
 
 **請定期更新映像**:ffmpeg 與其他 Debian 套件的安全性更新只隨新的映像而來。使用發佈的映像時執行 `docker compose pull && docker compose up -d`;自己建置時執行 `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`。ffmpeg 是獨立的 GPL 程式,未經修改,授權條款在映像的 `/usr/share/doc`,原始碼由 Debian 提供。
 
-不需要轉檔的話,`docker build --build-arg BASE=scratch -t filetag:small .` 會建置只有靜態執行檔的小映像(約 20 MB、壓縮後約 9 MB),不含 ffmpeg、shell 與 libc。
+不需要轉檔與影片縮圖的話,`docker build --build-arg BASE=scratch -t filetag:small .` 會建置只有靜態執行檔的小映像(約 27 MB、壓縮後約 12 MB),不含 ffmpeg、shell 與 libc。
 
 **還原備份**:借用 `busybox` 複製檔案(小映像裡沒有 shell)。先從清單選一個快照,再把它複製成資料庫檔案:
 
@@ -182,7 +182,8 @@ video conversion: h264_nvenc
 
 - 直接執行:安裝 ffmpeg 並放在 `PATH`(或設 `FFMPEG=/path/to/ffmpeg`)。
 - Docker:映像已內含 ffmpeg,只要把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
-- NAS(SMB)儲存空間裡的影片不能轉檔,只能播放瀏覽器支援的。
+- 影片的**縮圖**只需要 ffmpeg,不需要 GPU 或權限;沒有 ffmpeg 時(例如上述的小映像)顯示圖示。PDF 與照片的縮圖不需要另外安裝。
+- NAS(SMB)儲存空間裡的影片不能轉檔,只能播放瀏覽器支援的;影片與 PDF 也沒有縮圖。
 - `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
 
 ### 放在反向代理後面
@@ -337,7 +338,7 @@ After logging in, add a storage with root `/library` under 管理 → 儲存空�
 
 **Update the image regularly**: security updates of ffmpeg and the other Debian packages only come with a new image. With a released image, run `docker compose pull && docker compose up -d`; if you build it yourself, `docker compose build --pull --build-arg APT_STAMP=$(date +%F) && docker compose up -d`. ffmpeg is a separate program under the GPL, unmodified; its licence is in `/usr/share/doc` in the image, its source code is available from Debian.
 
-If you do not need conversion, `docker build --build-arg BASE=scratch -t filetag:small .` builds a small image of static binaries only (~20 MB, ~9 MB compressed), without ffmpeg, shell or libc.
+If you need neither conversion nor thumbnails of videos, `docker build --build-arg BASE=scratch -t filetag:small .` builds a small image of static binaries only (~27 MB, ~12 MB compressed), without ffmpeg, shell or libc.
 
 **Restoring a backup**: `busybox` does the copying (the small image has no shell). Pick a snapshot from the list, then copy it over the database file:
 
@@ -363,7 +364,8 @@ Videos that browsers cannot play can be converted by the server. That takes **ff
 
 - Running it directly: install ffmpeg and have it in `PATH` (or set `FFMPEG=/path/to/ffmpeg`).
 - Docker: the image already contains ffmpeg. Just hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
-- Videos in a NAS (SMB) storage cannot be converted; those the browser supports play as usual.
+- **Thumbnails** of videos only take ffmpeg, no GPU and no right; without ffmpeg (as in the small image) there is an icon. Those of PDF files and pictures take nothing extra.
+- Videos in a NAS (SMB) storage cannot be converted; those the browser supports play as usual. Videos and PDF files there have no thumbnails.
 - `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
 
 ### Behind a reverse proxy

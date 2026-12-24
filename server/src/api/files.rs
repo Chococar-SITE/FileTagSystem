@@ -314,7 +314,7 @@ pub struct ThumbReq {
     thumbnail_path: String,
 }
 
-/// Sets a folder's cover image to one of the storage's files (by path).
+/// Sets a folder's cover to one of the storage's files (by path).
 pub async fn set_thumbnail(
     State(state): State<AppState>,
     p: Principal,
@@ -323,13 +323,11 @@ pub async fn set_thumbnail(
 ) -> ApiResult<StatusCode> {
     let f = file_for(&state, &p, id, Action::WriteMeta).await?;
     let sid = f.storage_id;
-    // The cover must be a readable image in the same storage, never an arbitrary path.
+    // The cover must be a readable file in the same storage, never an arbitrary path.
     let fi = state
         .stat_for(&p, sid, &req.thumbnail_path, Action::Read)
         .await?;
-    if fi.is_dir || super::preview::kind_for(&fi.path).kind != "image" {
-        return Err(Error::invalid("the cover must be an image file").into());
-    }
+    super::preview::check_cover(&state, sid, &fi).await?;
     let uid = p.user_id;
     state
         .db

@@ -2,10 +2,10 @@
 #
 # FileTagSystem: the API server, the web UI and the scanner CLI as fully
 # static (musl) binaries, on Debian with ffmpeg and GPU drivers to convert
-# videos browsers cannot play (§9.9). Our programs need nothing of Debian: TLS
-# roots are compiled in (rustls + webpki-roots) and every timestamp is UTC. But
-# ffmpeg brings a shell, a libc and many packages, and their security updates
-# only arrive with a new image.
+# videos browsers cannot play (§9.9), and for thumbnails of videos (§9.8). Our
+# programs need nothing of Debian: TLS roots are compiled in (rustls +
+# webpki-roots) and every timestamp is UTC. But ffmpeg brings a shell, a libc
+# and many packages, and their security updates only arrive with a new image.
 # Build:   docker build -t filetag .
 #          Again later, with the current packages:
 #          docker build --pull --build-arg APT_STAMP=$(date +%F) -t filetag .

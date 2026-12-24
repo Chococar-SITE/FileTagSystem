@@ -6,7 +6,7 @@ use crate::components::{Apply, Chip, ChipList, PreviewDrawer, ScanControl, TagPi
 use crate::focus::{focus_nth, focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
-use crate::util::{browse_href, group_fields, is_image, query_param, union_chips};
+use crate::util::{browse_href, group_fields, query_param, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
 use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, FileListing, ValueHit};
 use leptos::ev::MouseEvent;
@@ -41,6 +41,20 @@ fn local_date(rfc3339: &str) -> Option<String> {
         d.get_date()
     );
     (!d.get_time().is_nan()).then_some(day)
+}
+
+/// What may have a thumbnail, and be a cover: pictures, PDFs and videos, as
+/// `kind_for` in the server's `preview.rs` knows them.
+#[rustfmt::skip]
+fn has_picture(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    matches!(
+        name.rsplit_once('.').map_or("", |(_, ext)| ext),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "avif" | "pdf"
+            | "mp4" | "webm" | "mov" | "m4v" | "mkv" | "ogv" | "ogm" | "avi" | "divx" | "flv"
+            | "f4v" | "wmv" | "asf" | "mpg" | "mpeg" | "m2v" | "vob" | "m2ts" | "mts" | "3gp"
+            | "3g2" | "rm" | "rmvb"
+    )
 }
 
 /// Has the browser download `url`, as if a link to it had been clicked.
@@ -575,7 +589,7 @@ fn Row(
         move |_| preview.set(Some((sid, p.clone())))
     };
     let is_dir = entry.is_dir;
-    let thumb = (is_dir || is_image(&path))
+    let thumb = (is_dir || has_picture(&path))
         .then(|| api::thumb_url(sid, &path, entry.thumbnail_path.as_deref()));
     view! {
         <div class="row-item" class:selected=is_sel_row class:focused=is_focus>
@@ -860,8 +874,8 @@ fn AddStorage(on_added: Callback<()>) -> impl IntoView {
     }
 }
 
-/// Folder covers (§5.7): an image can become its folder's cover; a folder
-/// with a chosen cover can go back to "first image inside".
+/// Folder covers (§5.7): a picture, PDF or video can become its folder's cover;
+/// a folder with a chosen cover can go back to "first picture inside".
 #[component]
 fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl IntoView {
     let notice = notice();
@@ -877,7 +891,7 @@ fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl Into
             }
         });
     };
-    if !entry.is_dir && is_image(&entry.path) && !parent.is_empty() {
+    if !entry.is_dir && has_picture(&entry.path) && !parent.is_empty() {
         let (folder, image) = (parent.clone(), entry.path.clone());
         let label = format!("設為「{}」的封面", file_name(&parent));
         return view! {
@@ -897,7 +911,7 @@ fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl Into
                 {if custom {
                     view! { <button class="btn" on:click=move |_| run(folder.clone(), None, "已改回自動封面")>"清除指定的封面"</button> }.into_any()
                 } else {
-                    view! { <p class="hint">"目前自動使用資料夾內第一張圖。打開一張圖片的標籤面板即可把它設為封面。"</p> }.into_any()
+                    view! { <p class="hint">"目前自動使用資料夾內第一張圖片（沒有圖片時用 PDF 或影片）。打開其中一個檔案的標籤面板即可把它設為封面。"</p> }.into_any()
                 }}
             </section>
         }

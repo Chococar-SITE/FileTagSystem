@@ -588,7 +588,7 @@ async fn find_missing(state: &AppState, sid: i64, dir: String) -> ApiResult<()> 
     Ok(())
 }
 
-/// Sets or clears a folder's cover image.
+/// Sets or clears a folder's cover.
 pub async fn set_cover(
     State(state): State<AppState>,
     p: Principal,
@@ -606,9 +606,7 @@ pub async fn set_cover(
         return Err(Error::invalid("covers are set on folders").into());
     }
     if let Some(img) = &image {
-        if img.is_dir || super::preview::kind_for(&img.path).kind != "image" {
-            return Err(Error::invalid("the cover must be an image file").into());
-        }
+        super::preview::check_cover(&state, sid, img).await?;
     }
     let uid = p.user_id;
     state

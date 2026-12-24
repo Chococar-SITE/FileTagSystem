@@ -46,6 +46,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 webpki-roots = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+hayro = "0.10"
 # For `recover-admin`, as text on the terminal.
 qrcode = { version = "0.15", default-features = false }
 crc32fast = "1"
@@ -75,3 +76,4 @@ smb-server = "0.12"
 async-trait = "0.1"
 http-body-util = "0.1"
 libc = "0.2"
+tokio = { version = "1", features = ["test-util"] }
