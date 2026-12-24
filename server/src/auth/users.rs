@@ -1,4 +1,5 @@
-use super::{hash_password, policy};
+use super::policy::{self, IN_FORCE};
+use super::{hash_password, Claims};
 use crate::clock::{self, Duration, OffsetDateTime};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
@@ -43,17 +44,45 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// Whose token it is. Sessions revoked after it was issued (password change
+    /// or reset, deactivation, signing this device out) end immediately, not
+    /// when the token expires.
+    pub fn signed_in(c: &Connection, claims: &Claims, require_2fa: bool) -> Result<Self> {
+        // The session must belong to this very account: SQLite may
+        // reuse a deleted user's id, and the session row (gone with
+        // the old account) is what tells the two apart.
+        let sql = format!(
+            "SELECT u.is_active, u.session_epoch, s.id IS NOT NULL, s.passkey_at, {IN_FORCE}
+             FROM users u LEFT JOIN user_sessions s
+               ON s.id=?2 AND s.user_id=u.id AND s.revoked_at IS NULL
+             WHERE u.id=?1"
+        );
+        let found = c.query_row(&sql, params![claims.uid, claims.sid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        });
+        let (active, epoch, signed_in, passkey_at, in_force): (bool, i64, bool, _, _) = found
+            .map_err(|e| match e.into() {
+                Error::NotFound => Error::Unauthorized, // the account is gone
+                // A database in trouble is no reason to sign everybody out.
+                e => e,
+            })?;
+        if !active || claims.sep != epoch || !signed_in {
+            return Err(Error::Unauthorized);
+        }
+        Self::with(c, claims.uid, require_2fa, in_force, passkey_at)
+    }
+
     /// Somebody who is not here, with the rights they have once signed in: a
     /// passkey of theirs counts as proven.
     pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> Result<Self> {
         let sql = "SELECT max(created_at) FROM user_passkeys WHERE user_id=?";
         let passkey_at = c.query_row(sql, [user_id], |r| r.get(0))?;
         let in_force = policy::in_force(c)?;
-        Self::signed_in(c, user_id, require_2fa, in_force, passkey_at)
+        Self::with(c, user_id, require_2fa, in_force, passkey_at)
     }
 
-    /// The caller; `in_force` and `passkey_at` as in [`Principal`].
-    pub fn signed_in(
+    /// `in_force` and `passkey_at` as in [`Principal`].
+    fn with(
         c: &Connection,
         user_id: i64,
         require_2fa: bool,

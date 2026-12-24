@@ -76,6 +76,12 @@ td.path { min-width: 160px; }
 .login [role=status]:empty { margin-top: -10px; } /* takes no room, but is there to be read out */
 .passkeys td:first-child { min-width: 7em; }
 .passkeys { overflow-x: auto; } /* for a very long address */
+.admin-passkeys li { overflow-wrap: anywhere; }
+.admin-passkeys > ul > li { border-top: 1px solid var(--border); padding-top: 8px; }
+.admin-passkeys > ul > li + li { margin-top: 8px; }
+.admin-passkeys p { margin: 0; }
+.admin-passkeys .row p { flex-basis: 100%; }
+.one-time code { font-size: 1.4rem; user-select: all; }
 .login .oauth { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 
@@ -288,7 +294,8 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .row-item > .muted.small { display: none; } /* size: in the preview */
   /* On lines of their own, or they push the buttons down to the next row. */
   .row-item > .chips { order: 1; flex-basis: 100%; }
-  .list-filter { flex: 1; width: auto; }
+  .list-head { flex-wrap: wrap; }
+  .list-filter { flex: 1; width: auto; min-width: 8em; }
   /* No room, and the sheet says the same; there for the keyboard. */
   .list-head .picked:not(:focus) { position: absolute; clip-path: inset(50%); white-space: nowrap; }
 

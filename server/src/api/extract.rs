@@ -1,6 +1,6 @@
 use super::error::{ApiError, ApiResult};
 use super::AppState;
-use crate::auth::policy::IN_FORCE;
+use crate::auth::Claims;
 pub use crate::auth::Principal;
 use crate::clock;
 use crate::error::Error;
@@ -19,7 +19,9 @@ pub const COOKIE_ACCESS: &str = "ft_access";
 pub const COOKIE_REFRESH: &str = "ft_refresh";
 pub const COOKIE_PENDING: &str = "ft_pending";
 
-impl FromRequestParts<AppState> for Principal {
+/// Of the access token. It may have been taken back since it was issued: see
+/// [`Principal::signed_in`].
+impl FromRequestParts<AppState> for Claims {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -27,47 +29,25 @@ impl FromRequestParts<AppState> for Principal {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let jar = CookieJar::from_headers(&parts.headers);
-        let token = jar
-            .get(COOKIE_ACCESS)
-            .ok_or(Error::Unauthorized)?
-            .value()
-            .to_string();
-        let claims = state.auth.jwt().verify(&token)?;
-        let uid = claims.uid;
-        let sid = claims.sid.clone();
+        let token = jar.get(COOKIE_ACCESS).ok_or(Error::Unauthorized)?;
+        Ok(state.auth.jwt().verify(token.value())?)
+    }
+}
+
+impl FromRequestParts<AppState> for Principal {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let claims = Claims::from_request_parts(parts, state).await?;
         let require_2fa = state.cfg.require_admin_2fa;
-        let (active, epoch, signed_in, principal) = state
+        let who = state
             .db
-            .read(move |c| {
-                // The session must belong to this very account: SQLite may
-                // reuse a deleted user's id, and the session row (gone with
-                // the old account) is what tells the two apart.
-                let sql = format!(
-                    "SELECT u.is_active, u.session_epoch, s.id IS NOT NULL, s.passkey_at, {IN_FORCE}
-                     FROM users u LEFT JOIN user_sessions s
-                       ON s.id=?2 AND s.user_id=u.id AND s.revoked_at IS NULL
-                     WHERE u.id=?1"
-                );
-                let (active, epoch, signed_in, passkey_at, in_force) =
-                    c.query_row(&sql, crate::db::params![uid, sid], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?;
-                let caller = Principal::signed_in(c, uid, require_2fa, in_force, passkey_at)?;
-                Ok::<(bool, i64, bool, _), Error>((active, epoch, signed_in, caller))
-            })
-            .await
-            .map_err(|e| match e {
-                Error::NotFound => Error::Unauthorized, // the account is gone
-                // A database in trouble is no reason to sign everybody out.
-                e => e,
-            })?;
-        // Sessions revoked after this token was issued (password change or
-        // reset, deactivation, signing this device out) end immediately, not
-        // when the token expires.
-        if !active || claims.sep != epoch || !signed_in {
-            return Err(Error::Unauthorized.into());
-        }
-        Ok(principal)
+            .read(move |c| Principal::signed_in(c, &claims, require_2fa))
+            .await;
+        Ok(who?)
     }
 }
 

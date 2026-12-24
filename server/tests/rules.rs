@@ -390,8 +390,14 @@ async fn no_rules_without_the_2fa_required() {
     let scan = || async {
         let (db, jobs) = (env.db.clone(), &env.state.jobs);
         let scan = filetag_shared::ScanSettings::default();
-        jobs.start(db, sid, env.root.clone().into(), String::new(), scan)
-            .unwrap();
+        jobs.start(
+            db,
+            sid,
+            std::path::PathBuf::from(&env.root),
+            String::new(),
+            scan,
+        )
+        .unwrap();
         while jobs.is_running(sid) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }

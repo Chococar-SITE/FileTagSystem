@@ -6,12 +6,13 @@ use crate::app::{notice, Session};
 use crate::components::{ScanControl, StorageSelect};
 use crate::focus::{focus_in, when_gone};
 use crate::latest::latest;
+use crate::pages::admin_passkey::AdminPasskeysCard;
 use crate::pages::database::DatabaseTab;
 use crate::pages::rules::describe;
 use crate::util::clear_sent;
 use filetag_shared::perm::{Group, PermSet, PrincipalType, ResourceType};
 use filetag_shared::{
-    AdminPasskey, AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, Storage,
+    AdminProof, AuditEntry, CreateUserRequest, GrantRequest, ScanSettings, SmbSettings, Storage,
     StorageImpact, StorageInput, UpdateUserRequest, User,
 };
 use leptos::ev::{MouseEvent, SubmitEvent};
@@ -208,6 +209,7 @@ fn UsersTab(ctx: AdminCtx) -> impl IntoView {
                 </For>
             </tbody>
         </table>
+        <AdminPasskeysCard version=ctx.version/>
     }
 }
 
@@ -288,6 +290,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                     if pw.try_with_untracked(String::is_empty) == Some(true) {
                         answered(Ask::Password);
                     }
+                    ctx.bump();
                 }
                 Err(e) => notice.err(e),
             }
@@ -303,6 +306,7 @@ fn UserRow(u: User, ctx: AdminCtx, is_me: bool) -> impl IntoView {
                 Ok(()) => {
                     notice.ok("已移除該使用者的兩步驟驗證與 Passkey，並登出所有裝置");
                     answered(Ask::Reset2fa);
+                    ctx.bump();
                 }
                 Err(e) => notice.err(e),
             }
@@ -656,7 +660,7 @@ fn PermsTab(ctx: AdminCtx) -> impl IntoView {
                 }).collect_view()}
             </div>
             // Whoever sees this page while it is in force has proven a passkey.
-            {move || (session.admin_passkey.get() == AdminPasskey::Yes
+            {move || (session.admin_passkey.get() == AdminProof::Yes
                 && scope.get() == Scope::System && grant.get().admin && !deny.get()).then(|| view! {
                 <p class="hint">"對方要用一次性代碼建立 Passkey 後才能管理：到「使用者」分頁發給他。"</p>
             })}
@@ -943,6 +947,12 @@ fn AuditTab(ctx: AdminCtx) -> impl IntoView {
 struct StorageForm {
     name: RwSignal<String>,
     root: RwSignal<String>,
+    /// On a NAS, not on the server's own disks.
+    remote: RwSignal<bool>,
+    /// `None`: the viewer may not know, or change, the account used there.
+    nas: RwSignal<Option<SmbSettings>>,
+    /// Of the NAS account; never what is stored.
+    password: RwSignal<String>,
     skip_hidden: RwSignal<bool>,
     exclude: RwSignal<String>,
     max_depth: RwSignal<String>,
@@ -955,6 +965,15 @@ impl StorageForm {
         StorageForm {
             name: RwSignal::new(st.map(|s| s.name.clone()).unwrap_or_default()),
             root: RwSignal::new(st.map(|s| s.root_path.clone()).unwrap_or_default()),
+            remote: RwSignal::new(st.is_some_and(|s| s.kind == "smb")),
+            nas: RwSignal::new(match st {
+                Some(st) => st.smb.clone(),
+                None => Some(SmbSettings {
+                    port: 445,
+                    ..Default::default()
+                }),
+            }),
+            password: RwSignal::new(String::new()),
             skip_hidden: RwSignal::new(scan.skip_hidden),
             exclude: RwSignal::new(scan.exclude.join("\n")),
             max_depth: RwSignal::new(scan.max_depth.map(|d| d.to_string()).unwrap_or_default()),
@@ -963,10 +982,13 @@ impl StorageForm {
     }
 
     fn input(&self) -> StorageInput {
+        let remote = self.remote.get_untracked();
         StorageInput {
             name: Some(self.name.get_untracked()),
             kind: None,
-            root_path: Some(self.root.get_untracked()),
+            root_path: (!remote).then(|| self.root.get_untracked()),
+            smb: self.nas.get_untracked().filter(|_| remote),
+            password: remote.then(|| self.password.get_untracked()),
             scan: Some(ScanSettings {
                 skip_hidden: self.skip_hidden.get_untracked(),
                 exclude: self
@@ -1001,14 +1023,73 @@ fn rescan_choices(current: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Where on the NAS, and with which account. `stored`: it has a password.
 #[component]
-fn StorageFields(f: StorageForm) -> impl IntoView {
+fn NasFields(f: StorageForm, stored: bool) -> impl IntoView {
+    let text = move |label, required, get: fn(&mut SmbSettings) -> &mut String| {
+        let mut now = f.nas.get_untracked().unwrap_or_default();
+        view! {
+            <label class="grow">{label}<input required=required autocomplete="off" autocapitalize="none" spellcheck="false" value=get(&mut now).clone()
+                on:input=move |ev| f.nas.update_untracked(|n| if let Some(n) = n { *get(n) = event_target_value(&ev) })/></label>
+        }
+    };
+    let port = f.nas.get_untracked().unwrap_or_default().port;
+    let set_port = move |ev| {
+        let port = event_target_value(&ev).trim().parse().unwrap_or_default();
+        f.nas.update_untracked(|n| {
+            if let Some(n) = n {
+                n.port = port;
+            }
+        });
+    };
+    let password = match stored {
+        true => "密碼（空白＝不變）",
+        false => "密碼",
+    };
     view! {
         <div class="row">
-            <label>"名稱"<input required prop:value=move || f.name.get() on:input=move |ev| f.name.set(event_target_value(&ev))/></label>
-            <label class="grow">"根目錄（伺服器上的絕對路徑）"
-                <input required placeholder="/srv/library" prop:value=move || f.root.get() on:input=move |ev| f.root.set(event_target_value(&ev))/></label>
+            {text("NAS 的位址（IP 或主機名稱）", true, |n| &mut n.host)}
+            <label class="port">"連接埠"<input type="number" min="1" max="65535" required value=port.to_string() on:input=set_port/></label>
         </div>
+        <div class="row">
+            {text("分享的名稱", true, |n| &mut n.share)}
+            {text("分享裡的資料夾（空白＝整個分享）", false, |n| &mut n.folder)}
+        </div>
+        <div class="row">
+            {text("NAS 的帳號", true, |n| &mut n.username)}
+            <label class="grow">{password}<input type="password" required=!stored autocomplete="new-password"
+                value=f.password.get_untracked() on:input=move |ev| f.password.set(event_target_value(&ev))/></label>
+            {text("網域（通常留空）", false, |n| &mut n.domain)}
+        </div>
+        <p class="hint">"建議在 NAS 上另開一個只能讀取這個分享的帳號。能瀏覽、掃描、貼標籤、預覽與下載，但瀏覽器不支援的影片無法由伺服器轉檔。如果要用權限規則隱藏其中的資料夾，請在 NAS 關閉「跟隨符號連結」（Samba 的 follow symlinks = no），否則裡面的檔案可能經由別處的連結被看到。"{stored.then_some("換了位址或帳號時，需要重新輸入密碼。")}</p>
+    }
+}
+
+#[component]
+fn StorageFields(f: StorageForm, #[prop(optional)] stored: bool) -> impl IntoView {
+    let place = move || {
+        if !f.remote.get() {
+            return view! {
+                <label>"根目錄（伺服器上的絕對路徑）"
+                    <input required placeholder="/srv/library" prop:value=move || f.root.get() on:input=move |ev| f.root.set(event_target_value(&ev))/></label>
+            }
+            .into_any();
+        }
+        let known = f.nas.with_untracked(Option::is_some);
+        known
+            .then(|| view! { <NasFields f=f stored=stored/> })
+            .into_any()
+    };
+    view! {
+        <label>"名稱"<input required prop:value=move || f.name.get() on:input=move |ev| f.name.set(event_target_value(&ev))/></label>
+        {(!stored).then(|| view! {
+            <fieldset class="row">
+                <legend>"檔案在哪裡"</legend>
+                <label class="check"><input type="radio" name="storage-kind" prop:checked=move || !f.remote.get() on:change=move |_| f.remote.set(false)/>"這台伺服器的資料夾"</label>
+                <label class="check"><input type="radio" name="storage-kind" prop:checked=move || f.remote.get() on:change=move |_| f.remote.set(true)/>"NAS 的網路分享（SMB）"</label>
+            </fieldset>
+        })}
+        {place}
         <div class="row top">
             <label class="grow">"略過的名稱（每行一個，資料夾連同內容一起略過）"
                 <textarea rows="4" prop:value=move || f.exclude.get() on:input=move |ev| f.exclude.set(event_target_value(&ev))></textarea></label>
@@ -1044,7 +1125,7 @@ fn StoragesTab() -> impl IntoView {
     let on_change = Callback::new(move |_| version.update(|v| *v += 1));
     view! {
         <div class="row">
-            <p class="hint grow">"儲存空間是伺服器上的一個資料夾。掃描會建立索引並找出被搬走或刪除的項目；搬移根目錄時標籤都會保留。"</p>
+            <p class="hint grow">"儲存空間是伺服器或 NAS 上的一個資料夾。掃描會建立索引並找出被搬走或刪除的項目；搬移根目錄時標籤都會保留。"</p>
             <button class="btn primary" on:click=move |_| adding.update(|a| *a = !*a)>"＋ 新增儲存空間"</button>
         </div>
         <Show when=move || adding.get()>
@@ -1058,7 +1139,7 @@ fn StoragesTab() -> impl IntoView {
         }}
         // All a card shows but the last scan, so that the end of a scan does
         // not close its settings while they are being edited.
-        <For each=move || list.get() key=|s| (s.id, s.name.clone(), s.root_path.clone(), s.scan.clone()) let(st)>
+        <For each=move || list.get() key=|s| (s.id, s.name.clone(), s.root_path.clone(), s.smb.clone(), s.scan.clone()) let(st)>
             {
                 let id = st.id;
                 let last_scan = Memo::new(move |_| list.with(|l| l.iter().find(|s| s.id == id)?.last_scan_at.clone()));
@@ -1073,12 +1154,16 @@ fn StoragesTab() -> impl IntoView {
 fn NewStorage(adding: RwSignal<bool>, on_change: Callback<()>) -> impl IntoView {
     let notice = notice();
     let form = StorageForm::new(None);
+    let busy = RwSignal::new(false);
     let add = move |ev: SubmitEvent| {
         ev.prevent_default();
         let mut input = form.input();
-        input.kind = Some("local".into());
+        input.kind = Some(if input.smb.is_some() { "smb" } else { "local" }.into());
+        busy.set(true);
         spawn_local(async move {
-            match api::create_storage_with(&input).await {
+            let added = api::create_storage_with(&input).await;
+            let _ = busy.try_set(false);
+            match added {
                 Ok(st) => {
                     notice.ok(format!("已新增「{}」，開始掃描", st.name));
                     let _ = api::scan(st.id, None).await;
@@ -1096,7 +1181,9 @@ fn NewStorage(adding: RwSignal<bool>, on_change: Callback<()>) -> impl IntoView 
         <form class="card stack" on:submit=add>
             <h2>"新增儲存空間"</h2>
             <StorageFields f=form/>
-            <div class="row"><button class="btn primary" type="submit">"新增並掃描"</button>
+            <div class="row"><button class="btn primary" type="submit" disabled=move || busy.get()>
+                    {move || if busy.get() { "連線中…" } else { "新增並掃描" }}
+                </button>
                 <button class="btn ghost" type="button" on:click=move |_| adding.set(false)>"取消"</button></div>
         </form>
     }
@@ -1210,7 +1297,7 @@ fn StorageSettings(st: Storage, editing: RwSignal<bool>, on_change: Callback<()>
     };
     view! {
         <form class="stack" on:submit=save>
-            <StorageFields f=form/>
+            <StorageFields f=form stored=true/>
             <p class="hint">"變更根目錄時，資料夾結構必須相同；所有標籤會保留，儲存後會自動重新掃描找出對不上的項目。"</p>
             <div class="row"><button class="btn primary" type="submit">"儲存"</button>
                 <button class="btn ghost" type="button" on:click=move |_| editing.set(false)>"取消"</button></div>

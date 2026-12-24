@@ -49,7 +49,7 @@ pub struct LoginResponse {
 /// current user in this session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum AdminPasskey {
+pub enum AdminProof {
     /// Nothing: no system administrator, or not in force.
     #[default]
     No,
@@ -75,7 +75,7 @@ pub struct MeResponse {
     #[serde(default)]
     pub admin_needs_2fa: bool,
     #[serde(default)]
-    pub admin_passkey: AdminPasskey,
+    pub admin_passkey: AdminProof,
     /// System-level `manage`: may edit the vocabulary and add storages.
     #[serde(default)]
     pub can_manage: bool,
@@ -118,7 +118,7 @@ pub struct PasswordChange {
 }
 
 /// A passkey of the current user (§6.5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PasskeyInfo {
     pub id: i64,
     pub name: String,
@@ -129,13 +129,17 @@ pub struct PasskeyInfo {
     pub last_used_at: Option<String>,
 }
 
-/// Before a passkey is added: who is asking?
+/// Before a passkey is added: who is asking? It takes the password, or a
+/// signature for [`SignFor::Add`], which stands for the second factor as well.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PasskeyStart {
+    #[serde(default)]
     pub password: String,
     /// Of the second factor, if that is on.
     #[serde(default)]
     pub code: String,
+    #[serde(default)]
+    pub signed: Option<PasskeyAssertion>,
 }
 
 /// What the browser made. The binary parts are base64url without padding, here
@@ -155,6 +159,54 @@ pub struct PasskeyAssertion {
     pub authenticator_data: String,
     pub signature: String,
     pub user_handle: String,
+}
+
+/// What the user agrees to with a passkey, although signed in already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "for", rename_all = "lowercase")]
+pub enum SignFor {
+    /// A one-time code for the account `user`.
+    Code { user: i64 },
+    /// Another passkey of one's own.
+    Add,
+    /// That administrators sign in only with a passkey from now on.
+    TurnOn,
+    /// Nothing but that it is still the same person ([`CONFIRM`]).
+    Session,
+}
+
+/// A new one-time code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyCode {
+    pub code: String,
+}
+
+/// Whether system administrators sign in only with a passkey (§6.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminPolicy {
+    /// Installations from before there was this.
+    #[default]
+    Off,
+    /// A new installation: as `Off`, but the page asks for the passkey first,
+    /// and the first one turns it on.
+    New,
+    /// In force.
+    On,
+}
+
+/// The system administrators, for the page where they give each other codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPasskeys {
+    pub state: AdminPolicy,
+    pub admins: Vec<AdminPasskey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPasskey {
+    pub id: i64,
+    pub username: String,
+    pub passkeys: Vec<PasskeyInfo>,
 }
 
 /// What a one-time code is good for, asked before it is used.
@@ -297,6 +349,25 @@ pub struct Storage {
     /// When the last full scan completed (RFC 3339), if ever.
     #[serde(default)]
     pub last_scan_at: Option<String>,
+    /// For type `smb`; only system administrators get it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<SmbSettings>,
+}
+
+/// A folder in a share of a NAS, and the account that may read it. Its password
+/// is only ever sent to the server ([`StorageInput::password`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SmbSettings {
+    /// Name or address.
+    pub host: String,
+    pub port: u16,
+    pub share: String,
+    /// In the share; empty for all of it.
+    #[serde(default)]
+    pub folder: String,
+    pub username: String,
+    #[serde(default)]
+    pub domain: String,
 }
 
 /// Per-storage scan settings (§3.1).
@@ -351,6 +422,11 @@ pub struct StorageInput {
     pub root_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<SmbSettings>,
+    /// Of the NAS account in `smb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 /// Starts a scan; `path` limits it to one folder (and below).
@@ -698,6 +774,21 @@ pub struct BatchTagRequest {
     pub remove_values: Vec<FieldRef>,
 }
 
+/// Items of one folder to be downloaded as one ZIP archive (§9.10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZipRequest {
+    pub paths: Vec<String>,
+    /// The user's time zone, in minutes east of UTC: ZIP keeps local times.
+    #[serde(default)]
+    pub utc_offset: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZipReady {
+    /// Where the archive is, for one download, begun within a minute.
+    pub url: String,
+}
+
 // ── automatic tagging rules (§5.13) ──────────────────────────────────────────
 
 /// What a rule looks for in an item's name, regardless of case.
@@ -960,6 +1051,8 @@ pub enum Transcode {
     /// It has no (working) GPU or ffmpeg.
     #[default]
     Unavailable,
+    /// It can, but only from a storage on its own disks.
+    Remote,
     /// It can, but the caller lacks the right.
     Denied,
     Allowed,
@@ -1143,6 +1236,7 @@ mod tests {
             created_at: "t".into(),
             scan: ScanSettings::default(),
             last_scan_at: None,
+            smb: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["type"], "local");

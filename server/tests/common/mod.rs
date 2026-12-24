@@ -14,11 +14,14 @@ use filetag_server::clock::{self, Duration, OffsetDateTime};
 use filetag_server::config::Config;
 use filetag_server::crypto::{generate_key, KeyRing};
 use filetag_server::db::Db;
+use filetag_server::disk::Disks;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 
 pub const ADMIN_PASS: &str = "admin-pass-123";
@@ -283,4 +286,47 @@ pub fn totp(secret: &str) -> String {
         .unwrap()
         .generate_current()
         .to_string()
+}
+
+/// Two storages, `env.root` and `other`; a disk that is silent for two seconds
+/// counts as hanging.
+pub async fn two_disks() -> (Env, Client, i64, i64) {
+    let patience = Duration::from_secs(2);
+    let env = setup_state(
+        |_| {},
+        |s| {
+            s.disks = Arc::new(Disks::new(patience));
+            s.thumb_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        },
+    );
+    let other = env._dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("pic.png"), png(600, 300)).unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let other = json!({"name": "other", "type": "local", "root_path": other});
+    let other = a.post("/api/storages", other).await.json()["id"].as_i64();
+    (env, a, sid, other.unwrap())
+}
+
+/// The answer, which must not take long.
+pub async fn at_once(c: &mut Client, url: &str) -> Resp {
+    let answer = tokio::time::timeout(Duration::from_millis(1500), c.get(url));
+    answer.await.expect("answers at once")
+}
+
+/// Opening the file hangs until the answer is dropped, as on a disk that does
+/// not answer: whoever has a lease on it is asked to give that back first.
+#[cfg(target_os = "linux")]
+pub fn hold_up(path: &std::path::Path) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let lease = std::fs::File::options().write(true).open(path).unwrap();
+    // SAFETY: neither touches any memory. The kernel asks for the lease back
+    // with a signal, which would end this program.
+    let leased = unsafe {
+        libc::signal(libc::SIGIO, libc::SIG_IGN);
+        libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK)
+    };
+    assert_eq!(leased, 0, "{}", std::io::Error::last_os_error());
+    lease
 }

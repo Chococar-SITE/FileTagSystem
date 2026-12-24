@@ -6,7 +6,7 @@
 ## 專案
 
 本地優先的**檔案標籤管理系統**:類 Alist 的瀏覽體驗 + 使用者自訂的多維度標籤搜尋;多人、細粒度權限、線上預覽。開源、可自部署。
-**現況:M1–M8 核心已實作且測試通過**;**v0.6 起全部為 Rust**(axum 後端 + Leptos/WASM 前端,Cargo workspace)。M9 多 Provider(SMB/FTP/S3)為預留。
+**現況:M1–M8 核心已實作且測試通過**;**v0.6 起全部為 Rust**(axum 後端 + Leptos/WASM 前端,Cargo workspace)。M9 多 Provider:SMB 已實作,FTP/S3 為預留。
 
 ## 架構與技術棧 (§1.2, §2)
 
@@ -35,10 +35,10 @@
 
 ## 安全(公開 repo,務必小心)
 
-- **密鑰只走環境變數,絕不進 repo / DB / log**:`APP_MASTER_KEY`(32B、base64)、OAuth client secret(不儲存)。AES-256-GCM 加密:`user_2fa.totp_secret`、`database.json` 的資料庫密碼(M9 起另含 `storage_providers.config` 內憑證);密文存 `keyid:base64(nonce‖ct)`,金鑰輪替未實作。密碼走 bcrypt、備用碼走 hash。(§7.2)
+- **密鑰只走環境變數,絕不進 repo / DB / log**:`APP_MASTER_KEY`(32B、base64)、OAuth client secret(不儲存)。AES-256-GCM 加密:`user_2fa.totp_secret`、`database.json` 的資料庫密碼、`storage_providers.config` 的 NAS 密碼;密文存 `keyid:base64(nonce‖ct)`,金鑰輪替未實作。密碼走 bcrypt、備用碼走 hash。(§7.2)
 - **抗量子(PQC)**:不使用 P-256 / RSA 等公開金鑰演算法。對外連線的 TLS 一律用 `tls.rs`(X25519MLKEM768、只用 TLS 1.3);自己簽發、自己驗證的東西用 HMAC,不用公開金鑰簽章。**唯一例外**:`auth/webauthn.rs` 驗證 Passkey 的簽章時接受 ES256 與 EdDSA(只在登入當下有效,錄下來事後破解沒有用;§6.5、§7.2)。`deny.toml` 禁止相關函式庫。(§7.2)
 - **路徑穿越**:Storage Provider 單一收斂點 `LocalProvider::resolve()` —— `storage::clean_rel`、逐層比對名稱、符號連結的實際位置須在 root 內,開檔後再 `verify_opened`;另外**仍要**檢查 §6.3 `read` 權限,要送出內容時用 `storage::open_permitted` 對開啟的檔案檢查。**絕不**把使用者 path 直接拿去開檔 / 交給遠端 client。(§7.3)
-- **SSRF**(M9 的 SMB/FTP/S3 才需要,未實作):封鎖私網段與 `169.254.169.254`,DNS 解析後驗 IP(防 rebinding),驗 302 / 預簽名 URL 目標。(§7.3)
+- **SSRF**(連到使用者指定的主機,目前是 SMB):允許私網段(NAS 就在那裡),拒絕 loopback、link-local 與雲端 metadata;先解析、檢查 IP,再連到**那個 IP**(防 rebinding)。日後的 FTP/S3 照做,另驗 302 / 預簽名 URL 目標。(§7.3)
 - **JWT / Token**:鎖定演算法(拒 `alg=none`、RS256→HS256 降級);token 放 **httpOnly + SameSite cookie**(非 `localStorage`)+ `Origin` 檢查防 CSRF;OAuth 驗 `state`、PKCE、`redirect_uri` 白名單,帳號連結要 `email_verified`;refresh 每次輪替 + 重放偵測。(§6.4)
 - **預覽內容一律當不可信**:`X-Content-Type-Options: nosniff`、嚴格 CSP(raw 端點帶 `sandbox`;HTML/SVG 以 `text/plain` 送出);前端文字只以**文字節點**呈現,**絕不**用 `inner_html`;防 zip-slip、解壓 / 解碼炸彈(尺寸 / 像素上限)、文字與列目錄大小上限;`Content-Disposition` 過濾 CRLF。(§9.5)
 - **外部程式(ffmpeg)**:只經 `transcode.rs` 的 `command()` 執行(移除 `config::SECRETS`、離開即終止);輸入一律是已開啟並驗證過的檔案,加 `-protocol_whitelist file` + `-format_whitelist`,否則 HLS / concat「影片」可讀取伺服器上的其他檔案。新增機密設定時要加進 `SECRETS`。用 GPU 需 `transcode` 權限,瀏覽器能播的不需要。(§9.9)
@@ -55,7 +55,7 @@
   - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。CI 跑 14、18、19。動到 SQL 時請在本機跑一次最舊的版本。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作,此外只改 `web/`、`e2e/`(`Cargo.toml` 除外)的略過 PostgreSQL、Windows 與 Docker;其餘與不認得的路徑一律全跑。唯一的必要檢查是 `ci`:新增工作要列入它的 `needs`,可略過時也要加進它的 `may_skip`。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
-- **檔案 I/O 不可佔用資料庫連線**:`catalog::provider` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
+- **檔案 I/O 不可佔用資料庫連線**:`Place::open` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
 - **Server 模組分層**(無循環依賴):`models`/`error` → `crypto`/`tls`/`config` → `db` → `database` → `disk` → `storage`/`perm`/`catalog`/`tags`/`search`/`auth`/`ingest`/`transcode` → `api` → `main.rs`。store 函式是同步的、吃 `&Connection`;handler 透過 `state.db.read(|c| ..)` / `state.db.write_tx(|c| ..)`(spawn_blocking;`write_tx` = 整個閉包一筆交易,store 函式本身不開交易)呼叫,HTTP 走 `api/*.rs`。整合測試在 `server/tests/`(tower `oneshot`,不開 port);指令與正常停止的測試在 `commands.rs`(真正的執行檔)。
 - **API 型別放 `shared/`**,前後端共用;改契約時兩邊一起編譯就會抓到不一致。
 - 本地跑全端:`(cd web && trunk build --release)` 後 `APP_MASTER_KEY=$(head -c32 /dev/urandom|base64) ADMIN_PASSWORD=… cargo run -p filetag-server`(預設提供 `web/dist`;不設 `ADMIN_PASSWORD` 會進入首次設定精靈);前端開發用 `cd web && trunk serve`(:5173,proxy `/api`→:8080),伺服器須以 `TRUST_PROXY=true` 啟動,否則 `Origin` 檢查會拒絕登入與所有變更。

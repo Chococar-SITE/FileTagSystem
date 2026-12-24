@@ -11,7 +11,7 @@ use crate::passkey;
 use crate::places::{address, address_shown, Places};
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
-use filetag_shared::{AdminPasskey, FieldType, MeResponse, User, SETUP_REQUIRED};
+use filetag_shared::{AdminProof, FieldType, MeResponse, User, SETUP_REQUIRED};
 use leptos::ev::{self, MouseEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -30,7 +30,7 @@ pub struct Session {
     /// Admin rights locked until 2FA is enabled (server policy).
     pub admin_needs_2fa: RwSignal<bool>,
     /// Whether administrators need a passkey, and what is missing.
-    pub admin_passkey: RwSignal<AdminPasskey>,
+    pub admin_passkey: RwSignal<AdminProof>,
     /// May edit the vocabulary and add storages.
     pub can_manage: RwSignal<bool>,
     /// Access-token lifetime in seconds.
@@ -283,7 +283,7 @@ pub fn App() -> impl IntoView {
         if !logged_in {
             session.is_admin.set(false);
             session.can_manage.set(false);
-            session.admin_passkey.set(AdminPasskey::No);
+            session.admin_passkey.set(AdminProof::No);
         }
         logged_in
     });
@@ -323,7 +323,7 @@ pub fn App() -> impl IntoView {
                                 <a href="/account">"前往啟用"</a>
                             </div>
                         })}
-                        {move || (session.admin_passkey.get() == AdminPasskey::Needed).then(|| view! {
+                        {move || (session.admin_passkey.get() == AdminProof::Needed).then(|| view! {
                             <div class="card policy-banner">
                                 "系統管理員要用 Passkey 才能管理。已經有 Passkey：請登出，再用 Passkey 登入。\
                                  還沒有：請另一位系統管理員到「管理 → 使用者」給您一次性代碼，或在伺服器上執行 recover-admin。"
@@ -358,8 +358,8 @@ pub fn App() -> impl IntoView {
 /// makes a passkey before anything else: that is what brings it into force that
 /// administrators need one. Not at `http://localhost`, where everybody starts:
 /// that passkey would work nowhere else.
-fn asks_for_passkey_first(state: AdminPasskey, origin: &str, can_make: bool) -> bool {
-    state == AdminPasskey::First && origin.starts_with("https://") && can_make
+fn asks_for_passkey_first(state: AdminProof, origin: &str, can_make: bool) -> bool {
+    state == AdminProof::First && origin.starts_with("https://") && can_make
 }
 
 /// In place of the page it is for, or "back" would lead there and here again.
@@ -474,7 +474,7 @@ fn NavBar() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::asks_for_passkey_first;
-    use filetag_shared::AdminPasskey::{First, Needed, No, Yes};
+    use filetag_shared::AdminProof::{First, Needed, No, Yes};
 
     #[test]
     fn the_passkey_comes_first_only_where_it_is_of_use() {

@@ -123,7 +123,7 @@
 │         └────────┬────────┘         │
 │  ┌──────────────▼───────────────┐   │
 │  │   Storage Provider 抽象層    │   │
-│  │  Local(SMB / FTP / S3 預留)  │   │
+│  │  Local、SMB(FTP / S3 預留)   │   │
 │  └──────────────────────────────┘   │
 └─────────────┬───────────────────────┘
               │  Server = 資料庫唯一寫者
@@ -143,9 +143,10 @@
 trait Provider {
     fn list_dir(&self, rel: &str) -> Result<Vec<FileInfo>>;    // 即時列目錄
     fn stat(&self, rel: &str) -> Result<FileInfo>;
-    fn open(&self, rel: &str) -> Result<(File, FileInfo)>;     // 可 seek,供 Range 使用
+    fn open(&self, rel: &str) -> Result<(Content, FileInfo)>;  // 可 seek,供 Range 使用;本機檔案或遠端的 Read + Seek
     fn link(&self, rel: &str) -> Result<Option<String>>;       // 雲端直連(302);None = 由 Server 代理
-    fn local_path(&self, rel: &str) -> Result<PathBuf>;        // 供掃描器走訪本地磁碟
+    fn entries(&self, rel: &str) -> Result<HashMap<String, Option<bool>>>; // 名稱與是否為資料夾,供確認遺失
+    fn local_path(&self, rel: &str) -> Result<Option<PathBuf>>;            // 供掃描器走訪本地磁碟;None = 改用 list_dir
 }
 ```
 
@@ -153,10 +154,20 @@ trait Provider {
 
 | 類型 | 說明 |
 |------|------|
-| `local` | 本地磁碟;目前唯一已實作的類型 |
-| `smb` | SMB / NAS 網路儲存（預留）|
+| `local` | 本地磁碟 |
+| `smb` | NAS 的網路分享（SMB 2 / 3），見下 |
 | `ftp` | FTP 伺服器（預留）|
 | `s3` | S3 相容物件儲存（預留）|
+
+`storage::Place` 描述一個儲存空間在哪裡(本機的資料夾,或 `Shares` 保管的連線),`open()` 由它建立 provider;新的類型加在這裡。
+
+**`smb`**(`storage/smb.rs`,純 Rust 的 `smb2` crate):
+
+- 設定(位址、連接埠、分享、資料夾、帳號、網域)只有系統層級的 `manage` 能新增、修改與查看;`root_path` 存成 `smb://位址/分享/資料夾` 供顯示,不含帳號。密碼加密存放(§7.2),不會由 API 傳回;換了位址、連接埠、帳號或網域就必須重新輸入,否則能改設定的人可以讓伺服器把密碼用在自己的機器上。
+- **只讀取**,沒有任何寫入的呼叫。以 NTLM 登入;NAS 支援 SMB 3 加密就全程加密,否則至少簽章。拒絕 SMB 1 與訪客連線,不跟隨 DFS 轉介。
+- 每個儲存空間一條連線,用到時才建立,斷了就重連一次。讀取的名額與縮圖的上限和本機磁碟是同一套(`disk.rs`,§7.4),所以連不上的 NAS 不會占住其他儲存空間要用的執行緒。連線最多等 5 秒(建立完成最多 20 秒)、每個回應 15 秒(NAS 同時還在回應別的要求,或一直說「處理中」,也不延長),都短於 §7.4 的 30 秒,而且每一步結束(得到回應或放棄)就重新起算,因此使用者看到的是連不上 NAS 的原因,而不是「磁碟沒有回應」。等不到一個回應時,無法分辨是整台 NAS 還是只有那個檔案卡住,一律視為連不上,其他檔案也要等下面的 10 秒。失敗後 10 秒內(帳號或密碼被拒絕則 5 分鐘,以免帳號被 NAS 鎖定)直接回覆原因,不再嘗試。修改設定會立即重試。
+- 掃描改以 `list_dir` 逐層走訪。連不上、分享不見了,或分享變成空的(NAS 的磁碟沒掛載)時,整個掃描失敗、不標記遺失,和本機磁碟一樣(§8.10);個別資料夾讀不到則列為「無法讀取」(§3.4)。
+- **影片不能由伺服器轉檔**(§9.9):ffmpeg 只接受已開啟的本機檔案。瀏覽器能播的影片不受影響,其他的只能下載。
 
 ### 2.3 混合儲存模式
 
@@ -167,7 +178,7 @@ trait Provider {
 | 標籤 / 欄位 | 持久化索引 | 存資料庫,搜尋的核心 |
 | 檔案與資料夾 metadata | 持久化索引 | 路徑、檔案大小、修改時間、封面;掃描或貼標時建立 |
 | 檔案列表 | 即時抓取 | 進入資料夾才即時列目錄（像 Alist）|
-| 檔案下載 | 代理 / 直連 | 本地由 Server 代理;雲端來源(預留)以 `link()` 回傳 302 |
+| 檔案下載 | 代理 / 直連 | 本地由 Server 代理;雲端來源(預留)以 `link()` 回傳 302。資料夾與多個項目打包成 ZIP 下載(§9.10)|
 
 這樣標籤搜尋有索引的速度,又不需要為了顯示檔案列表預先掃描並儲存所有檔案,子內容多時也不會讓資料庫膨脹。
 
@@ -349,9 +360,9 @@ Server 端的攝入與「外部刪除偵測」流程:
 CREATE TABLE storage_providers (
   id           INTEGER PRIMARY KEY,
   name         TEXT NOT NULL,
-  type         TEXT NOT NULL,   -- 'local'('smb'、'ftp'、's3' 預留)
+  type         TEXT NOT NULL,   -- 'local'、'smb'('ftp'、's3' 預留)
   root_path    TEXT NOT NULL,   -- 根路徑,換碟時只改這裡
-  config       TEXT,            -- JSON:掃描設定(§8.10);遠端來源的憑證(預留)需加密存(§7.2)
+  config       TEXT,            -- JSON:掃描設定(§8.10);smb 的連線設定,密碼加密(§7.2)
   created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
   last_scan_at TEXT             -- 上次完成全掃的時間(遷移 0004)
 );
@@ -1146,9 +1157,9 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 **驗證**(任何一步不符就拒絕;原因只寫進伺服器的 log):
 
 - `type`、`origin` 完全相同、不在其他網站的框架內、`rpIdHash`、使用者在場(UP)**且已驗證身分(UV)**、備份旗標一致且與新增時相同。
-- 挑戰值:128 位元亂數與到期時間(5 分鐘),加上綁定用途的 HMAC。登入用的綁定網址;新增用的另綁定帳號、工作階段與 session epoch。伺服器只記住「已用過」的,所以大量索取挑戰值不會佔用記憶體;每個只能成功一次,伺服器重新啟動後全部失效。
+- 挑戰值:128 位元亂數與到期時間(5 分鐘),加上綁定用途的 HMAC。登入用的綁定網址;新增用的另綁定帳號、工作階段與 session epoch,以及憑什麼獲准(密碼或 Passkey);已登入者以 Passkey 同意某件事時(`SignFor`),再綁定是哪一件事與對象。伺服器只記住「已用過」的,所以大量索取挑戰值不會佔用記憶體;每個只能成功一次,伺服器重新啟動後全部失效。
 - 新增:演算法必須是我們提供的(依序為 ML-DSA-44 / -65 / -87、EdDSA(Ed25519)、ES256(P-256),沒有 RSA)、公開金鑰有效、credential id 為 16–1023 位元組且不重複。Attestation 為 `none`,不看也不評斷裝置種類。
-- 登入:user handle 屬於該帳號、簽章正確、簽章計數比上次大(一直是 0 的除外)。
+- 登入:user handle 屬於該帳號(已登入者的簽章可以沒有:那時指定了 credential id,有些裝置就不回傳,但 Passkey 必須是他自己的)、簽章正確、簽章計數比上次大(一直是 0 的除外)。
 - CBOR 只接受 WebAuthn 用到的部分:長度固定、最短編碼、沒有重複的鍵、最多 4 層。
 - 請求和其他登入請求一樣最多 16 KiB(§7.4):最長的金鑰、簽章與 credential id 都放得下。
 
@@ -1168,10 +1179,10 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 - **只有 `new` → `on` 看網址**:README 請大家先開啟 `http://localhost:8080`,那裡建立的 Passkey 在別處無效,之後的 https 網址卻會拒絕密碼。假稱是別的網址沒有好處,因為那仍然需要密碼。
 - **先建立 Passkey 的頁面**只由網頁要求(伺服器上密碼還有效,沒有損失)。失敗或取消後說明可能的原因,並可「這次先略過」,直到重新載入;否則憑證不受信任的網站會走不下去。
-- **啟用的按鈕**每次都要以自己的 Passkey 簽章,並在寫入 `on` 的同一筆交易再確認仍是系統管理員。
+- **啟用的按鈕**每次都要以自己的 Passkey 簽章,並在寫入 `on` 的同一筆交易再確認仍登入、仍是系統管理員。啟用前,按鈕與先建立 Passkey 的頁面都以同一段文字說明會改變什麼,並列出還沒有這個網址的 Passkey、之後需要一次性代碼的管理員。
 - **登入**:有 Passkey 的系統管理員,正確的密碼與錯誤的得到同樣的回答,也同樣計入失敗次數,否則看得出密碼是對的。GitHub 與 Google 同樣拒絕;建立工作階段的交易再檢查一次,所以之前停在第二步的登入也不行。登入頁固定說明管理員要怎麼登入。
 - **沒有證明過 Passkey 的工作階段**(啟用前就登入的、之後才成為管理員的)仍可做一般的事,`admin` 不算數。只由 `Principal::admin_needs` 決定。查詢別人的有效權限與執行標籤規則時,有 Passkey 就算證明過。
-- **新增 Passkey** 只憑密碼不行,否則偷到密碼就能成為管理員:要以現有的 Passkey 簽章(每次都要),還沒有的用一次性代碼。存入時再檢查一次,所以啟用前開始、之後才完成的也會拒絕。最後一個 Passkey 不能移除。
+- **新增 Passkey** 只憑密碼不行,否則偷到密碼就能成為管理員:要以現有的 Passkey 簽章(每次都要),還沒有的用一次性代碼。存入時再檢查一次,所以啟用前以密碼開始、之後才完成的也會拒絕。網頁上是兩個步驟,各按一次:先確認,再建立。最後一個 Passkey 不能移除。
 - **變更密碼**保留工作階段的證明與它的時間,不會產生新的。
 - **重要操作**前,證明超過 5 分鐘就要再以 Passkey 確認一次(§6.4)。
 - **回到密碼**只有終端機的 `recover-admin --password`,沒有開關或環境變數。
@@ -1179,12 +1190,14 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 **管理自己的 Passkey**:每個帳號最多 20 個。除了上述的系統管理員,新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼(系統管理員移除時要剛證明過 Passkey,§6.4)。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
 
-**一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法,目前只由 `filetag-server recover-admin [帳號] [網址]` 發出。拿到代碼就等於拿到帳號,所以:
+**一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法。由 `filetag-server recover-admin [帳號] [網址]`,或系統管理員在「管理 → 使用者」發出,給另一位系統管理員或自己。拿到代碼就等於拿到帳號,所以:
 
 - 80 位元亂數,30 分鐘內有效,只能用一次;只存 SHA-256。每個帳號最多一個,新的取代舊的。
 - 網頁 `/passkey` 不必登入,由連結(代碼在 `#` 之後,瀏覽器不會送出,頁面一開啟就從網址列移除)或手動輸入取得代碼,說明會發生什麼事,按下按鈕才送出。挑戰值綁定代碼的雜湊與網址。
 - 使用時在同一筆交易:再確認代碼有效、帳號仍是啟用中的系統管理員,刪除代碼,移除原有的 Passkey 並登出所有裝置,存入新的 Passkey。同時使用兩次只有一次成功。
-- 資料表另記發出的人(`issued_by`,終端機為 `NULL`),供之後由管理員在網頁上發出;規則已經實作,但還沒有這樣的端點或畫面。為自己發出的代碼只新增 Passkey,什麼都不移除。發出的人在使用當下也必須仍是啟用中的系統管理員;他的工作階段全部撤銷時(停用、重設、救援、變更密碼),他發出的代碼失效。
+- 在網頁上發出,每次都要用發出者自己的 Passkey 簽章,只對這一個對象、這個工作階段有效,用一次;所以偷到的工作階段(cookie)本身拿不到代碼。發出的交易內再確認他仍登入、簽章的 Passkey 還在、兩人都是啟用中的系統管理員。簽章不對的回答一律相同,次數以帳號計算(§7.4)。
+- 資料表記下發出的人(`issued_by`,終端機為 `NULL`)。為自己發出的代碼只新增 Passkey,什麼都不移除:用於第二個網址或裝置,以及換網域之前。發出的人在使用當下也必須仍是啟用中的系統管理員;他的工作階段全部撤銷(停用、重設、救援、變更密碼),或他登出自己的其他裝置(一台或全部)、移除自己的 Passkey 時,他發出的代碼全部失效:可能是被趕出去的人發出的。終端機或別人發出的不受影響。
+- 「系統管理員的 Passkey」卡片列出每一位系統管理員的所有 Passkey(名稱、網址、新增與最後使用的時間),讓人看出不認得的,以及誰還沒有這個網址的。這裡不能使用 Passkey,或自己沒有這個網址的 Passkey 時,以原因取代按鈕。
 - 帳號被停用、其 Passkey 被全部移除(下表第一列)時,給它的代碼失效。帳號**自己**變更密碼時不會,否則知道密碼的人能取消本人的代碼。
 - 無效的代碼一律是同一個回答,不分打錯、過期或用過;失敗只計入來源 IP(§7.4)。
 - **網址只取自命令列**,不取自 `user_passkeys.origin`:那是用戶端聲稱的,連結可能因此指向攻擊者的網站。它必須是能使用 Passkey 的網址,而且之後沒有別的內容,否則在更改任何東西之前就結束。輸出到終端機時另外印出 QR code。
@@ -1196,7 +1209,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 |---|---|---|
 | `recover-admin [帳號]` | 新密碼 | 一次性代碼,在網站的 `/passkey` 輸入;密碼不變,它本來就不能用來管理 |
 | `recover-admin [帳號] [網址]` | 新密碼與代碼,附連結與 QR code | 代碼,附連結與 QR code |
-| `recover-admin --password [帳號]` | 新密碼 | 新密碼,並回到未啟用。**其他**系統管理員的密碼換成沒有人知道的、登出並列出名稱:很久沒有用的密碼可能早已外流 |
+| `recover-admin --password [帳號]` | 新密碼 | 新密碼,並回到未啟用。**其他**系統管理員(包括停用的)的密碼換成沒有人知道的、登出並列出名稱:很久沒有用的密碼可能早已外流 |
 
 **第二個網址或換網域**:Passkey 只在建立時的網址有效。搬走之前,先在原本的網址為自己發一個一次性代碼,到新的網址使用,兩邊的 Passkey 都保留。沒有事先準備時用終端機,再為其他管理員發代碼。電視、舊平板與區域網路裡的 http 請用另一個一般帳號。
 
@@ -1207,8 +1220,8 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 | 管理員重設密碼、重設兩步驟驗證;`recover-admin` | **全部移除**:其中可能有別人加的,或在遺失的手機裡。只能用 Passkey 的系統管理員,之後要用一次性代碼才能管理 |
 | 停用帳號 | 不能登入;重新啟用後恢復 |
 | 刪除帳號 | 一併刪除 |
-| 自己變更密碼、登出其他裝置 | 保留;「我的帳號」提醒變更密碼並移除不認得的 |
-| 自己移除 | 移除那一個並登出其他裝置。先變更密碼再移除,對方就無法再加一個 |
+| 自己變更密碼、登出其他裝置 | 保留,自己發出的一次性代碼失效;「我的帳號」提醒變更密碼並移除不認得的 |
+| 自己移除 | 移除那一個並登出其他裝置,自己發出的一次性代碼失效。先變更密碼,對方就不能以密碼再加一個;但系統管理員的 Passkey 在移除之前,都能用發給自己的代碼再加,所以移除後要再看一次清單,把不認得的全部移除 |
 
 ---
 
@@ -1254,7 +1267,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 **主金鑰(KEK)由環境變數注入,絕不與資料庫放在一起。**
 
 - `APP_MASTER_KEY`:32 bytes,base64 編碼,經環境變數提供。未設定時使用 `APP_KEYFILE` 指定的 keyfile,不存在則產生一把(權限 `0600`);它應放在**資料目錄之外**。
-- **以 AES-256-GCM 加密的內容**:`user_2fa.totp_secret`,以及 `database.json` 裡的 PostgreSQL 密碼(§2.4)。遠端儲存來源的憑證(`storage_providers.config`)屬預留,隨 M9 加入。
+- **以 AES-256-GCM 加密的內容**:`user_2fa.totp_secret`,`database.json` 裡的 PostgreSQL 密碼(§2.4),以及 `storage_providers.config` 裡 NAS 帳號的密碼(§2.2)。換了主金鑰後,NAS 的密碼要在儲存空間的設定重新輸入。
 - **不儲存**:OAuth client secret 只從環境變數讀取,不寫入資料庫或檔案。
 - 換了主金鑰就讀不出 `database.json`,伺服器會拒絕啟動並說明原因。改用 `DATABASE_URL` 指定同一個資料庫即可(由系統建立的帳號,先以 `ALTER ROLE … PASSWORD` 設定新密碼)。
 - **不加密**(以單向 hash 處理):`users.password_hash`(bcrypt)、`user_backup_codes.code_hash`。
@@ -1308,9 +1321,10 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 - **名稱必須與資料夾列出的完全一致**(`storage::entry_named`):Windows、macOS 與 exFAT / NTFS / SMB 掛載也接受別的寫法(大小寫、結尾的點、`SECRET~1`、另一種 Unicode 正規化、`::$DATA`),但權限與標籤屬於真正的名稱——只問磁碟「存不存在」,`secret/` 就能繞過對 `Secret/` 的 deny。因此 `resolve` 從 root 逐層往下,每一層都比對該資料夾的實際清單(有快取,找不到時重讀;同一次查詢或列目錄中,每個資料夾最多讀一次)。非 Unicode 的檔名以顯示形式(U+FFFD)對應回真正的位元組。
 - **儲存空間內的符號連結**:可以使用,權限由連結所在的路徑決定,但實際位置的規則若明確拒絕,仍然拒絕(`FileInfo.real`、`Resolver::check_item`、`storage::stat_permitted`、`storage::open_permitted`),否則 `Public/link -> ../Secret` 就能繞過對 `Secret/` 的 deny。「明確拒絕」是指那裡的規則對該動作的判定為 deny,或沒提到該動作而 `admin` 的判定為 deny(§6.3.4)。實際位置的規則沒有提到時不算拒絕,因此可以用連結集合一份選集,只授權連結所在的資料夾;換句話說,授權一個資料夾,也就開放了其中連結所指的內容。搜尋、分面與遺失清單只查資料庫,連結底下曾被記住的項目名稱與標籤仍可能出現,但內容與縮圖打不開。硬連結與 bind mount 無法辨識。
 - **伺服器自己的檔案**(資料庫、備份、縮圖、金鑰檔、工作目錄的 `.env`)與 `/proc`、`/sys`、`/dev` 視為不存在,即使 root 是 `/`。
-- 雲端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
+- **NAS(`smb`)** 套用相同的 `clean_rel` 與逐層比對名稱。連結(符號連結、junction)一律不列出、不跟隨。開檔後再找一次,途中的項目編號(index number)要相同,否則重來。Samba 預設會自己跟隨符號連結,在協定裡看起來像一般項目。**指向資料夾的**認得出來:底下的項目,NAS 回報的名稱(`Share::named`)不在這個資料夾裡,一律視為不存在(連結本身仍會列出,掃描時算作「無法讀取」)。**認不出來的**是指向單一檔案的連結(NAS 回報的就是連結的名稱),以及伺服器不回報名稱時的資料夾連結(指回上層的除外);這些內容適用連結所在位置的規則,可以繞過對原位置的 deny。要避免就在 NAS 關閉跟隨(`follow symlinks = no`),新增儲存空間的表單也有提醒。
+- 其他遠端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
 - **路徑防護與授權是兩層,都要做**:resolve 通過後,仍須跑 §6.3 的 `read` 權限檢查;絕不把使用者傳入的 path 直接拿去開檔或交給遠端 client。
-- **遠端來源的 SSRF 防護**(未實作,隨 SMB / FTP / S3 加入):provider host 由使用者指定,連線前須**封鎖私網段與雲端 metadata 端點**(127.0.0.0/8、10/8、172.16/12、192.168/16、169.254.169.254 等),DNS 解析後再驗 IP(防 rebinding);並驗證 `link()` 302 / 預簽名 URL 的目標主機,避免被導向內網。
+- **遠端來源的 SSRF 防護**(`storage/smb.rs` 的 `refused`):位址只有系統管理員能設定。NAS 就在私有網路裡,所以**允許私網段**;拒絕的是伺服器自己(loopback、`0.0.0.0/8`)、link-local(含 `169.254.169.254`)、群播,以及其他雲端 metadata 位址(`100.100.100.200`、`192.0.0.192`、`168.63.129.16`、`fd00:ec2::254`、`fd20:ce::254`)。先解析名稱、逐一檢查 IP(IPv4-mapped 的 IPv6 也換回 IPv4),再連到**檢查過的那個 IP**,不重新解析(防 rebinding)。日後 S3 等以 `link()` 302 / 預簽名 URL 轉址時,還須驗證目標主機。
 
 ### 7.4 登入與端點防護
 
@@ -1318,7 +1332,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **登入速率限制**:密碼與驗證碼連續失敗達 `LOGIN_MAX_FAILS`(預設 5)次,鎖定 `LOGIN_LOCKOUT`(預設 15 分鐘);以「帳號 + IP」、IP、帳號三種門檻計算(§8.11)。超過長度上限的帳號名稱同樣計入 IP 的失敗次數。
 - **Passkey**:沒有帳號名稱,改以該 Passkey 計算;同一 IP 的失敗與密碼合併計算(§6.5)。
-- **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。
+- **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。發出代碼時的簽章則以發出者的帳號計算,和驗證碼一樣;鎖定時只是暫時不能發出代碼,不影響登入。
 - **解除鎖定**:管理員重設密碼或 2FA 時,一併解除該帳號的鎖定(IP 的鎖定除外)。`recover-admin` 是另一個程序,無法解除執行中伺服器的鎖定,需等鎖定時間過去或重新啟動。
 - **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」,OAuth 與 Passkey 同理。系統管理員只能用 Passkey 時,正確的密碼也得到同樣的回答與計數(§6.5)。
 - **一般限流**:所有 API 以 IP 為單位限流(`API_RATE_PER_SEC`、`API_RATE_BURST`,§8.10)。
@@ -1327,10 +1341,10 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 每個位址最多 256 條連線,超過的直接關閉。設了 `TRUST_PROXY` 時不限,因為代理的連線屬於所有人,由代理負責。
   - 請求標頭 150 秒內要送完。閒置的 keep-alive 連線也用同一個時限,所以不能太短:代理多半保留閒置連線 1–2 分鐘,剛要沿用就被關閉會變成錯誤。
   - 請求本體 30 秒沒有進展就放棄(400);慢但持續送的不受影響。
-  - **回應沒有時限**:暫停的影片與下載可能好幾分鐘不讀取。
+  - **回應沒有時限**:暫停的影片與下載可能好幾分鐘不讀取。只有伺服器邊做邊送的有自己的時限:轉檔的影片 60 秒(§9.9)、ZIP 10 分鐘(§9.10)。
   - 啟動時把可開啟的檔案數提高到系統允許的上限(Unix;常見的預設只有 1024,而每條連線都算一個)。
 - **單一請求的上限**:少數幾個請求不可讓其他人等。搜尋與分面最多 20 個標籤條件,要找的檔名最多 100 字(超過回 400);批次貼標最多 2000 個項目、50 個變更(套用與移除合計),重複的條件與變更不計,超過回 400。路徑超過 32767 個 UTF-16 單位(Windows 的上限,其他系統更短)一律「找不到」。名稱(欄位、值、別名、群組)最多 200 字、帳號 64 字、Email 254 字;找值的關鍵字比名稱的上限長時,直接沒有結果。請求本體最多 1 MiB(批次貼標 2 MiB,路徑可能很長;`/api/auth/*` 16 KiB、首次設定 64 KiB,因為不必登入就能送)。
-- **不回應的磁碟**(`disk.rs`):網路磁碟斷線時,對它的檔案操作可能一直不返回,也無法中止。每個儲存空間(以根目錄區分)各有 16 個名額,名額留到操作真正返回為止,所以一個卡住的磁碟不會用掉別人的;全部合計最多 256 個,許多儲存空間在同一個斷線的掛載上時,資料庫與登入仍有執行緒可用。操作超過 30 秒沒有進展,就視為磁碟沒有回應:等著它的請求與之後的請求立刻回 503,不再占用瀏覽器的連線;那個操作返回後自動恢復,不必重新啟動。30 秒足以讓休眠的硬碟轉起來;要看很多次磁碟的工作(列大資料夾、批次貼標、讀大檔)每得到一次回應就重新起算,可以做很久;讀完之後的計算不算磁碟沒有回應。權限仍在這之前檢查,沒有權限的人看不出磁碟是否卡住。限制:已經開始傳送的檔案內容不在此列;至少 16 個儲存空間同時卡住、用完合計的名額時,其他儲存空間的檔案仍要等;排程掃描到期時遇到卡住的磁碟,其他到期的排程掃描、快取清理、每日資料庫備份與過期紀錄的清理會一起等它(已有掃描,包括取消了的,在等同一個磁碟時會跳過,不受影響;手動掃描其他儲存空間也不受影響);只用 `umount -l` 換掉掛載時,舊的操作永遠不會返回,必須重新啟動伺服器;`umount -f` 則會結束它們。
+- **不回應的磁碟**(`disk.rs`,NAS 也適用,見 §2.2):網路磁碟斷線時,對它的檔案操作可能一直不返回,也無法中止。每個儲存空間(以根目錄區分)各有 16 個名額,名額留到操作真正返回為止,所以一個卡住的磁碟不會用掉別人的;全部合計最多 256 個,許多儲存空間在同一個斷線的掛載上時,資料庫與登入仍有執行緒可用。操作超過 30 秒沒有進展,就視為磁碟沒有回應:等著它的請求與之後的請求立刻回 503,不再占用瀏覽器的連線;那個操作返回後自動恢復,不必重新啟動。30 秒足以讓休眠的硬碟轉起來;要看很多次磁碟的工作(列大資料夾、批次貼標、讀大檔)每得到一次回應就重新起算,可以做很久;讀完之後的計算不算磁碟沒有回應。權限仍在這之前檢查,沒有權限的人看不出磁碟是否卡住。到期的排程掃描在自己的執行緒才碰磁碟,不會擋住備份與其他清理工作。限制:本機磁碟上已經開始傳送的檔案內容不在此列(打包中的 ZIP 也不占用名額,但存取卡住時同樣視為磁碟沒有回應並中斷,NAS 也是,§9.10);至少 16 個儲存空間同時卡住、用完合計的名額時,其他儲存空間的檔案仍要等;只用 `umount -l` 換掉掛載時,舊的操作永遠不會返回,必須重新啟動伺服器;`umount -f` 則會結束它們。
 - 失敗計數、鎖定與限流狀態存於記憶體,重新啟動即歸零;鎖定與失敗的登入寫入 §7.5 稽核紀錄。
 
 ### 7.5 稽核紀錄
@@ -1385,11 +1399,12 @@ POST /api/auth/2fa/disable              停用 2FA
 
 POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.credentials.get` 的選項）
 POST   /api/auth/passkey/login          以 Passkey 登入
-POST   /api/auth/passkey/confirm        重要操作前以自己的 Passkey 確認（§6.4），5 分鐘內有效
+POST   /api/auth/passkey/confirm        重要操作前以自己的 Passkey 確認（§6.4），5 分鐘內有效；body 為 `for: "session"` 的簽章
 POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
 POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
+POST   /api/auth/passkey/sign/start     已登入者以 Passkey 同意一件事的第一步    body: { for: "code", user }（給 `user` 的一次性代碼）、{ for: "add" }（新增自己的 Passkey）、{ for: "turnon" }（啟用「系統管理員只能用 Passkey 登入」）或 { for: "session" }（重要操作前確認仍是本人）;回傳 `navigator.credentials.get` 的選項,限自己在這個網址的 Passkey,沒有時回 409
 GET    /api/auth/passkeys               列出自己的 Passkey
-POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附簽章 `signed`（§6.5），否則 403
+POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附 `for: "add"` 的簽章 `signed`（§6.5），否則 403
 POST   /api/auth/passkeys               新增（名稱與瀏覽器的回答）
 PUT    /api/auth/passkeys/:id           改名
 DELETE /api/auth/passkeys/:id           移除，並登出其他裝置
@@ -1524,10 +1539,12 @@ GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
 GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON;自動判斷 UTF-8 / UTF-16 / Big5 / GBK / Shift_JIS 等編碼;UTF-8 檔案夾雜少數壞位元組時仍視為 UTF-8,壞的位置顯示 �)
 GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章用)
 PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者;兩種重設也移除其 Passkey)
+POST   /api/users/:id/passkey-code        發出一次性代碼(§6.5)→ 201 {code};body 為上述 `for: "code"` 的簽章;雙方都須是啟用中的系統管理員
+GET    /api/admin-passkey                 { state: `off`、`new` 或 `on`, admins: 啟用中的系統管理員與其 Passkey }(系統管理員)
+POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入(§6.5)→ 204;body 為上述 `for: "turnon"` 的簽章(系統管理員)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
 GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
-POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入;附呼叫者的簽章(§6.5)。`GET` 另回傳 `state`:`off`、`new` 或 `on`
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
 GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
@@ -1555,8 +1572,8 @@ POST   /api/tag-rules/:id/apply           套用到現有項目 → {count}
 ### 8.10 儲存空間、掃描與遺失項目(v0.6 後續)
 
 ```
-POST   /api/storages                      新增;root_path 必須是伺服器上既有的絕對路徑資料夾;可帶 scan 設定
-PUT    /api/storages/:id                  部分更新 name / root_path / scan
+POST   /api/storages                      新增;`type` 為 `local`(預設)時 root_path 必須是伺服器上既有的絕對路徑資料夾,為 `smb` 時改帶 smb {host, port, share, folder?, username, domain?} 與 password,連得上才會新增;可帶 scan 設定
+PUT    /api/storages/:id                  部分更新 name / root_path(限 local)/ smb、password(限 smb)/ scan;host、port、username、domain 有變就必須附 password。類型不能改。smb 只出現在列表,且只給系統層級的 manage;password 一律不傳回
 DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permissions}(不刪)
 POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
 GET    /api/storages/:id/missing          {total, can_manage, items:[{file, tags, permissions, only_below, candidate}]},依序為本身帶有權限規則、本身或其下帶有標籤 / 封面 / 權限、其餘
@@ -1586,7 +1603,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型資料夾**:前端每次呈現 300 列(「顯示更多」)、可依名稱篩選、可全選目前顯示的項目。
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
-- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 時亦同(附 `passkey_add`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
+- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼 / Passkey 確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 時亦同(附 `passkey_add`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
 - **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 以 PostgreSQL 14、18、19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
 
 ### 8.12 資料庫的設定與搬移(§2.4)
@@ -1694,6 +1711,8 @@ GET /api/files/:id/text                       文字內容 { text, truncated }�
 GET /api/files/:id/archive                    列出 zip 內的目錄結構（不解壓）：{ entries, total }
 GET /api/storages/:id/video?path=&start=&player=
                                               伺服器轉檔後的影片,從第 start 秒開始(§9.9)
+POST /api/storages/:id/zip                    body: { paths, utc_offset } → { url }（§9.10）
+GET /api/zip/:id                              上面取得的網址:邊打包邊傳送的 ZIP
 ```
 
 - 下載也使用 `raw`。以上端點(`video` 除外,它只有依路徑的)另有 `GET /api/storages/:id/…?path=` 的版本(§8.9),預覽不會為此建立 `files` 列。
@@ -1723,7 +1742,7 @@ GET /api/storages/:id/video?path=&start=&player=
 
 **原則:瀏覽器能播的就由瀏覽器播,不需要任何額外權限;播不了的才由伺服器轉檔,而且只給有 `transcode` 權限的人。**
 
-- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
+- **誰能用**:`transcode` 與其他 action 走同一套規則(使用者 ∪ 群組、檔案 → 資料夾 → 儲存空間 → 系統、同層 deny 勝、預設拒絕,`admin` 為後備),因此可以只開放某個群組或某個資料夾。`GET …/preview` 對影片回傳 `transcode`:`unavailable`(伺服器沒有可用的編碼器)、`remote`(在 NAS 上,不能轉檔)、`denied`、`allowed`;真正的檢查在 `…/video`(需要 `read` + `transcode`)。
 - **何時用**:前端先讓 `<video>` 直接播放原檔。`error` 事件,或載入後 `videoWidth` 為 0(有聲無畫,例如 HEVC)即視為播不了,顯示「由伺服器轉檔播放」;沒有權限者看到的是原因。音訊編碼不支援(AC-3、DTS)時瀏覽器只會靜音而不報錯,所以有權限的人一律看得到這個按鈕。**要按下才開始轉檔**:瀏覽預覽不應佔用 GPU。
 - **編碼器**(`TRANSCODE`,預設 `auto`):啟動時實際編碼一小段來挑選第一個可用的 NVENC → QSV → VA-API(每個 `/dev/dri/renderD*`)→ AMF → VideoToolbox;光看 ffmpeg 支援清單無法得知硬體與驅動能不能用。全部失敗就是不可用——**不會自動退回 CPU**,那要明確設 `cpu`。
 - **輸出**:H.264 + AAC 的 fragmented MP4,最高 1080p,HDR 轉為 SDR(ffmpeg 需有 `zscale`),最多每秒 60 格,去交錯、依旋轉資訊轉正。邊轉邊送,不落地、不快取。回應帶 `Content-Type`(含 codecs)與 `X-Duration`。
@@ -1731,6 +1750,22 @@ GET /api/storages/:id/video?path=&start=&player=
 - **資源**:同時轉檔數以 `TRANSCODE_MAX`(預設 2)為限,滿了等 5 秒後回 409。連線一斷就終止 ffmpeg;同一個播放器(`player`,由前端隨機產生)再次請求時,直接頂替它先前的轉檔——有些瀏覽器與代理要好幾秒才會真的關閉舊連線,等它會讓跳轉撞上名額上限。60 秒沒有讀取(暫停、失聯)也終止並**中斷連線**(不是正常結束,否則播放器會以為影片播完了),播放器需要時從緩衝的末端接續。反向代理不可緩衝此回應(`X-Accel-Buffering: no`)。
 - **安全**:ffmpeg 處理的是不可信的檔案。交給它的是已通過 `verify_opened` 的檔案(Unix 上經由標準輸入)而非路徑;`-protocol_whitelist file` 與 `-format_whitelist`(只含一般容器格式)擋掉 HLS / concat 之類會引用其他檔案或網址的「影片」;子程序的環境變數移除我們的密鑰(`config::SECRETS`)。ffmpeg 以伺服器的身分執行,請保持更新。
 - **Docker 映像**:預設以 Debian slim 為基底,內含 ffmpeg、ffprobe 與 Intel / AMD 的 VA-API 驅動(NVIDIA 的由它的 container toolkit 提供),交給容器 GPU 就能轉檔。因此映像裡有 shell、libc 與許多套件,安全性更新只隨新映像而來:發佈時以每次不同的 `APT_STAMP` 重新安裝套件,不使用建置快取裡的舊版;推送的就是啟動測試過的那一份。伺服器仍是靜態執行檔、以 65532 執行,不需要 Debian 的任何東西。`--build-arg BASE=scratch` 建置不含 ffmpeg 的小映像。
+
+### 9.10 資料夾與選取項目的 ZIP 下載
+
+瀏覽頁的「下載資料夾」/「下載選取」把整個資料夾,或同一個資料夾裡最多 2000 個選取的項目,打包成一個 ZIP。實作在 `bundle.rs`(格式與走訪)和 `api/bundle.rs`(名額與傳送)。
+
+- **兩步驟**:`POST …/zip` 檢查權限與項目、取得名額,回傳一次性的網址;瀏覽器再以一般的下載連結取用。這樣「權限不足」「名額已滿」能顯示在頁面上,檔案內容也不經過網頁程式的記憶體。網址只限同一位使用者、只能用一次、一分鐘內有效。
+- **邊做邊送**:不建暫存檔。內容不壓縮(大檔多半已經壓縮過);檔案的 CRC 接在內容後面(data descriptor)。會隨項目數增加的只有 ZIP 結尾的索引,上限 32 MiB(約 20 萬個項目),超過的不收錄並註明。超過 4 GiB 或 65,535 個項目時使用 ZIP64。
+- **權限**:與單檔下載相同。列目錄只留 `can_see_item` 的項目,每個檔案都經過 `open_permitted`;不能讀的就像列目錄時一樣不出現,也不提示。打包可能花上幾小時,所以每 5 秒重新確認登入狀態並載入規則:登出、停用帳號、收回權限後,接下來的檔案就拿不到了;儲存空間被移除或換了根目錄(拒絕規則會隨儲存空間一起刪除)、資料庫開始搬移時則中斷。讀檔時不佔用資料庫連線。
+- **缺漏**:有權限但讀不到的項目(伺服器程式沒有權限、不是一般檔案、讀到一半出錯)列在最後的 `沒有下載到的項目.txt`(最多 1000 項,其餘只計數);列目錄時就看不到的(例如失效的連結)不列。遇到讀不到的項目時會確認儲存空間還在;整個儲存空間中途離線、或打包因故中止時,會**中斷連線**,讓瀏覽器顯示下載失敗,而不是留下看似完整的檔案。前面有反向代理時,它必須以 HTTP/1.1 以上連到伺服器(nginx 要設 `proxy_http_version 1.1`,見 README):HTTP/1.0 沒有分塊,連線結束就等於內容結束,瀏覽器分辨不出中斷。
+- **符號連結**:指向資料夾的連結,同一個目標只收錄一次;指回上層的不收錄。兩者都會註明,否則幾個連結就能讓檔案無限大。NAS 的連結不列出、不跟隨,所以也不收錄、不註明;認不出來的例外見 §7.3。
+- **檔名**:UTF-8、相對路徑。Windows 不接受的字元(`\ : * ? " < > |`、控制字元)與結尾的點和空白改成 `_`,解壓時才不會跑到目標資料夾之外,檔案總管也才打得開;改名後相同的在前面加編號(`2_`、`3_`…)。
+- **時間**:ZIP 的時間欄位是當地時間,依瀏覽器的時區(`utc_offset`,分鐘)寫入;另附 UTC 時間(extended timestamp),unzip、7-Zip 等以它為準。
+- **資源**:同時最多 4 個,每人 2 個(含已準備好、還沒開始的),滿了回 409。連線一斷就停止;10 分鐘沒有讀取就中止打包並交還名額(瀏覽器再讀時才會發現連線斷開)。
+- **磁碟**(§7.4):打包可能要好幾小時,速度又由讀的人決定,所以與單檔的內容一樣不占用磁碟的 16 個名額,等讀的人的時間也不算磁碟沒有回應;只要資料還在流動就沒有時限,同一個磁碟的其他操作卡住也不影響它。它自己的一次開檔、列目錄、讀取或關檔(網路磁碟關檔時也可能要等對方回應)超過 30 秒沒有返回,才視為磁碟沒有回應:中斷連線並立刻交還 ZIP 的名額,對這個儲存空間的其他請求也立刻回 503,直到那次操作返回(在那之前,它的執行緒無法收回)。
+- **NAS**(§2.2):經由同一個 Provider 逐段讀取,上面各項都適用。每個回應最多等 15 秒,所以卡住或離線的 NAS 不必等到 30 秒:那次讀取失敗後,儲存空間連不上就中斷連線並交還名額,執行緒也跟著結束。NAS 仍連得上時(例如檔案正由其他程式使用,或剛重新啟動過),只有當時的項目列為缺漏或不完整。別的操作讓 NAS 被視為連不上的 10 秒內,正要開啟下一個項目的打包也會中斷。
+- **進度**:總大小事先不知道,所以瀏覽器不會顯示進度百分比,也不能續傳。
 
 ---
 
@@ -1746,7 +1781,7 @@ GET /api/storages/:id/video?path=&start=&player=
 | M6 — 驗證與權限 | 多人登入與完整授權 | JWT（演算法鎖定 / 金鑰管理）、OAuth（state / PKCE / 連結政策）、2FA、refresh 輪替、群組、權限解析、提權防護、登入限流 / 鎖定、稽核紀錄、有效權限解釋 |
 | M7 — 前端 | Web UI 完成(v0.6 起為 Leptos) | 檔案瀏覽、標籤管理、批次貼標、標籤治理（合併 / 使用統計）、破壞性操作防呆、搜尋介面 |
 | M8 — 檔案檢視 | 線上預覽常見格式 | 預覽類型判定、Range 串流、各格式 viewer、壓縮檔列目錄、縮圖產生（影片 / PDF 縮圖未實作）、預覽安全（CSP / sandbox / zip-slip / 解碼上限）|
-| M9 — 擴充 | 多 Provider 支援 | SMB / FTP / S3 Provider 實作（憑證加密儲存）|
+| M9 — 擴充 | 多 Provider 支援 | SMB（已實作,憑證加密儲存）;FTP / S3（未實作）|
 
 > **排序說明**:安全與並發的基礎工作(WAL、外鍵與串聯刪除、密鑰、路徑穿越)刻意前移至 **M2–M3**,並把權限中介層骨架提早到 M3,讓後續所有端點一開始就建立在正確的基礎上,而非最後(原 M6)才回頭替每個端點補檢查——後者極易遺漏。
 

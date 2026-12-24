@@ -379,6 +379,7 @@ fn VideoPreview(sid: i64, path: String, convert: Transcode) -> impl IntoView {
         let explanation = match convert {
             Transcode::Allowed => "瀏覽器無法播放這部影片，可以改由伺服器轉檔播放。",
             Transcode::Denied => "瀏覽器無法播放這部影片，而您沒有「影片轉檔」權限，不能使用伺服器轉檔。可以向管理員申請，或下載後用其他程式開啟。",
+            Transcode::Remote => "瀏覽器無法播放這部影片，而它在 NAS 上，不能由伺服器轉檔。可以下載後用其他程式開啟。",
             Transcode::Unavailable => "瀏覽器無法播放這部影片（可能是不支援的編碼，或檔案已損壞）。可以下載後用其他程式開啟。",
         };
         view! {

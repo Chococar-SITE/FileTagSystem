@@ -293,8 +293,7 @@ pub async fn login_with_passkey(signed: &PasskeyAssertion) -> ApiResult<LoginRes
 
 /// What to ask the browser for, to confirm that it is still the same person.
 pub async fn ask_to_confirm() -> ApiResult<Value> {
-    let body = serde_json::json!({"for": "session"});
-    json(M::Post, SIGN_START, Some(body)).await
+    ask_to_sign(&SignFor::Session).await
 }
 
 pub async fn confirm(signed: &PasskeyAssertion) -> ApiResult<()> {
@@ -310,6 +309,26 @@ pub async fn ask_with_code(code: &str) -> ApiResult<PasskeyCodeStart> {
 /// Signs in as well.
 pub async fn use_code(with: &PasskeyCodeUse) -> ApiResult<LoginResponse> {
     json(M::Post, "/api/auth/passkey/code", to_value(with)).await
+}
+
+/// What to ask the browser for, to agree to `what` with a passkey.
+pub async fn ask_to_sign(what: &SignFor) -> ApiResult<Value> {
+    json(M::Post, SIGN_START, to_value(what)).await
+}
+
+/// A one-time code for another administrator, or oneself.
+pub async fn make_code(id: i64, signed: &PasskeyAssertion) -> ApiResult<PasskeyCode> {
+    let url = format!("/api/users/{id}/passkey-code");
+    json(M::Post, &url, to_value(signed)).await
+}
+
+pub async fn admin_passkeys() -> ApiResult<AdminPasskeys> {
+    json(M::Get, "/api/admin-passkey", None).await
+}
+
+/// Administrators sign in only with a passkey from now on.
+pub async fn need_admin_passkey(signed: &PasskeyAssertion) -> ApiResult<()> {
+    empty(M::Post, "/api/admin-passkey", to_value(signed)).await
 }
 
 pub async fn passkeys() -> ApiResult<Vec<PasskeyInfo>> {
@@ -522,6 +541,17 @@ pub fn thumb_url(storage: i64, path: &str, version: Option<&str>) -> String {
 
 pub fn raw_url(storage: i64, path: &str) -> String {
     format!("/api/storages/{storage}/raw?path={}", enc(path))
+}
+
+/// Prepares one ZIP archive of items in one folder; returns its address.
+pub async fn zip(storage: i64, paths: Vec<String>) -> ApiResult<String> {
+    let body = ZipRequest {
+        paths,
+        utc_offset: -js_sys::Date::new_0().get_timezone_offset() as i32,
+    };
+    let url = format!("/api/storages/{storage}/zip");
+    let ready: ZipReady = json(M::Post, &url, to_value(&body)).await?;
+    Ok(ready.url)
 }
 
 /// A video the server converts while sending it; see [`crate::player`].

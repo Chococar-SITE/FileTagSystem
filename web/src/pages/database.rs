@@ -5,7 +5,7 @@ use crate::app::Session;
 use crate::components::{DatabaseForm, DatabaseKind, PostgresFields};
 use crate::pages::sleep;
 use crate::util::{is_local_database, zh_error};
-use filetag_shared::{AdminPasskey, DatabaseStatus, MoveRequest, MoveStatus};
+use filetag_shared::{AdminProof, DatabaseStatus, MoveRequest, MoveStatus};
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -176,7 +176,7 @@ fn MoveForm(from_postgres: bool, running: Memo<bool>, started: Callback<()>) -> 
                     <PostgresFields f=f/>
                 </Show>
                 // Otherwise the passkey is asked for in its place.
-                <Show when=move || session.admin_passkey.get() != AdminPasskey::Yes>
+                <Show when=move || session.admin_passkey.get() != AdminProof::Yes>
                     <label>"您在這個網站的密碼"<input type="password" autocomplete="current-password" required
                         prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/></label>
                 </Show>

@@ -9,13 +9,14 @@ use crate::ingest;
 use crate::models::{Action, Permission};
 use crate::perm::{self, Resolver};
 use crate::relink;
+use crate::storage::smb;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use filetag_shared::{
     CountResponse, CoverRequest, ForgetRequest, MissingList, RelinkRequest, ScanRequest,
-    ScanStatus, Storage, StorageImpact, StorageInput,
+    ScanStatus, SmbSettings, Storage, StorageImpact, StorageInput,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -24,6 +25,7 @@ pub async fn list(
     State(state): State<AppState>,
     p: Principal,
 ) -> ApiResult<axum::Json<Vec<Storage>>> {
+    let system = p.require_system(&state, Action::Manage).await.is_ok();
     let all = state.db.read(catalog::list_storages).await?;
     let mut visible = Vec::with_capacity(all.len());
     for mut st in all {
@@ -31,6 +33,11 @@ pub async fn list(
             // Where it lives on the server concerns only those who manage it.
             if !state.can(&p, st.id, "", Action::Manage).await {
                 st.root_path.clear();
+            }
+            if system && st.kind == "smb" {
+                let id = st.id;
+                let source = state.db.read(move |c| catalog::get_source(c, id)).await?;
+                st.smb = source.smb.map(|s| s.settings);
             }
             visible.push(st);
         }
@@ -66,6 +73,37 @@ async fn check_root(root: &str) -> ApiResult<String> {
     Ok(root)
 }
 
+/// The settings of an SMB storage as they are to be kept, after trying them.
+/// Without a `password` it stays that of `old`, but only for the same account on
+/// the same NAS: whoever may change the settings must not learn it by having it
+/// sent to a machine of their own.
+async fn check_share(
+    state: &AppState,
+    settings: &SmbSettings,
+    password: Option<&str>,
+    old: Option<smb::Stored>,
+) -> ApiResult<smb::Stored> {
+    let settings = smb::clean_settings(settings)?;
+    let same_account = |old: &SmbSettings| {
+        let old = SmbSettings {
+            share: settings.share.clone(),
+            folder: settings.folder.clone(),
+            ..old.clone()
+        };
+        old == settings
+    };
+    let password = match (password.filter(|p| !p.is_empty()), old) {
+        (Some(new), _) if new.len() <= 1024 => state.shares.encrypt(new)?,
+        (None, Some(old)) if same_account(&old.settings) => old.password,
+        _ => return Err(Error::invalid("enter the password of the NAS account").into()),
+    };
+    let stored = smb::Stored { settings, password };
+    let place = state.shares.unsaved(&stored)?;
+    let disk = state.disks.at(&smb::shown(&stored.settings));
+    disk.run(move || place.open()?.stat("")).await?;
+    Ok(stored)
+}
+
 pub async fn create(
     State(state): State<AppState>,
     p: Principal,
@@ -78,7 +116,7 @@ pub async fn create(
         .clone()
         .filter(|k| !k.is_empty())
         .unwrap_or_else(|| "local".into());
-    if kind != "local" {
+    if !matches!(kind.as_str(), "local" | "smb") {
         return Err(Error::invalid("unsupported storage type").into());
     }
     let name = req
@@ -88,14 +126,24 @@ pub async fn create(
         .filter(|n| !n.is_empty())
         .ok_or_else(|| Error::invalid("name is required"))?
         .to_string();
-    let root = check_root(req.root_path.as_deref().unwrap_or("")).await?;
     let scan = catalog::validate_scan_settings(&req.scan.clone().unwrap_or_default())?;
+    let (root, share) = if kind == "smb" {
+        let settings = req.smb.unwrap_or_default();
+        let share = check_share(&state, &settings, req.password.as_deref(), None).await?;
+        (smb::shown(&share.settings), Some(share))
+    } else {
+        let root = check_root(req.root_path.as_deref().unwrap_or("")).await?;
+        (root, None)
+    };
     let uid = p.user_id;
     let st = state
         .db
         .write_tx(move |c| {
             let id = catalog::create_storage(c, &name, &kind, &root)?;
             catalog::set_scan_settings(c, id, &scan)?;
+            if let Some(share) = &share {
+                catalog::set_share(c, id, share)?;
+            }
             audit::log(
                 c,
                 Some(uid),
@@ -135,11 +183,25 @@ pub async fn update(
         Some("") => return Err(Error::invalid("name is required").into()),
         n => n.map(str::to_string),
     };
-    let current = state.db.read(move |c| catalog::get_storage(c, id)).await?;
+    let read = move |c: &_| Ok((catalog::get_storage(c, id)?, catalog::get_source(c, id)?));
+    let (current, source) = state.db.read(read).await?;
+    let mut share = None;
+    if let Some(settings) = &req.smb {
+        // Nobody else may find out by trying what they are.
+        p.require_system(&state, Action::Manage).await?;
+        let old = source.smb.ok_or_else(not_smb)?;
+        // As with the root below: the form sends them along unchanged.
+        let new_password = req.password.as_deref().is_some_and(|p| !p.is_empty());
+        if new_password || smb::clean_settings(settings)? != old.settings {
+            require_root_change(&state, &p, id).await?;
+            share = Some(check_share(&state, settings, req.password.as_deref(), Some(old)).await?);
+        }
+    }
     // The settings form sends the root along unchanged; only a move is gated.
     let root = match req.root_path.as_deref().map(str::trim) {
         Some(r) if r != current.root_path => {
             require_root_change(&state, &p, id).await?;
+            require_local(&current)?;
             Some(check_root(r).await?)
         }
         _ => None,
@@ -150,11 +212,15 @@ pub async fn update(
         .map(catalog::validate_scan_settings)
         .transpose()?;
     let uid = p.user_id;
-    let moved = root.is_some();
+    let moved = root.is_some() || share.is_some();
     let st = state
         .db
         .write_tx(move |c| {
             catalog::update_storage(c, id, name.as_deref(), root.as_deref())?;
+            if let Some(share) = &share {
+                catalog::set_share(c, id, share)?;
+            }
+            let root = root.or(share.map(|s| smb::shown(&s.settings)));
             if let Some(s) = &scan {
                 catalog::set_scan_settings(c, id, s)?;
             }
@@ -176,6 +242,17 @@ pub async fn update(
     Ok(axum::Json(st))
 }
 
+fn not_smb() -> Error {
+    Error::invalid("the type of a storage cannot be changed")
+}
+
+fn require_local(st: &Storage) -> ApiResult<()> {
+    match st.kind.as_str() {
+        "local" => Ok(()),
+        _ => Err(not_smb().into()),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct RootReq {
     root_path: String,
@@ -190,6 +267,7 @@ pub async fn set_root(
 ) -> ApiResult<StatusCode> {
     require_root_change(&state, &p, id).await?;
     p.require_fresh(&state).await?;
+    require_local(&state.db.read(move |c| catalog::get_storage(c, id)).await?)?;
     let root = check_root(&req.root_path).await?;
     let uid = p.user_id;
     state
@@ -253,6 +331,7 @@ pub async fn remove(
         .await?;
     // SQLite may give the id to the next storage, which was never scanned.
     state.jobs.forget(id);
+    state.shares.forget(id);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -275,14 +354,11 @@ pub async fn scan(
     if !fi.is_dir && !fi.path.is_empty() {
         return Err(Error::invalid("only folders can be scanned").into());
     }
-    let prefix = fi.path.clone();
-    let root = state
-        .files(id, move |prov| prov.local_path(&fi.path))
-        .await?;
+    let (place, _) = state.place(id).await?;
     let st = state.db.read(move |c| catalog::get_storage(c, id)).await?;
     state
         .jobs
-        .start(state.db.clone(), id, root, prefix, st.scan)?;
+        .start(state.db.clone(), id, place, fi.path, st.scan)?;
     Ok((StatusCode::ACCEPTED, axum::Json(state.jobs.status(id))))
 }
 
@@ -371,7 +447,7 @@ pub async fn forget_missing(
             return Err(Error::forbidden().into());
         }
         state
-            .files(id, move |prov| ingest::confirm_gone(prov.root(), named))
+            .files(id, move |prov| ingest::confirm_gone(prov, named))
             .await?;
     }
     let dry_run = req.dry_run;
@@ -482,9 +558,8 @@ pub async fn relink_file(
         }
         if is_dir && !state.jobs.is_running(sid) {
             let st = state.db.read(move |c| catalog::get_storage(c, sid)).await?;
-            let t2 = to.clone();
-            if let Ok(root) = state.files(sid, move |prov| prov.local_path(&t2)).await {
-                let _ = state.jobs.start(state.db.clone(), sid, root, to, st.scan);
+            if let Ok((place, _)) = state.place(sid).await {
+                let _ = state.jobs.start(state.db.clone(), sid, place, to, st.scan);
             }
         }
         ApiResult::Ok(count)
@@ -504,7 +579,7 @@ async fn find_missing(state: &AppState, sid: i64, dir: String) -> ApiResult<()> 
         .read(move |c| ingest::missing_in(c, sid, &below))
         .await?;
     let found = state
-        .files(sid, move |prov| ingest::found(prov.root(), rows))
+        .files(sid, move |prov| ingest::found(prov, rows))
         .await?;
     state
         .db
