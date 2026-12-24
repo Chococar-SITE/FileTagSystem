@@ -1,5 +1,6 @@
 use super::policy::{self, IN_FORCE};
 use super::{hash_password, Claims};
+use crate::clock::{self, Duration, OffsetDateTime};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::models::{Group, PrincipalType};
@@ -15,6 +16,10 @@ fn user_from_row(r: &Row) -> rusqlite::Result<User> {
         is_active: r.get(3)?,
     })
 }
+
+/// How long a proof is enough for important changes. It does not start again
+/// with each of them.
+const FRESH: Duration = Duration::minutes(5);
 
 /// What it takes before the rights that `admin` grants count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +96,13 @@ impl Principal {
             in_force,
             passkey_at,
         })
+    }
+
+    /// Has the session proven a passkey in the last minutes? Not if that is in
+    /// the future: then the clock was set back.
+    pub fn is_fresh(&self, now: OffsetDateTime) -> bool {
+        let at = self.passkey_at.as_deref().and_then(clock::parse);
+        at.is_some_and(|at| (now - FRESH..=now).contains(&at))
     }
 
     /// Does what `admin` grants count, and if not, why? The one place that
@@ -464,4 +476,31 @@ pub fn user_group_ids(c: &Connection, user: i64) -> Result<Vec<i64>> {
     let mut st = c.prepare("SELECT group_id FROM user_groups WHERE user_id=? ORDER BY group_id")?;
     let rows = st.query_map([user], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proof_is_fresh_for_five_minutes() {
+        let now = clock::parse("2026-01-02 03:04:05").unwrap();
+        let fresh = |passkey_at| {
+            let who = Principal {
+                user_id: 1,
+                groups: Vec::new(),
+                needs_2fa: false,
+                in_force: true,
+                passkey_at,
+            };
+            who.is_fresh(now)
+        };
+        for (age, want) in [(0, true), (299, true), (300, true), (301, false)] {
+            let at = clock::sqlite(now - Duration::seconds(age));
+            assert_eq!(fresh(Some(at)), want, "{age}");
+        }
+        let ahead = clock::sqlite(now + Duration::seconds(1));
+        assert!(!fresh(Some(ahead)), "the clock was set back");
+        assert!(!fresh(None));
+    }
 }

@@ -40,6 +40,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 
 thread_local! {
     static ON_UNAUTHORIZED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static ON_CONFIRM: RefCell<Option<Box<dyn Fn() -> Promise>>> = const { RefCell::new(None) };
     /// The changes on their way to the server, and their answers to come.
     /// Clicking again because nothing seems to happen must not make a second
     /// storage, nor an error out of what has worked: both clicks get the same
@@ -50,6 +51,21 @@ thread_local! {
 /// Registers what to do when the session is gone (show the login page).
 pub fn set_on_unauthorized(f: impl Fn() + 'static) {
     ON_UNAUTHORIZED.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Registers what asks for the passkey before an important action; the promise
+/// becomes `true` once the server has accepted it, `false` if cancelled.
+pub fn set_on_confirm(f: impl Fn() -> Promise + 'static) {
+    ON_CONFIRM.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+}
+
+/// Asks for the passkey, or waits with those who have asked already.
+async fn confirmed() -> bool {
+    let asked = ON_CONFIRM.with(|c| c.borrow().as_ref().map(|f| f()));
+    match asked {
+        Some(answer) => JsFuture::from(answer).await.is_ok_and(|a| a.is_truthy()),
+        None => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +100,9 @@ async fn send_once(m: M, url: &str, body: Option<&Value>) -> ApiResult<Response>
     };
     req.send().await.map_err(net)
 }
+
+const SIGN_START: &str = "/api/auth/passkey/sign/start";
+const SIGN_CONFIRM: &str = "/api/auth/passkey/confirm";
 
 /// Requests whose own 401 is the answer rather than an expired access token.
 fn is_sign_in(url: &str) -> bool {
@@ -145,9 +164,28 @@ async fn request(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
     retrying(url, once).await?.text().await.map_err(net)
 }
 
+/// Sends a request to `url`, and once more if the server first wants to see the
+/// passkey and the user agrees.
+async fn retrying(url: &str, once: impl AsyncFn() -> ApiResult<Response>) -> ApiResult<Response> {
+    let answer = renewing(url, &once).await;
+    // The dialog's own requests would wait for the dialog.
+    let asks = matches!(&answer, Err(e) if e.status == 403 && e.message == CONFIRM)
+        && ![SIGN_START, SIGN_CONFIRM].contains(&url);
+    if !asks {
+        return answer;
+    }
+    if !confirmed().await {
+        return Err(ApiError {
+            status: 403,
+            message: "已取消，沒有做任何變更".into(),
+        });
+    }
+    renewing(url, &once).await
+}
+
 /// Sends a request to `url`, and again with a new access token if the old one
 /// has expired.
-async fn retrying(url: &str, once: impl AsyncFn() -> ApiResult<Response>) -> ApiResult<Response> {
+async fn renewing(url: &str, once: &impl AsyncFn() -> ApiResult<Response>) -> ApiResult<Response> {
     let res = once().await?;
     if res.status() == 401 && !is_sign_in(url) {
         if renew().await? {
@@ -253,6 +291,15 @@ pub async fn login_with_passkey(signed: &PasskeyAssertion) -> ApiResult<LoginRes
     json(M::Post, "/api/auth/passkey/login", to_value(signed)).await
 }
 
+/// What to ask the browser for, to confirm that it is still the same person.
+pub async fn ask_to_confirm() -> ApiResult<Value> {
+    ask_to_sign(&SignFor::Session).await
+}
+
+pub async fn confirm(signed: &PasskeyAssertion) -> ApiResult<()> {
+    empty(M::Post, SIGN_CONFIRM, to_value(signed)).await
+}
+
 /// What a one-time code is good for. Not signed in, like the next one.
 pub async fn ask_with_code(code: &str) -> ApiResult<PasskeyCodeStart> {
     let body = CodeRequest { code: code.into() };
@@ -266,7 +313,7 @@ pub async fn use_code(with: &PasskeyCodeUse) -> ApiResult<LoginResponse> {
 
 /// What to ask the browser for, to agree to `what` with a passkey.
 pub async fn ask_to_sign(what: &SignFor) -> ApiResult<Value> {
-    json(M::Post, "/api/auth/passkey/sign/start", to_value(what)).await
+    json(M::Post, SIGN_START, to_value(what)).await
 }
 
 /// A one-time code for another administrator, or oneself.

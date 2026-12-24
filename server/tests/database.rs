@@ -290,6 +290,46 @@ async fn mistakes_are_explained_and_undone() {
     );
 }
 
+/// Once administrators need a passkey, a fresh proof is in place of the
+/// password. Nothing answers at the address, but the move begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_takes_the_password_or_the_passkey() {
+    let d = tempfile::tempdir().unwrap();
+    let new = new_server(d.path());
+    let mut c = new.set_up(&json!({"kind": "sqlite"})).await;
+    let to = json!({"kind": "postgres", "host": "127.0.0.1", "port": 1, "tls": "off",
+                    "database": "d", "user": "u", "password": "p"});
+    let with = |password: Option<&str>| {
+        let mut body = json!({ "database": to });
+        if let Some(p) = password {
+            body["password"] = p.into();
+        }
+        body
+    };
+    let uri = "/api/database/move";
+    for password in [None, Some("wrong")] {
+        let r = c.post(uri, with(password)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["error"], "current password is incorrect");
+    }
+    assert!(moved(&mut c, &to).await["moving"]["error"].is_string());
+
+    let mut device = Authenticator::new("https://files.example", -7);
+    let r = add_passkey(&mut c, ADMIN_PASS, &mut device).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", text(&r));
+    let r = c.post(uri, with(None)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", text(&r));
+    // The password no longer does it.
+    let raw = rusqlite::Connection::open(&new.cfg.db_path).unwrap();
+    let old = "UPDATE user_sessions SET passkey_at='2026-01-02 03:04:05'";
+    raw.execute(old, []).unwrap();
+    for password in [None, Some(ADMIN_PASS)] {
+        let r = c.post(uri, with(password)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.json()["error"], filetag_shared::CONFIRM);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_site_can_move_there_and_back() {
     let Some(pg) = postgres() else { return };
@@ -343,19 +383,9 @@ async fn a_site_can_move_there_and_back() {
     let before = look(&mut c).await;
     assert!(before.0.to_string().contains("A/"), "{}", before.0);
 
-    // Not without the password, nor to where it is.
+    // Not to where it is.
     let r = c
-        .post(
-            "/api/database/move",
-            json!({"password": "wrong", "database": pg.new}),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = c
-        .post(
-            "/api/database/move",
-            json!({"password": ADMIN_PASS, "database": sqlite}),
-        )
+        .post("/api/database/move", json!({ "database": sqlite }))
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT);
 

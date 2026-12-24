@@ -3464,6 +3464,74 @@ fn administrators_only_with_a_passkey() {
     ui.see("這個網址不行");
 }
 
+/// A session left open is not enough for important changes: the page asks for
+/// the passkey and then sends the same request again.
+#[test]
+fn important_changes_ask_for_the_passkey() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.replace("127.0.0.1", "localhost"),
+    };
+    let device = ui.device();
+    ui.go("/");
+    ui.login();
+    ui.go("/account");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.nav("/admin");
+    ui.click_text("button", "啟用");
+    ui.see("已啟用：系統管理員只能用 Passkey 登入");
+
+    let dialog = ".confirm-passkey[open]";
+    let create = |name: &str| {
+        ui.fill("input[placeholder=帳號]", name);
+        ui.fill("input[placeholder^=初始密碼]", "password-1");
+        ui.click_text("button", "建立");
+    };
+    create("ann");
+    ui.see("已建立 ann");
+    assert_eq!(ui.count(dialog), 0, "just now");
+
+    server.forget_proofs();
+    create("bob");
+    ui.see("這項操作需要確認是您本人");
+    ui.click_text("dialog//button", "取消");
+    ui.see("已取消，沒有做任何變更");
+    ui.wait_count(dialog, 0);
+    let name = "document.querySelector('input[placeholder=帳號]').value";
+    ui.wait_text(name, "bob");
+    ui.wait_count(".table tbody tr", 2);
+
+    ui.click_text("button", "建立");
+    ui.wait_count(dialog, 1);
+    ui.finger(&device, false);
+    ui.click_text("dialog//button", "以 Passkey 確認");
+    ui.see("沒有完成確認");
+    ui.finger(&device, true);
+    ui.click_text("dialog//button", "以 Passkey 確認");
+    ui.see("已建立 bob");
+    ui.wait_count(dialog, 0);
+    ui.wait_count(".table tbody tr", 3);
+    create("eve");
+    ui.see("已建立 eve");
+    assert_eq!(ui.count(dialog), 0, "confirmed for a while");
+}
+
+impl Server {
+    /// As if the passkeys had been proven long ago.
+    fn forget_proofs(&self) {
+        let db = self._dir.path().join("data/filetag.db");
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let sql = "UPDATE user_sessions SET passkey_at='2026-01-02 03:04:05'
+                   WHERE passkey_at IS NOT NULL";
+        assert!(db.execute(sql, []).unwrap() > 0);
+    }
+}
+
 impl Ui {
     /// Adds a device for passkeys to the browser, in use and unlocked.
     fn device(&self) -> String {

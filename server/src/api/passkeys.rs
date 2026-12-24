@@ -122,6 +122,20 @@ pub async fn sign_start(
     Ok(axum::Json(options))
 }
 
+/// Before an important change (see [`Principal::require_fresh`]).
+pub async fn confirm(
+    State(state): State<AppState>,
+    _: Principal,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(signed): Json<PasskeyAssertion>,
+) -> ApiResult<StatusCode> {
+    let by = session(&state, &jar)?;
+    let origin = origin(&headers)?;
+    state.auth.confirm_session(origin, &by, signed).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// A one-time code for a system administrator, asked for by one.
 pub async fn make_code(
     State(state): State<AppState>,
@@ -238,10 +252,11 @@ pub async fn rename(
 
 pub async fn remove(
     State(state): State<AppState>,
-    _: Principal,
+    p: Principal,
     jar: CookieJar,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
+    p.require_fresh(&state).await?;
     let by = session(&state, &jar)?;
     state
         .db

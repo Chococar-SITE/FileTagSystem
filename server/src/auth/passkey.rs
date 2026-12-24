@@ -115,6 +115,7 @@ fn to_agree(origin: &str, by: &Claims, what: SignFor) -> String {
         SignFor::Code { user } => format!("a code for {user}"),
         SignFor::Add => "another passkey".into(),
         SignFor::TurnOn => "passkeys for administrators".into(),
+        SignFor::Session => "being the same person".into(),
     };
     format!(
         "agree to {what}, {} {} {} at {origin}",
@@ -481,6 +482,24 @@ impl Auth {
             .await
     }
 
+    /// It is still the same person who is signed in: what the page asks for
+    /// before an important change.
+    pub async fn confirm_session(
+        &self,
+        origin: &str,
+        by: &Claims,
+        signed: PasskeyAssertion,
+    ) -> Result<()> {
+        let passkey = self.agreed(origin, by, SignFor::Session, signed).await?;
+        let by = by.clone();
+        self.db
+            .write_tx(move |c| {
+                still_agreed(c, &by, &passkey)?;
+                now_proven(c, &by.sid)
+            })
+            .await
+    }
+
     /// From now on system administrators sign in only with a passkey. Asked for
     /// by the administrator `by`, who has to sign with one: so there is one that
     /// works.
@@ -505,6 +524,8 @@ impl Auth {
     }
 }
 
+/// The session has proven a passkey just now, which counts for some minutes
+/// ([`super::Principal::is_fresh`]).
 /// By our clock, not the database's: PostgreSQL may run on another machine.
 fn now_proven(c: &Connection, sid: &str) -> Result<()> {
     let sql = "UPDATE user_sessions SET passkey_at=? WHERE id=?";

@@ -43,12 +43,17 @@ pub fn focus_lost() -> bool {
 pub fn when_gone(ev: &MouseEvent, then: impl FnOnce() + 'static) {
     let button: HtmlElement = event_target(ev);
     spawn_local(async move {
-        for _ in 0..100 {
+        let mut rounds = 100;
+        while rounds > 0 {
             if !button.is_connected() {
                 if focus_lost() {
                     then();
                 }
                 return;
+            }
+            // Confirming with the passkey takes as long as it takes.
+            if !matches!(document().query_selector(".confirm-passkey"), Ok(Some(_))) {
+                rounds -= 1;
             }
             sleep(50).await;
         }

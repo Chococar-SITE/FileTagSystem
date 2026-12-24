@@ -171,6 +171,8 @@ pub enum SignFor {
     Add,
     /// That administrators sign in only with a passkey from now on.
     TurnOn,
+    /// Nothing but that it is still the same person ([`CONFIRM`]).
+    Session,
 }
 
 /// A new one-time code.
@@ -1140,6 +1142,9 @@ pub const MOVING: &str = "nothing can be changed while the database is being mov
 /// Error message for files on a disk that hangs.
 pub const NOT_ANSWERING: &str = "the storage does not answer";
 
+/// Error message for what an administrator has to confirm first.
+pub const CONFIRM: &str = "confirm with your passkey";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetupRequest {
     /// From the server's log: only its operator can set it up.
@@ -1152,7 +1157,9 @@ pub struct SetupRequest {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MoveRequest {
-    /// The caller's own, once more.
+    /// The caller's own, once more. Not looked at where administrators need a
+    /// passkey (§6.5), which they have proven just now.
+    #[serde(default)]
     pub password: String,
     pub database: DatabaseChoice,
 }

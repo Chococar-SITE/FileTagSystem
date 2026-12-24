@@ -175,6 +175,7 @@ pub fn zh_error(msg: &str) -> String {
             "Passkey 需要以 https 與網域名稱開啟本站，不能用 IP 位址"
         }
         "the passkey could not be checked; try again" => "無法確認這個 Passkey，請再試一次",
+        filetag_shared::CONFIRM => "這項操作需要以 Passkey 確認是您本人，請再試一次",
         "this code is not valid (any more)" => {
             "這個代碼無效：可能打錯、已經用過、超過 30 分鐘，或已經被新的代碼取代"
         }
