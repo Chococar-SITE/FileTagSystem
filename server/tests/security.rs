@@ -1635,3 +1635,96 @@ async fn requests_for_signing_in_are_small() {
         StatusCode::CREATED
     );
 }
+
+/// Sends `body` only once `meanwhile` is done, long after who sends it was checked.
+async fn held_back(
+    c: &Client,
+    (method, uri): (Method, &str),
+    body: &serde_json::Value,
+    meanwhile: impl std::future::Future<Output = ()> + Send + 'static,
+) -> StatusCode {
+    let body = body.to_string();
+    let rest = async move {
+        meanwhile.await;
+        Ok::<_, std::convert::Infallible>(body)
+    };
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("cookie", format!("ft_access={}", c.cookies["ft_access"]))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from_stream(futures_util::stream::once(
+            rest,
+        )))
+        .unwrap();
+    let r = tower::ServiceExt::oneshot(c.app.clone(), request).await;
+    r.unwrap().status()
+}
+
+/// The rest of a request may come hours after its beginning. Whoever has lost
+/// their session or their rights by then must not get anything done with it.
+#[tokio::test]
+async fn what_is_held_back_counts_for_nothing_later() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let eve = new_user(&mut a, "eve").await;
+    let crew = a.post("/api/groups", json!({"name": "crew"})).await.json()["id"].clone();
+    let member = format!("/api/groups/{crew}/members");
+    let all = json!({"principal_type": "group", "principal_id": crew, "resource_type": "system",
+                     "grant": {"admin": true, "manage": true, "read": true}});
+    assert_eq!(
+        a.post("/api/permissions", all).await.status,
+        StatusCode::CREATED
+    );
+    let reset = json!({"password": "password-2", "reset_2fa": true});
+    let made = json!({"username": "mallory", "email": "", "password": "password-1"});
+    let right = json!({"principal_type": "user", "principal_id": eve, "resource_type": "system",
+                       "grant": {"admin": true}});
+    assert_eq!(sid, 1);
+    let requests = [
+        (Method::PUT, "/api/users/1", reset),
+        (Method::POST, "/api/users", made),
+        (Method::POST, "/api/permissions", right),
+        (Method::POST, "/api/storages/1/scan", json!({})),
+        (Method::POST, "/api/auth/2fa/enable", json!({"code": "1"})),
+    ];
+    for (method, uri, body) in requests {
+        for (what, want) in [
+            ("sign out", StatusCode::UNAUTHORIZED),
+            ("leave the group", StatusCode::CONFLICT),
+            ("close the account", StatusCode::UNAUTHORIZED),
+        ] {
+            a.post(&member, json!({ "user_id": eve })).await;
+            let mut c = Client::new(&env);
+            assert_eq!(c.login("eve", "password-1").await.status, StatusCode::OK);
+            let mut same = Client::new(&env);
+            same.cookies = c.cookies.clone();
+            let mut other = Client::new(&env);
+            other.cookies = a.cookies.clone();
+            let leave = format!("{member}/{eve}");
+            let meanwhile = async move {
+                let r = match what {
+                    "sign out" => same.post("/api/auth/logout", json!({})).await,
+                    "leave the group" => other.delete(&leave).await,
+                    _ => {
+                        let off = json!({"is_active": false});
+                        other.put(&format!("/api/users/{eve}"), off).await
+                    }
+                };
+                assert_eq!(r.status, StatusCode::NO_CONTENT, "{what}");
+            };
+            let got = held_back(&c, (method.clone(), uri), &body, meanwhile).await;
+            assert_eq!(got, want, "{uri}: {what}");
+            let on = json!({"is_active": true});
+            a.put(&format!("/api/users/{eve}"), on).await;
+        }
+    }
+    let users = a.get("/api/users").await.json();
+    assert_eq!(users.as_array().unwrap().len(), 2, "{users}");
+    // Who is still there may take their time.
+    let body = json!({"username": "bob", "email": "", "password": "password-1"});
+    let got = held_back(&a, (Method::POST, "/api/users"), &body, async {}).await;
+    assert_eq!(got, StatusCode::CREATED);
+    assert_eq!(admin(&env).await.get("/api/auth/me").await.status, 200);
+}

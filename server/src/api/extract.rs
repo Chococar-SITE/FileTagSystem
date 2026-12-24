@@ -6,6 +6,7 @@ use crate::clock;
 use crate::error::Error;
 use crate::models::Action;
 use crate::perm::is_system_admin;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
@@ -42,12 +43,47 @@ impl FromRequestParts<AppState> for Principal {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let claims = Claims::from_request_parts(parts, state).await?;
-        let require_2fa = state.cfg.require_admin_2fa;
-        let who = state
-            .db
-            .read(move |c| Principal::signed_in(c, &claims, require_2fa))
-            .await;
-        Ok(who?)
+        let who = signed_in(state, claims.clone()).await?;
+        parts.extensions.insert(Sender {
+            state: state.clone(),
+            claims,
+            who: who.clone(),
+        });
+        Ok(who)
+    }
+}
+
+async fn signed_in(state: &AppState, claims: Claims) -> ApiResult<Principal> {
+    let require_2fa = state.cfg.require_admin_2fa;
+    let read = move |c: &_| Principal::signed_in(c, &claims, require_2fa);
+    Ok(state.db.read(read).await?)
+}
+
+/// Who sends the request, as found when it started.
+#[derive(Clone)]
+struct Sender {
+    state: AppState,
+    claims: Claims,
+    who: Principal,
+}
+
+impl Sender {
+    fn of(req: &Request) -> Option<Self> {
+        req.extensions().get().cloned()
+    }
+
+    /// Once the body is there. It may take its sender hours, on purpose: until
+    /// after the session was ended, the account closed, or a right taken away.
+    async fn check_again(sender: Option<Self>) -> ApiResult<()> {
+        let Some(Sender { state, claims, who }) = sender else {
+            return Ok(()); // for everybody, like signing in
+        };
+        // One that was moved away from hears of no change any more.
+        state.db.must_be_open()?;
+        match signed_in(&state, claims).await? == who {
+            true => Ok(()),
+            false => Err(Error::conflict("your rights have changed; try again").into()),
+        }
     }
 }
 
@@ -90,6 +126,7 @@ impl Principal {
 
 /// JSON body extractor whose rejection is a generic 400 (no parser detail).
 /// It lets no NUL character in: PostgreSQL has no way to store one.
+/// After a [`Principal`] it also checks that the sender is still who they were.
 pub struct Json<T>(pub T);
 
 /// Is there an escaped NUL in this JSON? A bare one is no JSON to begin with.
@@ -111,9 +148,12 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let invalid = || Error::invalid("invalid request body");
+        let sender = Sender::of(&req);
         // Not by way of `Value`: that takes up to 90 times the memory of the body,
         // whatever is in it.
-        match axum::Json::<Box<RawValue>>::from_request(req, state).await {
+        let body = axum::Json::<Box<RawValue>>::from_request(req, state).await;
+        Sender::check_again(sender).await?;
+        match body {
             Ok(axum::Json(v)) if has_nul(v.get()) => Err(invalid().into()),
             Ok(axum::Json(v)) => Ok(Json(serde_json::from_str(v.get()).map_err(|_| invalid())?)),
             Err(JsonRejection::MissingJsonContentType(_)) => {
@@ -124,6 +164,22 @@ impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
             }
             Err(_) => Err(invalid().into()),
         }
+    }
+}
+
+/// A body that may be left out. Like [`Json`], it checks the sender again.
+pub struct Whole(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for Whole {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let sender = Sender::of(&req);
+        let body = Bytes::from_request(req, state).await;
+        Sender::check_again(sender).await?;
+        Ok(Whole(
+            body.map_err(|_| Error::invalid("invalid request body"))?,
+        ))
     }
 }
 

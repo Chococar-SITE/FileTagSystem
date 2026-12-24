@@ -31,7 +31,7 @@ pub enum AdminNeeds {
 }
 
 /// Somebody whose rights count, such as the caller, plus group memberships (§6.3.1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub user_id: i64,
     pub groups: Vec<i64>,

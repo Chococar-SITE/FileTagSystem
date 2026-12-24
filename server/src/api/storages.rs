@@ -1,5 +1,5 @@
 use super::error::{ApiError, ApiResult};
-use super::extract::{Json, Principal};
+use super::extract::{Json, Principal, Whole};
 use super::AppState;
 use crate::audit;
 use crate::catalog;
@@ -10,7 +10,6 @@ use crate::models::{Action, Permission};
 use crate::perm::{self, Resolver};
 use crate::relink;
 use crate::storage::smb;
-use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -342,7 +341,7 @@ pub async fn scan(
     State(state): State<AppState>,
     p: Principal,
     Path(id): Path<i64>,
-    body: Bytes,
+    Whole(body): Whole,
 ) -> ApiResult<(StatusCode, axum::Json<ScanStatus>)> {
     let req: ScanRequest = if body.iter().all(u8::is_ascii_whitespace) {
         ScanRequest::default()
