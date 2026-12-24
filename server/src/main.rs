@@ -2,6 +2,7 @@
 
 use axum::serve::ListenerExt;
 use filetag_server::api::Site;
+use filetag_server::auth::{self, policy};
 use filetag_server::config::Config;
 use filetag_server::crypto::{self, KeyRing};
 use filetag_server::database::{self, Place};
@@ -31,7 +32,12 @@ filetag-server healthcheck             does the server on this machine answer?
 filetag-server recover-admin [user] [address]
                                        new password and admin rights, no two-step verification;
                                        with the site's address (https://files.example) also a
-                                       one-time code to make a passkey there
+                                       one-time code to make a passkey there. Where
+                                       administrators sign in only with a passkey: the code,
+                                       and no password
+filetag-server recover-admin --password [user]
+                                       a new password in any case; administrators sign in with
+                                       passwords again, but the others need a new one
 filetag-server export-database <file>  write everything to a new SQLite file
 filetag-server --version";
 
@@ -136,13 +142,31 @@ fn qr_code(link: &str) -> Option<String> {
     Some(code.lines().map(line).collect())
 }
 
+/// What [`recover_admin`] has done.
+#[derive(Default)]
+struct Recovered {
+    password: Option<String>,
+    code: Option<String>,
+    /// Groups that the account had to leave.
+    left: Vec<String>,
+    /// Administrators no longer sign in only with a passkey, and those whose
+    /// password no longer works.
+    ended: bool,
+    others: Vec<String>,
+}
+
 /// `filetag-server recover-admin [username] [address]`: for an operator who is
 /// locked out (forgotten password, lost second factor, admin rights gone). Needs
 /// access to the data directory, so it grants nothing a shell would not. With
 /// an address also a one-time code, for a passkey there. It only comes from
 /// here: those in the database are what some client has claimed.
+///
+/// Where administrators sign in only with a passkey (`policy`), there is a code
+/// and no password; `--password` ends that.
 fn recover_admin(args: impl Iterator<Item = String>) -> i32 {
-    let (addresses, names): (Vec<_>, Vec<_>) = args.partition(|a| a.contains("://"));
+    let (options, args): (Vec<_>, Vec<_>) = args.partition(|a| a == "--password");
+    let by_password = !options.is_empty();
+    let (addresses, names): (Vec<_>, Vec<_>) = args.into_iter().partition(|a| a.contains("://"));
     let username = names
         .first()
         .cloned()
@@ -155,44 +179,79 @@ fn recover_admin(args: impl Iterator<Item = String>) -> i32 {
                 "one user and one address at most; an address starts with https://".to_string(),
             );
         }
+        if by_password && !addresses.is_empty() {
+            return Err("--password gives no code, so it takes no address".into());
+        }
         let address = addresses.first().map(|a| site_address(a)).transpose()?;
         let db = open_beside()?;
         let password = crypto::random_hex(16);
-        let hash = filetag_server::auth::hash_password(&password).map_err(|e| e.to_string())?;
-        let (left, code) = db
-            .write_tx_sync(|c| {
-                let (id, left) = filetag_server::auth::recover_admin(c, &username, &hash)?;
-                filetag_server::audit::log(
-                    c,
-                    None,
-                    filetag_server::audit::USER_RECOVER,
-                    Some("user"),
-                    Some(id),
-                    (!left.is_empty()).then(|| serde_json::json!({ "left_groups": left })),
-                )?;
-                let code = address.map(|_| filetag_server::auth::issue_code(c, id, None));
-                Ok((left, code.transpose()?))
-            })
-            .map_err(|e| match e {
-                Error::NotFound => format!("no user named {username:?}"),
-                e => e.to_string(),
-            })?;
-        Ok((password, left, address.zip(code)))
+        let hash = |password: &str| auth::hash_password(password).map_err(|e| e.to_string());
+        let (hash, nobodys) = (hash(&password)?, hash(&crypto::random_hex(16))?);
+        db.write_tx_sync(|c| {
+            let in_force = policy::in_force(c)?;
+            let password = (by_password || !in_force).then_some(password);
+            let hash = password.is_some().then_some(&*hash);
+            let (id, left) = auth::recover_admin(c, &username, hash)?;
+            filetag_server::audit::log(
+                c,
+                None,
+                filetag_server::audit::USER_RECOVER,
+                Some("user"),
+                Some(id),
+                (!left.is_empty()).then(|| serde_json::json!({ "left_groups": left })),
+            )?;
+            let mut done = Recovered {
+                password,
+                left,
+                ..Default::default()
+            };
+            if by_password {
+                done.ended = in_force;
+                done.others = policy::turn_off(c, id, &nobodys)?;
+            } else if in_force || address.is_some() {
+                done.code = Some(auth::issue_code(c, id, None)?);
+            }
+            Ok((done, address))
+        })
+        .map_err(|e| match e {
+            Error::NotFound => format!("no user named {username:?}"),
+            e => e.to_string(),
+        })
     };
     match run() {
-        Ok((password, left, code)) => {
-            if let Some((address, code)) = code {
-                let link = format!("{address}/passkey#{}", code.replace('-', ""));
+        Ok((done, address)) => {
+            if let Some(code) = done.code {
                 println!("\n  One-time code / 一次性代碼（30 分鐘內有效，只能用一次）:  {code}");
-                println!("  請確認這是您的網站 / make sure this is your site:  {address}");
-                println!("  {link}\n");
-                if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-                    println!("{}", qr_code(&link).unwrap_or_default());
+                if let Some(address) = address {
+                    let link = format!("{address}/passkey#{}", code.replace('-', ""));
+                    println!("  請確認這是您的網站 / make sure this is your site:  {address}");
+                    println!("  {link}\n");
+                    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                        println!("{}", qr_code(&link).unwrap_or_default());
+                    }
+                } else {
+                    println!("  請開啟您網站的 /passkey 輸入 / open /passkey on your site and enter it there");
+                    println!("  要有連結與 QR code，請加上網站的網址 / for a link and a QR code, add the address of the site:");
+                    println!("  filetag-server recover-admin {username} https://files.example\n");
                 }
             }
-            println!("user {username:?}: new password {password:?}; two-step verification and passkeys removed, system admin rights restored. Change the password after signing in.");
-            if !left.is_empty() {
-                println!("Taken out of the groups that are denied admin rights: {left:?}.");
+            match done.password {
+                Some(password) => println!("user {username:?}: new password {password:?}; two-step verification and passkeys removed, system admin rights restored. Change the password after signing in."),
+                None => println!("user {username:?}: two-step verification and passkeys removed, signed out everywhere, system admin rights restored. Administrators sign in only with a passkey, which the code makes; the password stays as it was. If you cannot make one, the way back to passwords is: filetag-server recover-admin --password {username}"),
+            }
+            if !done.left.is_empty() {
+                println!(
+                    "Taken out of the groups that are denied admin rights: {:?}.",
+                    done.left
+                );
+            }
+            if done.ended {
+                println!("\n系統管理員現在又能用密碼登入。 / Administrators can sign in with a password again.");
+                if !done.others.is_empty() {
+                    println!("  {}", done.others.join("\n  "));
+                    println!("上列管理員的密碼已失效，請到「管理 → 使用者」重設。 / The passwords of those above no longer work: reset them under 管理 → 使用者 (users).");
+                }
+                println!("之後要再啟用：「管理 → 使用者」的「系統管理員的 Passkey」。 / To go back to passkeys only: the card 系統管理員的 Passkey there.");
             }
             0
         }

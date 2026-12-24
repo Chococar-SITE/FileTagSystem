@@ -14,6 +14,7 @@ headless_chrome = "1.0.22"
 serde_json.workspace = true
 tempfile = "3"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # A NAS for the server under test.
 smb-server = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread"] }

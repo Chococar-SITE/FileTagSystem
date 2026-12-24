@@ -110,6 +110,7 @@ pub async fn create(
     Json(req): Json<StorageInput>,
 ) -> ApiResult<(StatusCode, axum::Json<Storage>)> {
     p.require_system(&state, Action::Manage).await?;
+    p.require_fresh(&state).await?;
     let kind = req
         .kind
         .clone()
@@ -177,6 +178,7 @@ pub async fn update(
     Json(req): Json<StorageInput>,
 ) -> ApiResult<axum::Json<Storage>> {
     p.require(&state, id, "", Action::Manage).await?;
+    p.require_fresh(&state).await?;
     let name = match req.name.as_deref().map(str::trim) {
         Some("") => return Err(Error::invalid("name is required").into()),
         n => n.map(str::to_string),
@@ -264,6 +266,7 @@ pub async fn set_root(
     Json(req): Json<RootReq>,
 ) -> ApiResult<StatusCode> {
     require_root_change(&state, &p, id).await?;
+    p.require_fresh(&state).await?;
     require_local(&state.db.read(move |c| catalog::get_storage(c, id)).await?)?;
     let root = check_root(&req.root_path).await?;
     let uid = p.user_id;
@@ -306,6 +309,7 @@ pub async fn remove(
             .await?;
         return Ok(axum::Json(impact).into_response());
     }
+    p.require_fresh(&state).await?;
     if state.jobs.is_running(id) {
         return Err(Error::conflict("a scan is running; cancel it first").into());
     }
@@ -429,7 +433,7 @@ pub async fn forget_missing(
 ) -> ApiResult<axum::Json<CountResponse>> {
     p.require(&state, id, "", Action::Manage).await?;
     let rules = state.resolver(&p, id).await?;
-    let admin = state.admin_2fa_gate(&p).await.is_ok();
+    let admin = state.admin_gate(&p).await.is_ok();
     let uid = p.user_id;
     if req.below {
         // What is below was not looked at one by one, so a folder that came
@@ -447,6 +451,9 @@ pub async fn forget_missing(
             .await?;
     }
     let dry_run = req.dry_run;
+    if !dry_run {
+        p.require_fresh(&state).await?;
+    }
     let targets = move |c: &Connection| {
         let see = |path: &str| rules.check(path, Action::Read);
         let manage = |path: &str| rules.check(path, Action::Manage);
@@ -516,8 +523,9 @@ pub async fn relink_file(
     p.require(&state, sid, "", Action::Manage).await?;
     p.require(&state, sid, &f.path, Action::Manage).await?;
     let target = state.stat_for(&p, sid, &req.path, Action::Manage).await?;
+    p.require_fresh(&state).await?;
     let rules = state.resolver(&p, sid).await?;
-    let admin = state.admin_2fa_gate(&p).await.is_ok();
+    let admin = state.admin_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
     let is_dir = target.is_dir;

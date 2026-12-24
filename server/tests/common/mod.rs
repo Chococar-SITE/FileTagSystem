@@ -9,6 +9,8 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use filetag_server::api::{router, AppState};
+use filetag_server::auth::policy;
+use filetag_server::clock::{self, OffsetDateTime};
 use filetag_server::config::Config;
 use filetag_server::crypto::{generate_key, KeyRing};
 use filetag_server::db::Db;
@@ -238,6 +240,39 @@ pub async fn passkey_login(c: &mut Client, a: &authenticator::Authenticator) -> 
     assert_eq!(options.status, StatusCode::OK, "{}", options.json());
     let signed = a.get(&options.json());
     post_from(c, &a.origin, "/api/auth/passkey/login", signed).await
+}
+
+/// As in an installation from before administrators needed a passkey: the first
+/// one they make does not bring that into force.
+pub fn passkeys_optional(env: &Env) {
+    env.db
+        .write_sync(|c| policy::set_state(c, policy::State::Off))
+        .unwrap();
+}
+
+/// Has the administrator make a passkey at `https://files.example`, which brings
+/// it into force, and signs in with it.
+pub async fn admin_by_passkey(env: &Env) -> (Client, authenticator::Authenticator) {
+    let mut device = authenticator::Authenticator::new("https://files.example", -7);
+    let r = add_passkey(&mut admin(env).await, ADMIN_PASS, &mut device).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json());
+    let mut c = Client::new(env);
+    let r = passkey_login(&mut c, &device).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    (c, device)
+}
+
+/// Has all sessions that have proven a passkey do so at `when`.
+pub fn proof_at(env: &Env, when: OffsetDateTime) {
+    let sql = "UPDATE user_sessions SET passkey_at=? WHERE passkey_at IS NOT NULL";
+    env.db
+        .write_sync(|c| Ok(c.execute(sql, [clock::sqlite(when)])?))
+        .unwrap();
+}
+
+/// Too long ago for important changes.
+pub fn age_proof(env: &Env) {
+    proof_at(env, clock::now() - clock::Duration::minutes(6));
 }
 
 /// The current code for a base32 TOTP secret.

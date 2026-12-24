@@ -4,13 +4,15 @@
 use super::cbor::Checked;
 use super::tokens::{hash_token, is_signed_in, revoke_other_sessions};
 use super::webauthn::{self, Credential, ALGORITHMS};
-use super::{Auth, Claims, LoginOutcome};
+use super::{policy, Auth, Claims, LoginOutcome, Proof};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
-use crate::{audit, crypto};
+use crate::{audit, clock, crypto, perm};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
-use filetag_shared::{passkey_domain, NewPasskey, PasskeyAssertion, PasskeyInfo, PasskeyStart};
+use filetag_shared::{
+    passkey_domain, NewPasskey, PasskeyAssertion, PasskeyInfo, PasskeyStart, SignFor,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
@@ -24,6 +26,8 @@ const MAX_PASSKEYS: i64 = 20;
 const MAX_NAME: usize = 200;
 /// Seconds a challenge is good for.
 const TTL: u64 = 300;
+
+const NOT_CHECKED: &str = "the passkey could not be checked; try again";
 
 /// The challenges we give out. Nothing is kept of them before they are used, or
 /// anybody could fill the memory by asking for many: a challenge is 16 random
@@ -94,9 +98,29 @@ fn to_sign_in(origin: &str) -> String {
     format!("sign in at {origin}")
 }
 
-/// Bound to the session, and with its epoch to the password as well.
-fn to_add(origin: &str, by: &Claims) -> String {
-    format!("add for {} {} {} at {origin}", by.uid, by.sep, by.sid)
+/// Bound to the session, and with its epoch to the password as well; and to
+/// what has allowed it, the password or a passkey that `signed`: that counts
+/// again when the new one is stored.
+fn to_add(origin: &str, by: &Claims, signed: bool) -> String {
+    let with = if signed { "passkey" } else { "password" };
+    format!(
+        "add with a {with} for {} {} {} at {origin}",
+        by.uid, by.sep, by.sid
+    )
+}
+
+/// For exactly this, asked for in this session.
+fn to_agree(origin: &str, by: &Claims, what: SignFor) -> String {
+    let what = match what {
+        SignFor::Code { user } => format!("a code for {user}"),
+        SignFor::Add => "another passkey".into(),
+        SignFor::TurnOn => "passkeys for administrators".into(),
+        SignFor::Session => "being the same person".into(),
+    };
+    format!(
+        "agree to {what}, {} {} {} at {origin}",
+        by.uid, by.sep, by.sid
+    )
 }
 
 /// What stands for the account on the device: the same for all its passkeys,
@@ -179,12 +203,25 @@ pub fn rename_passkey(c: &Connection, uid: i64, id: i64, name: &str) -> Result<(
 }
 
 /// Signs out the other devices too: if the passkey was somebody else's, they may
-/// be signed in with it.
+/// be signed in with it, or have made a one-time code with it. An administrator
+/// who needs one keeps one, whatever address it is for. Without any left, what
+/// this session has proven no longer counts either.
 pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
     let uid = by.uid;
     let sql = "SELECT name FROM user_passkeys WHERE id=? AND user_id=?";
     let name: String = c.query_row(sql, [id, uid], |r| r.get(0))?;
     c.execute("DELETE FROM user_passkeys WHERE id=?", [id])?;
+    if !policy::has_passkey(c, uid)? {
+        if policy::in_force(c)? && perm::is_system_admin(c, uid)? {
+            return Err(Error::conflict(
+                "an administrator needs at least one passkey",
+            ));
+        }
+        c.execute(
+            "UPDATE user_sessions SET passkey_at=NULL WHERE user_id=?",
+            [uid],
+        )?;
+    }
     revoke_other_sessions(c, uid, Some(&by.sid))?;
     let detail = Some(json!({ "name": name }));
     audit::log(
@@ -195,6 +232,24 @@ pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
         Some(uid),
         detail,
     )
+}
+
+/// Is it still there? `id`: the credential id of one that was checked.
+pub(super) fn has_passkey(c: &Connection, uid: i64, id: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM user_passkeys WHERE credential_id=? AND user_id=?)";
+    Ok(c.query_row(sql, params![id, uid], |r| r.get(0))?)
+}
+
+/// `by` has signed with `passkey` (see [`Auth::agreed`]): are they still signed
+/// in, and is it still there? For the transaction that writes what they agreed to.
+pub(super) fn still_agreed(c: &Connection, by: &Claims, passkey: &str) -> Result<()> {
+    if !is_signed_in(c, by)? {
+        return Err(Error::Unauthorized);
+    }
+    if !has_passkey(c, by.uid, passkey)? {
+        return Err(Error::invalid(NOT_CHECKED));
+    }
+    Ok(())
 }
 
 /// Removes all of an account's, for whoever gets it back to its owner: one of
@@ -210,12 +265,55 @@ impl Auth {
     /// Asks for any passkey of this site; the device shows which there are. We
     /// name none, as that would tell who has an account.
     pub fn ask_for_passkey(&self, origin: &str) -> Result<Value> {
+        self.sign_options(origin, &to_sign_in(origin))
+    }
+
+    fn sign_options(&self, origin: &str, purpose: &str) -> Result<Value> {
         Ok(json!({
-            "challenge": self.challenges.issue(&to_sign_in(origin)),
+            "challenge": self.challenges.issue(purpose),
             "rpId": domain(origin)?,
             "timeout": TTL * 1000,
             "userVerification": "required",
         }))
+    }
+
+    /// Asks for one of the caller's own passkeys, to agree to `what`: for what a
+    /// session alone, which may be a stolen cookie, is not enough.
+    pub async fn ask_to_agree(&self, origin: &str, by: &Claims, what: SignFor) -> Result<Value> {
+        let mut options = self.sign_options(origin, &to_agree(origin, by, what))?;
+        let (uid, here) = (by.uid, origin.to_string());
+        let mine = self.db.read(move |c| credentials_at(c, uid, &here)).await?;
+        if mine.is_empty() {
+            return Err(Error::conflict("you have no passkey for this address"));
+        }
+        options["allowCredentials"] = mine.into();
+        Ok(options)
+    }
+
+    /// Has the caller agreed to `what`, just now? Failures are counted like
+    /// those of a password. Returns the credential id: what is written then has
+    /// to ask again whether the passkey is still there ([`still_agreed`]).
+    pub(super) async fn agreed(
+        &self,
+        origin: &str,
+        by: &Claims,
+        what: SignFor,
+        signed: PasskeyAssertion,
+    ) -> Result<String> {
+        let id = signed.id.clone();
+        let purpose = to_agree(origin, by, what);
+        let check = async {
+            let checked = self.check_passkey(origin, signed, &purpose, Some(by.uid));
+            let checked = checked.await?;
+            if let Err(why) = &checked {
+                tracing::info!("passkey refused: {why}");
+            }
+            Ok(checked.is_ok())
+        };
+        if !self.throttled("passkey", by.uid, check).await? {
+            return Err(Error::invalid(NOT_CHECKED));
+        }
+        Ok(id)
     }
 
     /// Signs in without a password. The device has checked who uses it (by PIN
@@ -233,8 +331,9 @@ impl Auth {
         if self.locked(which, ip) {
             return Err(Error::Locked);
         }
-        let done = match self.check_passkey(origin, signed).await? {
-            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Some(id)).await,
+        let purpose = to_sign_in(origin);
+        let done = match self.check_passkey(origin, signed, &purpose, None).await? {
+            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Proof::Passkey(id)).await,
             Err(why) => {
                 tracing::info!("passkey refused: {why}");
                 Err(Error::InvalidCredentials)
@@ -250,24 +349,30 @@ impl Auth {
         done
     }
 
-    /// Whose it is, in which session epoch, and its credential id.
+    /// Whose it is, in which session epoch, and its credential id. `owner`: who
+    /// it has to be, if that is known.
     async fn check_passkey(
         &self,
         origin: &str,
         signed: PasskeyAssertion,
+        purpose: &str,
+        owner: Option<i64>,
     ) -> Result<Checked<(i64, i64, String)>> {
         let id = signed.id.clone();
         let Some(k) = self.db.read(move |c| known(c, &id)).await? else {
             return Ok(Err("not known, or the account is deactivated"));
         };
-        let answer = match webauthn::assertion(&signed, origin, &k.credential, &k.handle) {
+        let handle = match owner {
+            Some(uid) if uid != k.uid => return Ok(Err("another user's")),
+            // Asked for by its id, a device need not say whose it is.
+            Some(_) if signed.user_handle.is_empty() => &[],
+            _ => &k.handle[..],
+        };
+        let answer = match webauthn::assertion(&signed, origin, &k.credential, handle) {
             Ok(answer) => answer,
             Err(why) => return Ok(Err(why)),
         };
-        if !self
-            .challenges
-            .redeem(&answer.challenge, &to_sign_in(origin))
-        {
+        if !self.challenges.redeem(&answer.challenge, purpose) {
             return Ok(Err("challenge: too old, used before, or not ours"));
         }
         // Again: it may have been used, or removed, at the same time.
@@ -288,8 +393,9 @@ impl Auth {
     }
 
     /// The first step of adding a passkey: checks the password, and the second
-    /// factor if that is on. A passkey replaces both, so without them somebody
-    /// else's session is not enough to get one.
+    /// factor if that is on; for administrators who need a passkey, a signature
+    /// with one there is instead. A passkey replaces both, so without them somebody else's session is not enough to
+    /// get one.
     pub async fn ask_for_new_passkey(
         &self,
         origin: &str,
@@ -299,38 +405,54 @@ impl Auth {
     ) -> Result<Value> {
         domain(origin)?;
         let uid = by.uid;
-        self.confirm_password(uid, &with.password, ip).await?;
-        if self.twofa_enabled(uid).await? {
-            self.confirm_twofa(uid, &with.code).await?;
+        if let Some(signed) = &with.signed {
+            let may = self.db.read(move |c| policy::passkey_to_add(c, uid));
+            if !may.await? {
+                return Err(Error::invalid("adding a passkey takes the password"));
+            }
+            self.agreed(origin, by, SignFor::Add, signed.clone())
+                .await?;
+        } else {
+            self.db
+                .read(move |c| policy::password_is_enough_to_add(c, uid))
+                .await?;
+            self.confirm_password(uid, &with.password, ip).await?;
+            if self.twofa_enabled(uid).await? {
+                self.confirm_twofa(uid, &with.code).await?;
+            }
         }
-        let challenge = self.challenges.issue(&to_add(origin, by));
+        let purpose = to_add(origin, by, with.signed.is_some());
+        let challenge = self.challenges.issue(&purpose);
         let here = origin.to_string();
         self.db
             .read(move |c| new_options(c, &here, uid, true, challenge))
             .await
     }
 
-    /// What the browser made, if that was for this purpose.
+    /// What the browser made, and for which of these purposes.
     pub(super) fn check_new_passkey(
         &self,
         origin: &str,
         new: &NewPasskey,
-        purpose: &str,
-    ) -> Result<Credential> {
+        purposes: &[String],
+    ) -> Result<(Credential, usize)> {
         let refused = |why| {
             tracing::info!("new passkey refused: {why}");
-            Error::invalid("the passkey could not be checked; try again")
+            Error::invalid(NOT_CHECKED)
         };
         let answer = webauthn::registration(new, origin).map_err(refused)?;
-        if !self.challenges.redeem(&answer.challenge, purpose) {
-            return Err(refused("challenge: too old, used before, or not ours"));
+        let ours = |purpose: &String| self.challenges.redeem(&answer.challenge, purpose);
+        match purposes.iter().position(ours) {
+            Some(which) => Ok((answer.about, which)),
+            None => Err(refused("challenge: too old, used before, or not ours")),
         }
-        Ok(answer.about)
     }
 
     pub async fn add_passkey(&self, origin: &str, by: &Claims, new: &NewPasskey) -> Result<()> {
         let name = valid_name(&new.name)?.to_string();
-        let key = self.check_new_passkey(origin, new, &to_add(origin, by))?;
+        let purposes = [false, true].map(|signed| to_add(origin, by, signed));
+        let (key, which) = self.check_new_passkey(origin, new, &purposes)?;
+        let signed = which == 1;
         let by = by.clone();
         self.db
             .write_tx(move |c| {
@@ -340,7 +462,13 @@ impl Auth {
                     return Err(Error::Unauthorized);
                 }
                 let uid = by.uid;
+                // Again: this may have come into force, or the account become
+                // an administrator, since it was asked for.
+                if !signed {
+                    policy::password_is_enough_to_add(c, uid)?;
+                }
                 insert_passkey(c, uid, &key, &name)?;
+                now_proven(c, &by.sid)?;
                 let detail = Some(json!({ "name": name, "origin": key.origin }));
                 audit::log(
                     c,
@@ -353,11 +481,70 @@ impl Auth {
             })
             .await
     }
+
+    /// It is still the same person who is signed in: what the page asks for
+    /// before an important change.
+    pub async fn confirm_session(
+        &self,
+        origin: &str,
+        by: &Claims,
+        signed: PasskeyAssertion,
+    ) -> Result<()> {
+        let passkey = self.agreed(origin, by, SignFor::Session, signed).await?;
+        let by = by.clone();
+        self.db
+            .write_tx(move |c| {
+                still_agreed(c, &by, &passkey)?;
+                now_proven(c, &by.sid)
+            })
+            .await
+    }
+
+    /// From now on system administrators sign in only with a passkey. Asked for
+    /// by the administrator `by`, who has to sign with one: so there is one that
+    /// works.
+    pub async fn turn_on_policy(
+        &self,
+        origin: &str,
+        by: &Claims,
+        signed: PasskeyAssertion,
+    ) -> Result<()> {
+        let passkey = self.agreed(origin, by, SignFor::TurnOn, signed).await?;
+        let by = by.clone();
+        self.db
+            .write_tx(move |c| {
+                still_agreed(c, &by, &passkey)?;
+                if !perm::is_system_admin(c, by.uid)? {
+                    return Err(Error::forbidden());
+                }
+                policy::turn_on(c, by.uid)?;
+                now_proven(c, &by.sid)
+            })
+            .await
+    }
+}
+
+/// The session has proven a passkey just now, which counts for some minutes
+/// ([`super::Principal::is_fresh`]).
+/// By our clock, not the database's: PostgreSQL may run on another machine.
+fn now_proven(c: &Connection, sid: &str) -> Result<()> {
+    let sql = "UPDATE user_sessions SET passkey_at=? WHERE id=?";
+    c.execute(sql, params![clock::sqlite(clock::now()), sid])?;
+    Ok(())
 }
 
 fn domain(origin: &str) -> Result<&str> {
     passkey_domain(origin)
         .ok_or_else(|| Error::invalid("passkeys need https and a name instead of an IP address"))
+}
+
+/// The passkeys of `uid` for this address, the way browsers want them.
+fn credentials_at(c: &Connection, uid: i64, origin: &str) -> Result<Vec<Value>> {
+    let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=? AND origin=?";
+    let entry = |r: &Row| Ok(json!({ "type": "public-key", "id": r.get::<_, String>(0)? }));
+    let mut st = c.prepare(sql)?;
+    let rows = st.query_map(params![uid, origin], entry)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// What to ask the browser for, for a new passkey of `uid`. `adds`: next to
@@ -372,16 +559,11 @@ pub(super) fn new_options(
     let sql = "SELECT username, COALESCE(created_at, '') FROM users WHERE id=?";
     let (name, created_at): (String, String) =
         c.query_row(sql, [uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let mut ids: Vec<String> = Vec::new();
+    let mut known = Vec::new();
     if adds {
         has_room(c, uid)?;
-        let sql = "SELECT credential_id FROM user_passkeys WHERE user_id=? AND origin=?";
-        ids = c
-            .prepare(sql)?
-            .query_map(params![uid, origin], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        known = credentials_at(c, uid, origin)?;
     }
-    let entry = |id: String| json!({ "type": "public-key", "id": id });
     Ok(json!({
         "rp": { "id": domain(origin)?, "name": "FileTag" },
         "user": {
@@ -394,7 +576,7 @@ pub(super) fn new_options(
         "timeout": TTL * 1000,
         // Not twice on the same device. One made at another port does not
         // work here, so the device may replace it.
-        "excludeCredentials": ids.into_iter().map(entry).collect::<Vec<_>>(),
+        "excludeCredentials": known,
         "authenticatorSelection": {
             "residentKey": "required",
             "requireResidentKey": true,
@@ -429,7 +611,7 @@ pub(super) fn insert_passkey(c: &Connection, uid: i64, key: &Credential, name: &
         }
         e => e.into(),
     })?;
-    Ok(())
+    policy::passkey_stored(c, uid, &key.origin)
 }
 
 fn has_room(c: &Connection, uid: i64) -> Result<()> {
@@ -444,6 +626,7 @@ fn has_room(c: &Connection, uid: i64) -> Result<()> {
 mod tests {
     use super::webauthn::authenticator::Authenticator;
     use super::*;
+    use crate::auth::codes::issue_agreed;
     use crate::auth::{create_user, test_auth};
     use crate::db::test_db;
 
@@ -479,16 +662,23 @@ mod tests {
         assert_ne!(h, user_handle(2, "2026-01-01 00:00:00"));
     }
 
-    /// Of a passkey removed while somebody signs in with it, no session is left.
+    /// Of a passkey removed while somebody uses it, no session is left, nor a
+    /// one-time code.
     #[tokio::test]
     async fn one_checked_before_it_was_removed_no_longer_counts() {
         const HERE: &str = "https://files.example";
         let (_d, db) = test_db();
         let auth = test_auth(&db);
         let uid = db
-            .write_sync(|c| create_user(c, "owner", "o@x", "owner-pass-1"))
+            .write_sync(|c| {
+                c.execute_batch(
+                    "INSERT INTO permissions(principal_type, principal_id, resource_type, can_admin)
+                     VALUES ('user', 1, 'system', TRUE)",
+                )?;
+                create_user(c, "owner", "o@x", "owner-pass-1")
+            })
             .unwrap();
-        let (access, _) = auth.issue_tokens(uid, 0, None).await.unwrap();
+        let (access, _) = auth.issue_tokens(uid, 0, Proof::Password).await.unwrap();
         let by = auth.jwt.verify(&access).unwrap();
         let with = PasskeyStart {
             password: "owner-pass-1".into(),
@@ -505,15 +695,25 @@ mod tests {
             auth.add_passkey(HERE, &by, &new).await.unwrap();
             let signed = device.get(&auth.ask_for_passkey(HERE).unwrap());
             let signed = serde_json::from_value(signed).unwrap();
-            let checked = auth.check_passkey(HERE, signed).await.unwrap();
+            let checked = auth
+                .check_passkey(HERE, signed, &to_sign_in(HERE), None)
+                .await
+                .unwrap();
             let (uid, epoch, id) = checked.unwrap();
+            let what = SignFor::Code { user: uid };
+            let signed = device.get(&auth.ask_to_agree(HERE, &by, what).await.unwrap());
+            let signed = serde_json::from_value(signed).unwrap();
+            let agreed = auth.agreed(HERE, &by, what, signed).await.unwrap();
             if removed {
                 let last = |c: &Connection| Ok(list_passkeys(c, uid)?.pop().unwrap().id);
                 let id = db.read_sync(last).unwrap();
                 db.write_tx_sync(|c| remove_passkey(c, &by, id)).unwrap();
             }
-            let out = auth.signed_in(uid, epoch, Some(id)).await;
+            let out = auth.signed_in(uid, epoch, Proof::Passkey(id)).await;
             let refused = matches!(out, Err(Error::InvalidCredentials));
+            assert_eq!(refused, removed);
+            let code = db.write_tx_sync(|c| issue_agreed(c, &by, &agreed, uid));
+            let refused = matches!(code, Err(Error::Invalid(why)) if why == NOT_CHECKED);
             assert_eq!(refused, removed);
         }
         let left = db.read_sync(|c| crate::auth::list_sessions(c, uid, None));

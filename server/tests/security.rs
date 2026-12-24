@@ -589,7 +589,7 @@ async fn operator_can_recover_a_locked_out_admin() {
     let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
     let (_, left) = env
         .db
-        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
+        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", Some(&hash)))
         .unwrap();
     assert_eq!(left, ["blocked"], "and stays in the others");
     let mut a = Client::new(&env);
@@ -600,7 +600,7 @@ async fn operator_can_recover_a_locked_out_admin() {
     assert_eq!(a.get("/api/users").await.status, StatusCode::OK);
     assert!(env
         .db
-        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "nobody", &hash))
+        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "nobody", None))
         .is_err());
 }
 

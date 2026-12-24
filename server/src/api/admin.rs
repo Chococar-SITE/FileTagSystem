@@ -36,6 +36,7 @@ pub async fn create_user(
     Json(req): Json<CreateUserRequest>,
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     auth::validate_username(&req.username)?;
     auth::validate_email(&req.email)?;
     let hash = hash_new_password(req.password.clone()).await?;
@@ -80,6 +81,7 @@ pub async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     if req.is_active == Some(false) && id == p.user_id {
         return Err(Error::invalid("cannot deactivate yourself").into());
     }
@@ -106,6 +108,9 @@ pub async fn update_user(
                 true => auth::clear_passkeys(c, id)?,
                 false => 0,
             };
+            if reset {
+                perm::ensure_admin_remains(c)?;
+            }
             if hash.is_some() || req.reset_2fa || req.is_active == Some(false) {
                 auth::revoke_sessions(c, id)?;
             }
@@ -135,6 +140,7 @@ pub async fn delete_user(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     if id == p.user_id {
         return Err(Error::invalid("cannot delete yourself").into());
     }
@@ -176,6 +182,7 @@ pub async fn create_group(
     Json(req): Json<NameReq>,
 ) -> ApiResult<(StatusCode, axum::Json<IdResponse>)> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     let me = p.user_id;
     let id = state
         .db
@@ -201,6 +208,7 @@ pub async fn delete_group(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     let me = p.user_id;
     state
         .db
@@ -233,6 +241,7 @@ pub async fn add_member(
     Json(req): Json<MemberReq>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     let uid = p.user_id;
     state
         .db
@@ -259,6 +268,7 @@ pub async fn remove_member(
     Path((gid, uid)): Path<(i64, i64)>,
 ) -> ApiResult<StatusCode> {
     sys_admin(&state, &p).await?;
+    p.require_fresh(&state).await?;
     let me = p.user_id;
     state
         .db
@@ -317,7 +327,7 @@ pub async fn grant(
     if !req.grant.any() {
         return Err(Error::invalid("grant at least one action").into());
     }
-    state.admin_2fa_gate(&p).await?;
+    state.admin_gate(&p).await?;
     // Folder/file by path: look it up (normalizing the path) before the write lock.
     let target = match (req.resource_type, req.storage_id, &req.path) {
         (ResourceType::File, Some(sid), Some(raw)) => {
@@ -325,6 +335,7 @@ pub async fn grant(
         }
         _ => None,
     };
+    p.require_fresh(&state).await?;
     let (uid, groups) = (p.user_id, p.groups.clone());
     let id = state
         .db
@@ -378,7 +389,8 @@ pub async fn revoke(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    state.admin_2fa_gate(&p).await?;
+    state.admin_gate(&p).await?;
+    p.require_fresh(&state).await?;
     let (uid, groups) = (p.user_id, p.groups.clone());
     state
         .db

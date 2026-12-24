@@ -3326,6 +3326,264 @@ fn a_passkey_with_a_code_from_the_terminal() {
     ui.xpath("//nav//a[contains(., 'admin')]");
 }
 
+/// From one administrator to another, and to oneself for a second device.
+#[test]
+fn one_time_codes_from_the_page() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let mut ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.login();
+    ui.go("/admin");
+    ui.xpath(
+        "//section[contains(., '目前的網址不能使用 Passkey')]//li[contains(., '沒有 Passkey')]",
+    );
+    let buttons = ".admin-passkeys li button";
+    assert_eq!(ui.count(buttons), 0);
+
+    ui.base = server.base.replace("127.0.0.1", "localhost");
+    let device = ui.device();
+    ui.go("/");
+    ui.login();
+    let user = serde_json::json!({"username": "ann", "password": "password-1"});
+    let ann = ui.api("POST", "/api/users", user)["id"].clone();
+    let rule = serde_json::json!({"principal_type": "user", "principal_id": ann,
+        "resource_type": "system", "grant": {"admin": true}});
+    ui.api("POST", "/api/permissions", rule);
+    ui.go("/admin");
+    ui.see("請先到「我的帳號」新增這個網址的 Passkey");
+    assert_eq!(ui.count(buttons), 0);
+    ui.click_text("a", "「我的帳號」");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.fill(".passkeys form label:first-child input", "舊手機");
+    ui.click_text("button", "新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.nav("/admin");
+    ui.wait_count(buttons, 2);
+    ui.see("舊手機");
+
+    // Nobody else is asked who is not sure, and a wrong finger gets nothing.
+    let focus = "document.activeElement.innerText";
+    ui.click_text("button", "一次性代碼");
+    ui.see("就能以 ann 的身分管理本站");
+    ui.wait_text(focus, "取消");
+    ui.click_text("button", "取消");
+    ui.wait_text(focus, "一次性代碼");
+    ui.click_text("button", "一次性代碼");
+    ui.finger(&device, false);
+    ui.click_text("button", "以 Passkey 確認");
+    ui.see("沒有發出代碼");
+    ui.wait_text(focus, "以 Passkey 確認");
+    ui.finger(&device, true);
+    ui.click_text("button", "以 Passkey 確認");
+    ui.see(&format!("請對方開啟 {}/passkey 輸入", ui.base));
+    ui.wait_text("document.activeElement.className", "one-time");
+    // What happens to the list does not take the code away.
+    ui.fill("input[placeholder=帳號]", "bob");
+    ui.fill("input[placeholder^=初始密碼]", "password-1");
+    ui.click_text("button", "建立");
+    ui.see("已建立 bob");
+    ui.wait_count(".table tbody tr", 3);
+    assert_eq!(ui.count(".one-time"), 1);
+    ui.click_text("button", "關閉");
+    ui.wait_text(focus, "一次性代碼");
+
+    ui.click_text("button", "在另一個網址或裝置新增");
+    ui.see("原有的 Passkey 會保留");
+    ui.click_text("button", "以 Passkey 確認");
+    ui.see("請在另一個網址或裝置開啟");
+    let code = ui.text_of("document.querySelector('.one-time').innerText");
+
+    // On another device, not signed in.
+    ui.click_text("button", "登出");
+    ui.wait_count(".login", 1);
+    let remove = WebAuthn::RemoveVirtualAuthenticator {
+        authenticator_id: device,
+    };
+    ui.tab.call_method(remove).unwrap();
+    ui.device();
+    ui.go("/passkey");
+    ui.fill(".login input", &code);
+    ui.click_text("button", "繼續");
+    ui.see("為 admin 再新增一個 Passkey，原有的都保留");
+    ui.fill(".login input", "新手機");
+    ui.click_text("button", "建立 Passkey");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    ui.go("/account");
+    ui.wait_count(".passkeys tbody tr", 2);
+
+    // The new one signs in, and signs for a code as well.
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    ui.go("/admin");
+    ui.see("新手機");
+    ui.click_text("button", "一次性代碼");
+    ui.click_text("button", "以 Passkey 確認");
+    ui.wait_count(".one-time", 1);
+}
+
+/// Administrators sign in only with a passkey: turned on with the button, and a
+/// second one made with the first.
+#[test]
+fn administrators_only_with_a_passkey() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let mut ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.go("/");
+    ui.login();
+    ui.go("/admin");
+    ui.see("要保護管理權限，請啟用兩步驟驗證。");
+    ui.base = server.base.replace("127.0.0.1", "localhost");
+    let device = ui.device();
+    ui.go("/");
+    ui.login();
+    assert_eq!(ui.count(".wizard"), 0, "not asked for one at localhost");
+    let user = serde_json::json!({"username": "ann", "password": "password-1"});
+    let ann = ui.api("POST", "/api/users", user)["id"].clone();
+    let rule = serde_json::json!({"principal_type": "user", "principal_id": ann,
+        "resource_type": "system", "grant": {"admin": true}});
+    ui.api("POST", "/api/permissions", rule);
+    ui.go("/admin");
+    ui.see("要啟用或發出一次性代碼，請先到「我的帳號」");
+    ui.see("之後需要您給一次性代碼的管理員：ann。");
+    let button = ".turn-on";
+    assert_eq!(ui.count(button), 0);
+    ui.nav("/account");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+
+    let focus = "document.activeElement.innerText";
+    ui.nav("/admin");
+    ui.finger(&device, false);
+    ui.click_text("button", "啟用");
+    ui.see("也沒有啟用");
+    ui.wait_text(focus, "啟用");
+    ui.finger(&device, true);
+    ui.click_text("button", "啟用");
+    ui.see("已啟用：系統管理員只能用 Passkey 登入");
+    ui.wait_count(button, 0);
+    ui.wait_text(focus, "系統管理員的 Passkey");
+
+    // The password no longer does; the passkey does.
+    ui.click_text("button", "登出");
+    ui.see("系統管理員請用 Passkey 登入。");
+    ui.fill("input[autocomplete=username]", "admin");
+    ui.fill("input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "登入");
+    ui.see("帳號或密碼錯誤");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., '管理')]");
+    ui.go("/admin?tab=audit");
+    ui.see("系統管理員只能用 Passkey 登入");
+
+    // This device has one already: another is used, but only for the new one.
+    ui.go("/account");
+    ui.see("只有一個 Passkey");
+    assert_eq!(ui.count(".passkeys input[type=password]"), 0);
+    ui.click_text("button", "以 Passkey 確認");
+    ui.see("已確認。");
+    ui.wait_text(focus, "建立新的 Passkey");
+    ui.click_text("button", "建立新的 Passkey");
+    ui.see("已經有這個帳號的 Passkey");
+    let remove = WebAuthn::RemoveVirtualAuthenticator {
+        authenticator_id: device,
+    };
+    ui.tab.call_method(remove).unwrap();
+    ui.device();
+    ui.fill(".passkeys form label:first-child input", "第二個");
+    ui.click_text("button", "建立新的 Passkey");
+    ui.wait_count(".passkeys tbody tr", 2);
+    ui.xpath("//button[contains(., '以 Passkey 確認')]");
+    let text = ui.text_of("document.body.innerText");
+    assert!(!text.contains("只有一個 Passkey"), "{text}");
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., '管理')]");
+
+    // Signed in before with the password, at the other address.
+    ui.base = server.base.clone();
+    ui.go("/");
+    ui.see("系統管理員要用 Passkey 才能管理。");
+    ui.click_text("button", "登出");
+    ui.see("這個網址不行");
+}
+
+/// A session left open is not enough for important changes: the page asks for
+/// the passkey and then sends the same request again.
+#[test]
+fn important_changes_ask_for_the_passkey() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.replace("127.0.0.1", "localhost"),
+    };
+    let device = ui.device();
+    ui.go("/");
+    ui.login();
+    ui.go("/account");
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.nav("/admin");
+    ui.click_text("button", "啟用");
+    ui.see("已啟用：系統管理員只能用 Passkey 登入");
+
+    let dialog = ".confirm-passkey[open]";
+    let create = |name: &str| {
+        ui.fill("input[placeholder=帳號]", name);
+        ui.fill("input[placeholder^=初始密碼]", "password-1");
+        ui.click_text("button", "建立");
+    };
+    create("ann");
+    ui.see("已建立 ann");
+    assert_eq!(ui.count(dialog), 0, "just now");
+
+    server.forget_proofs();
+    create("bob");
+    ui.see("這項操作需要確認是您本人");
+    ui.click_text("dialog//button", "取消");
+    ui.see("已取消，沒有做任何變更");
+    ui.wait_count(dialog, 0);
+    let name = "document.querySelector('input[placeholder=帳號]').value";
+    ui.wait_text(name, "bob");
+    ui.wait_count(".table tbody tr", 2);
+
+    ui.click_text("button", "建立");
+    ui.wait_count(dialog, 1);
+    ui.finger(&device, false);
+    ui.click_text("dialog//button", "以 Passkey 確認");
+    ui.see("沒有完成確認");
+    ui.finger(&device, true);
+    ui.click_text("dialog//button", "以 Passkey 確認");
+    ui.see("已建立 bob");
+    ui.wait_count(dialog, 0);
+    ui.wait_count(".table tbody tr", 3);
+    create("eve");
+    ui.see("已建立 eve");
+    assert_eq!(ui.count(dialog), 0, "confirmed for a while");
+}
+
+impl Server {
+    /// As if the passkeys had been proven long ago.
+    fn forget_proofs(&self) {
+        let db = self._dir.path().join("data/filetag.db");
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let sql = "UPDATE user_sessions SET passkey_at='2026-01-02 03:04:05'
+                   WHERE passkey_at IS NOT NULL";
+        assert!(db.execute(sql, []).unwrap() > 0);
+    }
+}
+
 impl Ui {
     /// Adds a device for passkeys to the browser, in use and unlocked.
     fn device(&self) -> String {

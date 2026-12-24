@@ -76,6 +76,12 @@ td.path { min-width: 160px; }
 .login [role=status]:empty { margin-top: -10px; } /* takes no room, but is there to be read out */
 .passkeys td:first-child { min-width: 7em; }
 .passkeys { overflow-x: auto; } /* for a very long address */
+.admin-passkeys li { overflow-wrap: anywhere; }
+.admin-passkeys > ul > li { border-top: 1px solid var(--border); padding-top: 8px; }
+.admin-passkeys > ul > li + li { margin-top: 8px; }
+.admin-passkeys p { margin: 0; }
+.admin-passkeys .row p { flex-basis: 100%; }
+.one-time code { font-size: 1.4rem; user-select: all; }
 .login .oauth { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 label.check { flex-direction: row !important; align-items: center; gap: 6px; }
 
@@ -171,6 +177,11 @@ progress { width: 100%; accent-color: var(--accent); }
 .pv-frame { width: 100%; height: 75vh; border: 1px solid var(--border); border-radius: 6px; }
 .pv-text { white-space: pre-wrap; word-break: break-word; background: var(--surface-2); padding: 12px; border-radius: 6px; max-height: 70vh; overflow: auto; font-size: .85rem; }
 .pv-archive li { padding: 2px 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .85rem; }
+
+/* ── confirming with the passkey ────────────────────────────────────────── */
+.confirm-passkey { width: min(420px, 100vw - 24px); padding: 20px; color: inherit; box-shadow: 0 4px 24px rgba(0,0,0,.2); }
+.confirm-passkey::backdrop { background: rgba(0,0,0,.3); }
+.confirm-passkey p { margin: 0; }
 
 /* ── tags management ────────────────────────────────────────────────────── */
 .tags-side { width: 260px; flex-shrink: 0; border-right: 1px solid var(--border); background: var(--surface); padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }

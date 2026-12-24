@@ -155,6 +155,18 @@ pub fn zh_error(msg: &str) -> String {
         "at least one active system administrator must remain" => {
             "至少要保留一位啟用中的系統管理員"
         }
+        "at least one active system administrator with a passkey must remain" => {
+            "至少要保留一位啟用中、有 Passkey 的系統管理員"
+        }
+        "an administrator needs at least one passkey" => {
+            "系統管理員至少要有一個 Passkey，請先新增另一個"
+        }
+        "administrators need to sign in with a passkey" => {
+            "系統管理員要用 Passkey 登入才能管理"
+        }
+        "administrators add a passkey with one they have, or with a one-time code" => {
+            "系統管理員要以現有的 Passkey 或一次性代碼才能新增 Passkey，只有密碼不行"
+        }
         "at least one filter is required" => "請至少選一個條件",
         "at most 20 passkeys per account" => {
             "一個帳號最多 20 個 Passkey，請先移除不再使用的"
@@ -163,9 +175,17 @@ pub fn zh_error(msg: &str) -> String {
             "Passkey 需要以 https 與網域名稱開啟本站，不能用 IP 位址"
         }
         "the passkey could not be checked; try again" => "無法確認這個 Passkey，請再試一次",
+        filetag_shared::CONFIRM => "這項操作需要以 Passkey 確認是您本人，請再試一次",
         "this code is not valid (any more)" => {
             "這個代碼無效：可能打錯、已經用過、超過 30 分鐘，或已經被新的代碼取代"
         }
+        "you have no passkey for this address" => {
+            "您在這個網址還沒有 Passkey，請先到「我的帳號」新增"
+        }
+        "one-time codes are for active system administrators" => {
+            "只能為啟用中的系統管理員發出一次性代碼"
+        }
+        "adding a passkey takes the password" => "新增 Passkey 需要目前的密碼，請重新載入頁面",
         "this passkey exists already" => "這個 Passkey 已經登記過了",
         "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
         "at most 200 excluded names" => "略過的名稱最多 200 個",

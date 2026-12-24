@@ -1442,6 +1442,7 @@ version = "0.2.0"
 dependencies = [
  "filetag-shared",
  "headless_chrome",
+ "rusqlite",
  "serde_json",
  "smb-server",
  "tempfile",
