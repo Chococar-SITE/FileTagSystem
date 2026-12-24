@@ -4,6 +4,7 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::*;
+use filetag_server::clock;
 use serde_json::json;
 
 async fn new_user(a: &mut Client, name: &str) -> i64 {
@@ -54,6 +55,41 @@ async fn concurrent_refresh_keeps_the_session() {
         tab1.get("/api/auth/me").await.status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// PostgreSQL may run on another machine, whose clock is behind (or ahead).
+#[tokio::test]
+async fn the_retry_window_goes_by_the_servers_clock() {
+    let env = setup();
+    if !env.db.is_postgres() {
+        return;
+    }
+    for wrong in ["- interval '1 hour'", "+ interval '1 hour'"] {
+        env.db
+            .write_sync(|c| {
+                let sql = format!(
+                    "CREATE OR REPLACE FUNCTION utc_now() RETURNS TEXT LANGUAGE sql STABLE AS
+                     $$ SELECT to_char((statement_timestamp() {wrong}) AT TIME ZONE 'UTC',
+                                       'YYYY-MM-DD HH24:MI:SS') $$"
+                );
+                Ok(c.execute_batch(&sql)?)
+            })
+            .unwrap();
+        let mut tab1 = admin(&env).await;
+        let mut tab2 = Client::new(&env);
+        tab2.cookies = tab1.cookies.clone();
+        for t in [&mut tab1, &mut tab2] {
+            let r = t.post("/api/auth/refresh", json!({})).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{wrong}");
+        }
+        let sql = "SELECT max(revoked_at) FROM refresh_tokens";
+        let at: String = env
+            .db
+            .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap();
+        let off = clock::now() - clock::parse(&at).unwrap();
+        assert!(off.abs() < clock::Duration::minutes(1), "{wrong}: {at}");
+    }
 }
 
 /// After logout the old token must not be revived by the retry allowance.
