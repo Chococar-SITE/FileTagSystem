@@ -50,7 +50,7 @@ services:
   #     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
   #     POSTGRES_DB: filetag
   #   volumes:
-  #     - postgres:/var/lib/postgresql      # up to version 17: /var/lib/postgresql/data
+  #     - postgres:/var/lib/postgresql
   #   healthcheck:
   #     # Over TCP: while the image sets itself up, only the socket answers.
   #     test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "filetag"]

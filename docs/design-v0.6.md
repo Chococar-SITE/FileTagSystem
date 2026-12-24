@@ -9,7 +9,7 @@
 
 - **技術棧**:API Server 由 Go 改為 Rust(axum + rusqlite,SQLite 以 `bundled` 靜態連結);Web UI 由 React 改為 **Leptos**(Rust → WebAssembly,Trunk 建置)。前後端共用 `filetag-shared` crate 定義 API 型別,契約由編譯器檢查。掃描器同時是函式庫:Server 直接在背景執行緒呼叫,不再需要 `SCANNER_BIN` 子行程;CLI 仍可輸出 NDJSON。**單一寫者**、路徑約定、PRAGMA、遷移等原則不變(§2、§4、§7.1)。文中程式碼片段為設計示意,實作以 Rust 原始碼為準。
 - **分類系統修正**:多選欄位在查閱 / 繼承時會完整顯示所有值(舊版只留一個);套用時以「值所屬欄位」為準,拒絕把 A 欄位的值掛到 B 欄位;欄位更新改為部分更新(改名不再意外關閉多選);同一父節點下值名稱唯一(不分大小寫);新增 DB trigger 守住單選與欄位一致性(§4.1);別名 API 回傳 id 以便刪除。
-- **分類系統新功能**(§5.12):欄位說明、整棵標籤樹含使用次數(直接 / 含子分類)、跨欄位關鍵字找值(含麵包屑與別名)、搜尋分面(drill-down,樹狀上卷計數,含繼承模式時依「有效標籤」計數)、「含繼承」搜尋依最近覆蓋規則判定、列目錄直接顯示有效標籤、依路徑查有效標籤、資料夾自動封面(未指定時取資料夾內第一張圖)。
+- **分類系統新功能**(§5.12):欄位說明、整棵標籤樹含使用次數(直接 / 含子分類)、跨欄位關鍵字找值(含麵包屑與別名)、搜尋分面(drill-down,樹狀上卷計數,含繼承模式時依「有效標籤」計數)、「含繼承」搜尋依最近覆蓋規則判定、列目錄直接顯示有效標籤、依路徑查有效標籤、資料夾自動封面(未指定時取資料夾內第一張圖片,沒有就取 PDF,再來是影片;NAS 上只有圖片;§5.7、§9.8)。
 - **安全強化**:權限鏈與 missing 清掃的前綴比對改用 `substr(...)=` 精確比對,資料夾名稱含 `_` / `%` 不再被 LIKE 當萬用字元而誤授權;權限檢查前先把路徑做詞法正規化(`x/../Denied/` 無法繞過 deny);搜尋結果逐筆再驗 `read`;變更型請求檢查 `Origin`(SameSite 之外的 CSRF 縱深防禦);稽核與操作同交易;前端 CSP 以 inline script 的 SHA-256 雜湊組成,不需 `'unsafe-inline'`;預覽可依路徑讀取,不會為了「讀」而 materialize `files` 列。
 - **資料庫可選 PostgreSQL**:SQLite 仍是預設;PostgreSQL 18 以上可取代它,之後也能互換。首次啟動改由網頁精靈設定(§2.4;SQL 的寫法與遷移見 §4.0、§4.4,連線與寫入見 §7.1)。
 
@@ -163,7 +163,7 @@ trait Provider {
 
 **`smb`**(`storage/smb.rs`,純 Rust 的 `smb2` crate):
 
-- 設定(位址、連接埠、分享、資料夾、帳號、網域)只有系統層級的 `manage` 能新增、修改與查看;`root_path` 存成 `smb://位址/分享/資料夾` 供顯示,不含帳號。密碼加密存放(§7.2),不會由 API 傳回;換了位址、連接埠、帳號或網域就必須重新輸入,否則能改設定的人可以讓伺服器把密碼用在自己的機器上。
+- 設定(位址、連接埠、分享、資料夾、帳號、網域)只有系統層級的 `manage` 能新增與修改,完整內容也只給他們看;`root_path` 存成 `smb://位址[:連接埠]/分享/資料夾` 供顯示,該儲存空間的 `manage` 看得到,不含帳號。密碼加密存放(§7.2),不會由 API 傳回;換了位址、連接埠、帳號或網域就必須重新輸入,否則能改設定的人可以讓伺服器把密碼用在自己的機器上。
 - **只讀取**,沒有任何寫入的呼叫。以 NTLM 登入;NAS 支援 SMB 3 加密就全程加密,否則至少簽章。拒絕 SMB 1 與訪客連線,不跟隨 DFS 轉介。
 - 每個儲存空間一條連線,用到時才建立,斷了就重連一次。讀取的名額與縮圖的上限和本機磁碟是同一套(`disk.rs`,§7.4),所以連不上的 NAS 不會占住其他儲存空間要用的執行緒。連線最多等 5 秒(建立完成最多 20 秒)、每個回應 15 秒(NAS 同時還在回應別的要求,或一直說「處理中」,也不延長),都短於 §7.4 的 30 秒,而且每一步結束(得到回應或放棄)就重新起算,因此使用者看到的是連不上 NAS 的原因,而不是「磁碟沒有回應」。等不到一個回應時,無法分辨是整台 NAS 還是只有那個檔案卡住,一律視為連不上,其他檔案也要等下面的 10 秒。失敗後 10 秒內(帳號或密碼被拒絕則 5 分鐘,以免帳號被 NAS 鎖定)直接回覆原因,不再嘗試。修改設定會立即重試。
 - 掃描改以 `list_dir` 逐層走訪。連不上、分享不見了,或分享變成空的(NAS 的磁碟沒掛載)時,整個掃描失敗、不標記遺失,和本機磁碟一樣(§8.10);個別資料夾讀不到則列為「無法讀取」(§3.4)。
@@ -178,7 +178,7 @@ trait Provider {
 | 標籤 / 欄位 | 持久化索引 | 存資料庫,搜尋的核心 |
 | 檔案與資料夾 metadata | 持久化索引 | 路徑、檔案大小、修改時間、封面;掃描或貼標時建立 |
 | 檔案列表 | 即時抓取 | 進入資料夾才即時列目錄（像 Alist）|
-| 檔案下載 | 代理 / 直連 | 本地由 Server 代理;雲端來源(預留)以 `link()` 回傳 302。資料夾與多個項目打包成 ZIP 下載(§9.10)|
+| 檔案下載 | 代理 / 直連 | 本地磁碟與 NAS 由 Server 代理;雲端來源(預留)以 `link()` 回傳 302。資料夾與多個項目打包成 ZIP 下載(§9.10)|
 
 這樣標籤搜尋有索引的速度,又不需要為了顯示檔案列表預先掃描並儲存所有檔案,子內容多時也不會讓資料庫膨脹。
 
@@ -206,7 +206,7 @@ PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫�
 - 管理者密碼只用在這一次,不寫入檔案、紀錄或稽核。
 - 同名的帳號或資料庫已存在時拒絕;中途失敗會把已建立的移除。
 
-現成的資料庫請以該帳號為擁有者(`CREATE DATABASE … OWNER …`;PostgreSQL 15 起,其他帳號預設不能在 `public` 建立資料表)。裡面已有別的程式的資料表時會拒絕使用。
+現成的資料庫請以該帳號為擁有者(`CREATE DATABASE … OWNER …`;其他帳號預設不能在 `public` 建立資料表)。裡面已有別的程式的資料表時會拒絕使用。
 
 **之後搬移**(管理 → 資料庫,系統管理員,需再次輸入密碼;只能用 Passkey 登入時改為以 Passkey 確認,§6.4):SQLite ↔ PostgreSQL,或搬到另一個 PostgreSQL。
 
@@ -234,7 +234,7 @@ PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫�
 - 一個資料庫只能給一台伺服器使用(工作階段層級的 advisory lock);重新啟動時,新的程序最多等前一個 10 秒。
 - 必須直接連線,不能經過 transaction 模式的連線池(PgBouncer 等):鎖、連線設定與 prepared statement 都屬於連線。
 - 路徑超過 2600 位元組的項目無法存入 PostgreSQL(索引單列的上限):掃描時略過並在紀錄中警告;搬移時若遇到則中止。
-- 加密連線需要 PostgreSQL 18 以上,見 §7.2。
+- 只支援 PostgreSQL 18 以上,不論是否加密;加密連線的設定見 §7.2。
 
 ---
 
@@ -285,7 +285,7 @@ max_path_length = 32767
 | 全形路徑分隔符 | 全形斜線 ／（U+FF0F） | 視為檔名中的一般字元,**原樣保留** |
 | 符號連結（symlink） | 可能造成無限迴圈 | 不跟隨;CLI 加上 `--follow-symlinks` 時跟隨,偵測到循環則跳過 |
 | 權限不足 | 無法讀取的資料夾 | 警告並列入 `WalkReport.unread`,繼續掃描;掃描的根目錄本身無法讀取則是錯誤(CLI 以結束碼 1 結束) |
-| Linux 建立時間 | ext4 等不支援 `created_at` | 存為 `NULL`,不報錯 |
+| 沒有建立時間 | 發佈的 Linux 執行檔與 Docker 映像(musl)取不到,與檔案系統無關;自行以 gnu 目標編譯時,ext4 等檔案系統可以取得。NAS(SMB)的掃描不讀取 | 存為 `NULL`,不報錯 |
 | Windows 保留名稱 | `CON`、`PRN`、`NUL` 等 | 在 Windows 上略過並警告;其他系統上是一般名稱 |
 
 > **路徑輸出格式**:掃描器輸出的 `path` 一律正規化為**正斜線、相對於 root、目錄結尾帶 `/`**(見 §4.0)。Windows 的反斜線在此統一轉換,避免後續查詢與驗證對不上。
@@ -400,7 +400,7 @@ CREATE INDEX idx_files_missing   ON files(storage_id, path) WHERE path_status = 
 CREATE INDEX idx_files_thumbnail ON files(thumbnail_path) WHERE thumbnail_path IS NOT NULL;    -- 遷移 0009
 ```
 
-> `parent_id` 對「未被 materialize 的中間資料夾」可能為 `NULL`。**祖先關係一律以 `path` 推算為準**(見 §4.2 / §5.2),不依賴 `parent_id` 鏈是否完整。
+> `parent_id` 目前沒有使用:掃描與貼標都不填,一律為 `NULL`。**祖先關係一律以 `path` 推算**(見 §4.2 / §5.9)。
 
 #### `field_types` — 欄位種類
 
@@ -414,9 +414,9 @@ CREATE TABLE field_types (
 );
 ```
 
-> `allow_multi = FALSE` 的單選限制**無法由 PK 約束**(三欄複合 PK 仍允許同一 file + field_type 配多個 value),由應用層在套用時先清掉舊值;將 `allow_multi` 由 TRUE 改為 FALSE 時也須先驗證既有資料。**DB 層另有保險**(遷移 0003):`file_fields` 的 `BEFORE INSERT` trigger 擋下單選欄位的第二個值(`file_fields_single_value`),以及不屬於該欄位的值(`file_fields_type_match`)。
+> `allow_multi = FALSE` 的單選限制**無法由 PK 約束**(三欄複合 PK 仍允許同一 file + field_type 配多個 value),由應用層在套用時先清掉舊值;將 `allow_multi` 由 TRUE 改為 FALSE 時也須先驗證既有資料。**DB 層另有保險**(遷移 0003):`file_fields` 的 `BEFORE INSERT` trigger 擋下單選欄位的第二個值(`file_fields_single_value`),以及不屬於該欄位的值(`file_fields_type_match`)。以上為 SQLite 的名稱;PostgreSQL 以一個 trigger `file_fields_check`(`postgres/0009_init.sql`)做同樣的兩項檢查。
 
-#### `field_values` — 欄位值（無限層樹狀）
+#### `field_values` — 欄位值（樹狀,最多 32 層）
 
 ```sql
 CREATE TABLE field_values (
@@ -640,7 +640,7 @@ CREATE INDEX idx_audit_created ON audit_log(created_at);
 
 **繼承在查詢時動態計算,且以 `path` 推算祖先(不靠 `parent_id` 鏈、不寫入資料庫):**
 
-- **搜尋時**:只命中直接標籤的節點,不遍歷子內容,硬碟不需掃描全部子項目
+- **搜尋時**:預設只命中直接標籤的節點,不遍歷子內容,硬碟不需掃描全部子項目;勾選「包含繼承」(`inherit=1`)才另外回傳底下已索引、有效標籤符合的項目(§5.7)
 - **查閱時**:由當前資料夾的 `path` 拆出所有祖先路徑,動態找最近的標籤值並顯示其脈絡
 - **覆蓋邏輯**:往上找時遇到最近的覆蓋值就停(最近優先)
 
@@ -650,7 +650,7 @@ CREATE INDEX idx_audit_created ON audit_log(created_at);
     /資源/        查閱時往上找 → 命中 值2 即停（不再往上拿 值1）
 ```
 
-以路徑推算祖先的查詢(給定 `A/B/C/`,應用層拆出 `['A/B/C/', 'A/B/', 'A/']`):
+以路徑推算祖先的查詢(給定 `A/B/C/`,應用層拆出 `['A/B/C/', 'A/B/', 'A/', '']`,`''` 是儲存空間的根目錄):
 
 ```sql
 SELECT ff.field_value_id, f.path
@@ -658,15 +658,16 @@ FROM file_fields ff
 JOIN files f ON f.id = ff.file_id
 WHERE ff.field_type_id = :ft
   AND f.storage_id = :sid
-  AND f.path IN (:p_self, :p_parent, :p_grandparent)  -- 應用層算出的祖先清單
-ORDER BY length(f.path) DESC   -- 最長 = 最近,優先
-LIMIT 1;
+  AND f.path IN (:p_self, :p_parent, :p_grandparent, '')  -- 應用層算出的祖先清單
+ORDER BY length(f.path) DESC;  -- 最長 = 最近,優先
 ```
+
+應用層只取每個欄位最近一層(`path` 最長)的值;多選欄位在那一層的所有值都保留。實作一次撈回所有欄位與整批項目的祖先(§5.6)。
 
 這個設計的效益:
 
 - `file_fields` 只存有標籤的節點,一萬個資料夾可能只有幾百筆記錄
-- 搜尋直接查 `file_fields`,回傳父節點,不碰子內容
+- 預設的搜尋直接查 `file_fields`,回傳父節點,不碰子內容
 - 子資料夾仍保有「知道自己屬於哪個脈絡」的查閱體驗
 - **繼承不依賴中間資料夾是否存在於 `files`**——只要祖先中「有標籤的那個」存在即可,這也是解除「即時列表 vs 可貼標檔案」矛盾的關鍵(見 §5.9)
 
@@ -723,7 +724,7 @@ Schema 會隨功能演進,需要可重複套用的版本化遷移,而非手動�
 
 ### 5.2 欄位值樹狀結構
 
-欄位值支援無限層級的樹狀結構,子節點的意義取決於父節點脈絡:
+欄位值支援多層的樹狀結構(最多 32 層),子節點的意義取決於父節點脈絡:
 
 ```
 欄位種類：引擎
@@ -846,7 +847,7 @@ WHERE fv.value LIKE '%關鍵字%'
 
 ### 5.8 根路徑搬移處理
 
-主資料夾移到其他位置時,只需更新 `storage_providers.root_path`,`files.path` 的相對路徑不動,標籤全部保留。
+本機儲存空間的主資料夾移到其他位置時,只需更新 `storage_providers.root_path`,`files.path` 的相對路徑不動,標籤全部保留。
 
 **操作流程:**
 
@@ -862,7 +863,7 @@ WHERE fv.value LIKE '%關鍵字%'
 **API 端點:**
 
 ```
-PUT  /api/storages/:id/root     更新根路徑
+PUT  /api/storages/:id/root     更新根路徑(限 local;SMB 以 PUT /api/storages/:id 的 smb 更改位置,§8.10)
 POST /api/storages/:id/verify   觸發驗證掃描(與 scan 相同)
 GET  /api/storages/:id/missing  列出路徑失效的項目
 ```
@@ -885,7 +886,8 @@ ON CONFLICT(storage_id, path) DO NOTHING;
 -- 2. 取得 id 後寫入(allow_multi=FALSE 時應用層先清掉同 field_type 的舊值)
 INSERT INTO file_fields (file_id, field_type_id, field_value_id)
 VALUES (:file_id, :ft, :fv)
-ON CONFLICT DO NOTHING;
+ON CONFLICT(file_id, field_type_id, field_value_id) DO UPDATE SET by_rule = FALSE;
+--    原本由規則貼的,現在算人貼的(§5.13)
 ```
 
 **存在條件正式定義**:
@@ -985,7 +987,7 @@ ON CONFLICT DO NOTHING;
 **何時套用**
 
 - **掃描時,只對第一次出現的項目**:`Ingestor` 每批(1000 筆)寫入新列的同一筆交易內就套用,因此取消掃描立即生效,也不會留下「已經知道、卻沒套到規則」的項目。改名或搬動對掃描而言就是新項目。
-- **按下「套用到現有項目」時**,對那一條規則、所有已知且沒有遺失的項目,每 2000 筆一筆交易,不會長時間佔住寫入;同一時間全站只執行一個預覽或套用。瀏覽器斷線就停在那裡,已完成的部分保留。
+- **按下「套用到現有項目」時**,對那一條規則、所有掃描到過且沒有遺失的項目(只因貼標、設封面或指派權限而記住、還沒掃描到的不算),每 2000 筆一筆交易,不會長時間佔住寫入;同一時間全站只執行一個預覽或套用。瀏覽器斷線就停在那裡,已完成的部分保留。
 
 由此而來:
 
@@ -995,7 +997,7 @@ ON CONFLICT DO NOTHING;
 
 **人貼的優先**:規則只新增,不取代也不移除。單選欄位只填空的;多選欄位加在項目自己的值旁邊。已從上層資料夾繼承到該欄位的一律略過:貼在項目上的值會蓋掉繼承來的(§4.2)。父資料夾先處理,所以同一次掃描中,資料夾剛貼上的標籤底下不會重複貼。兩條規則要填同一個單選欄位時,先建立的優先。
 
-`file_fields.by_rule` 記下哪些是規則貼的,只用於 `relink`:改名後新位置先被掃描、貼上規則的標籤,之後才有人把遺失的舊項目接過來;這時舊項目或它上層一起搬移的資料夾在該欄位記得的值優先,新位置上規則貼的同欄位標籤讓位。兩者在該欄位什麼都沒有時,無法分辨是移除了還是從未貼過,新位置的標籤會留著。`relink` 資料夾時,限定在它底下的規則一起改路徑。
+`file_fields.by_rule` 記下哪些是規則貼的,只用於 `relink`:改名後新位置先被掃描、貼上規則的標籤,之後才有人把遺失的舊項目接過來;這時舊項目或它上層一起搬移的資料夾在該欄位記得的值優先,新位置上規則貼的同欄位標籤讓位。規則貼的標籤有人再貼一次,就算人貼的。兩者在該欄位什麼都沒有時,無法分辨是移除了還是從未貼過,新位置的標籤會留著。`relink` 資料夾時,限定在它底下的規則一起改路徑。
 
 **權限**:規則以**建立者當下**的權限執行(每筆交易重新查一次,含 `REQUIRE_ADMIN_2FA`):帳號啟用中、有系統層 `manage`,且對項目有 `read` 與 `write_meta`。也要 `read`,是因為使用次數與預覽數量會透露讀不到的東西。建立者被停用、刪除或失去權限時規則停擺,清單上會註明;權限恢復就再度生效,帳號已刪除的則只能刪掉重建。按「套用到現有項目」的人,自己對每個項目也要有同樣的權限。看不到規則所指資料夾的人,看不到那條規則(刪除、套用一律 404)。預覽只計入呼叫者讀得到且可貼標的項目。
 
@@ -1010,7 +1012,7 @@ ON CONFLICT DO NOTHING;
 - **範圍**:只找資料庫知道的項目(掃描過、貼過標籤等,§2.3),不讀磁碟。搜尋頁說明這一點,並列出尚未完整掃描過的儲存空間。
 - **比對**:只比對路徑的最後一段,不含上層資料夾;`%`、`_` 與引號是一般字元。不分大小寫,ASCII 以外的字母(`É`、`Я`)也是:資料庫的 `LIKE` 只認得 ASCII,所以從資料庫讀出路徑,在伺服器裡比對(兩邊都換成大寫)。同一個字的不同 Unicode 正規化形式視為不同。
 - **權限**:逐筆驗 `read`。名稱可以猜,所以看不到的項目在比對時就排除,也只有確定還有看得到的項目時才給 `next_cursor`,否則「還有更多」就洩漏了看不到的檔案。
-- **效能**:逐列比對,沒有索引。20 萬個項目(路徑平均 72 字)實測,SQLite 與 PostgreSQL 16 搜尋都在 0.6 秒內,分面 0.9 秒內(測試機忙碌時量得),符合的項目越多越久;刻意湊出的名稱(許多到處都有的短詞、許多不同的字母)也是。每個詞都要比對一次,所以名稱最多 100 字。FTS5 / `pg_trgm` 對一、兩個中文字沒有幫助,後者還需要資料庫帳號未必有的權限。
+- **效能**:逐列比對,沒有索引。20 萬個項目(路徑平均 72 字)實測,SQLite 與 PostgreSQL 搜尋都在 0.6 秒內,分面 0.9 秒內(測試機忙碌時量得),符合的項目越多越久;刻意湊出的名稱(許多到處都有的短詞、許多不同的字母)也是。每個詞都要比對一次,所以名稱最多 100 字。FTS5 / `pg_trgm` 對一、兩個中文字沒有幫助,後者還需要資料庫帳號未必有的權限。
 
 ---
 
@@ -1124,11 +1126,11 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 針對 §6.1 / §6.2 的 token 與 OAuth 流程補上必要防護:
 
-- **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供(少於 32 個字元時伺服器拒絕啟動),未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它等於登出所有人。
+- **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供(少於 32 個字元時伺服器拒絕啟動),未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它不會登出任何人:只有現有的 access token 與登入到一半的第二步失效;refresh token 存在資料庫、驗證時不看這把金鑰,瀏覽器會自動換新。要讓某人登出,請停用帳號或重設密碼;本人可在「我的帳號」登出其他裝置。
 - **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
-- **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完,所以內容收完後會再檢查一次(`extract.rs` 的 `Json` 與 `Whole`):工作階段已結束回 401,身分的其他部分(群組、兩步驟驗證、Passkey 的證明)變了回 409,都不執行;有內容的端點一律用這兩個讀取。變更密碼、啟用 2FA 與新增 Passkey 另在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`)。
+- **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷帳號的所有工作階段(改密碼、管理員重設密碼或兩步驟驗證、停用帳號、`recover-admin`、使用別人或終端機發出的一次性代碼)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完,所以內容收完後會再檢查一次(`extract.rs` 的 `Json` 與 `Whole`):工作階段已結束回 401,身分的其他部分(群組、兩步驟驗證、Passkey 的證明)變了回 409,都不執行;有內容的端點一律用這兩個讀取。變更密碼、啟用 2FA 與新增 Passkey 另在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`)。
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
 - **啟用 2FA 需要目前的密碼**(與變更密碼同樣限流;輸錯記 `login.fail`):否則只拿到別人的工作階段,就能換上自己的驗證器,把帳號的主人鎖在門外。只能用 Passkey 的系統管理員可能不記得密碼,也可以改用 `for: "twofa"` 的簽章;其他人不行,理由與新增 Passkey 相同(§6.5)。啟用的同一筆交易再核對工作階段仍然有效,而且要啟用的正是驗證碼核對過的那把 secret。以第三方登入建立、沒有密碼的帳號,要先請管理員設定密碼;沒有其他管理員時,在伺服器上執行 `recover-admin`。
 - **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,只要自己的密碼,所以不會把管理員鎖在門外。只有 Passkey 不算數:那個帳號仍可單憑密碼登入(§6.5)。系統管理員只能用 Passkey 登入時,對他們改看 Passkey,不看這項設定;儲存空間或資料夾的管理員照舊。
@@ -1149,7 +1151,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
   不問:讀取與試算(`dry_run`)、標籤、欄位、標籤值、自動貼標籤規則、封面、掃描、試連資料庫、自己的密碼、裝置與兩步驟驗證。未啟用時,以及不是系統管理員的人(包括有系統層 `manage` 或在儲存空間有 `admin` 的),一律不問。先檢查權限才問,所以沒有權限的人得到的仍是 `forbidden`。每個會更改資料的端點都列在 `server/tests/admin_passkey.rs` 的表裡;該測試從 `api/mod.rs` 讀出所有路由,新端點沒有列入就會失敗。
 - **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。只能用 Passkey 登入時,只算有 Passkey 的,所以移除 Passkey 的重設也一樣。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`(密碼、一次性代碼或兩者,§6.5);它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
 - **id 重用**:SQLite 會重用已刪除使用者的 id,因此 access token 必須對應到**該使用者**仍有效的 `user_sessions` 列才算數。
-- **cookie 的 `Secure`**:`COOKIE_SECURE=true` 時一律帶上。常有人忘了設,所以以 Passkey 證明過的登入,只要請求的 `Origin` 是 https 就帶。其他登入不會:同一個名稱也用 http 開啟的家庭,在那裡會變成無法登入。
+- **cookie 的 `Secure`**:`COOKIE_SECURE=true`,或設了 `TRUST_PROXY` 而代理送來 `X-Forwarded-Proto: https` 時,一律帶上。常有人兩者都沒設好,所以以 Passkey 證明過的登入,只要請求的 `Origin` 是 https 就帶。其他登入不看 `Origin`:同一個名稱也用 http 開啟的家庭,在那裡會變成無法登入。
 - **代理標頭**:`TRUST_PROXY` 只採信代理自己附加的那一筆 `X-Forwarded-For`(由右往左數;多層代理填層數),最左邊的值由用戶端任意填寫;IPv6 以 /64 為單位限流。
 
 ### 6.5 Passkey(WebAuthn)
@@ -1257,11 +1259,13 @@ PRAGMA synchronous = NORMAL;    -- WAL 下安全且快
 攝入採批次 UPSERT(交易內每數百~千筆 commit 一次),搭配 §3.4 的 `scan_start` 機制偵測外部刪除:
 
 ```sql
-INSERT INTO files (storage_id, path, is_dir, parent_id, size_bytes, modified_at_fs, last_scanned, path_status)
-VALUES (?, ?, ?, ?, ?, ?, ?, 'ok')
+INSERT INTO files (storage_id, path, is_dir, size_bytes, modified_at_fs, created_at_fs, last_scanned, created_at, path_status)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 'ok')
 ON CONFLICT(storage_id, path) DO UPDATE SET
+  is_dir         = excluded.is_dir,
   size_bytes     = excluded.size_bytes,
   modified_at_fs = excluded.modified_at_fs,
+  created_at_fs  = excluded.created_at_fs,
   last_scanned   = excluded.last_scanned,
   path_status    = 'ok';
 ```
@@ -1274,7 +1278,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 - **以 AES-256-GCM 加密的內容**:`user_2fa.totp_secret`,`database.json` 裡的 PostgreSQL 密碼(§2.4),以及 `storage_providers.config` 裡 NAS 帳號的密碼(§2.2)。換了主金鑰後,NAS 的密碼要在儲存空間的設定重新輸入。
 - **不儲存**:OAuth client secret 只從環境變數讀取,不寫入資料庫或檔案。
 - 換了主金鑰就讀不出 `database.json`,伺服器會拒絕啟動並說明原因。改用 `DATABASE_URL` 指定同一個資料庫即可(由系統建立的帳號,先以 `ALTER ROLE … PASSWORD` 設定新密碼)。
-- **不加密**(以單向 hash 處理):`users.password_hash`(bcrypt)、`user_backup_codes.code_hash`。
+- **不加密**(以單向 hash 處理):`users.password_hash`(bcrypt)、`user_backup_codes.code_hash`、`passkey_codes.code_hash` 與 refresh token(SHA-256)。
 
 密文格式為 `keyid:base64(nonce‖ct)`,`keyid` 是金鑰 SHA-256 的前 4 個位元組(十六進位),用來分辨密文屬於哪一把金鑰。**金鑰輪替未實作**:伺服器一次只使用一把主金鑰。
 
@@ -1293,7 +1297,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 | 資料庫敏感欄位 | AES-256-GCM | 256 位元對稱金鑰,已抗量子 |
 | 登入憑證 | HMAC-SHA256(金鑰 ≥ 32 位元組)| 只有伺服器自己簽發與驗證,不需要公開金鑰簽章。用 ML-DSA 不會更安全,憑證卻會大到放不進 cookie |
 | refresh token、PKCE | 256 位元亂數與 SHA-256 | 已抗量子 |
-| 備用碼 | 80 位元亂數與 SHA-256 | 只能用一次;無法從雜湊值逐一嘗試還原。只有兩段(40 位元)的舊備用碼仍可使用,停用再重新啟用兩步驟驗證即可換新 |
+| 備用碼、一次性代碼(§6.5)| 80 位元亂數與 SHA-256 | 只能用一次;無法從雜湊值逐一嘗試還原。只有兩段(40 位元)的舊備用碼仍可使用,停用再重新啟用兩步驟驗證即可換新 |
 | 伺服器對外的 TLS(OAuth、PostgreSQL)| **X25519MLKEM768**(RFC 10024;ML-KEM 為 FIPS 203)| `tls.rs`:只用 TLS 1.3;對方不支援 ML-KEM 時退回 X25519,不使用 P-256 |
 | 使用者連到伺服器的 TLS | 由反向代理決定 | README 列出各代理啟用的條件 |
 | Passkey 登入(§6.5)| ML-DSA;**例外**:Ed25519、P-256 | 只驗證裝置的簽章 |
@@ -1305,15 +1309,14 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 **到 PostgreSQL 的 TLS**:
 
 - `DATABASE_URL` 預設加密並完整驗證憑證與主機名稱,除非主機就是本機(loopback 或 Unix socket)。`sslmode` 只有 `disable`(關閉)與 `require` / `verify-ca` / `verify-full`(三者都完整驗證);沒有 `prefer`,因為它會在對方聲稱不支援加密時改用明文。`sslrootcert` 指定自己的 CA;否則只信任公開的憑證機構。
-- **加密連線需要 PostgreSQL 18 以上。** 17 以前的伺服器只提供 `ssl_ecdh_curve` 指定的一條曲線,預設為 P-256;它不能設為 X25519(「could not create key」),因此沒有雙方都接受的選項。18 起改為 `ssl_groups`,可列出多個,預設 `X25519:prime256v1`。
+- **只支援 PostgreSQL 18 以上**(§2.4),原因之一就是加密連線:它的 `ssl_groups` 可列出多種金鑰交換方式,預設 `X25519:prime256v1`,所以有雙方都接受的選項(X25519)。
 - 預設值不抗量子。搭配 OpenSSL 3.5 以上時設 `ssl_groups = 'X25519MLKEM768:X25519'`(官方 `postgres:18` 映像符合);也需要連線的其他程式若只會 P-256,再加上 `:prime256v1`。
-- 17 以前的版本請放在同一台機器或私有網路(`sslmode=disable`),或走 VPN / SSH 通道。
 
 ### 7.3 路徑穿越防護
 
 **在 Storage Provider 抽象層設單一收斂點**:每個吃 `path` 的方法都先 resolve 並驗證仍在 root 內。本地 provider(`LocalProvider::resolve`)的步驟:
 
-1. `clean_rel`:拒絕控制字元、磁碟代號與絕對路徑;`..` 以虛擬的 `/` 為頂端做詞法消除,所以爬不出去。
+1. `clean_rel`:拒絕控制字元與(Windows 的)磁碟代號;開頭的 `/` 略去,一律當成相對於 root;`..` 以虛擬的 `/` 為頂端做詞法消除,所以爬不出去。
 2. 從 root 逐層往下,每一層的名稱都要與資料夾列出的相同(見下)。
 3. 遇到符號連結就解析出實際位置,必須仍在 root 之內。以路徑元件比較,`/root-evil` 不會被當成在 `/root` 內。
 4. 實際位置屬於伺服器自己的檔案時,視為不存在。
@@ -1328,26 +1331,26 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 - **NAS(`smb`)** 套用相同的 `clean_rel` 與逐層比對名稱。連結(符號連結、junction)一律不列出、不跟隨。開檔後再找一次,途中的項目編號(index number)要相同,否則重來。Samba 預設會自己跟隨符號連結,在協定裡看起來像一般項目。**指向資料夾的**認得出來:底下的項目,NAS 回報的名稱(`Share::named`)不在這個資料夾裡,一律視為不存在(連結本身仍會列出,掃描時算作「無法讀取」)。**認不出來的**是指向單一檔案的連結(NAS 回報的就是連結的名稱),以及伺服器不回報名稱時的資料夾連結(指回上層的除外);這些內容適用連結所在位置的規則,可以繞過對原位置的 deny。要避免就在 NAS 關閉跟隨(`follow symlinks = no`),新增儲存空間的表單也有提醒。
 - 其他遠端 provider(未實作;S3 key、FTP path)在組遠端路徑前須套用**相同的 `clean_rel` 與前綴檢查**。
 - **路徑防護與授權是兩層,都要做**:resolve 通過後,仍須跑 §6.3 的 `read` 權限檢查;絕不把使用者傳入的 path 直接拿去開檔或交給遠端 client。
-- **遠端來源的 SSRF 防護**(`storage/smb.rs` 的 `refused`):位址只有系統管理員能設定。NAS 就在私有網路裡,所以**允許私網段**;拒絕的是伺服器自己(loopback、`0.0.0.0/8`)、link-local(含 `169.254.169.254`)、群播,以及其他雲端 metadata 位址(`100.100.100.200`、`192.0.0.192`、`168.63.129.16`、`fd00:ec2::254`、`fd20:ce::254`)。先解析名稱、逐一檢查 IP(IPv4-mapped 的 IPv6 也換回 IPv4),再連到**檢查過的那個 IP**,不重新解析(防 rebinding)。日後 S3 等以 `link()` 302 / 預簽名 URL 轉址時,還須驗證目標主機。
+- **遠端來源的 SSRF 防護**(`storage/smb.rs` 的 `refused`):位址只有具系統層級 `manage` 的人能設定(不必是系統管理員,§2.2)。NAS 就在私有網路裡,所以**允許私網段**;拒絕的是伺服器自己(loopback、`0.0.0.0/8`)、link-local(含 `169.254.169.254`)、群播,以及其他雲端 metadata 位址(`100.100.100.200`、`192.0.0.192`、`168.63.129.16`、`fd00:ec2::254`、`fd20:ce::254`)。先解析名稱、逐一檢查 IP(IPv4-mapped 的 IPv6 也換回 IPv4),再連到**檢查過的那個 IP**,不重新解析(防 rebinding)。日後 S3 等以 `link()` 302 / 預簽名 URL 轉址時,還須驗證目標主機。
 
 ### 7.4 登入與端點防護
 
 驗證端點需防自動化攻擊:
 
-- **登入速率限制**:密碼與驗證碼連續失敗達 `LOGIN_MAX_FAILS`(預設 5)次,鎖定 `LOGIN_LOCKOUT`(預設 15 分鐘);以「帳號 + IP」、IP、帳號三種門檻計算(§8.11)。超過長度上限的帳號名稱同樣計入 IP 的失敗次數。
+- **登入速率限制**:登入的密碼連續失敗達 `LOGIN_MAX_FAILS`(預設 5)次,鎖定 `LOGIN_LOCKOUT`(預設 15 分鐘);以「帳號 + IP」、IP、帳號三種門檻計算(§8.11)。驗證碼,以及已登入者再次輸入的密碼,只以帳號計算,次數與時間相同。超過長度上限的帳號名稱同樣計入 IP 的失敗次數。
 - **Passkey**:沒有帳號名稱,改以該 Passkey 計算;同一 IP 的失敗與密碼合併計算(§6.5)。
 - **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。發出代碼時的簽章則以發出者的帳號計算,和驗證碼一樣;鎖定時只是暫時不能發出代碼,不影響登入。
 - **解除鎖定**:管理員重設密碼或 2FA 時,一併解除該帳號的鎖定(IP 的鎖定除外)。`recover-admin` 是另一個程序,無法解除執行中伺服器的鎖定,需等鎖定時間過去或重新啟動。
 - **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」,OAuth 與 Passkey 同理。系統管理員只能用 Passkey 時,正確的密碼也得到同樣的回答與計數(§6.5)。
 - **一般限流**:所有 API 以 IP 為單位限流(`API_RATE_PER_SEC`、`API_RATE_BURST`,§8.10)。
-- **密碼比對的排隊**:比對密碼刻意很慢,同時只進行 CPU 核心數一半的數量,其餘排隊。每個位址(IPv6 為 /64)最多 5 個在排隊或進行中(登入、變更密碼、新增 Passkey 與搬移資料庫的確認合計),超過回 429,否則一個人反覆登入就會讓其他人等上一分鐘。
+- **密碼比對的排隊**:比對密碼刻意很慢,同時只進行 CPU 核心數一半的數量,其餘排隊。每個位址(IPv6 為 /64)最多 5 個在排隊或進行中(登入、變更密碼、啟用兩步驟驗證、新增 Passkey 與搬移資料庫的確認合計),超過回 429,否則一個人反覆登入就會讓其他人等上一分鐘。
 - **連線的上限**(`serve.rs`;不必登入就能連線,所以另外限制):
   - 每個位址最多 256 條連線,超過的直接關閉。設了 `TRUST_PROXY` 時不限,因為代理的連線屬於所有人,由代理負責。
   - 請求標頭 150 秒內要送完。閒置的 keep-alive 連線也用同一個時限,所以不能太短:代理多半保留閒置連線 1–2 分鐘,剛要沿用就被關閉會變成錯誤。
   - 請求本體 30 秒沒有進展就放棄(400);慢但持續送的不受影響。
   - **回應沒有時限**:暫停的影片與下載可能好幾分鐘不讀取。只有伺服器邊做邊送的有自己的時限:轉檔的影片 60 秒(§9.9)、ZIP 10 分鐘(§9.10)。
   - 啟動時把可開啟的檔案數提高到系統允許的上限(Unix;常見的預設只有 1024,而每條連線都算一個)。
-- **單一請求的上限**:少數幾個請求不可讓其他人等。搜尋與分面最多 20 個標籤條件,要找的檔名最多 100 字(超過回 400);批次貼標最多 2000 個項目、50 個變更(套用與移除合計),重複的條件與變更不計,超過回 400。路徑超過 32767 個 UTF-16 單位(Windows 的上限,其他系統更短)一律「找不到」。名稱(欄位、值、別名、群組)最多 200 字、帳號 64 字、Email 254 字;找值的關鍵字比名稱的上限長時,直接沒有結果。請求本體最多 1 MiB(批次貼標 2 MiB,路徑可能很長;`/api/auth/*` 16 KiB、首次設定 64 KiB,因為不必登入就能送)。
+- **單一請求的上限**:少數幾個請求不可讓其他人等。搜尋與分面最多 20 個標籤條件,要找的檔名最多 100 字(超過回 400);批次貼標最多 2000 個項目、50 個變更(套用與移除合計),重複的條件與變更不計,超過回 400。路徑超過 32767 個 UTF-16 單位(Windows 的上限,其他系統更短)一律「找不到」。名稱(欄位、值、別名、群組)最多 200 字、帳號 64 字、Email 254 字;找值的關鍵字比名稱的上限長時,直接沒有結果。請求本體最多 1 MiB(批次貼標與 ZIP 下載 2 MiB,路徑可能很長;`/api/auth/*` 16 KiB、首次設定 64 KiB,因為不必登入就能送)。
 - **不回應的磁碟**(`disk.rs`,NAS 也適用,見 §2.2):網路磁碟斷線時,對它的檔案操作可能一直不返回,也無法中止。每個儲存空間(以根目錄區分)各有 16 個名額,名額留到操作真正返回為止,所以一個卡住的磁碟不會用掉別人的;全部合計最多 256 個,許多儲存空間在同一個斷線的掛載上時,資料庫與登入仍有執行緒可用。操作超過 30 秒沒有進展,就視為磁碟沒有回應:等著它的請求與之後的請求立刻回 503,不再占用瀏覽器的連線;那個操作返回後自動恢復,不必重新啟動。30 秒足以讓休眠的硬碟轉起來;要看很多次磁碟的工作(列大資料夾、批次貼標、讀大檔)每得到一次回應就重新起算,可以做很久;讀完之後的計算不算磁碟沒有回應。關閉檔案也可能卡住(FUSE 掛載),所以離開操作之後還開著的檔案(傳送中的內容、交給外部程式的)關閉時也算是對該磁碟的一次操作(`disk::Held`),不會卡住伺服器的執行緒;啟動外部程式也在另外的執行緒,有時間上限。權限仍在這之前檢查,沒有權限的人看不出磁碟是否卡住。到期的排程掃描在自己的執行緒才碰磁碟,不會擋住備份與其他清理工作。限制:本機磁碟上已經開始傳送的檔案內容不在此列(打包中的 ZIP 也不占用名額,但存取卡住時同樣視為磁碟沒有回應並中斷,NAS 也是,§9.10);FUSE 掛載(rclone、sshfs、mergerfs 等)沒有回應、而伺服器還開著其中的檔案時(例如有人暫停播放那裡的影片),新啟動的外部程式會卡住,因為它開始前要先關閉繼承來的檔案:這段期間其他儲存空間也沒有新的影片 / PDF 縮圖與轉檔,其他功能照常;至少 16 個儲存空間同時卡住、用完合計的名額時,其他儲存空間的檔案仍要等;只用 `umount -l` 換掉掛載時,舊的操作永遠不會返回,必須重新啟動伺服器;`umount -f` 則會結束它們。
 - 失敗計數、鎖定與限流狀態存於記憶體,重新啟動即歸零;鎖定與失敗的登入寫入 §7.5 稽核紀錄。
 
@@ -1420,8 +1423,8 @@ DELETE /api/auth/passkeys/:id           移除，並登出其他裝置
 
 ```
 GET    /api/storages            列出所有儲存來源
-POST   /api/storages            新增儲存來源
-PUT    /api/storages/:id        修改儲存來源
+POST   /api/storages            新增儲存來源（需系統層 `manage`）
+PUT    /api/storages/:id        修改儲存來源（需該儲存空間的 `manage`;見 §8.10）
 DELETE /api/storages/:id        刪除儲存來源（需該儲存空間的 `admin`）
 POST   /api/storages/:id/scan   觸發掃描
 GET    /api/storages/:id/status 查詢掃描進度（已處理數 / 階段 / 讀不到的地方數）
@@ -1512,6 +1515,7 @@ POST   /api/users                               新增使用者（Admin）
 PUT    /api/users/:id                           修改使用者（Admin;見 §8.9）
 DELETE /api/users/:id                           刪除使用者（Admin）
 
+# 群組:都需要系統管理員
 GET    /api/groups                              列出群組
 POST   /api/groups                              新增群組
 DELETE /api/groups/:id                          刪除群組
@@ -1520,11 +1524,11 @@ POST   /api/groups/:id/members                  加入成員    body: { user_id 
 DELETE /api/groups/:id/members/:user_id         移除成員
 
 # 通用授權（principal = user | group;resource = system | storage | file）
-GET    /api/permissions                         列出權限規則
+GET    /api/permissions?resource_type=&resource_id=   列出權限規則（系統管理員;兩個參數皆可省略）
 POST   /api/permissions                         新增權限規則
 DELETE /api/permissions/:id                     刪除權限
-GET    /api/storages/:id/permissions            列出某儲存來源的權限
-GET    /api/permissions/effective?user_id=&resource_type=&resource_id=   某使用者的有效權限（§6.3）
+GET    /api/storages/:id/permissions            列出某儲存來源的權限（需該儲存空間的 `admin`）
+GET    /api/permissions/effective?user_id=&resource_type=&resource_id=   某使用者的有效權限（系統管理員;§6.3）
 
 GET    /api/audit                               稽核紀錄（系統管理員;§8.11）
 ```
@@ -1542,13 +1546,13 @@ GET    /api/storages/:id/{preview,raw,text,archive,thumbnail}?path=
                                           依路徑預覽(不需 files 列);資料夾縮圖取封面,沒有封面或呼叫者看不到它時,取第一張他看得到的圖,其次 PDF,再其次影片(§9.8)
 GET    /api/files/:id/text                文字預覽(前 TEXT_PREVIEW_CAP 位元組,JSON;自動判斷 UTF-8 / UTF-16 / Big5 / GBK / Shift_JIS 等編碼;UTF-8 檔案夾雜少數壞位元組時仍視為 UTF-8,壞的位置顯示 �)
 GET    /api/storages/:id/missing?count=1  只回傳遺失項目數(介面徽章用)
-PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(皆會登出該使用者;兩種重設也移除其 Passkey)
+PUT    /api/users/:id                     啟用 / 停用、重設密碼、`reset_2fa` 移除遺失的兩步驟驗證(除了啟用,皆會登出該使用者;兩種重設也移除其 Passkey)
 POST   /api/users/:id/passkey-code        發出一次性代碼(§6.5)→ 201 {code};body 為上述 `for: "code"` 的簽章;雙方都須是啟用中的系統管理員
 GET    /api/admin-passkey                 { state: `off`、`new` 或 `on`, admins: 啟用中的系統管理員與其 Passkey }(系統管理員)
 POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入(§6.5)→ 204;body 為上述 `for: "turnon"` 的簽章(系統管理員)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
 POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
-GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
+GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_needs_2fa(有 admin 權限,但因 `REQUIRE_ADMIN_2FA` 要先啟用 2FA 才生效)、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)
 GET    /api/permissions/effective?user_id=&resource_type=file&storage_id=&path=
@@ -1576,13 +1580,13 @@ POST   /api/tag-rules/:id/apply           套用到現有項目 → {count}
 ### 8.10 儲存空間、掃描與遺失項目(v0.6 後續)
 
 ```
-POST   /api/storages                      新增;`type` 為 `local`(預設)時 root_path 必須是伺服器上既有的絕對路徑資料夾,為 `smb` 時改帶 smb {host, port, share, folder?, username, domain?} 與 password,連得上才會新增;可帶 scan 設定
-PUT    /api/storages/:id                  部分更新 name / root_path(限 local)/ smb、password(限 smb)/ scan;host、port、username、domain 有變就必須附 password。類型不能改。smb 只出現在列表,且只給系統層級的 manage;password 一律不傳回
+POST   /api/storages                      新增(需系統層 `manage`);`type` 為 `local`(預設)時 root_path 必須是伺服器上既有的絕對路徑資料夾,為 `smb` 時改帶 smb {host, port, share, folder?, username, domain?} 與 password,連得上才會新增;可帶 scan 設定
+PUT    /api/storages/:id                  部分更新 name / root_path(限 local)/ smb、password(限 smb)/ scan;需該儲存空間的 `manage`;更改 root_path 或 smb 設定另需系統層 `manage`(§6.4),掃描進行中時回 409;host、port、username、domain 有變就必須附 password。類型不能改。smb 只出現在列表,且只給系統層級的 manage;password 一律不傳回
 DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permissions}(不刪)
 POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
 GET    /api/storages/:id/missing          {total, can_manage, items:[{file, tags, permissions, only_below, candidate}]},依序為本身帶有權限規則、本身或其下帶有標籤 / 封面 / 權限、其餘
 POST   /api/storages/:id/missing/forget   {ids?, all_unused?, below?, dry_run?}:清除遺失紀錄(標籤一併刪除);`all_unused` 不會刪除底下仍帶有資料的資料夾;`below` 連同 `ids` 中資料夾底下的遺失紀錄;`dry_run` 只回傳會清除幾筆
-POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,回應前先到磁碟確認它們在不在(不等掃描),之後自動重掃
+POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,回應前先到磁碟確認它們在不在(不等掃描),之後自動重掃(新位置經由符號連結到達,或已有掃描在進行時除外,§3.4)
 PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料夾封面
 ```
 
@@ -1632,7 +1636,7 @@ POST   /api/database/move      開始搬移     {password?, database};只能用 
 
 本系統提供瀏覽器內**直接檢視**檔案的能力,使用者不必先下載即可預覽常見格式(照片、文字、聲音、影片、PDF、zip 的目錄)。預覽完全**沿用既有機制**,不另建一套取檔路徑:
 
-- 取得位元組仍走 §2.3 的下載模型——本地 Provider 由 Server **代理串流**,雲端 Provider(預留)以 `link()` 回傳 **302** 直連。
+- 取得位元組仍走 §2.3 的下載模型——本地磁碟與 NAS(`smb`)由 Server **代理串流**,雲端 Provider(預留)以 `link()` 回傳 **302** 直連。
 - 進入任何預覽前,先過 §6.3 的 `read` 權限檢查,並經 §7.3 的路徑穿越防護;**預覽不放寬任何授權**。
 - 縮圖(§9.8)是「列表小圖」,預覽是「完整檢視」,兩者分工。
 
@@ -1682,12 +1686,12 @@ POST   /api/database/move      開始搬移     {password?, database};只能用 
 
 影片與音訊**必須支援 HTTP Range**(`206 Partial Content`)以提供 seek 與邊載邊播:
 
-- **本地 Provider**:Server 解析請求的 `Range` 標頭,回應 `Content-Range` 與 `Accept-Ranges: bytes`,並只讀取所需區段,不把整檔載入記憶體。只支援單一區段;格式不對或要求多個區段的 `Range` 予以忽略(RFC 9110)。
+- **本地磁碟與 NAS**:Server 解析請求的 `Range` 標頭,回應 `Content-Range` 與 `Accept-Ranges: bytes`,並只讀取所需區段,不把整檔載入記憶體。只支援單一區段;格式不對或要求多個區段的 `Range` 予以忽略(RFC 9110)。
 - **快取**:原始檔回應帶強 `ETag`(大小 + 修改時間)與 `Cache-Control: private, no-cache`,瀏覽器每次都會詢問,換過的檔案立即更新:`If-None-Match` 相符回 304(並重送安全標頭,因為 304 的標頭會取代瀏覽器保存的);`If-Range` 不相符時忽略 `Range`、送出整個檔案,避免把兩個版本接在一起。
 - **雲端 Provider**(未實作):以 302 交由物件儲存自身的 Range 支援處理,或回傳預簽名 URL。
 - **文字預覽**:以位元組上限截斷,`text` 端點回傳 `truncated = true`,讓前端提示「僅顯示開頭部分」。
 
-本地 Provider 的 `open()`(§2.2)回傳可 seek 的檔案,由 HTTP 層處理 Range;遠端來源的對應方式留待 M9。
+`open()`(§2.2)回傳可 seek 的內容(本機檔案,或 NAS 的 `Remote`),由 HTTP 層處理 Range;NAS 的內容由 Server 逐段讀取(每段最多 256 KiB)後送出。
 
 ### 9.5 安全
 
@@ -1827,14 +1831,14 @@ GET /api/zip/:id                              上面取得的網址:邊打包邊
 把「可執行」當成 §9 預覽的一種延伸型別,**低成本且自然**:
 
 - **偵測進入點**:資料夾內有 `index.html`(或可辨識的 RPG Maker MV/MZ 結構)→ 標為 `playable`,在 UI 提供「遊玩」。
-- **沙箱執行**:於 **`<iframe sandbox>` + 獨立 origin + 嚴格 CSP** 中載入該遊戲(直接複用 §9.5 的未信任內容隔離)。遊戲是任意 JS,**絕不可觸及 app 的 cookie / token**——這正呼應 §6.4 把 token 放 httpOnly cookie、與 app 分 origin 的設計。
+- **沙箱執行**:於 **`<iframe sandbox>` + 獨立 origin + 嚴格 CSP** 中載入該遊戲(直接複用 §9.5 的未信任內容隔離)。遊戲是任意 JS,**絕不可觸及 app 的 cookie / token**——這正呼應 §6.4 把 token 放 httpOnly cookie 的設計;獨立 origin 目前沒有(現有預覽由同一個 origin 送出,PDF 以外靠 CSP `sandbox` 隔離),要做時須另外加上。
 - **可選模擬器**:對復古內容整合 js-dos / EmulatorJS 作為額外 `playable` 子型別,同樣純用戶端、沙箱化。
 - **沿用既有取檔**:遊戲資產經 §9.6 的 `raw` / 既有靜態服務供應,權限走 §6.3,路徑走 §7.3。
 
 ### A.4 不建議納入範圍
 
 - **用戶端執行任意原生 `.exe`**(Unreal 原生、Unity 原生 build、RPG Maker VX Ace 等):瀏覽器**做不到**。
-- **伺服器端串流任意二進位**:雖能跑任何遊戲,但需 **每個並發工作階段一台 GPU 主機 / 容器**、即時 WebRTC + 硬體編碼 + 輸入注入 + 工作階段調度,成本高;更嚴重的是**在伺服器執行使用者提供的可執行檔 = 等同自建惡意程式沙箱**,隔離(VM / 容器、零網路外連、資源上限、用後即焚)是巨大攻擊面;另有 DRM / 反作弊 / 授權與散布的法律問題。**與本專案「本地優先、輕量、可自部署、單一 SQLite」的定位相衝突,不建議。**
+- **伺服器端串流任意二進位**:雖能跑任何遊戲,但需 **每個並發工作階段一台 GPU 主機 / 容器**、即時 WebRTC + 硬體編碼 + 輸入注入 + 工作階段調度,成本高;更嚴重的是**在伺服器執行使用者提供的可執行檔 = 等同自建惡意程式沙箱**,隔離(VM / 容器、零網路外連、資源上限、用後即焚)是巨大攻擊面;另有 DRM / 反作弊 / 授權與散布的法律問題。**與本專案「本地優先、輕量、可自部署」的定位相衝突,不建議。**
 - 若未來確有需求,較合理的折衷是**從使用者自己的 PC 串流**的獨立可選元件(類似 Moonlight/Sunshine、Parsec):計算與二進位都在使用者端,避免 GPU 農場與「執行他人上傳檔案」的風險——但仍是一套完整即時串流堆疊,屬本系統範圍外。
 
 ### A.5 小結
