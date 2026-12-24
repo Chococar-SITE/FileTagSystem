@@ -327,9 +327,7 @@ pub async fn set_thumbnail(
     let fi = state
         .stat_for(&p, sid, &req.thumbnail_path, Action::Read)
         .await?;
-    if !super::preview::can_be_cover(&fi) {
-        return Err(Error::invalid("the cover must be a picture, a PDF or a video").into());
-    }
+    super::preview::check_cover(&state, sid, &fi).await?;
     let uid = p.user_id;
     state
         .db

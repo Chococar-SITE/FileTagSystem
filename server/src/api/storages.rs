@@ -598,9 +598,7 @@ pub async fn set_cover(
         return Err(Error::invalid("covers are set on folders").into());
     }
     if let Some(img) = &image {
-        if !super::preview::can_be_cover(img) {
-            return Err(Error::invalid("the cover must be a picture, a PDF or a video").into());
-        }
+        super::preview::check_cover(&state, sid, img).await?;
     }
     let uid = p.user_id;
     state

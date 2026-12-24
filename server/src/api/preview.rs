@@ -1002,8 +1002,20 @@ fn thumb_rank(path: &str) -> Option<u8> {
     }
 }
 
-pub fn can_be_cover(fi: &FileInfo) -> bool {
-    !fi.is_dir && matches!(kind_for(&fi.path).kind, "image" | "pdf" | "video")
+/// Refuses what there is no picture of. As in [`thumb_for`], other programs
+/// draw only files on this machine: on a NAS, only pictures can be covers.
+pub async fn check_cover(state: &AppState, sid: i64, fi: &FileInfo) -> ApiResult<()> {
+    let why = match kind_for(&fi.path).kind {
+        "image" if !fi.is_dir => return Ok(()),
+        "pdf" | "video" if !fi.is_dir => {
+            if matches!(state.place(sid).await?.0, Place::Local(_)) {
+                return Ok(());
+            }
+            "on a NAS the cover must be a picture"
+        }
+        _ => "the cover must be a picture, a PDF or a video",
+    };
+    Err(Error::invalid(why).into())
 }
 
 fn thumb_response(etag: String, data: Vec<u8>) -> Response {
