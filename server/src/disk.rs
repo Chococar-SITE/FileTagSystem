@@ -6,9 +6,12 @@ use crate::error::{Error, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
@@ -27,12 +30,18 @@ const ALL_PLACES: usize = 256;
 const PICTURES: usize = 4;
 const ALL_PICTURES_MIB: usize = 400;
 
+/// Programs at a time that make thumbnails of files on one disk, and on all
+/// together, with those that hang.
+const PROGRAMS: usize = 2;
+const ALL_PROGRAMS: usize = 32;
+
 /// The disks in use, by the root folder of the storage: one that is moved
 /// elsewhere does not wait for its old place.
 pub struct Disks {
     patience: Duration,
     places: Arc<Semaphore>,
     pictures: Arc<Semaphore>,
+    programs: Arc<Semaphore>,
     by_root: Mutex<HashMap<String, Arc<Disk>>>,
 }
 
@@ -41,6 +50,9 @@ pub struct Disk {
     patience: Duration,
     places: Share,
     pictures: Share,
+    programs: Share,
+    /// How many of them hang.
+    hanging: AtomicUsize,
     running: Mutex<Vec<Call>>,
 }
 
@@ -57,8 +69,8 @@ pub type Taken = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 type Call = Arc<Mutex<Option<Instant>>>;
 
 thread_local! {
-    /// The call this thread is busy with.
-    static CALL: RefCell<Option<Call>> = const { RefCell::new(None) };
+    /// The call this thread is busy with, and its disk.
+    static CALL: RefCell<Option<(Arc<Disk>, Call)>> = const { RefCell::new(None) };
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -67,7 +79,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn note(at: Option<Instant>) {
     CALL.with_borrow(|call| {
-        if let Some(call) = call {
+        if let Some((_, call)) = call {
             *lock(call) = at;
         }
     });
@@ -93,6 +105,64 @@ pub fn finished() {
     note(None);
 }
 
+/// A file, or what reads from one. It may outlive the call that opened it: then
+/// closing it is one more call, as that may hang, too.
+pub struct Held<T: Send + 'static> {
+    /// Taken only when it is given up.
+    value: Option<T>,
+    disk: Option<Arc<Disk>>,
+}
+
+/// Keeps `value`, of the disk that this thread is busy with.
+pub fn hold<T: Send + 'static>(value: T) -> Held<T> {
+    let disk = CALL.with_borrow(|call| Some(call.as_ref()?.0.clone()));
+    let value = Some(value);
+    Held { value, disk }
+}
+
+impl<T: Send + 'static> Held<T> {
+    pub fn map<U: Send + 'static>(mut self, f: impl FnOnce(T) -> U) -> Held<U> {
+        Held {
+            value: self.value.take().map(f),
+            disk: self.disk.take(),
+        }
+    }
+}
+
+impl<T: Send + 'static> Deref for Held<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("there until the end")
+    }
+}
+
+impl<T: Send + 'static> DerefMut for Held<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("there until the end")
+    }
+}
+
+impl<T: Send + 'static> Drop for Held<T> {
+    fn drop(&mut self) {
+        if CALL.with_borrow(Option::is_some) {
+            return; // The file is closed here.
+        }
+        let (value, disk) = (self.value.take(), self.disk.take());
+        let (Some(value), Some(disk), Ok(runtime)) = (value, disk, Handle::try_current()) else {
+            return;
+        };
+        runtime.spawn(async move {
+            // However long that takes: giving up would close it here.
+            let place = disk.places.take(1).await;
+            spawn_blocking(move || {
+                let _running = Running::start(disk, Call::default(), place.ok());
+                answers();
+                drop(value);
+            });
+        });
+    }
+}
+
 impl Share {
     fn new(own: usize, all: &Arc<Semaphore>) -> Self {
         Share {
@@ -116,6 +186,7 @@ impl Disks {
             patience,
             places: Arc::new(Semaphore::new(ALL_PLACES)),
             pictures: Arc::new(Semaphore::new(ALL_PICTURES_MIB)),
+            programs: Arc::new(Semaphore::new(ALL_PROGRAMS)),
             by_root: Mutex::default(),
         }
     }
@@ -127,6 +198,8 @@ impl Disks {
                 patience: self.patience,
                 places: Share::new(PLACES, &self.places),
                 pictures: Share::new(PICTURES, &self.pictures),
+                programs: Share::new(PROGRAMS, &self.programs),
+                hanging: AtomicUsize::new(0),
                 running: Mutex::default(),
             })
         };
@@ -182,6 +255,20 @@ impl Disk {
             .await?
     }
 
+    /// Leave to have one more program make a thumbnail of a file on this disk.
+    /// Fails at once if all of them hang.
+    pub async fn program(self: &Arc<Self>) -> Result<Program> {
+        if self.hanging.load(SeqCst) >= PROGRAMS {
+            return Err(Error::NotAnswering);
+        }
+        let place = self.wait(self.programs.take(1), || self.silence()).await?;
+        Ok(Program {
+            _place: place?,
+            hangs: AtomicBool::new(false),
+            disk: self.clone(),
+        })
+    }
+
     /// Waits for `done`, which takes this disk, unless a call hangs there, by
     /// its `silence`: then it fails at once, until that call returns.
     async fn wait<T>(
@@ -209,6 +296,31 @@ impl Disk {
     }
 }
 
+/// The place of a program, until that is gone.
+pub struct Program {
+    disk: Arc<Disk>,
+    hangs: AtomicBool,
+    _place: Taken,
+}
+
+impl Program {
+    /// It does not end when it is told to. That may be the fault of another
+    /// disk (see `transcode::picture`), so calls to this one go on.
+    pub fn hangs(&self) {
+        if !self.hangs.swap(true, SeqCst) {
+            self.disk.hanging.fetch_add(1, SeqCst);
+        }
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        if *self.hangs.get_mut() {
+            self.disk.hanging.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
 /// For how long a call has got nowhere.
 fn silence(call: &Call) -> Duration {
     lock(call).map_or(Duration::ZERO, |at| at.elapsed())
@@ -224,7 +336,7 @@ struct Running {
 impl Running {
     fn start(disk: Arc<Disk>, call: Call, place: Option<Taken>) -> Self {
         lock(&disk.running).push(call.clone());
-        CALL.set(Some(call.clone()));
+        CALL.set(Some((disk.clone(), call.clone())));
         Running {
             disk,
             call,
@@ -291,6 +403,45 @@ mod tests {
         taken.pop();
         let next = timeout(MOMENT, disks.at("9").picture(50 << 20)).await;
         assert!(next.is_ok());
+    }
+
+    /// A file that cannot be closed holds up nobody but its own disk.
+    #[tokio::test]
+    async fn closing_may_hang() {
+        struct Hangs(std::sync::mpsc::Receiver<()>);
+        impl Drop for Hangs {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+        let disk = Disks::new(MOMENT).at("");
+        let (release, dead) = channel();
+        let file = disk.run(move || Ok(hold(Hangs(dead)))).await.unwrap();
+        // By itself, this thread would wait here for good.
+        drop(file.map(|file| (file, "and what reads it")));
+        sleep(2 * MOMENT).await;
+        let other = disk.run(|| Ok(())).await;
+        assert!(matches!(other, Err(Error::NotAnswering)));
+        drop(release);
+        sleep(MOMENT).await;
+        assert!(disk.run(|| Ok(())).await.is_ok());
+    }
+
+    /// Nobody waits for programs that hang, but the disk may be used.
+    #[tokio::test]
+    async fn programs_may_hang() {
+        let disk = Disks::new(PATIENCE).at("");
+        let (first, second) = (disk.program().await, disk.program().await);
+        let waits = timeout(MOMENT / 5, disk.program()).await;
+        assert!(waits.is_err());
+        for program in [&first, &second] {
+            program.as_ref().ok().unwrap().hangs();
+        }
+        let next = timeout(MOMENT, disk.program()).await.unwrap();
+        assert!(matches!(next, Err(Error::NotAnswering)));
+        assert!(disk.run(|| Ok(())).await.is_ok());
+        drop(first);
+        assert!(disk.program().await.is_ok());
     }
 
     /// Long computing is no silence of the disk.

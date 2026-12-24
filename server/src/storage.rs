@@ -5,7 +5,7 @@
 pub mod smb;
 
 use crate::crypto::KeyRing;
-use crate::disk::answers;
+use crate::disk::{answers, hold, Held};
 use crate::error::{Error, Result};
 use filetag_shared::paths::{file_name, natural_cmp, normalize_dir};
 use std::cell::RefCell;
@@ -119,7 +119,7 @@ pub trait Provider: Send + Sync {
 
 /// An opened file.
 pub enum Content {
-    Local(File),
+    Local(Held<File>),
     Remote(Box<dyn Remote>),
 }
 
@@ -830,7 +830,7 @@ impl Provider for LocalProvider {
 
     fn open(&self, rel: &str) -> Result<(Content, FileInfo)> {
         let (file, fi) = Self::retry(|| self.try_open(rel))?;
-        Ok((Content::Local(file), fi))
+        Ok((Content::Local(hold(file)), fi))
     }
 
     fn link(&self, rel: &str) -> Result<Option<String>> {

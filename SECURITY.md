@@ -52,10 +52,15 @@ This project is in early development; only the latest `main` is supported.
   `recover-admin` 加上網站的網址,或系統管理員只能用 Passkey 登入時,會印出**一次性代碼**。30 分鐘內拿到它的人就能接管那個管理員帳號,請不要留在螢幕或紀錄檔裡,並先確認網址是您的網站再開啟連結。它只能用一次,伺服器只保存雜湊;使用後,該帳號其他的 Passkey 全部移除,所有裝置都會登出。
   管理員也能在「管理 → 使用者」為另一位管理員發出代碼,每次都要用自己的 Passkey 確認:只在當面或以電話確認是本人時才交給他。為自己發出的代碼只新增 Passkey。登出其他裝置或移除 Passkey 時,該帳號發出的代碼也一併失效。
 
-## Video Conversion · 影片轉檔
+## Thumbnails and Video Conversion · 縮圖與影片轉檔
 
-If ffmpeg is installed, the server runs it on the videos in your library for people with the "影片轉檔" right. It is given the opened file, only plain container formats, no network protocols and none of our secrets, but it runs as the server's user and parses untrusted files: **keep ffmpeg up to date**, or set `TRANSCODE=off`. The Docker image contains Debian's ffmpeg and the libraries it needs: their security updates only reach you with a newer image, so pull (or rebuild) it regularly.
-安裝了 ffmpeg 時,伺服器會為有「影片轉檔」權限的人以它處理檔案庫裡的影片。它只會拿到已開啟的檔案、只接受一般容器格式、不能使用網路協定,也看不到我們的密鑰;但它以伺服器的身分執行並解析不可信的檔案,**請保持 ffmpeg 更新**,不需要時設 `TRANSCODE=off`。Docker 映像內含 Debian 的 ffmpeg 與它需要的函式庫,安全性更新只隨新的映像而來,請定期更新(或重新建置)映像。
+If ffmpeg is installed, the server runs it on the videos in your library: for thumbnails, for everybody who may read them, and to convert them, for people with the "影片轉檔" right. It is given the opened file (on Windows, its path), only plain container formats, no network protocols and none of our secrets, but it runs as the server's user and parses untrusted files: **keep ffmpeg up to date**. `TRANSCODE=off` only turns off the conversion; to do without ffmpeg altogether, set `FFMPEG` to a program that does not exist, or use the small Docker image. The Docker image contains Debian's ffmpeg and the libraries it needs: their security updates only reach you with a newer image, so pull (or rebuild) it regularly.
+
+The first page of a PDF is drawn for its thumbnail, also for everybody who may read the file, and without ffmpeg: by a second process of the server itself, with limits on memory and time but the same user. No setting turns that off.
+
+安裝了 ffmpeg 時,伺服器會以它處理檔案庫裡的影片:為所有能讀取的人產生縮圖,並為有「影片轉檔」權限的人轉檔。它只會拿到已開啟的檔案(Windows 上是路徑)、只接受一般容器格式、不能使用網路協定,也看不到我們的密鑰;但它以伺服器的身分執行並解析不可信的檔案,**請保持 ffmpeg 更新**。`TRANSCODE=off` 只關閉轉檔;完全不要使用 ffmpeg 時,把 `FFMPEG` 設成不存在的程式,或使用小的 Docker 映像。Docker 映像內含 Debian 的 ffmpeg 與它需要的函式庫,安全性更新只隨新的映像而來,請定期更新(或重新建置)映像。
+
+PDF 的縮圖是它的第一頁,同樣為所有能讀取的人產生,不需要 ffmpeg:由伺服器自己的另一個程序來畫,有記憶體與時間上限,但以相同的使用者身分執行。沒有設定可以關閉。
 
 ## Scope Highlights · 設計中的防護重點
 

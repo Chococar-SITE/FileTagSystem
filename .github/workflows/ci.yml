@@ -98,6 +98,13 @@ jobs:
       - run: cargo test --workspace
         env:
           FFMPEG_REQUIRED: "1"
+      # Only root may mount a file system.
+      - name: Test with a dead mount
+        run: |
+          set -euo pipefail
+          test=$(cargo test -p filetag-server --test dead_mount --no-run --message-format=json |
+            jq -r 'select(.target.name == "dead_mount").executable | values')
+          sudo FUSE_REQUIRED=1 "$test"
 
   # The server's tests once more, with the data in PostgreSQL (§2.4): in 18,
   # which docker-compose.yml suggests and which is the first that TLS works

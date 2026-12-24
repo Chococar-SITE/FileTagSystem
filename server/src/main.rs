@@ -8,6 +8,7 @@ use filetag_server::crypto::{self, KeyRing};
 use filetag_server::database::{self, Place};
 use filetag_server::db::{self, Db};
 use filetag_server::error::{Error, Result};
+use filetag_server::pdf;
 use filetag_server::serve::Limits;
 use filetag_server::storage::PrivatePaths;
 use socket2::{SockRef, TcpKeepalive};
@@ -15,6 +16,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+
+#[cfg(not(all(target_env = "musl", target_arch = "x86_64")))]
+use std::alloc::System as Allocator;
+/// Why: see `Cargo.toml`.
+#[cfg(all(target_env = "musl", target_arch = "x86_64"))]
+use tikv_jemallocator::Jemalloc as Allocator;
+
+#[global_allocator]
+static ALLOCATOR: pdf::Capped<Allocator> = pdf::Capped(Allocator);
 
 const USAGE: &str = "\
 filetag-server                         start the server (settings: see .env.example)
@@ -32,6 +42,10 @@ filetag-server export-database <file>  write everything to a new SQLite file
 filetag-server --version";
 
 fn main() {
+    // First, before our secrets are read: what it draws comes from anywhere.
+    if std::env::args().nth(1).as_deref() == Some(pdf::COMMAND) {
+        return pdf::draw();
+    }
     filetag_server::config::load_env_file();
     // `filetag-server healthcheck`: the container HEALTHCHECK (the image has
     // no shell or curl), so it must not start the server or touch the DB.
@@ -321,7 +335,8 @@ fn raise_open_files() {
 }
 
 async fn run() -> Result<()> {
-    let cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
+    let mut cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
+    cfg.itself = std::env::current_exe().ok();
     for (name, o) in [("GITHUB", &cfg.github), ("GOOGLE", &cfg.google)] {
         let set = [&o.client_id, &o.client_secret, &o.redirect_url].map(|v| !v.is_empty());
         if set[0] != set[1] || (set[0] && !set[2]) {

@@ -8,21 +8,23 @@
 //! only the container formats listed here. Our secrets are not passed on.
 
 use crate::config::{Config, Transcode, SECRETS};
+use crate::disk::{Held, Program};
 use crate::error::{Error, Result};
+use crate::thumbnail::MAX_PIXELS;
 use axum::body::{Body, Bytes};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::time::{timeout, timeout_at, Instant};
 
 /// Plain containers only: nothing that refers to other files.
 const FORMATS: &str = "mov,mp4,matroska,webm,avi,flv,asf,mpegts,mpeg,ogg,rm";
@@ -35,6 +37,20 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// one they are just leaving.
 const QUEUE: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
+/// Pixels on the longer side of a [`frame`]: twice those of the thumbnail made
+/// of it, which is as good as from the whole picture.
+pub const FRAME: u32 = 512;
+/// For the [`picture`] of a file, from the start of the program to its end.
+pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(10);
+/// How long a program may take to start, or to be gone when it was ended,
+/// unless it hangs.
+const DYING: Duration = Duration::from_secs(2);
+/// Bytes of memory a program may ask for to make one: the index of a video of
+/// a few hundred bytes can claim to need any amount.
+#[cfg(target_os = "linux")]
+const PICTURE_MEMORY: u64 = 1 << 30;
+/// Bytes of a [`picture`]: more than any of that size takes.
+const PICTURE_LIMIT: u64 = 4 << 20;
 /// Seconds looked ahead for sound, see [`Sound::Silence`].
 const AHEAD: f64 = 10.0;
 /// Bytes of what ffprobe writes about that. Ten seconds of a film with several
@@ -221,7 +237,7 @@ pub struct Transcoder {
 }
 
 /// The program, without our secrets, and gone when we lose interest.
-fn command(program: &Path) -> Command {
+pub(crate) fn command(program: &Path) -> Command {
     let mut c = Command::new(program);
     for k in SECRETS {
         c.env_remove(k);
@@ -233,9 +249,22 @@ fn command(program: &Path) -> Command {
     c
 }
 
-/// Starts `c`; returns what it writes, and what it complains about.
-fn run(mut c: Command) -> Result<(Child, ChildStdout, JoinHandle<String>)> {
-    let mut child = c.spawn()?;
+/// Starts `c` before `end`; returns what it writes, and what it complains about.
+/// `c` has a file open, and closing that may hang: then the thread that does it
+/// also keeps `place`.
+async fn run(
+    mut c: Command,
+    end: Instant,
+    place: impl Send + 'static,
+) -> Result<(Child, ChildStdout, JoinHandle<String>)> {
+    let started = spawn_blocking(move || {
+        let child = c.spawn();
+        drop((c, place));
+        child
+    });
+    let started = timeout_at(end, started).await;
+    let started = started.map_err(|_| Error::NotAnswering)?;
+    let mut child = started.map_err(Error::internal)??;
     let out = child.stdout.take();
     let out = out.ok_or_else(|| Error::internal("no stdout"))?;
     let err = child.stderr.take();
@@ -250,6 +279,132 @@ async fn drain(mut r: impl AsyncRead + Unpin) -> String {
     let _ = (&mut r).take(2048).read_to_end(&mut head).await;
     let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
     String::from_utf8_lossy(&head).trim().replace('\n', "; ")
+}
+
+/// The picture `c` writes before `end`, `None` if there is none. The program is
+/// gone when this returns, unless it hangs: then it keeps `place`. It gives way
+/// to others: somebody may be watching a video.
+pub(crate) async fn picture(
+    #[cfg_attr(not(windows), allow(unused_mut))] mut c: Command,
+    end: Instant,
+    place: &Arc<Program>,
+) -> Result<Option<Vec<u8>>> {
+    #[cfg(windows)]
+    c.creation_flags(0x4000); // BELOW_NORMAL_PRIORITY_CLASS
+    let now = Instant::now();
+    if now >= end {
+        return Ok(None);
+    }
+    let started = run(c, end.max(now + DYING), place.clone()).await;
+    if matches!(started, Err(Error::NotAnswering)) {
+        place.hangs();
+    }
+    let (mut child, out, complaints) = started?;
+    // Not the lowest: on a busy machine nothing would be done in time.
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        use rustix::process::*;
+        let pid = Pid::from_raw(pid);
+        let _ = setpriority_process(pid, 10);
+        #[cfg(target_os = "linux")]
+        {
+            let (current, maximum) = (Some(PICTURE_MEMORY), Some(PICTURE_MEMORY));
+            let _ = prlimit(pid, Resource::Data, Rlimit { current, maximum });
+        }
+    }
+    let mut data = Vec::new();
+    let ended = async {
+        out.take(PICTURE_LIMIT).read_to_end(&mut data).await?;
+        child.wait().await
+    };
+    let Ok(status) = timeout_at(end, ended).await else {
+        if let Ok(gone) = timeout(DYING, child.kill()).await {
+            gone?;
+            tracing::debug!("no picture in time");
+            return Ok(None);
+        }
+        // Its disk does not answer. Or another one: before a program begins, it
+        // closes what the server had open, and that hangs just the same.
+        place.hangs();
+        let place = place.clone();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            drop(place);
+        });
+        return Err(Error::NotAnswering);
+    };
+    let status = status?;
+    if status.success() && !data.is_empty() {
+        return Ok(Some(data));
+    }
+    if was_stopped(status) {
+        return Err(Error::internal("the program was stopped"));
+    }
+    tracing::debug!("no picture: {}", complaints.await.unwrap_or_default());
+    Ok(None)
+}
+
+/// Did somebody else end the program, with everything on this machine or for
+/// want of memory? That says nothing about the file.
+fn was_stopped(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        use rustix::process::Signal;
+        return [Signal::INT, Signal::TERM, Signal::KILL]
+            .map(Signal::as_raw)
+            .contains(&signal);
+    }
+    // ffmpeg notices the first two, and ends by itself.
+    status.code() == Some(255)
+}
+
+/// A picture of the video `file`, for its thumbnail (§9.8). `path` as in
+/// [`Transcoder::start`]; `place` is for the program.
+///
+/// Films begin in the dark, and with somebody's logo: it is one from after the
+/// first minute, or a few seconds into shorter videos, which often fade in. Of
+/// three there that do not build on others, ffmpeg chooses the one most like
+/// the rest, which a black one is not. A short video may have a single one like
+/// that, at its start: then some seconds are decoded, which costs more. What is
+/// too short or too large for that is looked at from the beginning.
+pub async fn frame(
+    ffmpeg: &Path,
+    mut file: Held<File>,
+    path: &Path,
+    place: Arc<Program>,
+) -> Result<Vec<u8>> {
+    let end = Instant::now() + PICTURE_TIME;
+    for (start, skip, choose) in [
+        ("60", "nokey", ",thumbnail=3"),
+        ("3", "nokey", ",thumbnail=3"),
+        ("3", "noref", ""),
+        ("0", "nokey", ",thumbnail=10"),
+    ] {
+        let mut c = command(ffmpeg);
+        c.args(["-nostdin", "-v", "error"])
+            .args(["-threads", "1", "-filter_threads", "1"])
+            .args(["-protocol_whitelist", "file", "-format_whitelist", FORMATS])
+            .args(["-max_pixels", &MAX_PIXELS.to_string()])
+            .args(["-discard:V", skip, "-skip_frame", skip, "-ss", start])
+            .args(["-i", &input(path), "-map", "0:V:0", "-vf"])
+            .arg(format!(
+                "scale=w='if(gt(dar,1),{FRAME},ceil({FRAME}*dar))'\
+                 :h='if(gt(dar,1),ceil({FRAME}/dar),{FRAME})'{choose}"
+            ))
+            .args(["-frames:v", "1", "-c:v", "bmp"])
+            .args(["-f", "image2pipe", "pipe:1"])
+            .stdin(stdin_of(&mut file)?);
+        // The last one takes little, and always gets its turn.
+        let end = if start == "0" {
+            end
+        } else {
+            end - Duration::from_secs(3)
+        };
+        if let Some(frame) = picture(c, end, &place).await? {
+            return Ok(frame);
+        }
+    }
+    Err(Error::invalid("the video has no picture"))
 }
 
 impl Transcoder {
@@ -318,7 +473,7 @@ impl Transcoder {
     /// browsers and proxies, so that is not waited for.
     pub async fn start(
         &self,
-        file: File,
+        file: Held<File>,
         path: PathBuf,
         start: f64,
         player: (i64, String),
@@ -340,7 +495,7 @@ impl Transcoder {
 
     async fn convert(
         &self,
-        mut file: File,
+        mut file: Held<File>,
         path: PathBuf,
         start: f64,
         replaced: Arc<Notify>,
@@ -359,7 +514,7 @@ impl Transcoder {
         let mut c = command(&self.ffmpeg);
         c.args(self.arguments(video, sound, start, &input(&path)))
             .stdin(stdin_of(&mut file)?);
-        let (mut child, mut out, complaints) = run(c)?;
+        let (mut child, mut out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
 
         // Wait for the first bytes: until then a failure can still be told.
         let first = timeout(PATIENCE, chunk(&mut out)).await;
@@ -408,7 +563,7 @@ impl Transcoder {
             .args(["-read_intervals", &format!("+{start:.3}%+{AHEAD}")])
             .args(["-i", &input(path)])
             .stdin(stdin_of(file)?);
-        let (mut child, out, complaints) = run(c)?;
+        let (mut child, out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
         let mut json = Vec::new();
         let ended = async {
             out.take(PROBE_LIMIT).read_to_end(&mut json).await?;

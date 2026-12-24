@@ -733,6 +733,58 @@ fn video_converted_by_the_server() {
     );
 }
 
+/// Thumbnails of PDFs and videos; an icon where there cannot be one.
+#[test]
+fn thumbnails_of_pdfs_and_videos() {
+    let Some(server) = start_server() else { return };
+    let page = "%PDF-1.7
+        1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj
+        2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj
+        3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>> endobj
+        trailer <</Root 1 0 R>>";
+    let folder = server.library.join("作品B");
+    std::fs::write(folder.join("書.pdf"), page).unwrap();
+    std::fs::write(folder.join("壞.pdf"), "%PDF").unwrap();
+    let made = Command::new("ffmpeg")
+        .args("-v error -f lavfi -i testsrc2=s=320x180:d=2".split(' '))
+        .arg(folder.join("影片.mkv"))
+        .status();
+    let video = made.is_ok_and(|s| s.success());
+    assert!(video || skip("ffmpeg is missing"));
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let lib = serde_json::json!({"name": "lib", "root_path": server.library});
+    ui.api("POST", "/api/storages", lib);
+    ui.go("/browser");
+    // The size of the picture in a row, or its icon.
+    let shows = |name: &str, what: &str| {
+        let js = format!(
+            "(() => {{ const row = [...document.querySelectorAll('.row-item')]
+                    .find(r => r.querySelector('.name').innerText === '{name}');
+                const img = row?.querySelector('.thumb img');
+                return img ? img.naturalWidth + 'x' + img.naturalHeight
+                    : row?.querySelector('.thumb').innerText ?? ''; }})()"
+        );
+        ui.wait_text(&js, what);
+    };
+    shows("作品B", "1x1");
+    ui.click_text("button", "作品B");
+    shows("書.pdf", "192x256");
+    shows("壞.pdf", "📄");
+    if video {
+        shows("影片.mkv", "256x144");
+    }
+    ui.click_text("button", "書.pdf");
+    ui.click_text("button", "設為「作品B」的封面");
+    ui.see("已設為資料夾封面");
+    ui.go("/browser");
+    shows("作品B", "192x256");
+}
+
 /// Pages keep working when left mid-scan, and controls show the real state.
 #[test]
 fn leaving_mid_scan_filters_and_selects() {

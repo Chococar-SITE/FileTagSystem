@@ -222,6 +222,36 @@ async fn used_like_a_local_one() {
     nas.stop().await;
 }
 
+/// Other programs draw videos and PDFs, and only from this machine. As covers
+/// they would take away the picture that the folder has.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_pictures_are_covers_there() {
+    let (env, mut a, nas, id) = with_nas().await;
+    for name in ["trailer.mp4", "leaflet.pdf"] {
+        std::fs::write(format!("{}/GameA/{name}", env.root), "x").unwrap();
+    }
+    scan(&mut a, id).await;
+    let list = a.get(&format!("/api/files?storage_id={id}")).await.json();
+    let mut list = list["entries"].as_array().unwrap().iter();
+    let folder = &list.find(|i| i["path"] == "GameA/").unwrap()["id"];
+    let by_id = format!("/api/files/{folder}/thumbnail");
+    let by_path = format!("/api/storages/{id}/cover");
+    for (name, status) in [
+        ("trailer.mp4", StatusCode::BAD_REQUEST),
+        ("leaflet.pdf", StatusCode::BAD_REQUEST),
+        ("art/pic.png", StatusCode::NO_CONTENT),
+    ] {
+        let image = format!("GameA/{name}");
+        let r = a
+            .put(&by_path, json!({"folder": "GameA/", "image": image}))
+            .await;
+        assert_eq!(r.status, status, "{name}");
+        let r = a.put(&by_id, json!({"thumbnail_path": image})).await;
+        assert_eq!(r.status, status, "{name}");
+    }
+    nas.stop().await;
+}
+
 /// All of it as one archive (§9.10): right in content and time, without what
 /// one may not read, and with a word on a file that some program has locked. If
 /// the NAS goes away, be it in the last file, the download fails.
