@@ -245,15 +245,7 @@ pub fn stat_permitted(
     let ok = match &found {
         Ok(fi) => may(fi),
         Err(_) => {
-            // The last folder that is there. Below one that is not, there is
-            // nothing either, so this takes a few looks however deep `rel` is.
-            let ends: Vec<usize> = rel.match_indices('/').map(|(i, _)| i).collect();
-            let there = ends.partition_point(|&i| prov.stat(&rel[..i]).is_ok());
-            let real = there.checked_sub(1).and_then(|last| {
-                let (dir, below) = rel.split_at(ends[last] + 1);
-                let real = normalize_dir(&prov.stat(dir).ok()?.real?);
-                Some(format!("{real}{below}"))
-            });
+            let real = real_of_absent(prov, rel);
             real.is_none()
                 || may(&FileInfo {
                     path: rel.to_string(),
@@ -269,6 +261,27 @@ pub fn stat_permitted(
     } else {
         Err(Error::forbidden())
     }
+}
+
+/// [`FileInfo::real`] of the remembered item `rel`, also if it is gone.
+pub fn real_place(prov: &dyn Provider, rel: &str) -> Result<Option<String>> {
+    match prov.stat(rel) {
+        Ok(fi) => Ok(fi.real),
+        Err(Error::NotFound | Error::PathEscape) => Ok(real_of_absent(prov, rel)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where `rel`, which is not there, would be if a symlink on the way leads
+/// somewhere else.
+fn real_of_absent(prov: &dyn Provider, rel: &str) -> Option<String> {
+    // The last folder that is there. Below one that is not, there is
+    // nothing either, so this takes a few looks however deep `rel` is.
+    let ends: Vec<usize> = rel.match_indices('/').map(|(i, _)| i).collect();
+    let there = ends.partition_point(|&i| prov.stat(&rel[..i]).is_ok());
+    let (dir, below) = rel.split_at(ends[there.checked_sub(1)?] + 1);
+    let real = normalize_dir(&prov.stat(dir).ok()?.real?);
+    Some(format!("{real}{below}"))
 }
 
 /// [`Provider::open`] for someone who only `may` read certain items. What was

@@ -1160,6 +1160,168 @@ async fn links_do_not_lead_around_a_deny() {
     assert_eq!(bob.get(&url).await.status, StatusCode::OK);
 }
 
+/// Nor does a symlink lead around the restrictions of whoever hands out rights:
+/// what is refused to them where it leads, they cannot open to others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_hands_out_nothing_refused_where_it_leads() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Top/Secret", "Public/old/Secret", "Public/old/Open"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("Top/Open")).unwrap();
+    std::fs::create_dir_all(root.join("Public/new")).unwrap();
+    std::fs::write(root.join("Top/Secret/s.txt"), b"topsecret").unwrap();
+    for (to, name) in [
+        ("../Top/Secret", "link"),
+        ("../Top/Secret", "part"),
+        ("../Top/Secret/s.txt", "s.txt"),
+        ("../Top", "above"),
+        ("../Top/Open", "open"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join("Public").join(name)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let mut who = std::collections::HashMap::new();
+    for name in ["erin", "frank", "gina", "dave"] {
+        who.insert(name, new_user(&mut a, name).await);
+    }
+    let rule = |name: &str, path: &str, set: &str, deny: bool| {
+        json!({"principal_type": "user", "principal_id": who[name], "grant": {set: true},
+            "is_deny": deny, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    let me = a.get("/api/auth/me").await.json()["user"]["id"].clone();
+    let mut own = rule("erin", "Top/Secret/", "read", true);
+    own["principal_id"] = me;
+    for r in [
+        rule("erin", "", "admin", false),
+        rule("erin", "Top/Secret/", "read", true),
+        // The rules say nothing to frank about where the links lead.
+        rule("frank", "Public/", "admin", false),
+        own,
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let id_of = |path: &str| {
+        let path = path.to_string();
+        let find = move |c: &mut filetag_server::db::Connection| {
+            let sql = "INSERT INTO files(storage_id,path,is_dir) VALUES (?1,?2,?3)
+                       ON CONFLICT DO NOTHING";
+            let values = filetag_server::db::params![sid, path, path.ends_with('/')];
+            c.execute(sql, values)?;
+            let sql = "SELECT id FROM files WHERE path=?";
+            Ok(c.query_row(sql, [&path], |r| r.get::<_, i64>(0))?)
+        };
+        env.db.write_sync(find).unwrap()
+    };
+    let by_id = |name: &str, path: &str, set: &str| {
+        json!({"principal_type": "user", "principal_id": who[name], "grant": {set: true},
+            "resource_type": "file", "resource_id": id_of(path)})
+    };
+    let mut erin = Client::new(&env);
+    erin.login("erin", "password-1").await;
+    let mut frank = Client::new(&env);
+    frank.login("frank", "password-1").await;
+    let mut gina = Client::new(&env);
+    gina.login("gina", "password-1").await;
+    let mut dave = Client::new(&env);
+    dave.login("dave", "password-1").await;
+    let secret = format!("/api/storages/{sid}/text?path=Public/link/s.txt");
+
+    for path in [
+        "Public/link/",
+        "Public/s.txt",
+        "Public/above/",
+        // Not there yet.
+        "Public/link/later/",
+    ] {
+        for set in ["read", "admin"] {
+            if !path.contains("later") {
+                let r = erin
+                    .post("/api/permissions", rule("dave", path, set, false))
+                    .await;
+                assert_eq!(r.status, StatusCode::FORBIDDEN, "{set} on {path}");
+            }
+            let r = erin
+                .post("/api/permissions", by_id("dave", path, set))
+                .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{set} on {path} by id");
+        }
+    }
+    assert_eq!(dave.get(&secret).await.status, StatusCode::FORBIDDEN);
+    // What is not refused there she may hand out, as may those who are refused
+    // nothing there, and a system administrator.
+    for path in ["Public/link/", "Public/above/"] {
+        let r = by_id("dave", path, "write_meta");
+        let r = erin.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{path}");
+    }
+    let r = by_id("dave", "Public/open/", "read");
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    for c in [&mut frank, &mut a] {
+        let r = by_id("dave", "Public/link/", "read");
+        let r = c.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        assert_eq!(dave.get(&secret).await.status, StatusCode::OK);
+        let url = format!("/api/permissions/{}", r.json()["id"]);
+        assert_eq!(c.delete(&url).await.status, StatusCode::NO_CONTENT);
+    }
+
+    // The same for a deny: anybody may set it, but not lift it.
+    let r = rule("dave", "Public/link/", "read", true);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let deny = format!("/api/permissions/{}", r.json()["id"]);
+    assert_eq!(erin.delete(&deny).await.status, StatusCode::FORBIDDEN);
+    let relink = |from: &str, to: &str| {
+        let url = format!("/api/files/{}/relink", id_of(from));
+        (url, json!({ "path": to }))
+    };
+    let (url, body) = relink("Public/link/", "Public/new");
+    assert_eq!(erin.post(&url, body).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(a.delete(&deny).await.status, StatusCode::NO_CONTENT);
+
+    // Nor may gina, who administers only something in what she moves.
+    let r = a.post("/api/permissions", rule("gina", "", "manage", false));
+    assert_eq!(r.await.status, StatusCode::CREATED);
+    for r in [
+        by_id("gina", "Public/part/s.txt", "admin"),
+        by_id("gina", "Public/new/s.txt", "admin"),
+        rule("gina", "Top/Secret/", "read", true),
+        rule("dave", "Public/part/s.txt", "read", true),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let (url, body) = relink("Public/part/", "Public/new");
+    assert_eq!(gina.post(&url, body).await.status, StatusCode::FORBIDDEN);
+
+    // Nor does a grant get there by being moved, itself or with what is above.
+    let r = rule("dave", "Public/old/Secret/", "read", false);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let grant = format!("/api/permissions/{}", r.json()["id"]);
+    for (from, to) in [
+        ("Public/old/Secret/", "Public/link"),
+        ("Public/old/", "Public/above"),
+    ] {
+        let (url, body) = relink(from, to);
+        let r = erin.post(&url, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{from}");
+    }
+    assert_eq!(erin.delete(&grant).await.status, StatusCode::NO_CONTENT);
+    let r = rule("dave", "Public/old/Open/", "read", false);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let (url, body) = relink("Public/old/", "Public/above");
+    assert_eq!(erin.post(&url, body).await.status, StatusCode::OK);
+    assert_eq!(dave.get(&secret).await.status, StatusCode::FORBIDDEN);
+}
+
 /// Links that collect a selection for somebody open what they lead to, though
 /// no rule there mentions them; a refusal there still counts, whether of the
 /// action itself or of the `admin` it would follow from.

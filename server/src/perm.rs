@@ -119,6 +119,14 @@ pub fn admin_somewhere(c: &Connection, user: i64, groups: &[i64]) -> Result<bool
     Ok(c.query_row(&sql, params_from_iter(args), |r| r.get(0))?)
 }
 
+/// An item whose rules are to change.
+#[derive(Clone, Copy)]
+pub struct At<'a> {
+    pub path: &'a str,
+    /// [`FileInfo::real`], as far as it is known.
+    pub real: Option<&'a str>,
+}
+
 /// A user's permission rules for one storage, loaded with ONE query (§6.3.5)
 /// and then decided in memory — cheap enough to check every search hit.
 pub struct Resolver {
@@ -204,17 +212,30 @@ impl Resolver {
     /// Would handing `set` on `target` to somebody give them nothing the
     /// subject lacks? `admin` stands for every action (see [`check`]), and a
     /// right on a folder reaches the places in it where the subject's own end.
-    fn may_hand_out(&self, target: &str, set: &PermSet) -> bool {
+    /// If a symlink leads to the target, only what is refused where it really
+    /// is counts there, as in [`check_item`](Self::check_item).
+    fn may_hand_out(&self, target: At, set: &PermSet) -> bool {
+        let given = |a: &Action| set.admin || set.has(*a);
         let covers = |path: &str| {
             let mine = self.effective(path);
-            let given = |a: Action| set.admin || set.has(a);
-            Action::ALL.iter().all(|a| !given(*a) || mine.has(*a))
+            Action::ALL.into_iter().filter(given).all(|a| mine.has(a))
         };
+        let open = |path: &str| {
+            let there = self.rows_for(path);
+            let mut given = Action::ALL.into_iter().filter(given);
+            !given.any(|a| refuses(there.iter().copied(), a))
+        };
+        self.throughout(target.path, covers) && target.real.is_none_or(|r| self.throughout(r, open))
+    }
+
+    /// Does `ok` hold for `target` and, in a folder, wherever a rule of the
+    /// subject changes something?
+    pub fn throughout(&self, target: &str, ok: impl Fn(&str) -> bool) -> bool {
         let folder = target.is_empty() || target.ends_with('/');
         let inside = |r: &&Row| {
             folder && r.resource_type == ResourceType::File && r.path.starts_with(target)
         };
-        covers(target) && self.rows.iter().filter(inside).all(|r| covers(&r.path))
+        ok(target) && self.rows.iter().filter(inside).all(|r| ok(&r.path))
     }
 
     /// [`is_system_admin`], from the rules that are here.
@@ -223,19 +244,19 @@ impl Resolver {
         check(self.rows.iter().filter(system), Action::Admin)
     }
 
-    /// May the subject take the rule `p` off the item at `path`? Lifting a deny
+    /// May the subject take the rule `p` off the item `at`? Lifting a deny
     /// hands the denied actions back, so it is limited like a grant (§6.3.1):
     /// nobody but a system admin may lift one that restricts themselves. And a
     /// system admin may do so even where a rule denies them `admin`.
-    pub fn may_drop(&self, p: &Permission, path: &str) -> bool {
+    pub fn may_drop(&self, p: &Permission, at: At) -> bool {
         self.system_admin()
-            || self.check(path, Action::Admin) && (!p.is_deny || self.may_hand_out(path, &p.grant))
+            || self.check(at.path, Action::Admin) && (!p.is_deny || self.may_hand_out(at, &p.grant))
     }
 
     /// May the subject take the rule `p` from one item to another? As if they
     /// revoked it there and granted it here (see [`revoke`] and [`grant`]).
-    pub fn may_move(&self, p: &Permission, from: &str, to: &str) -> bool {
-        let new = self.effective(to);
+    pub fn may_move(&self, p: &Permission, from: At, to: At) -> bool {
+        let new = self.effective(to.path);
         let covered = p.is_deny
             || new.covers(&p.grant) && (self.may_hand_out(to, &p.grant) || self.system_admin());
         self.may_drop(p, from) && new.admin && covered
@@ -357,22 +378,40 @@ pub fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)>
     }
 }
 
+/// The item at `path`, to which a rule belongs, as it was `found` on disk
+/// before the transaction. If it has moved since, that says nothing about it.
+fn as_found<'a>(path: &'a str, found: Option<At<'a>>) -> Result<At<'a>> {
+    match found {
+        None => Ok(At { path, real: None }),
+        Some(at) if at.path == path => Ok(at),
+        Some(_) => Err(Error::NotFound),
+    }
+}
+
 /// Inserts a permission on behalf of `granter`, enforcing anti-escalation
 /// (§6.3.1, §6.4): the granter needs `admin` on the target, and a grant (not a
 /// deny) may not exceed the granter's own effective permissions, there or (but
-/// for a system admin) further down.
-pub fn grant(c: &Connection, granter: i64, granter_groups: &[i64], p: &Permission) -> Result<i64> {
+/// for a system admin) further down or where a symlink leads: for that an item
+/// has to be looked up and `found` before.
+pub fn grant(
+    c: &Connection,
+    granter: i64,
+    granter_groups: &[i64],
+    p: &Permission,
+    found: Option<At>,
+) -> Result<i64> {
     if p.resource_type == ResourceType::System && p.resource_id.is_some() {
         return Err(Error::invalid("invalid resource"));
     }
     let (sid, path) = resource_context(c, p)?;
+    let at = as_found(&path, found)?;
     let rules = Resolver::load(c, granter, granter_groups, sid)?;
     let mine = rules.effective(&path);
     if !mine.admin {
         return Err(Error::forbidden());
     }
     let within = mine.covers(&p.grant)
-        && (rules.may_hand_out(&path, &p.grant)
+        && (rules.may_hand_out(at, &p.grant)
             || resolve(c, granter, granter_groups, 0, "", Action::Admin)?);
     if !p.is_deny && !within {
         return Err(Error::Forbidden(
@@ -398,12 +437,20 @@ pub fn permission_target(c: &Connection, id: i64) -> Result<Permission> {
 }
 
 /// Revokes a permission. The revoker needs `admin` on the row's resource or on
-/// the system, and for a deny a bit more (see [`Resolver::may_drop`]).
-pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<Permission> {
+/// the system, and for a deny a bit more (see [`Resolver::may_drop`]); `found`
+/// is as for [`grant`].
+pub fn revoke(
+    c: &Connection,
+    revoker: i64,
+    groups: &[i64],
+    id: i64,
+    found: Option<At>,
+) -> Result<Permission> {
     let p = permission_target(c, id)?;
     let (sid, path) = resource_context(c, &p).unwrap_or((0, String::new()));
+    let at = as_found(&path, found)?;
     let rules = Resolver::load(c, revoker, groups, sid)?;
-    if !rules.may_drop(&p, &path) {
+    if !rules.may_drop(&p, at) {
         return Err(match rules.check(&path, Action::Admin) {
             true => {
                 Error::Forbidden("cannot lift a restriction beyond your own permissions".into())
@@ -792,6 +839,7 @@ mod tests {
                 10,
                 &[],
                 &p(20, ResourceType::Storage, Some(1), READ, false),
+                None,
             );
             assert!(matches!(r, Err(Error::Forbidden(_))));
 
@@ -823,6 +871,7 @@ mod tests {
                     },
                     false,
                 ),
+                None,
             );
             assert!(matches!(over, Err(Error::Forbidden(m)) if m.contains("beyond")));
             assert!(
@@ -830,7 +879,8 @@ mod tests {
                     c,
                     11,
                     &[],
-                    &p(20, ResourceType::Storage, Some(1), READ, false)
+                    &p(20, ResourceType::Storage, Some(1), READ, false),
+                    None
                 )? > 0
             );
             // a missing resource is a bad request, not a silent success
@@ -839,7 +889,8 @@ mod tests {
                     c,
                     11,
                     &[],
-                    &p(20, ResourceType::Storage, Some(99), READ, false)
+                    &p(20, ResourceType::Storage, Some(99), READ, false),
+                    None
                 ),
                 Err(Error::Invalid(_))
             ));
@@ -891,7 +942,7 @@ mod tests {
                 file(20, 10, READ, false),
                 file(20, 11, ADMIN, false),
             ] {
-                assert!(beyond(grant(c, 10, &[], &over)), "{over:?}");
+                assert!(beyond(grant(c, 10, &[], &over, None)), "{over:?}");
             }
             for fine in [
                 storage(20, READ, true),
@@ -906,16 +957,19 @@ mod tests {
                     false,
                 ),
             ] {
-                assert!(grant(c, 10, &[], &fine).is_ok(), "{fine:?}");
+                assert!(grant(c, 10, &[], &fine, None).is_ok(), "{fine:?}");
             }
             // lifting a deny is limited in the same way
             let deny = grant_raw(c, &storage(20, READ, true))?;
-            assert!(matches!(revoke(c, 10, &[], deny), Err(Error::Forbidden(_))));
+            assert!(matches!(
+                revoke(c, 10, &[], deny, None),
+                Err(Error::Forbidden(_))
+            ));
 
             // not so a system admin, who can lift the deny anyway
             grant_raw(c, &p(1, ResourceType::System, None, ADMIN, false))?;
             grant_raw(c, &file(1, 11, READ, true))?;
-            assert!(grant(c, 1, &[], &storage(21, ADMIN, false)).is_ok());
+            assert!(grant(c, 1, &[], &storage(21, ADMIN, false), None).is_ok());
             Ok(())
         })
         .unwrap();
@@ -935,21 +989,24 @@ mod tests {
             let given = grant_raw(c, &storage(20, READ, false))?;
             let denied = grant_raw(c, &p(10, ResourceType::File, Some(10), READ, true))?;
             let forbidden = |r| matches!(r, Err(Error::Forbidden(_)));
-            assert!(forbidden(revoke(c, 11, &[], given)), "a reader");
-            assert!(forbidden(revoke(c, 10, &[], denied)), "their own deny");
-            assert_eq!(revoke(c, 10, &[], given)?.principal_id, 20);
-            assert_eq!(revoke(c, 1, &[], denied)?.principal_id, 10);
+            assert!(forbidden(revoke(c, 11, &[], given, None)), "a reader");
+            assert!(
+                forbidden(revoke(c, 10, &[], denied, None)),
+                "their own deny"
+            );
+            assert_eq!(revoke(c, 10, &[], given, None)?.principal_id, 20);
+            assert_eq!(revoke(c, 1, &[], denied, None)?.principal_id, 10);
             // Whoever administers only this place can deny a system admin
             // `admin` there, but not keep them from taking that back.
-            let own = grant(c, 10, &[], &storage(1, ADMIN, true))?;
+            let own = grant(c, 10, &[], &storage(1, ADMIN, true), None)?;
             assert!(!resolve(c, 1, &[], 1, "a/", Action::Admin)?);
-            assert_eq!(revoke(c, 1, &[], own)?.principal_id, 1);
+            assert_eq!(revoke(c, 1, &[], own, None)?.principal_id, 1);
             assert!(resolve(c, 1, &[], 1, "a/", Action::Admin)?);
             // Those denied it on the system itself are no system admins.
             grant_raw(c, &p(2, ResourceType::System, None, ADMIN, false))?;
             grant_raw(c, &p(2, ResourceType::System, None, ADMIN, true))?;
             let given = grant_raw(c, &storage(20, READ, false))?;
-            assert!(forbidden(revoke(c, 2, &[], given)));
+            assert!(forbidden(revoke(c, 2, &[], given, None)));
             Ok(())
         })
         .unwrap();
