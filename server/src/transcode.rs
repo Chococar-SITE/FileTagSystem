@@ -553,6 +553,8 @@ impl Transcoder {
     async fn probe(&self, file: &mut File, path: &Path, start: f64) -> Result<Probe> {
         let mut c = command(&self.ffprobe);
         c.args(["-v", "error", "-protocol_whitelist", "file"])
+            // It decodes the first pictures, to know more about them.
+            .args(["-max_pixels", &MAX_PIXELS.to_string()])
             .args(["-format_whitelist", FORMATS, "-of", "json", "-show_entries"])
             .arg(
                 "format=duration:stream=index,codec_type,width,height,color_transfer\
@@ -579,11 +581,21 @@ impl Transcoder {
             tracing::warn!("ffprobe: too many packets at {start:.3} s");
             return Err(cannot());
         };
+        let complaints = complaints.await.unwrap_or_default();
         if !status.success() {
-            tracing::warn!("ffprobe: {}", complaints.await.unwrap_or_default());
+            tracing::warn!("ffprobe: {complaints}");
             return Err(cannot());
         }
-        serde_json::from_slice(&json).map_err(Error::internal)
+        let probe: Probe = serde_json::from_slice(&json).map_err(Error::internal)?;
+        let pixels = probe.video().map_or(0, |v| v.width * v.height);
+        // Pictures beyond the limit mostly have no size here, only a complaint.
+        // The size alone may also be missing from a recording that starts in
+        // the middle. ffmpeg would go through all of the sound before it fails.
+        if pixels > MAX_PIXELS || (pixels == 0 && complaints.contains("max pixel count")) {
+            tracing::warn!("the pictures are too large: {complaints}");
+            return Err(cannot());
+        }
+        Ok(probe)
     }
 
     fn arguments(&self, video: &Stream, sound: Sound, start: f64, input: &str) -> Vec<String> {
@@ -595,6 +607,9 @@ impl Transcoder {
             add(&["-hwaccel", "auto"]);
         }
         add(&["-protocol_whitelist", "file", "-format_whitelist", FORMATS]);
+        // Memory for whole pictures, whose size may change on the way: a small
+        // file can hold huge ones.
+        add(&["-max_pixels", &MAX_PIXELS.to_string()]);
         add(&["-ss", &format!("{start:.3}"), "-i", input]);
         if sound == Sound::Silence {
             add(&["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);

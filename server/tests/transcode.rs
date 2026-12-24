@@ -11,6 +11,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 fn ffmpeg(args: &[&str], out: &Path) {
     let ok = Command::new("ffmpeg")
@@ -292,6 +293,52 @@ async fn the_sound_of_a_recording_is_found() {
     std::fs::write(Path::new(&w.env.root).join("GameB/app.ts"), "let a = 1;").unwrap();
     let r = w.admin.get(&w.url("video", "GameB/app.ts")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// A small file can hold pictures that take gigabytes; 8K is still converted.
+#[tokio::test]
+async fn huge_pictures_are_refused() {
+    let Some(mut w) = world().await else { return };
+    let folder = Path::new(&w.env.root).join("GameB");
+    let make = |args: &str, name: &str| {
+        let args: Vec<_> = args.split(' ').collect();
+        ffmpeg(&args, &folder.join(name));
+    };
+    for (name, size, codec, status) in [
+        ("8k.avi", "7680x4320", "mpeg4", StatusCode::OK),
+        ("huge.mkv", "8000x8000", "png", StatusCode::BAD_REQUEST),
+        ("huge.avi", "8000x8000", "mpeg4", StatusCode::BAD_REQUEST),
+    ] {
+        let args = format!("-f lavfi -i color=red:s={size}:r=10:d=0.2 -c:v {codec}");
+        make(&args, name);
+        let r = w.admin.get(&w.url("video", &format!("GameB/{name}"))).await;
+        assert_eq!(r.status, status, "{name}");
+        if status == StatusCode::OK {
+            assert_eq!(examine(&r.body).0, "h264");
+        } else {
+            assert_eq!(r.json()["error"], "this video cannot be converted");
+        }
+    }
+
+    // Before anything is converted: that would take as long as the sound.
+    make("-f lavfi -i anullsrc=r=8000:cl=mono -t 60", "sound.m4a");
+    let sound = folder.join("sound.m4a");
+    let sound = format!("-stream_loop -1 -i {} -t 36000", sound.display());
+    let args = format!("-f lavfi -i color=red:s=8000x8000:r=10:d=0.2 {sound} -c:a copy -c:v png");
+    make(&args, "long.mkv");
+    let url = w.url("video", "GameB/long.mkv");
+    let answer = tokio::time::timeout(Duration::from_secs(10), w.admin.get(&url)).await;
+    assert_eq!(answer.unwrap().status, StatusCode::BAD_REQUEST);
+
+    // Those that come later are left out.
+    make("-f lavfi -i testsrc2=s=320x240:r=10:d=2 -c:v mpeg4", "a.ts");
+    let args = "-f lavfi -i color=red:s=8000x8000:r=10:d=1 -c:v mpeg4 -output_ts_offset 2";
+    make(args, "b.ts");
+    let both = ["a.ts", "b.ts"].map(|name| std::fs::read(folder.join(name)).unwrap());
+    std::fs::write(folder.join("grows.ts"), both.concat()).unwrap();
+    let r = w.admin.get(&w.url("video", "GameB/grows.ts")).await;
+    let (_, length) = examine(&r.body);
+    assert!((1.9..2.5).contains(&length), "{length}");
 }
 
 /// Millions of pictures for one moment: looking ten seconds ahead, there is no
