@@ -9,6 +9,7 @@ use crate::audit;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use crate::perm::is_system_admin;
+use filetag_shared::is_site_address;
 use rusqlite::OptionalExtension;
 
 /// `settings.admin_passkey`; no row is `Off`. For `New` see [`passkey_stored`].
@@ -92,10 +93,17 @@ pub fn passkey_only(c: &Connection, uid: i64) -> Result<bool> {
     Ok(in_force(c)? && has_passkey(c, uid)? && is_system_admin(c, uid)?)
 }
 
+/// Does `uid` add a passkey with one there is, instead of the password? Nobody
+/// else can: whoever has planted a passkey could go on adding them although the
+/// password was changed.
+pub fn passkey_to_add(c: &Connection, uid: i64) -> Result<bool> {
+    Ok(in_force(c)? && is_system_admin(c, uid)?)
+}
+
 /// Refuses a new passkey for an administrator for which there is only the
 /// password: with a stolen one, anybody would become administrator that way.
 pub fn password_is_enough_to_add(c: &Connection, uid: i64) -> Result<()> {
-    if in_force(c)? && is_system_admin(c, uid)? {
+    if passkey_to_add(c, uid)? {
         let why = "administrators add a passkey with one they have, or with a one-time code";
         return Err(Error::Forbidden(why.into()));
     }
@@ -106,11 +114,11 @@ pub fn password_is_enough_to_add(c: &Connection, uid: i64) -> Result<()> {
 /// an administrator ends the state [`State::New`].
 ///
 /// Nowhere else does an address decide anything. Here it has to: the README
-/// sends everybody to `http://localhost` first, a passkey made there works
+/// sends everybody to `localhost` first, a passkey made there works
 /// nowhere else, and at the later address the password would be refused. To
 /// claim another address gains nothing, as it takes the password in any case.
 pub(super) fn passkey_stored(c: &Connection, uid: i64, origin: &str) -> Result<()> {
-    if origin.starts_with("https://") && state(c)? == State::New && is_system_admin(c, uid)? {
+    if is_site_address(origin) && state(c)? == State::New && is_system_admin(c, uid)? {
         turn_on(c, uid)?;
     }
     Ok(())

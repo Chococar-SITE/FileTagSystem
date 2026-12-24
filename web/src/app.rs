@@ -10,7 +10,7 @@ use crate::passkey;
 use crate::places::{address, address_shown, Places};
 use crate::util::query_param;
 use filetag_shared::paths::file_name;
-use filetag_shared::{AdminProof, FieldType, MeResponse, User, SETUP_REQUIRED};
+use filetag_shared::{is_site_address, AdminProof, FieldType, MeResponse, User, SETUP_REQUIRED};
 use leptos::ev::{self, MouseEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -69,14 +69,19 @@ impl Session {
     }
 
     /// The cookies are shared: another tab may have signed in as somebody else,
-    /// for whom this one would act under the name it shows.
+    /// for whom this one would act under the name it shows. Or what this one
+    /// may do has changed, such as that administrators need a passkey now.
     async fn check_user(self) {
         let shown = move || self.user.with_untracked(|u| u.as_ref().map(|u| u.id));
         let Some(before) = shown() else { return };
         // A 401 leads to the login page; other errors say nothing about it.
         if let Ok(m) = api::me().await {
-            if m.user.id != before && shown() == Some(before) {
-                let _ = window().location().reload();
+            if shown() != Some(before) {
+                return;
+            }
+            match m.user.id == before {
+                true => self.set_flags(&m),
+                false => _ = window().location().reload(),
             }
         }
     }
@@ -354,10 +359,10 @@ pub fn App() -> impl IntoView {
 
 /// In a new installation, an administrator who has signed in with the password
 /// makes a passkey before anything else: that is what brings it into force that
-/// administrators need one. Not at `http://localhost`, where everybody starts:
+/// administrators need one. Not at `localhost`, where everybody starts:
 /// that passkey would work nowhere else.
 fn asks_for_passkey_first(state: AdminProof, origin: &str, can_make: bool) -> bool {
-    state == AdminProof::First && origin.starts_with("https://") && can_make
+    state == AdminProof::First && is_site_address(origin) && can_make
 }
 
 /// In place of the page it is for, or "back" would lead there and here again.
@@ -484,6 +489,7 @@ mod tests {
             true
         ));
         assert!(!asks_for_passkey_first(First, https, false));
+        assert!(!asks_for_passkey_first(First, "https://localhost", true));
         assert!(!asks_for_passkey_first(
             First,
             "http://localhost:8080",
