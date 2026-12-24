@@ -308,12 +308,13 @@ fn recovering_where_administrators_need_a_passkey() {
                             VALUES ('user', ?, 'system', TRUE, FALSE)";
                 c.execute(rule, [id])?;
             }
-            auth::set_active(c, id, name != "ann")?;
         }
         let passkey = "INSERT INTO user_passkeys(user_id, credential_id, algorithm, public_key,
                          origin, backup_eligible, sign_count, name)
                        VALUES (1, 'x', -7, 'x', 'https://files.example', FALSE, 0, 'x')";
-        Ok(c.execute(passkey, [])?)
+        c.execute(passkey, [])?;
+        let sql = "UPDATE users SET is_active=FALSE WHERE username='ann'";
+        Ok(c.execute(sql, [])?)
     };
     let ben = || server.sign_in_as("ben", "password-1");
     let (_, before) = server.sign_in(PASSWORD);

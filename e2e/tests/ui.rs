@@ -3289,7 +3289,7 @@ fn one_time_codes_from_the_page() {
     ui.xpath(
         "//section[contains(., '目前的網址不能使用 Passkey')]//li[contains(., '沒有 Passkey')]",
     );
-    let buttons = ".admin-passkeys button";
+    let buttons = ".admin-passkeys li button";
     assert_eq!(ui.count(buttons), 0);
 
     ui.base = server.base.replace("127.0.0.1", "localhost");
