@@ -148,7 +148,9 @@ pub fn LoginPage() -> impl IntoView {
                 })}
                 {move || (providers.get().is_some_and(|p| p.admin_passkey) && !twofa.get()).then(|| view! {
                     <p class="muted small">{match passkey::unavailable() {
-                        None => "系統管理員請用 Passkey 登入。",
+                        None => "系統管理員請用 Passkey 登入。有了 Passkey，密碼就不能再用。這個網址還沒有您的 Passkey 時，\
+                                 請在原本的網址為自己發一次性代碼，或請另一位系統管理員給您，到本站的 /passkey 輸入；\
+                                 都不行時，在伺服器上執行 recover-admin。",
                         Some(_) => "系統管理員只能在設定 Passkey 的網址（https）登入，這個網址不行。",
                     }}</p>
                 })}
