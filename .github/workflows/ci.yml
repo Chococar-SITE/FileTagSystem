@@ -106,8 +106,9 @@ jobs:
             jq -r 'select(.target.name == "dead_mount").executable | values')
           sudo FUSE_REQUIRED=1 "$test"
 
-  # The server's tests once more, with the data in PostgreSQL (§2.4): in the
-  # oldest version that works, and in 18, the first that TLS works with.
+  # The server's tests once more, with the data in PostgreSQL (§2.4): in 18,
+  # which docker-compose.yml suggests and which is the first that TLS works
+  # with. The newest version is only for main, not for pull requests.
   postgres:
     name: PostgreSQL ${{ matrix.version }} (server tests)
     needs: changes
@@ -117,17 +118,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Dependabot does not look at the images of services: bump these by hand.
-        include:
-          - version: 14
-            image: postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
-          - version: 18
-            image: postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
-          - version: 19
-            image: postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
+        version: ${{ fromJSON(github.event_name == 'pull_request' && '[18]' || '[18, 19]') }}
     services:
       postgres:
-        image: ${{ matrix.image }}
+        # Dependabot does not look at the images of services: bump these by hand.
+        image: >-
+          ${{ matrix.version == 19
+          && 'postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6'
+          || 'postgres:18@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:

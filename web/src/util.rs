@@ -514,8 +514,8 @@ mod tests {
         );
         assert_eq!(zh_error("something new"), "something new");
         assert_eq!(
-            zh_error("PostgreSQL 12 is too old: 14 or later is needed"),
-            "PostgreSQL 12 太舊，需要 14 以上的版本"
+            zh_error("PostgreSQL 17 is too old: 18 or later is needed"),
+            "PostgreSQL 17 太舊，需要 18 以上的版本"
         );
         let newer = "the database (schema v10) was written by a newer version; this program supports up to v9. Update it, or restore a backup";
         assert!(zh_error(newer).contains("較新版本"));

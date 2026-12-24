@@ -11,7 +11,7 @@
 - **分類系統修正**:多選欄位在查閱 / 繼承時會完整顯示所有值(舊版只留一個);套用時以「值所屬欄位」為準,拒絕把 A 欄位的值掛到 B 欄位;欄位更新改為部分更新(改名不再意外關閉多選);同一父節點下值名稱唯一(不分大小寫);新增 DB trigger 守住單選與欄位一致性(§4.1);別名 API 回傳 id 以便刪除。
 - **分類系統新功能**(§5.12):欄位說明、整棵標籤樹含使用次數(直接 / 含子分類)、跨欄位關鍵字找值(含麵包屑與別名)、搜尋分面(drill-down,樹狀上卷計數,含繼承模式時依「有效標籤」計數)、「含繼承」搜尋依最近覆蓋規則判定、列目錄直接顯示有效標籤、依路徑查有效標籤、資料夾自動封面(未指定時取資料夾內第一張圖)。
 - **安全強化**:權限鏈與 missing 清掃的前綴比對改用 `substr(...)=` 精確比對,資料夾名稱含 `_` / `%` 不再被 LIKE 當萬用字元而誤授權;權限檢查前先把路徑做詞法正規化(`x/../Denied/` 無法繞過 deny);搜尋結果逐筆再驗 `read`;變更型請求檢查 `Origin`(SameSite 之外的 CSRF 縱深防禦);稽核與操作同交易;前端 CSP 以 inline script 的 SHA-256 雜湊組成,不需 `'unsafe-inline'`;預覽可依路徑讀取,不會為了「讀」而 materialize `files` 列。
-- **資料庫可選 PostgreSQL**:SQLite 仍是預設;PostgreSQL 14 以上可取代它,之後也能互換。首次啟動改由網頁精靈設定(§2.4;SQL 的寫法與遷移見 §4.0、§4.4,連線與寫入見 §7.1)。
+- **資料庫可選 PostgreSQL**:SQLite 仍是預設;PostgreSQL 18 以上可取代它,之後也能互換。首次啟動改由網頁精靈設定(§2.4;SQL 的寫法與遷移見 §4.0、§4.4,連線與寫入見 §7.1)。
 
 ---
 
@@ -99,7 +99,7 @@
 | 檔案掃描器 | Rust | 大量 I/O、效能敏感,邊界案例處理 |
 | API Server | Rust(axum;rusqlite、tokio-postgres) | 網路服務、並發處理;與掃描器同語言、單一執行檔 |
 | Web UI | Rust(Leptos → WebAssembly) | 互動式檔案瀏覽與標籤管理;與後端共用 API 型別 |
-| 資料庫 | SQLite(預設)或 PostgreSQL 14+ | SQLite 輕量、單一檔案、不需伺服器;PostgreSQL 給已有資料庫伺服器的環境(§2.4) |
+| 資料庫 | SQLite(預設)或 PostgreSQL 18+ | SQLite 輕量、單一檔案、不需伺服器;PostgreSQL 給已有資料庫伺服器的環境(§2.4) |
 
 > **寫入模型**:資料庫由 **API Server 單一進程**負責所有寫入,掃描器僅產生資料供 Server 攝入(見 §7.1)。rusqlite 以 `bundled` 靜態連結 SQLite(含 FTS5),跨平台散布只需一個執行檔加前端靜態檔。
 
@@ -186,7 +186,7 @@ trait Provider {
 
 ### 2.4 資料庫的選擇、首次設定與搬移
 
-SQLite(一個檔案)是預設。也可以把**全部**資料放在 PostgreSQL 14 以上(編碼須為 UTF8);兩者功能相同。縮圖快取、每日備份與金鑰檔不在資料庫裡,位置不變。
+SQLite(一個檔案)是預設。也可以把**全部**資料放在 PostgreSQL 18 以上(編碼須為 UTF8);兩者功能相同。更舊的拒絕連線(`db.rs` 的 `PG_OLDEST`)。縮圖快取、每日備份與金鑰檔不在資料庫裡,位置不變。
 
 **啟動時用哪一個**(`database.rs` 的 `configured`),由上而下取第一個有的:
 
@@ -1604,7 +1604,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
 - **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼 / Passkey 確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 時亦同(附 `passkey_add`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
-- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 以 PostgreSQL 14、18、19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
+- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 在 PR 以 PostgreSQL 18、在 `main` 以 18 與 19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
 
 ### 8.12 資料庫的設定與搬移(§2.4)
 

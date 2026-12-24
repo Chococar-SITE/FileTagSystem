@@ -120,8 +120,8 @@ const PG_FIRST: (i64, &str, &str) = (
     include_str!("db/postgres/0009_init.sql"),
 );
 
-/// The oldest PostgreSQL this is tested with.
-const PG_OLDEST: i64 = 14;
+/// The oldest PostgreSQL that is supported.
+const PG_OLDEST: i64 = 18;
 
 const READERS: usize = 4;
 
