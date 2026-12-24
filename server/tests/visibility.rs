@@ -432,6 +432,30 @@ async fn scans_are_shown_and_stopped_by_who_may_see_and_manage_the_folder() {
         StatusCode::FORBIDDEN
     );
 
+    // He sees the root, but only as the way to his folder: of a scan of
+    // everything he is not told how much there is.
+    let r = w.admin.post(&scan, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    finished().await;
+    let st = w.admin.get(&status).await.json();
+    assert!(st["processed"].as_i64().unwrap() > 0 && st["started_at"].is_string());
+    let hidden = json!({"state": "done", "phase": "done", "processed": 0, "path": "", "unread": 0});
+    assert_eq!(w.bob.get(&status).await.json(), hidden);
+    // Who may manage it is told, though not allowed to read it.
+    let carol = json!({"username": "carol", "password": "password-1"});
+    let carol = w.admin.post("/api/users", carol).await.json()["id"].clone();
+    let rule = json!({"principal_type": "user", "principal_id": carol,
+        "grant": {"manage": true}, "resource_type": "storage", "resource_id": sid});
+    let r = w.admin.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let rule = json!({"principal_type": "user", "principal_id": carol,
+        "grant": {"read": true}, "resource_type": "file", "storage_id": sid, "path": "GameB/"});
+    let r = w.admin.post("/api/permissions", rule).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let mut c = Client::new(&w.env);
+    c.login("carol", "password-1").await;
+    assert_eq!(c.get(&status).await.json(), st);
+
     // Something to do for the scan, so that it is still running.
     for i in 0..3000 {
         std::fs::write(format!("{}/GameB/{i}", w.env.root), b"").unwrap();
