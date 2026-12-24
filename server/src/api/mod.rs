@@ -265,6 +265,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/passkey/start", post(passkeys::login_start))
         .route("/auth/passkey/login", post(passkeys::login))
         .route("/auth/passkey/sign/start", post(passkeys::sign_start))
+        .route("/auth/passkey/confirm", post(passkeys::confirm))
         .route("/auth/passkey/code/start", post(passkeys::code_start))
         .route("/auth/passkey/code", post(passkeys::code_use))
         .route("/auth/passkeys", get(passkeys::list).post(passkeys::add))

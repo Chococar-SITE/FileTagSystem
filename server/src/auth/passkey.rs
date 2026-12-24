@@ -204,16 +204,23 @@ pub fn rename_passkey(c: &Connection, uid: i64, id: i64, name: &str) -> Result<(
 
 /// Signs out the other devices too: if the passkey was somebody else's, they may
 /// be signed in with it, or have made a one-time code with it. An administrator
-/// who needs one keeps one, whatever address it is for.
+/// who needs one keeps one, whatever address it is for. Without any left, what
+/// this session has proven no longer counts either.
 pub fn remove_passkey(c: &Connection, by: &Claims, id: i64) -> Result<()> {
     let uid = by.uid;
     let sql = "SELECT name FROM user_passkeys WHERE id=? AND user_id=?";
     let name: String = c.query_row(sql, [id, uid], |r| r.get(0))?;
     c.execute("DELETE FROM user_passkeys WHERE id=?", [id])?;
-    if policy::in_force(c)? && !policy::has_passkey(c, uid)? && perm::is_system_admin(c, uid)? {
-        return Err(Error::conflict(
-            "an administrator needs at least one passkey",
-        ));
+    if !policy::has_passkey(c, uid)? {
+        if policy::in_force(c)? && perm::is_system_admin(c, uid)? {
+            return Err(Error::conflict(
+                "an administrator needs at least one passkey",
+            ));
+        }
+        c.execute(
+            "UPDATE user_sessions SET passkey_at=NULL WHERE user_id=?",
+            [uid],
+        )?;
     }
     revoke_other_sessions(c, uid, Some(&by.sid))?;
     let detail = Some(json!({ "name": name }));
@@ -386,8 +393,8 @@ impl Auth {
     }
 
     /// The first step of adding a passkey: checks the password, and the second
-    /// factor if that is on, or a signature with a passkey there is. A passkey
-    /// replaces both, so without them somebody else's session is not enough to
+    /// factor if that is on; for administrators who need a passkey, a signature
+    /// with one there is instead. A passkey replaces both, so without them somebody else's session is not enough to
     /// get one.
     pub async fn ask_for_new_passkey(
         &self,
@@ -399,6 +406,10 @@ impl Auth {
         domain(origin)?;
         let uid = by.uid;
         if let Some(signed) = &with.signed {
+            let may = self.db.read(move |c| policy::passkey_to_add(c, uid));
+            if !may.await? {
+                return Err(Error::invalid("adding a passkey takes the password"));
+            }
             self.agreed(origin, by, SignFor::Add, signed.clone())
                 .await?;
         } else {

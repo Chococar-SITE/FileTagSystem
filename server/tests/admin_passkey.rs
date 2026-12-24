@@ -101,9 +101,11 @@ async fn the_first_passkey_at_https_brings_it_into_force() {
     assert_eq!(r.status, StatusCode::CREATED);
     assert_eq!(me(&mut b).await, told("no", false));
     // Nor one that works on this computer only.
-    let r = add_passkey(&mut a, ADMIN_PASS, &mut Authenticator::new(LOCAL, -7)).await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    assert_eq!(state(&env), policy::State::New);
+    for local in [LOCAL, "https://localhost:8443"] {
+        let r = add_passkey(&mut a, ADMIN_PASS, &mut Authenticator::new(local, -7)).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+        assert_eq!(state(&env), policy::State::New, "{local}");
+    }
     let mut nobody = Client::new(&env);
     let providers = nobody.get("/api/auth/providers").await.json();
     assert_eq!(providers["admin_passkey"], false);
@@ -412,21 +414,48 @@ async fn a_further_passkey_takes_one_there_is() {
     assert_eq!(me(&mut old).await, told("yes", true));
 }
 
-/// Allowed by a passkey while the password would have been enough: that is as
-/// good when it no longer is.
+/// Where the password is what it takes, a passkey is not enough: changing the
+/// password would not stop whoever has planted one.
 #[tokio::test]
-async fn one_begun_with_a_signature_is_not_refused_after() {
+async fn a_signature_does_not_replace_the_password_of_others() {
     let env = setup();
     passkeys_optional(&env);
     let mut a = admin(&env).await;
     let mut device = Authenticator::new(HERE, -7);
     add_passkey(&mut a, ADMIN_PASS, &mut device).await;
-    let signed = sign_for(&mut a, &device, "add").await;
-    let options = start_signed(&mut a, signed).await.json();
+    new_user(&mut a, "bob").await;
+    let mut b = by_password(&env, "bob", PASS).await;
+    let mut bobs = Authenticator::new(HERE, -7);
+    add_passkey(&mut b, PASS, &mut bobs).await;
+    let refused = async |c: &mut Client, device: &Authenticator| {
+        let signed = sign_for(c, device, "add").await;
+        let r = start_signed(c, signed).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["error"], "adding a passkey takes the password");
+    };
+    refused(&mut a, &device).await;
     set_state(&env, policy::State::On);
-    let made = Authenticator::new(HERE, -7).create(&options);
-    let r = post_from(&mut a, HERE, LIST, made).await;
-    assert_eq!(r.status, StatusCode::CREATED);
+    refused(&mut b, &bobs).await;
+}
+
+/// Without any passkey left there is nothing proven, should it come into force
+/// or the account become an administrator.
+#[tokio::test]
+async fn the_proof_goes_with_the_last_passkey() {
+    let env = setup();
+    passkeys_optional(&env);
+    let mut a = admin(&env).await;
+    for _ in 0..2 {
+        add_passkey(&mut a, ADMIN_PASS, &mut Authenticator::new(HERE, -7)).await;
+    }
+    let list = a.get(LIST).await.json();
+    for (i, left) in [(0, told("yes", true)), (1, told("needed", false))] {
+        set_state(&env, policy::State::Off);
+        let r = a.delete(&format!("{LIST}/{}", list[i]["id"])).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        set_state(&env, policy::State::On);
+        assert_eq!(me(&mut a).await, left);
+    }
 }
 
 /// The button: takes a system administrator, and their own passkey for this.

@@ -242,6 +242,13 @@ pub fn passkey_domain(origin: &str) -> Option<&str> {
     (secure && !ip && !host.is_empty()).then_some(host)
 }
 
+/// Is `origin` where a site is really used, so that the first passkey of an
+/// administrator there brings [`AdminPolicy::On`]? One made on the server's own
+/// computer (`localhost`, also with https) works nowhere else.
+pub fn is_site_address(origin: &str) -> bool {
+    origin.starts_with("https://") && passkey_domain(origin).is_some_and(|name| name != "localhost")
+}
+
 // ── administration (§6.3, §7.5, §8.8) ────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
