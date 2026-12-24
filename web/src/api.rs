@@ -243,13 +243,8 @@ pub async fn twofa_setup() -> ApiResult<TwoFaSetup> {
     json(M::Post, "/api/auth/2fa/setup", None).await
 }
 
-pub async fn twofa_enable(code: &str) -> ApiResult<BackupCodes> {
-    json(
-        M::Post,
-        "/api/auth/2fa/enable",
-        to_value(&CodeRequest { code: code.into() }),
-    )
-    .await
+pub async fn twofa_enable(with: &TwoFaEnable) -> ApiResult<BackupCodes> {
+    json(M::Post, "/api/auth/2fa/enable", to_value(with)).await
 }
 
 pub async fn twofa_disable(code: &str) -> ApiResult<()> {

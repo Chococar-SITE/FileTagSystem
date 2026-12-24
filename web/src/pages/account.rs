@@ -8,7 +8,9 @@ use crate::latest::latest;
 use crate::pages::admin_passkey::works_here;
 use crate::pages::sleep;
 use crate::passkey::{self, Failed, WhileHere};
-use filetag_shared::{AdminProof, PasskeyInfo, PasskeyStart, SessionInfo, SignFor, TwoFaSetup};
+use filetag_shared::{
+    AdminProof, PasskeyInfo, PasskeyStart, SessionInfo, SignFor, TwoFaEnable, TwoFaSetup,
+};
 use leptos::ev::{MouseEvent, SubmitEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -82,6 +84,10 @@ fn TwoFaCard() -> impl IntoView {
     let setup = RwSignal::new(None::<TwoFaSetup>);
     let backup = RwSignal::new(Vec::<String>::new());
     let code = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let here = WhileHere::new();
+    // They sign in without the password, and may not know it any more.
+    let or_passkey = move || session.admin_passkey.get() == AdminProof::Yes;
 
     let start = move |_| {
         spawn_local(async move {
@@ -93,17 +99,37 @@ fn TwoFaCard() -> impl IntoView {
     };
     let enable = move |ev: SubmitEvent| {
         ev.prevent_default();
+        let mut with = TwoFaEnable {
+            code: code.get_untracked().trim().into(),
+            password: password.get_untracked(),
+            signed: None,
+        };
+        let signal = here.with_value(WhileHere::signal);
         spawn_local(async move {
-            match api::twofa_enable(code.get_untracked().trim()).await {
+            if with.password.is_empty() {
+                let signed = match api::ask_to_sign(&SignFor::TwoFa).await {
+                    Ok(question) => passkey::sign(&question, signal).await,
+                    Err(e) => return notice.err(e),
+                };
+                match signed {
+                    Ok(signed) => with.signed = Some(signed),
+                    Err(Failed::Because(why)) => return notice.err(why),
+                    Err(Failed::Cancelled) => return,
+                }
+            }
+            match api::twofa_enable(&with).await {
                 Ok(b) => {
                     backup.set(b.backup_codes);
                     setup.set(None);
                     code.set(String::new());
+                    password.set(String::new());
                     session.twofa.set(true);
                     session.refresh(); // may unlock admin rights (REQUIRE_ADMIN_2FA)
                     notice.ok("已啟用兩步驟驗證");
                 }
-                Err(e) if e.status == 400 => notice.err("驗證碼不正確，請確認手機時間正確後再試"),
+                Err(e) if e.message == "invalid code" => {
+                    notice.err("驗證碼不正確，請確認手機時間正確後再試")
+                }
                 Err(e) => notice.err(e),
             }
         })
@@ -157,20 +183,29 @@ fn TwoFaCard() -> impl IntoView {
                     <ol class="steps">
                         <li>"用驗證器 App（Google Authenticator、1Password、Authy…）掃描 QR code，"
                             "或手動輸入金鑰："<code class="secret">{grouped}</code></li>
-                        <li>"輸入 App 顯示的 6 位數驗證碼完成啟用。"</li>
+                        <li>"輸入目前密碼與 App 顯示的 6 位數驗證碼完成啟用。"
+                            {move || or_passkey().then_some("不記得密碼就留空，改以 Passkey 確認。")}</li>
                     </ol>
                     <QrCode data=s.otpauth_url.clone()/>
                     <p class="small"><a href=s.otpauth_url.clone()>"在此裝置的驗證器中開啟"</a></p>
                     <form class="row" on:submit=enable>
+                        <input type="password" autocomplete="current-password" aria-label="目前密碼" placeholder="目前密碼"
+                            required=move || !or_passkey()
+                            prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
                         {code_input("numeric", "6 位數驗證碼")}
                         <button class="btn primary" type="submit">"啟用"</button>
-                        <button class="btn ghost" type="button" on:click=move |_| setup.set(None)>"取消"</button>
+                        <button class="btn ghost" type="button" on:click=move |_| { setup.set(None); password.set(String::new()) }>"取消"</button>
                     </form>
                 }.into_any()
             } else {
                 view! {
                     <p>"狀態："<span class="badge">"未啟用"</span></p>
-                    <p class="hint">"啟用後，登入時除了密碼還需要手機上的驗證碼。"</p>
+                    <p class="hint">"啟用後，登入時除了密碼還需要手機上的驗證碼。啟用時要輸入目前密碼"
+                        {move || if or_passkey() {
+                            "，或以 Passkey 確認。"
+                        } else {
+                            "：以第三方登入建立、沒有密碼的帳號，要先請管理員設定密碼。"
+                        }}</p>
                     <div><button class="btn primary" on:click=start>"設定兩步驟驗證"</button></div>
                 }.into_any()
             }}

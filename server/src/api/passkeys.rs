@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 /// The address the page was opened under, as the browser says. The Origin check
 /// (`middleware`) has made sure that it is ours, where there is one: here there
 /// must be.
-fn origin(headers: &HeaderMap) -> Result<&str> {
+pub(super) fn origin(headers: &HeaderMap) -> Result<&str> {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     origin.ok_or_else(|| Error::invalid("the Origin header is missing"))
 }

@@ -214,7 +214,10 @@ async fn a_second_factor_still_to_come_gives_no_session() {
     let secret = a.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(secret["secret"].as_str().unwrap());
     let r = a
-        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .post(
+            "/api/auth/2fa/enable",
+            json!({ "code": code, "password": ADMIN_PASS }),
+        )
         .await;
     let codes = r.json()["backup_codes"].clone();
     let mut pending = Client::new(&env);
@@ -234,6 +237,56 @@ async fn a_second_factor_still_to_come_gives_no_session() {
     // Nor is anybody asked for a code any more.
     let r = Client::new(&env).login("admin", ADMIN_PASS).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+/// Turning on the second factor takes the password. Administrators who sign in
+/// with a passkey may have forgotten it, and sign instead.
+#[tokio::test]
+async fn a_second_factor_takes_a_signature_or_the_password() {
+    const ENABLE: &str = "/api/auth/2fa/enable";
+    let env = setup();
+    let (mut a, device) = admin_by_passkey(&env).await;
+    new_user(&mut a, "bob").await;
+    let secret = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(secret["secret"].as_str().unwrap());
+    let r = post_from(&mut a, HERE, ENABLE, json!({ "code": code })).await;
+    assert_eq!(r.json()["error"], "current password is incorrect");
+    // For something else.
+    let signed = sign_for(&mut a, &device, "session").await;
+    let with = json!({ "code": code, "signed": signed });
+    let r = post_from(&mut a, HERE, ENABLE, with).await;
+    let error = "the passkey could not be checked; try again";
+    assert_eq!(r.json()["error"], error);
+    let signed = sign_for(&mut a, &device, "twofa").await;
+    let with = json!({ "code": code, "signed": signed });
+    let r = post_from(&mut a, HERE, ENABLE, with).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let me = a.get("/api/auth/me").await.json();
+    assert_eq!(me["twofa_enabled"], true);
+
+    // Both ways: the password is all there is at an address without a passkey.
+    let backup = &r.json()["backup_codes"][0];
+    let r = a.post("/api/auth/2fa/disable", json!({ "code": backup }));
+    assert_eq!(r.await.status, StatusCode::NO_CONTENT);
+    let secret = a.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(secret["secret"].as_str().unwrap());
+    let with = json!({ "code": code, "password": ADMIN_PASS });
+    assert_eq!(a.post(ENABLE, with).await.status, StatusCode::OK);
+
+    // Nobody else: somebody else's passkey may be among theirs, and would lock
+    // them out although they have changed the password.
+    let mut bob = by_password(&env, "bob", PASS).await;
+    let mut device = Authenticator::new(HERE, -7);
+    let r = add_passkey(&mut bob, PASS, &mut device).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let secret = bob.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(secret["secret"].as_str().unwrap());
+    let signed = sign_for(&mut bob, &device, "twofa").await;
+    let with = json!({ "code": code, "signed": signed });
+    let r = post_from(&mut bob, HERE, ENABLE, with).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let error = "turning on two-step verification takes the password";
+    assert_eq!(r.json()["error"], error);
 }
 
 /// A later administrator, with nothing but a password: it signs in, for all

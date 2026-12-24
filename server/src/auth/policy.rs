@@ -93,7 +93,8 @@ pub fn passkey_only(c: &Connection, uid: i64) -> Result<bool> {
     Ok(in_force(c)? && has_passkey(c, uid)? && is_system_admin(c, uid)?)
 }
 
-/// Does `uid` add a passkey with one there is, instead of the password? Nobody
+/// Does `uid` add a passkey with one there is, instead of the password? (Or turn
+/// on two-step verification, for which they may still use the password.) Nobody
 /// else can: whoever has planted a passkey could go on adding them although the
 /// password was changed.
 pub fn passkey_to_add(c: &Connection, uid: i64) -> Result<bool> {

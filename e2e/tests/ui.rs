@@ -579,6 +579,65 @@ fn somebody_else_in_another_tab() {
     }
 }
 
+/// The current code of the app that was set up with `secret`.
+fn totp(secret: &str) -> String {
+    totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap()
+        .generate_current()
+        .to_string()
+}
+
+/// Turning on the second factor takes the password; administrators who sign in
+/// with a passkey may use that.
+#[test]
+fn second_factor_from_the_page() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.replace("127.0.0.1", "localhost"),
+    };
+    ui.device();
+    ui.login();
+    let password = "form:has(input[inputmode=numeric]) input[type=password]";
+    let set_up = |hint| {
+        ui.go("/account");
+        ui.see(hint);
+        ui.click_text("button", "設定兩步驟驗證");
+        ui.wait_count(password, 1);
+        let secret = ui.text_of("document.querySelector('.secret').textContent");
+        let code = totp(&secret.replace(' ', ""));
+        ui.fill("input[inputmode=numeric]", &code);
+    };
+    set_up("沒有密碼的帳號，要先請管理員設定密碼");
+    ui.click_text("button", "啟用");
+    // The browser asks for the password.
+    assert_eq!(ui.count(&format!("{password}:invalid")), 1);
+    ui.fill(password, "wrong-pass-1");
+    ui.click_text("button", "啟用");
+    ui.see("目前的密碼不正確");
+    ui.fill(password, ADMIN_PASS);
+    ui.click_text("button", "啟用");
+    ui.see("備用碼（只會顯示這一次）");
+    let backup = ui.text_of("document.querySelector('.codes code').textContent");
+    ui.fill("input[placeholder=驗證碼或備用碼]", &backup);
+    ui.click_text("button", "停用");
+    ui.see("未啟用");
+
+    ui.fill(".passkeys input[type=password]", ADMIN_PASS);
+    ui.click_text("button", "新增 Passkey");
+    ui.wait_count(".passkeys tbody tr", 1);
+    ui.nav("/admin");
+    ui.click_text("button", "啟用");
+    ui.see("已啟用：系統管理員只能用 Passkey 登入");
+    set_up("要輸入目前密碼，或以 Passkey 確認");
+    ui.see("不記得密碼就留空");
+    ui.click_text("button", "啟用");
+    ui.see("備用碼（只會顯示這一次）");
+}
+
 /// The second step takes a backup code however it is typed, and leads back to
 /// the first; signing out is only shown when it happened.
 #[test]
@@ -594,17 +653,11 @@ fn second_step_and_signing_out() {
     ui.login();
     let none = serde_json::json!({});
     let setup = ui.api("POST", "/api/auth/2fa/setup", none);
-    let secret = setup["secret"].as_str().expect("secret");
-    let code = totp_rs::Builder::new()
-        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
-        .build()
-        .unwrap()
-        .generate_current()
-        .to_string();
+    let code = totp(setup["secret"].as_str().expect("secret"));
     let codes = ui.api(
         "POST",
         "/api/auth/2fa/enable",
-        serde_json::json!({ "code": code }),
+        serde_json::json!({ "code": code, "password": ADMIN_PASS }),
     );
     let backup = codes["backup_codes"][0].as_str().expect("backup code");
 

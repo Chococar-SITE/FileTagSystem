@@ -959,9 +959,12 @@ async fn account_and_admin_management() {
         .unwrap()
         .starts_with("otpauth://"));
     assert_eq!(
-        a.post("/api/auth/2fa/enable", json!({"code": "000000"}))
-            .await
-            .status,
+        a.post(
+            "/api/auth/2fa/enable",
+            json!({"code": "000000", "password": ADMIN_PASS})
+        )
+        .await
+        .status,
         StatusCode::BAD_REQUEST
     );
 
@@ -1370,9 +1373,12 @@ async fn admin_rights_need_2fa_when_required() {
         .generate_current()
         .to_string();
     assert_eq!(
-        a.post("/api/auth/2fa/enable", json!({ "code": code }))
-            .await
-            .status,
+        a.post(
+            "/api/auth/2fa/enable",
+            json!({ "code": code, "password": ADMIN_PASS })
+        )
+        .await
+        .status,
         StatusCode::OK
     );
     let me = a.get("/api/auth/me").await.json();

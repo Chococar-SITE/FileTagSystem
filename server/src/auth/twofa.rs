@@ -2,9 +2,10 @@
 //! codes stored hashed.
 
 use super::tokens::hash_token;
-use super::Auth;
+use super::{passkey, policy, tokens, Auth, Claims};
 use crate::db::params;
 use crate::error::{Error, Result};
+use filetag_shared::{SignFor, TwoFaEnable};
 use rusqlite::OptionalExtension;
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
@@ -64,15 +65,19 @@ impl Auth {
         Ok((secret, url))
     }
 
-    async fn load_secret(&self, uid: i64) -> Result<Option<String>> {
+    /// Encrypted, as it is stored.
+    async fn stored_secret(&self, uid: i64) -> Result<Option<String>> {
         let sql = "SELECT totp_secret FROM user_2fa WHERE user_id=?";
         let enc: Option<Option<String>> = self
             .db
             .read(move |c| Ok(c.query_row(sql, [uid], |r| r.get(0)).optional()?))
             .await?;
-        enc.flatten()
-            .map(|enc| self.keys.decrypt_str(&enc))
-            .transpose()
+        Ok(enc.flatten())
+    }
+
+    async fn load_secret(&self, uid: i64) -> Result<Option<String>> {
+        let enc = self.stored_secret(uid).await?;
+        enc.map(|enc| self.keys.decrypt_str(&enc)).transpose()
     }
 
     /// Without decrypting anything: it is asked often, and must have an answer
@@ -119,14 +124,35 @@ impl Auth {
     }
 
     /// Verifies a code against the pending secret, enables 2FA, and returns
-    /// ten fresh backup codes (shown once).
-    pub async fn enable_twofa(&self, uid: i64, code: &str) -> Result<Vec<String>> {
-        let secret = self
-            .load_secret(uid)
+    /// ten fresh backup codes (shown once). `with` says as well who is asking:
+    /// somebody else's session must not be enough to lock its owner out.
+    pub async fn enable_twofa(
+        &self,
+        origin: &str,
+        by: &Claims,
+        with: TwoFaEnable,
+        ip: &str,
+    ) -> Result<Vec<String>> {
+        let uid = by.uid;
+        let mut passkey = None;
+        if let Some(signed) = with.signed {
+            let may = self.db.read(move |c| policy::passkey_to_add(c, uid));
+            if !may.await? {
+                return Err(Error::invalid(
+                    "turning on two-step verification takes the password",
+                ));
+            }
+            passkey = Some(self.agreed(origin, by, SignFor::TwoFa, signed).await?);
+        } else {
+            self.confirm_password(uid, &with.password, ip).await?;
+        }
+        let enc = self
+            .stored_secret(uid)
             .await?
             .ok_or_else(|| Error::invalid("run 2FA setup first"))?;
+        let secret = self.keys.decrypt_str(&enc)?;
         self.throttled_2fa(uid, async {
-            Ok(match self.code_step(&secret, code) {
+            Ok(match self.code_step(&secret, &with.code) {
                 Some(step) => self.accept_step(uid, step).await?,
                 None => false,
             })
@@ -134,9 +160,21 @@ impl Auth {
         .await?;
         let codes: Vec<String> = (0..10).map(|_| random_backup_code()).collect();
         let hashes: Vec<String> = codes.iter().map(|c| hash_token(c)).collect();
+        let by = by.clone();
         self.db
             .write_tx(move |c| {
-                c.execute("UPDATE user_2fa SET is_enabled=TRUE WHERE user_id=?", [uid])?;
+                // The password was changed, or this device signed out, just now.
+                match &passkey {
+                    Some(passkey) => passkey::still_agreed(c, &by, passkey)?,
+                    None if !tokens::is_signed_in(c, &by)? => return Err(Error::Unauthorized),
+                    None => {}
+                }
+                // Not another secret, which whoever else has the session may
+                // have set up since the code was checked.
+                let sql = "UPDATE user_2fa SET is_enabled=TRUE WHERE user_id=? AND totp_secret=?";
+                if c.execute(sql, params![uid, enc])? == 0 {
+                    return Err(Error::invalid("run 2FA setup first"));
+                }
                 c.execute("DELETE FROM user_backup_codes WHERE user_id=?", [uid])?;
                 for h in &hashes {
                     c.execute(
@@ -241,8 +279,25 @@ pub(super) fn in_groups(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::auth::{create_user, test_auth, LoginOutcome};
+    use crate::auth::{create_user, test_auth, Auth, LoginOutcome};
     use crate::db::test_db;
+    use crate::error::Result;
+    use filetag_shared::TwoFaEnable;
+
+    /// Turned on by somebody who has just signed in as `alice`.
+    async fn enable(auth: &Auth, code: &str) -> Result<Vec<String>> {
+        let done = auth.login("alice", "password123", "1.1.1.1").await?;
+        let LoginOutcome::Tokens { access, .. } = done else {
+            panic!("no code expected yet")
+        };
+        let by = auth.jwt.verify(&access)?;
+        let with = TwoFaEnable {
+            code: code.into(),
+            password: "password123".into(),
+            signed: None,
+        };
+        auth.enable_twofa("", &by, with, "1.1.1.1").await
+    }
 
     #[tokio::test]
     async fn twofa_flow_with_backup_code() {
@@ -259,7 +314,7 @@ mod tests {
             .unwrap()
             .generate_current()
             .to_string();
-        let backups = auth.enable_twofa(uid, &code).await.unwrap();
+        let backups = enable(&auth, &code).await.unwrap();
         assert_eq!(backups.len(), 10);
         assert_eq!(backups[0].len(), "xxxxx-xxxxx-xxxxx-xxxxx".len());
         // The code used to enable cannot be replayed to log in.
@@ -317,7 +372,7 @@ mod tests {
             .generate_current()
             .to_string();
         let shown = format!(" {} {}", &code[..3], &code[3..]);
-        assert!(auth.enable_twofa(uid, &shown).await.is_ok());
+        assert!(enable(&auth, &shown).await.is_ok());
         assert_eq!(super::plain_code("１２３ 456"), "123456");
     }
 }

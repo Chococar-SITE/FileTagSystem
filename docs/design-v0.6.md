@@ -1125,9 +1125,10 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
-- **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完,所以內容收完後會再檢查一次(`extract.rs` 的 `Json` 與 `Whole`):工作階段已結束回 401,身分的其他部分(群組、兩步驟驗證、Passkey 的證明)變了回 409,都不執行;有內容的端點一律用這兩個讀取。變更密碼與新增 Passkey 另在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`)。
+- **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷工作階段(改密碼、管理員重設密碼、停用帳號)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完,所以內容收完後會再檢查一次(`extract.rs` 的 `Json` 與 `Whole`):工作階段已結束回 401,身分的其他部分(群組、兩步驟驗證、Passkey 的證明)變了回 409,都不執行;有內容的端點一律用這兩個讀取。變更密碼、啟用 2FA 與新增 Passkey 另在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`)。
 - **已登入的裝置**:每個 refresh token family 就是一台裝置(`user_sessions`,遷移 0006,記錄 IP、User-Agent、最後使用時間);access token 帶 `sid`。使用者可在「我的帳號」列出自己的裝置、登出單一裝置或「登出其他所有裝置」,被登出裝置的 access token 立即失效。
-- **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,所以不會把管理員鎖在門外。只有 Passkey 不算數:那個帳號仍可單憑密碼登入(§6.5)。系統管理員只能用 Passkey 登入時,對他們改看 Passkey,不看這項設定;儲存空間或資料夾的管理員照舊。
+- **啟用 2FA 需要目前的密碼**(與變更密碼同樣限流;輸錯記 `login.fail`):否則只拿到別人的工作階段,就能換上自己的驗證器,把帳號的主人鎖在門外。只能用 Passkey 的系統管理員可能不記得密碼,也可以改用 `for: "twofa"` 的簽章;其他人不行,理由與新增 Passkey 相同(§6.5)。啟用的同一筆交易再核對工作階段仍然有效,而且要啟用的正是驗證碼核對過的那把 secret。以第三方登入建立、沒有密碼的帳號,要先請管理員設定密碼;沒有其他管理員時,在伺服器上執行 `recover-admin`。
+- **管理員須啟用 2FA**(選用,`REQUIRE_ADMIN_2FA=true`):未啟用 2FA 的帳號,其 `admin` 權限(系統或 storage)一律不生效,包括由 `admin` 推得的讀取、管理、轉檔等動作;個別授予的權限(如 `read`)照常有效。授予 / 撤銷權限也會被拒。所有檢查都經由 `Principal::rules` 載入規則,在該處去掉 `admin`。啟用 2FA 本身不需管理權限,只要自己的密碼,所以不會把管理員鎖在門外。只有 Passkey 不算數:那個帳號仍可單憑密碼登入(§6.5)。系統管理員只能用 Passkey 登入時,對他們改看 Passkey,不看這項設定;儲存空間或資料夾的管理員照舊。
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
 - **前端核對登入狀態**:登入成功(含第二步、Passkey 與首次設定)後,前端先讀一次 `/api/auth/me` 才進入畫面;得到 401 表示瀏覽器沒有收下 cookie(以 `http://` 開啟,但 cookie 帶 `Secure`,或瀏覽器存有同主機的 `Secure` cookie),留在表單上說明原因,其他錯誤不算。各分頁共用 cookie,因此分頁重新顯示時與主動換新 token 後也會再讀一次,使用者已不同就重新載入頁面。
 - **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔,以及直接放在 `DATA_DIR` 裡的所有檔案(先前的資料庫、匯出檔等,不論名稱;其中的其他資料夾不在此限)即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
@@ -1394,7 +1395,7 @@ GET  /api/auth/oauth/:provider/callback 第三方登入回調
 
 POST /api/auth/2fa/verify               登入的第二步：驗證碼或備用碼
 POST /api/auth/2fa/setup                產生 TOTP secret 與 otpauth 網址（QR code 由前端繪製）
-POST /api/auth/2fa/enable               驗證並啟用 2FA;回傳 10 組備用碼,只有這一次
+POST /api/auth/2fa/enable               驗證並啟用 2FA：附 `code` 與目前密碼 `password`;只能用 Passkey 的系統管理員可改附 `for: "twofa"` 的簽章 `signed`（§6.4）;回傳 10 組備用碼,只有這一次
 POST /api/auth/2fa/disable              停用 2FA
 
 POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.credentials.get` 的選項）
@@ -1402,7 +1403,7 @@ POST   /api/auth/passkey/login          以 Passkey 登入
 POST   /api/auth/passkey/confirm        重要操作前以自己的 Passkey 確認（§6.4），5 分鐘內有效；body 為 `for: "session"` 的簽章
 POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
 POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
-POST   /api/auth/passkey/sign/start     已登入者以 Passkey 同意一件事的第一步    body: { for: "code", user }（給 `user` 的一次性代碼）、{ for: "add" }（新增自己的 Passkey）、{ for: "turnon" }（啟用「系統管理員只能用 Passkey 登入」）或 { for: "session" }（重要操作前確認仍是本人）;回傳 `navigator.credentials.get` 的選項,限自己在這個網址的 Passkey,沒有時回 409
+POST   /api/auth/passkey/sign/start     已登入者以 Passkey 同意一件事的第一步    body: { for: "code", user }（給 `user` 的一次性代碼）、{ for: "add" }（新增自己的 Passkey）、{ for: "turnon" }（啟用「系統管理員只能用 Passkey 登入」）、{ for: "twofa" }（啟用兩步驟驗證）或 { for: "session" }（重要操作前確認仍是本人）;回傳 `navigator.credentials.get` 的選項,限自己在這個網址的 Passkey,沒有時回 409
 GET    /api/auth/passkeys               列出自己的 Passkey
 POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項；只能用 Passkey 的系統管理員改附 `for: "add"` 的簽章 `signed`（§6.5），否則 403
 POST   /api/auth/passkeys               新增（名稱與瀏覽器的回答）
@@ -1603,7 +1604,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型資料夾**:前端每次呈現 300 列(「顯示更多」)、可依名稱篩選、可全選目前顯示的項目。
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
-- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼 / Passkey 確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 時亦同(附 `passkey_add`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
+- **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼 / Passkey 確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 與啟用兩步驟驗證時亦同(附 `passkey_add`、`twofa_enable`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
 - **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 在 PR 以 PostgreSQL 18、在 `main` 以 18 與 19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
 
 ### 8.12 資料庫的設定與搬移(§2.4)
