@@ -610,3 +610,103 @@ async fn a_preview_counts_what_is_then_tagged() {
     let id = w.add(rule).await;
     assert_eq!(w.apply(id).await, seen["new"]);
 }
+
+/// Rules cannot tell what is denied where a link leads, so they pass over what
+/// is behind one: also what an earlier version has scanned there, and a folder
+/// that has become a link since.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_is_behind_a_link_is_no_longer_known() {
+    let mut w = world().await;
+    let root = std::path::PathBuf::from(&w.env.root);
+    let files = ["plan-1", "plan-2", "art"].map(|f| format!("Team/Secret/{f}"));
+    files.iter().for_each(|path| w.write(path));
+    w.write("Pub/was/plan-3");
+    std::os::unix::fs::symlink("../Team", root.join("Pub/link")).unwrap();
+    let all = json!({"read": true, "write_meta": true, "manage": true});
+    let (mut bob, id) = w.bob("Pub/", all.clone()).await;
+    w.grant(id, "Team/", all.clone(), false).await;
+    w.grant(id, "Team/Secret/", all, true).await;
+    let scan = format!("/api/storages/{}/scan", w.sid);
+    let r = bob.post(&scan, json!({"path": "Pub/link"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    w.scan().await;
+    std::fs::rename(root.join("Pub/was"), root.join("Team/Secret/was")).unwrap();
+    std::os::unix::fs::symlink("../Team/Secret/was", root.join("Pub/was")).unwrap();
+    let paths = async |c: &mut Client, uri: &str| -> Vec<String> {
+        let list = c.get(uri).await.json();
+        let list = list["results"].as_array().unwrap().iter();
+        list.map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // As an earlier version left them.
+    let old = w.env.db.write_sync(|c| {
+        for path in &files {
+            c.execute(
+                "INSERT INTO files(storage_id,path,is_dir,last_scanned) VALUES (?,?,FALSE,'2020')",
+                filetag_server::db::params![w.sid, path.replace("Team", "Pub/link")],
+            )?;
+        }
+        c.execute(
+            "UPDATE files SET thumbnail_path=(SELECT 'file:' || a.id FROM files a WHERE a.path=?)
+             WHERE path='Pub/'",
+            ["Pub/link/Secret/art"],
+        )?;
+        Ok(())
+    });
+    old.unwrap();
+    w.tag("Pub/link/Secret/plan-2", w.x, "apply").await;
+    let search = "/api/search?name=plan";
+    assert_eq!(paths(&mut bob, search).await.len(), 3);
+
+    w.scan().await;
+    // What somebody has tagged is still remembered, but not for rules.
+    let left = ["Pub/link/Secret/plan-2"];
+    assert_eq!(paths(&mut bob, search).await, left);
+    let cover = paths(&mut bob, "/api/search?name=art").await;
+    assert!(cover.contains(&"Pub/link/Secret/art".into()), "{cover:?}");
+    let r = bob.post("/api/tag-rules/preview", rule("plan", w.m)).await;
+    assert_eq!(r.json()["count"], 0, "{}", r.json());
+    assert_eq!(paths(&mut w.admin, search).await.len(), 4);
+}
+
+/// An item said to be behind a link now is there, but known to rules no more.
+#[cfg(unix)]
+#[tokio::test]
+async fn relinking_to_a_link_does_not_scan_there() {
+    let mut w = world().await;
+    let root = std::path::PathBuf::from(&w.env.root);
+    w.write("Old/plan-1");
+    w.write("Old/plan-2");
+    w.scan().await;
+    w.tag("Old/plan-1", w.x, "apply").await;
+    std::fs::create_dir(root.join("Team")).unwrap();
+    std::fs::rename(root.join("Old"), root.join("Team/New")).unwrap();
+    w.write("Team/New/plan-3");
+    std::os::unix::fs::symlink("Team", root.join("link")).unwrap();
+    // What is missing is found out by a scan, but not where it went.
+    let gone = w.env.db.write_sync(|c| {
+        Ok(c.execute(
+            "UPDATE files SET path_status='missing' WHERE path LIKE 'Old/%'",
+            [],
+        )?)
+    });
+    assert_eq!(gone.unwrap(), 3);
+    assert_eq!(w.relink("Old/", "link/New").await, StatusCode::OK);
+    assert!(!w.env.state.jobs.is_running(w.sid));
+    let status = w.env.state.jobs.status(w.sid);
+    assert_eq!(
+        (&*status.state, &*status.path),
+        ("done", ""),
+        "the last one"
+    );
+    let rows = w.env.db.read_sync(|c| {
+        let mut st = c.prepare(
+            "SELECT path, path_status, last_scanned FROM files WHERE path LIKE 'link/%'",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<(String, String, Option<String>)>>>()?)
+    });
+    let there = ("link/New/plan-1".to_string(), "ok".to_string(), None);
+    assert_eq!(rows.unwrap(), [there]);
+}

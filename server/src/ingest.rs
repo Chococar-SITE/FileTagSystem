@@ -8,6 +8,7 @@
 use crate::catalog;
 use crate::db::{params, params_from_iter, Connection, Db, Param};
 use crate::error::{Error, Result};
+use crate::relink;
 use crate::storage::{Place, Provider};
 use crate::tags::RuleRun;
 use filetag_scanner::ndjson::FileRecord;
@@ -355,6 +356,9 @@ pub fn confirm_gone(prov: &dyn Provider, items: HashMap<i64, String>) -> Result<
     ))
 }
 
+/// Why a folder is not scanned.
+pub const BEHIND_LINK: &str = "this folder is reached through a link; scan the real folder";
+
 /// What a completed scan covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scanned {
@@ -460,7 +464,13 @@ pub fn run_scan(
         true
     };
     let prov = place.into().open()?;
-    let report = if let Some(root) = prov.local_path(prefix)? {
+    let local = prov.local_path(prefix)?;
+    let report = if let Some(root) = local.clone() {
+        // The walk starts where the link leads, and would remember names that
+        // may be denied there. A NAS follows none.
+        if prov.stat(prefix)?.real.is_some() {
+            return Err(Error::invalid(BEHIND_LINK));
+        }
         let mut opts = ScanOptions::new(root);
         opts.skip = crate::storage::is_private;
         opts.skip_hidden = settings.skip_hidden;
@@ -497,9 +507,62 @@ pub fn run_scan(
     if prefix.is_empty() && ing.processed() == 0 && has_known_items(db, storage_id, settings)? {
         return Err(Error::invalid(EMPTY));
     }
+    let start = ing.scan_start.clone();
     let scanned = ing.finish(&report.unread, |rows| wrong(&*prov, rows, cancel))?;
+    if local.is_some() {
+        drop_linked(db, storage_id, &*prov, prefix, &start, settings, cancel)?;
+    }
     progress.store(scanned.items, Ordering::Relaxed);
     Ok(scanned)
+}
+
+/// Lets go of what earlier scans found at and below the folder `prefix`, if it
+/// is behind a link by now, or they began behind one: rules could not tell what
+/// is denied where that leads. The scan that began at `start` passed over it.
+fn drop_linked(
+    db: &Db,
+    storage_id: i64,
+    prov: &dyn Provider,
+    prefix: &str,
+    start: &str,
+    settings: &ScanSettings,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let passed_over = |c: &Connection| -> Result<Vec<(i64, String)>> {
+        let mut st = c.prepare(
+            "SELECT id, path FROM files
+             WHERE storage_id=? AND last_scanned <> ? AND path_status='ok'
+               AND substr(path, 1, length(?)) = ? AND path <> ?",
+        )?;
+        let rows = st.query_map(params![storage_id, start, prefix, prefix, prefix], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let mut rows = db.read_sync(passed_over)?;
+    rows.retain(|(_, path)| !excluded_by(settings, path));
+    let is_linked = |path: &str| prov.stat(path).is_ok_and(|fi| fi.real.is_some());
+    // One look for each folder will do for what is in it, but for links.
+    let mut dirs: HashMap<String, bool> = HashMap::new();
+    let mut linked = HashSet::new();
+    for (id, path) in rows {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::conflict("cancelled"));
+        }
+        let dir = parent_dir(&path);
+        let below = *dirs.entry(dir).or_insert_with_key(|dir| is_linked(dir));
+        if below || is_linked(&path) {
+            linked.insert((id, path));
+        }
+    }
+    if linked.is_empty() {
+        return Ok(());
+    }
+    write(db, cancel, |tx| {
+        // Some may have been moved meanwhile.
+        let rows = passed_over(tx)?.into_iter().filter(|r| linked.contains(r));
+        relink::pass_over(tx, &rows.map(|(id, _)| id).collect::<Vec<_>>())
+    })
 }
 
 struct Job {

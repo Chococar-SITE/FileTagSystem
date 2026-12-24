@@ -310,6 +310,9 @@ pub fn zh_error(msg: &str) -> String {
         "the NAS account is missing or invalid" => "請檢查 NAS 的帳號與網域",
         "enter the password of the NAS account" => "請輸入 NAS 帳號的密碼",
         "another program is using this file" => "別的程式正在使用這個檔案，請稍後再試",
+        "this folder is reached through a link; scan the real folder" => {
+            "這個資料夾是經由連結進入的，請改為掃描實際的資料夾"
+        }
         "this folder has too many items" => "這個資料夾的項目太多，無法顯示",
         "the type of a storage cannot be changed" => "儲存空間的類型不能變更",
         "videos on this storage cannot be converted" => "NAS 上的影片無法由伺服器轉檔",

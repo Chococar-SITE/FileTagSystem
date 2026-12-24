@@ -475,6 +475,29 @@ fn delete_rows(c: &Connection, gone: &str) -> Result<()> {
     Ok(())
 }
 
+/// The items `ids` are behind links, which scans, and so rules (§5.13), pass
+/// over. Those that carry tags, a cover or permission rules, or are a cover, are
+/// treated as never scanned; the others are not remembered (rule 6).
+pub fn pass_over(c: &Connection, ids: &[i64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut st = c.prepare(&format!(
+        "SELECT id FROM files f WHERE f.id IN (SELECT value FROM json_each(?))
+           AND f.thumbnail_path IS NULL AND NOT {HAS_RULES}
+           AND NOT EXISTS (SELECT 1 FROM file_fields ff WHERE ff.file_id=f.id)
+           AND 'file:' || f.id NOT IN
+               (SELECT thumbnail_path FROM files WHERE thumbnail_path IS NOT NULL)"
+    ))?;
+    let bare = st.query_map([id_list(ids)], |r| r.get(0))?;
+    delete_rows(c, &id_list(&bare.collect::<rusqlite::Result<Vec<_>>>()?))?;
+    c.execute(
+        "UPDATE files SET last_scanned=NULL WHERE id IN (SELECT value FROM json_each(?))",
+        [id_list(ids)],
+    )?;
+    Ok(())
+}
+
 /// Moves the remembered item `file_id` (and, for a folder, everything
 /// remembered below it) to `target`, an existing path of the same kind. Where
 /// the new path already has a row, tags are merged without overriding the
@@ -544,6 +567,9 @@ pub fn relink(
         "UPDATE files SET path_status='ok' WHERE storage_id=? AND path=?",
         params![old.storage_id, target.path],
     )?;
+    if target.real.is_some() {
+        pass_over(c, &[renamed, stay].concat())?;
+    }
     Ok(rows.len())
 }
 

@@ -902,6 +902,45 @@ fn what_a_scan_passes_over_is_found_again() {
     assert_eq!(missing(&db), left);
 }
 
+/// The walk of a folder behind a link would begin where that leads, and remember
+/// what is there as if nothing could be denied.
+#[cfg(unix)]
+#[test]
+fn a_folder_behind_a_link_is_not_scanned() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    std::fs::create_dir_all(root.join("Real/sub")).unwrap();
+    std::fs::write(root.join("Real/sub/a.txt"), b"x").unwrap();
+    std::os::unix::fs::symlink("Real", root.join("link")).unwrap();
+    let db = open(d.path());
+    let below = |prefix: &str| {
+        run_scan(
+            &db,
+            1,
+            root.clone(),
+            prefix,
+            &ScanSettings::default(),
+            &AtomicBool::new(false),
+            &AtomicI64::new(0),
+            false,
+        )
+    };
+    for prefix in ["link/", "link/sub/"] {
+        let e = below(prefix).unwrap_err().to_string();
+        assert!(e.contains("scan the real folder"), "{prefix}: {e}");
+    }
+    let count = || -> i64 {
+        let sql = "SELECT count(*) FROM files";
+        db.read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    // The storage itself may well be a link.
+    std::os::unix::fs::symlink("lib", d.path().join("alias")).unwrap();
+    assert_eq!(scan(&db, &d.path().join("alias")).unwrap(), 3);
+    assert_eq!(below("Real/").unwrap().items, 2);
+}
+
 /// Whoever may tag one folder can ask for any path below it. Finding out what
 /// is there must not take a look at each of thousands of folders that are not.
 #[cfg(unix)]
