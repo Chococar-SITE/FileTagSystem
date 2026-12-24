@@ -10,7 +10,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 
 **[繁體中文](#繁體中文) · [English](#english)**
 
-> **Status / 狀態:** Milestones **M1–M8 implemented and tested** (scanner, database/migrations, storage + permissions, tag system + inheritance, search, auth/2FA, REST API, preview, web UI). **v0.6: the whole stack is Rust** (axum server + Leptos/WebAssembly UI). M9 (SMB/FTP/S3 providers) is reserved. / M1–M8 已實作並通過測試;**v0.6 起全面改為 Rust**(axum 後端 + Leptos/WebAssembly 前端);M9 多 Provider 為預留。
+> **Status / 狀態:** Milestones **M1–M8 implemented and tested** (scanner, database/migrations, storage + permissions, tag system + inheritance, search, auth/2FA, REST API, preview, web UI). **v0.6: the whole stack is Rust** (axum server + Leptos/WebAssembly UI). M9: SMB (NAS) storages work, FTP/S3 are reserved. / M1–M8 已實作並通過測試;**v0.6 起全面改為 Rust**(axum 後端 + Leptos/WebAssembly 前端);M9:NAS(SMB)已可使用,FTP/S3 為預留。
 
 ---
 
@@ -27,11 +27,11 @@ A local-first file manager with a **structured, user-defined tagging system** �
 - **強大搜尋**:依檔名(掃描過的檔案,不必貼標籤)或標籤:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
 - **分類管理**:整棵標籤樹、使用次數(給管理分類的人)、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
 - **自動貼標籤規則**:依名稱或副檔名,為掃描到的新項目貼上標籤;手動貼的標籤永遠優先。
-- **多儲存來源抽象**:`local` 首發;`SMB` / `FTP` / `S3` 預留擴充。
+- **多儲存來源**:伺服器的資料夾,或 NAS 的網路分享(SMB 2 / 3,只讀取);`FTP` / `S3` 預留擴充。
 - **多人 + 細粒度權限**:user / group 主體,6 種 action,「最具體優先 + deny 優先」逐 action 判定。
 - **驗證**:帳號密碼、GitHub / Google OAuth、2FA(TOTP,含 QR code 設定)、備用碼、Passkey(需以 https 與網域名稱開啟);自助變更密碼。
 - **管理介面**:使用者(建立、停用、重設密碼)、群組成員、權限規則(允許 / 拒絕,可指定到資料夾)、有效權限檢查、稽核紀錄。
-- **線上預覽**:圖片、文字、影音(HTTP Range 串流)、PDF、zip 列目錄;可直接看上一個 / 下一個檔案;其他格式(含 Office)提供下載。
+- **線上預覽**:圖片、文字、影音(HTTP Range 串流)、PDF、zip 列目錄;可直接看上一個 / 下一個檔案;其他格式(含 Office)提供下載。資料夾或選取的多個項目可以打包成一個 ZIP 下載。
 - **GPU 影片轉檔**(選用):瀏覽器無法播放的影片(HEVC、AVI、WMV…)由伺服器的 GPU 即時轉檔播放,只開放給有「影片轉檔」權限的人;瀏覽器能播的影片不受影響。
 - **跨平台**:Windows / Linux,單一 SQLite,易於自部署。
 
@@ -79,7 +79,7 @@ docs/      完整設計規格(design-v0.6.md)
 | M6 | 驗證與權限:JWT、OAuth、2FA、refresh 輪替、群組、稽核紀錄 |
 | M7 | 前端:瀏覽、標籤管理、批次、治理、搜尋(v0.6 起為 Leptos) |
 | M8 | 線上預覽:類型判定、Range 串流、各格式 viewer、縮圖、預覽安全 |
-| M9 | 多 Provider:SMB / FTP / S3(憑證加密儲存)|
+| M9 | 多 Provider:SMB(已完成)/ FTP / S3(憑證加密儲存)|
 
 ### 開始使用
 
@@ -180,6 +180,7 @@ video conversion: h264_nvenc
 
 - 直接執行:安裝 ffmpeg 並放在 `PATH`(或設 `FFMPEG=/path/to/ffmpeg`)。
 - Docker:映像已內含 ffmpeg,只要把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
+- NAS(SMB)儲存空間裡的影片不能轉檔,只能播放瀏覽器支援的。
 - `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
 
 ### 放在反向代理後面
@@ -193,6 +194,7 @@ location / {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_buffering off;            # 影片串流
+    proxy_http_version 1.1;         # 用 1.0 時,中斷的 ZIP 下載看起來像已完成 / with 1.0, a broken-off ZIP looks complete
 }
 ```
 
@@ -208,10 +210,10 @@ Caddy(`reverse_proxy 127.0.0.1:8080`)與 Traefik 的預設值即可使用。前�
 
 詳見 [SECURITY.md](SECURITY.md)。要點:
 
-- 主金鑰由環境變數 `APP_MASTER_KEY` 提供,未設定時放在資料目錄之外的金鑰檔;不入庫、不入 repo。兩步驟驗證的密鑰與在網頁上選擇的 PostgreSQL 的密碼以 AES-256-GCM 加密。
+- 主金鑰由環境變數 `APP_MASTER_KEY` 提供,未設定時放在資料目錄之外的金鑰檔;不入庫、不入 repo。兩步驟驗證的密鑰、在網頁上選擇的 PostgreSQL 的密碼與 NAS 帳號的密碼以 AES-256-GCM 加密。
 - **抗量子**:儲存的資料與登入憑證只用 256 位元對稱金鑰;伺服器對外的 TLS(OAuth、PostgreSQL)以 ML-KEM 混合金鑰交換(X25519MLKEM768;對方不支援時用 X25519)。唯一的例外是驗證 Passkey 的簽章:多數裝置只會 P-256 或 Ed25519,而簽章只在登入當下有效,事後破解沒有用處。
-- 遺失主金鑰 = 兩步驟驗證與上述 PostgreSQL 密碼需重新設定。
-- 路徑穿越防護、JWT 演算法鎖定、預覽內容沙箱化、登入限流與稽核紀錄,皆已實作;遠端儲存來源的 SSRF 防護隨 M9 加入。
+- 遺失主金鑰 = 兩步驟驗證與上述密碼需重新設定。
+- 路徑穿越防護、JWT 演算法鎖定、預覽內容沙箱化、登入限流與稽核紀錄,皆已實作;NAS 的位址不能指向伺服器自己或雲端主機的內部服務。
 
 ### 文件
 
@@ -240,11 +242,11 @@ Unlike a plain file browser, this system lets users **define their own field typ
 - **Powerful search** — by file name (of scanned files, tagged or not) or by tag: fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
 - **Classification management** — full value tree with usage counts (for those who manage the classification), field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
 - **Automatic tagging rules** — by name or extension, for new items found by a scan; tags set by people always win.
-- **Storage provider abstraction** — `local` first; `SMB` / `FTP` / `S3` reserved.
+- **Several kinds of storage** — folders of the server, or shares of a NAS (SMB 2 / 3, read only); `FTP` / `S3` reserved.
 - **Multi-user, fine-grained permissions** — user/group principals, 6 actions, most-specific-wins + deny-wins per action.
 - **Auth** — password, GitHub / Google OAuth, 2FA (TOTP with QR enrollment), backup codes, passkeys (over https and with a domain name); self-service password change.
 - **Admin UI** — users (create, deactivate, reset password), group membership, allow/deny permission rules down to a folder, an effective-permission checker, and the audit log.
-- **Online preview** — images, text, audio/video (HTTP Range streaming), PDF, zip listing; step to the previous or next file without closing; other formats (Office included) are offered for download.
+- **Online preview** — images, text, audio/video (HTTP Range streaming), PDF, zip listing; step to the previous or next file without closing; other formats (Office included) are offered for download. A folder, or several selected items, can be downloaded as one ZIP.
 - **GPU video conversion** (optional) — videos the browser cannot play (HEVC, AVI, WMV, …) are converted on the server's GPU while they are watched, only for people with the "影片轉檔" (video conversion) right; what the browser can play needs no such right.
 - **Cross-platform** — Windows / Linux, a single SQLite file (or your PostgreSQL server), easy self-hosting.
 
@@ -282,7 +284,7 @@ docs/      Full design spec (design-v0.6.md)
 
 ### Status / Roadmap
 
-**M1–M8 are implemented and tested**: M1 scanner → M2 database/migrations → M3 API + storage + permission engine → M4 tags + inheritance → M5 search → M6 auth/2FA/permissions → M7 web frontend → M8 preview; v0.6 moved the server and UI to Rust. M9 (SMB/FTP/S3 providers) is reserved. Security and concurrency foundations (WAL, FK cascades, secrets, path-traversal, permission middleware) were front-loaded into M2–M3.
+**M1–M8 are implemented and tested**: M1 scanner → M2 database/migrations → M3 API + storage + permission engine → M4 tags + inheritance → M5 search → M6 auth/2FA/permissions → M7 web frontend → M8 preview; v0.6 moved the server and UI to Rust. M9: SMB (NAS) storages work, FTP/S3 are reserved. Security and concurrency foundations (WAL, FK cascades, secrets, path-traversal, permission middleware) were front-loaded into M2–M3.
 
 ### Getting Started
 
@@ -359,6 +361,7 @@ Videos that browsers cannot play can be converted by the server. That takes **ff
 
 - Running it directly: install ffmpeg and have it in `PATH` (or set `FFMPEG=/path/to/ffmpeg`).
 - Docker: the image already contains ffmpeg. Just hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
+- Videos in a NAS (SMB) storage cannot be converted; those the browser supports play as usual.
 - `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
 
 ### Behind a reverse proxy
@@ -369,7 +372,7 @@ Set `TRUST_PROXY=true` and `COOKIE_SECURE=true`, and have the proxy append the c
 
 ### Security
 
-See [SECURITY.md](SECURITY.md). The master key comes from the environment variable `APP_MASTER_KEY`, or else from a key file outside the data directory — never from the DB or the repo. Two-step verification secrets and the password of a PostgreSQL database chosen in the web UI are encrypted with AES-256-GCM. Stored data and session tokens use 256-bit symmetric keys only, and outgoing TLS (OAuth, PostgreSQL) a hybrid ML-KEM key exchange (X25519MLKEM768) if the other side has it, so that neither can be broken later by a quantum computer. The one exception is checking the signatures of passkeys, as most devices only know P-256 or Ed25519: such a signature counts at the moment of signing in and is worth nothing later. Losing the master key means that two-step verification and that PostgreSQL password must be set up again. Path-traversal guards, JWT algorithm pinning, sandboxed preview, login rate-limiting and audit logging are implemented; SSRF guards for remote storage come with M9.
+See [SECURITY.md](SECURITY.md). The master key comes from the environment variable `APP_MASTER_KEY`, or else from a key file outside the data directory — never from the DB or the repo. Two-step verification secrets, the password of a PostgreSQL database chosen in the web UI and those of NAS accounts are encrypted with AES-256-GCM. Stored data and session tokens use 256-bit symmetric keys only, and outgoing TLS (OAuth, PostgreSQL) a hybrid ML-KEM key exchange (X25519MLKEM768) if the other side has it, so that neither can be broken later by a quantum computer. The one exception is checking the signatures of passkeys, as most devices only know P-256 or Ed25519: such a signature counts at the moment of signing in and is worth nothing later. Losing the master key means that two-step verification and those passwords must be set up again. Path-traversal guards, JWT algorithm pinning, sandboxed preview, login rate-limiting and audit logging are implemented; the address of a NAS cannot lead to the server itself or to a cloud provider's internal services.
 
 ### Documentation
 

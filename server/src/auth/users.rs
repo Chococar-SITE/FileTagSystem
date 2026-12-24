@@ -1,4 +1,4 @@
-use super::hash_password;
+use super::{hash_password, Claims};
 use crate::db::{params, Connection, Row};
 use crate::error::{Error, Result};
 use crate::models::{Group, PrincipalType};
@@ -25,6 +25,32 @@ pub struct Principal {
 }
 
 impl Principal {
+    /// Whose token it is. Sessions revoked after it was issued (password change
+    /// or reset, deactivation, signing this device out) end immediately, not
+    /// when the token expires.
+    pub fn signed_in(c: &Connection, claims: &Claims, require_2fa: bool) -> Result<Self> {
+        // The session must belong to this very account: SQLite may
+        // reuse a deleted user's id, and the session row (gone with
+        // the old account) is what tells the two apart.
+        let found = c.query_row(
+            "SELECT is_active, session_epoch,
+                    EXISTS (SELECT 1 FROM user_sessions
+                            WHERE id=?2 AND user_id=?1 AND revoked_at IS NULL)
+             FROM users WHERE id=?1",
+            params![claims.uid, claims.sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        );
+        let (active, epoch, signed_in): (bool, i64, bool) = found.map_err(|e| match e.into() {
+            Error::NotFound => Error::Unauthorized, // the account is gone
+            // A database in trouble is no reason to sign everybody out.
+            e => e,
+        })?;
+        if !active || claims.sep != epoch || !signed_in {
+            return Err(Error::Unauthorized);
+        }
+        Principal::load(c, claims.uid, require_2fa)
+    }
+
     pub fn load(c: &Connection, user_id: i64, require_2fa: bool) -> Result<Self> {
         Ok(Principal {
             user_id,

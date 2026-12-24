@@ -6,7 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
-use headless_chrome::protocol::cdp::{Emulation, Input, WebAuthn};
+use headless_chrome::protocol::cdp::{Emulation, Input, Page, WebAuthn};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -2008,6 +2008,73 @@ fn storage_settings_survive_a_scan() {
     assert_eq!(ui.text_of("document.querySelector('form input').value"), "");
 }
 
+/// A share of a NAS is added, looked at and changed, also on a phone. What
+/// goes wrong is said in the form, which stays as it is.
+#[test]
+fn storage_on_a_nas() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    // The server refuses to look for a NAS on its own loopback address.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").expect("no network");
+    let host = probe.local_addr().unwrap().ip();
+    let folder = smb_server::LocalFsBackend::new(&server.library).unwrap();
+    let share = smb_server::Share::new("media", folder).user("tags", smb_server::Access::Read);
+    let nas = smb_server::SmbServer::builder()
+        .listen((host, 0).into())
+        .user("tags", "nas-pass")
+        .share(share)
+        .build()
+        .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let port = runtime.block_on(nas.bind()).unwrap().port();
+    runtime.spawn(nas.serve());
+
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 360, "height": 740, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    ui.go("/admin?tab=storages");
+    ui.click_text("button", "＋ 新增儲存空間");
+    ui.answer("名稱", "NAS 影片");
+    ui.click_text("label", "NAS 的網路分享");
+    for (label, value) in [
+        ("NAS 的位址", "127.0.0.1"),
+        ("連接埠", &port.to_string()),
+        ("分享的名稱", "media"),
+        ("NAS 的帳號", "tags"),
+        ("密碼", "nas-pass"),
+    ] {
+        ui.answer(label, value);
+    }
+    ui.click_text("button", "新增並掃描");
+    ui.see("不能使用這個位址");
+    let fits = "String(document.documentElement.scrollWidth <= innerWidth)";
+    assert_eq!(ui.text_of(fits), "true");
+    ui.answer("NAS 的位址", &host.to_string());
+    ui.click_text("button", "新增並掃描");
+    ui.xpath("//h2[contains(., 'NAS 影片')]");
+    ui.wait_count("form", 0);
+    ui.see(&format!("smb://{host}:{port}/media"));
+
+    // The password is not shown again, and does not have to be typed again.
+    ui.card_button("NAS 影片", "設定").click().unwrap();
+    let typed =
+        "[...document.querySelectorAll('form label.grow > input')].map(e => e.value).join()";
+    ui.wait_text(typed, &format!("{host},media,,tags,,"));
+    ui.answer("分享裡的資料夾", "作品A");
+    ui.card_button("NAS 影片", "儲存").click().unwrap();
+    ui.see(&format!("smb://{host}:{port}/media/作品A"));
+    ui.click_text("a", "瀏覽");
+    ui.see("readme.txt");
+}
+
 /// Clearing one missing item keeps the path being typed for another.
 #[test]
 fn missing_items_keep_input() {
@@ -3122,18 +3189,21 @@ fn a_passkey_with_a_code_from_the_terminal() {
 
     ui.base = server.base.replace("127.0.0.1", "localhost");
     let device = ui.device();
-    let recover = Command::new(server_bin())
-        .args(["recover-admin", "admin", &ui.base])
-        .env_remove("DATABASE_URL")
-        .env("DATA_DIR", server._dir.path().join("data"))
-        .env("APP_KEYFILE", server._dir.path().join("keys/master.key"))
-        .output()
-        .unwrap();
-    let said = String::from_utf8(recover.stdout).unwrap();
     let start = format!("{}/passkey", ui.base);
-    let link = said.lines().find(|l| l.trim().starts_with(&start));
-    let link = link.expect("a link").trim();
-    let code = link.split_once('#').unwrap().1;
+    let new_code = || {
+        let recover = Command::new(server_bin())
+            .args(["recover-admin", "admin", &ui.base])
+            .env_remove("DATABASE_URL")
+            .env("DATA_DIR", server._dir.path().join("data"))
+            .env("APP_KEYFILE", server._dir.path().join("keys/master.key"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8(recover.stdout).unwrap();
+        let link = said.lines().find(|l| l.trim().starts_with(&start));
+        let link = link.expect("a link").trim();
+        link.split_once('#').unwrap().1.to_string()
+    };
+    let code = new_code();
 
     // The code moves from the address bar into the field, and stays there after
     // another one that was wrong. Nothing is sent by itself.
@@ -3144,6 +3214,16 @@ fn a_passkey_with_a_code_from_the_terminal() {
     ui.see("這個代碼無效");
     ui.wait_text("document.activeElement.tagName", "INPUT");
     ui.run(&format!("location.hash = '{code}'"));
+    ui.wait_text(shown, &format!("{start} {code}"));
+    // The answer comes after another link was opened: it is not about that one.
+    ui.slow("/code.start/");
+    ui.click_text("button", "繼續");
+    ui.wait_count("button:disabled", 1);
+    ui.run("location.hash = '4567'");
+    ui.wait_text(shown, &format!("{start} 4567"));
+    ui.wait_count("button:enabled", 1);
+    assert_eq!(ui.count("#what"), 0);
+    ui.run(&format!("window.fetch = answer; location.hash = '{code}'"));
     ui.wait_text(shown, &format!("{start} {code}"));
     ui.click_text("button", "繼續");
     ui.see("admin 原有的 Passkey 會全部移除");
@@ -3165,9 +3245,29 @@ fn a_passkey_with_a_code_from_the_terminal() {
 
     // Used up; and the page is there for those signed in, too.
     ui.go("/passkey");
-    ui.fill(".login input", code);
+    ui.fill(".login input", &code);
     ui.click_text("button", "繼續");
     ui.see("這個代碼無效");
+    ui.go("/account");
+    ui.click_text("button", "登出");
+    ui.click_text("button", "使用 Passkey 登入");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+
+    // As if the browser had refused the cookies. The code is used, and making
+    // another passkey would replace the new one on the device: not offered.
+    ui.go("/passkey");
+    ui.fill(".login input", &new_code());
+    ui.click_text("button", "繼續");
+    ui.see("admin 原有的 Passkey 會全部移除");
+    ui.run(
+        "window.answer = fetch; window.fetch = r => r.url.includes('/auth/me')
+           ? Promise.resolve(new Response('{}', {status: 401})) : answer(r)",
+    );
+    ui.click_text("button", "建立 Passkey");
+    ui.xpath("//*[@role='alert'][contains(., 'https://')]");
+    ui.see("Passkey 已經建立");
+    assert_eq!(ui.count("#what"), 0);
+    ui.wait_text(shown, &format!("{start} "));
     ui.go("/account");
     ui.click_text("button", "登出");
     ui.click_text("button", "使用 Passkey 登入");
@@ -3560,4 +3660,72 @@ fn next_results_and_swiping() {
     ui.wait_preview("c.txt", "2 / 3");
     ui.xpath("//button[@aria-label='關閉']").click().unwrap();
     ui.wait_followed(".search", "c.txt");
+}
+
+/// A folder, or what is ticked in it, comes as one file; that there is no
+/// place left is said on the page.
+#[test]
+fn downloading_a_folder() {
+    let Some(server) = start_server() else { return };
+    // Chrome saves other names than ASCII only in a UTF-8 locale.
+    for name in ["Set", "Other"] {
+        std::fs::create_dir_all(server.library.join(name).join("角色")).unwrap();
+        std::fs::write(server.library.join(name).join("角色/01.png"), png()).unwrap();
+    }
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    let saved = tempfile::tempdir().unwrap();
+    let to = Page::SetDownloadBehavior {
+        behavior: Page::SetDownloadBehaviorBehaviorOption::Allow,
+        download_path: saved.path().to_str().map(str::to_string),
+    };
+    ui.tab.call_method(to).unwrap();
+    ui.login();
+    ui.api(
+        "POST",
+        "/api/storages",
+        serde_json::json!({"name": "lib", "root_path": server.library}),
+    );
+    let holds = |file: &str, name: &str| {
+        let start = Instant::now();
+        let archive = loop {
+            if let Ok(archive) = std::fs::read(saved.path().join(file)) {
+                break archive;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "no {file}");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(archive.starts_with(b"PK"));
+        archive.windows(name.len()).any(|w| w == name.as_bytes())
+    };
+    ui.go("/browser");
+    ui.open("Set");
+    ui.xpath("//button[normalize-space(.)='角色']");
+    ui.click_text("button", "下載資料夾");
+    ui.see("開始下載 ZIP");
+    assert!(holds("Set.zip", "Set/角色/01.png"));
+
+    ui.click_text("button", "根目錄");
+    ui.tick("Other");
+    ui.click_text("button", "下載選取");
+    assert!(holds("Other.zip", "Other/角色/01.png"));
+    assert!(!holds("Other.zip", "Set/"));
+
+    let all = serde_json::json!({"paths": [""]});
+    ui.api("POST", "/api/storages/1/zip", all.clone());
+    ui.api("POST", "/api/storages/1/zip", all);
+    ui.click_text("button", "下載選取");
+    ui.see("您已有 2 個 ZIP 下載在進行中");
+
+    // On a phone the button leaves the filter its room.
+    let phone: Emulation::SetDeviceMetricsOverride = serde_json::from_value(serde_json::json!(
+        {"width": 340, "height": 700, "deviceScaleFactor": 1.0, "mobile": true}
+    ))
+    .unwrap();
+    ui.tab.call_method(phone).unwrap();
+    let wide = "String(document.querySelector('.list-filter').offsetWidth > 100)";
+    ui.wait_text(wide, "true");
 }

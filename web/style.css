@@ -289,7 +289,8 @@ textarea { font: inherit; color: inherit; background: var(--surface); border: 1p
   .row-item > .muted.small { display: none; } /* size: in the preview */
   /* On lines of their own, or they push the buttons down to the next row. */
   .row-item > .chips { order: 1; flex-basis: 100%; }
-  .list-filter { flex: 1; width: auto; }
+  .list-head { flex-wrap: wrap; }
+  .list-filter { flex: 1; width: auto; min-width: 8em; }
   /* No room, and the sheet says the same; there for the keyboard. */
   .list-head .picked:not(:focus) { position: absolute; clip-path: inset(50%); white-space: nowrap; }
 
