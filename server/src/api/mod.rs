@@ -20,7 +20,7 @@ pub use error::{ApiError, ApiResult};
 pub use extract::Principal;
 pub use site::Site;
 
-use crate::auth::{Auth, OAuthProvider};
+use crate::auth::{policy, AdminNeeds, Auth, OAuthProvider};
 use crate::config::Config;
 use crate::crypto::KeyRing;
 use crate::db::Db;
@@ -195,16 +195,23 @@ impl AppState {
     }
 
     /// Refuses admin-only writes that check rights inside the store layer
-    /// (granting / revoking permissions) when the 2FA policy is unmet.
-    pub async fn admin_2fa_gate(&self, p: &Principal) -> ApiResult<()> {
-        if p.needs_2fa {
-            let why = "enable two-step verification before using admin rights";
-            return Err(Error::Forbidden(why.into()).into());
-        }
-        Ok(())
+    /// (granting / revoking permissions) when the caller's `admin` does not count.
+    pub async fn admin_gate(&self, p: &Principal) -> ApiResult<()> {
+        let p = p.clone();
+        let needs = self
+            .db
+            .read(move |c| p.admin_needs(|| crate::perm::is_system_admin(c, p.user_id)))
+            .await?;
+        let why = match needs {
+            None => return Ok(()),
+            Some(AdminNeeds::Passkey) => "administrators need to sign in with a passkey",
+            Some(AdminNeeds::TwoFa) => "enable two-step verification before using admin rights",
+        };
+        Err(Error::Forbidden(why.into()).into())
     }
 
-    /// Seeds a system admin when the install has no users.
+    /// Seeds a system admin when the install has no users. They are to sign in
+    /// with a passkey, as soon as they have made one.
     pub fn bootstrap(&self, username: &str, email: &str, password: &str) -> Result<bool> {
         self.db.write_tx_sync(|c| {
             if crate::auth::count_users(c)? > 0 {
@@ -226,6 +233,7 @@ impl AppState {
                     is_deny: false,
                 },
             )?;
+            policy::set_state(c, policy::State::New)?;
             Ok(true)
         })
     }
@@ -370,7 +378,10 @@ pub fn router(state: AppState) -> Router {
             delete(admin::delete_user).put(admin::update_user),
         )
         .route("/users/{id}/passkey-code", post(passkeys::make_code))
-        .route("/admin-passkey", get(passkeys::of_admins))
+        .route(
+            "/admin-passkey",
+            get(passkeys::of_admins).post(passkeys::turn_on),
+        )
         .route("/groups", get(admin::list_groups).post(admin::create_group))
         .route("/groups/{id}", delete(admin::delete_group))
         .route(

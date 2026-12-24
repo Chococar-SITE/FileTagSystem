@@ -4,16 +4,17 @@ use super::middleware::client_ip;
 use super::passkeys::session;
 use super::AppState;
 use crate::audit;
-use crate::auth::{LoginOutcome, WRONG_PASSWORD};
+use crate::auth::{policy, AdminNeeds, LoginOutcome, WRONG_PASSWORD};
+use crate::db::Connection;
 use crate::error::Error;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
-    CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse, PasswordChange,
-    ProvidersResponse, SessionInfo, User,
+    AdminProof, CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse,
+    PasswordChange, ProvidersResponse, SessionInfo, User,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -30,6 +31,20 @@ fn secure(state: &AppState, headers: &HeaderMap) -> bool {
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
                 == Some("https"))
+}
+
+/// [`secure`] for the session of `refresh`. One that has proven a passkey may
+/// carry all rights, and many forget `COOKIE_SECURE`, so there it is enough that
+/// the browser says it is at an https address. Not for the others: where the
+/// same name is opened with http too, nobody could sign in there any more.
+async fn secure_session(state: &AppState, headers: &HeaderMap, refresh: &str) -> ApiResult<bool> {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if secure(state, headers) || !origin.is_some_and(|o| o.starts_with("https://")) {
+        return Ok(secure(state, headers));
+    }
+    let refresh = refresh.to_string();
+    let proven = move |c: &Connection| crate::auth::is_proven(c, &refresh);
+    Ok(state.db.read(proven).await?)
 }
 
 /// httpOnly + SameSite=Strict cookie (§6.4).
@@ -89,7 +104,7 @@ fn with_tokens(
 async fn describe(state: &AppState, refresh: &str, headers: &HeaderMap, peer: SocketAddr) {
     let ip = client_ip(&state.cfg, headers, Some(peer));
     let ua = headers
-        .get(axum::http::header::USER_AGENT)
+        .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
@@ -131,7 +146,8 @@ pub(super) async fn welcome(
     let uid = Some(user.id);
     record(state, uid, audit::LOGIN, detail, (headers, peer)).await?;
     describe(state, &refresh, headers, peer).await;
-    let jar = with_tokens(jar, state, secure(state, headers), access, refresh);
+    let sec = secure_session(state, headers, &refresh).await?;
+    let jar = with_tokens(jar, state, sec, access, refresh);
     Ok((
         jar,
         axum::Json(LoginResponse {
@@ -264,7 +280,7 @@ pub async fn refresh(
     let auth = state.auth.clone();
     match state.db.write(move |c| auth.rotate_refresh(c, &tok)).await {
         Ok((access, refresh, _)) => {
-            let sec = secure(&state, &headers);
+            let sec = secure_session(&state, &headers, &refresh).await?;
             Ok((
                 with_tokens(jar, &state, sec, access, refresh),
                 StatusCode::NO_CONTENT,
@@ -282,26 +298,34 @@ pub async fn refresh(
 
 pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::Json<MeResponse>> {
     let uid = p.user_id;
-    let user = state
-        .db
-        .read(move |c| crate::auth::get_user(c, uid))
-        .await?;
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
     let can_manage = state.can_system(&p, crate::models::Action::Manage).await;
-    let admin_needs_2fa = p.needs_2fa && {
-        let groups = p.groups.clone();
-        state
-            .db
-            .read(move |c| crate::perm::admin_somewhere(c, uid, &groups))
-            .await
-            .unwrap_or(false)
-    };
+    let (user, admin_needs_2fa, admin_passkey) = state
+        .db
+        .read(move |c| {
+            let user = crate::auth::get_user(c, uid)?;
+            let system_admin = crate::perm::is_system_admin(c, uid)?;
+            let needs = p.admin_needs(|| Ok(system_admin))?;
+            let needs_2fa = needs == Some(AdminNeeds::TwoFa)
+                && crate::perm::admin_somewhere(c, uid, &p.groups)?;
+            let proven = p.passkey_at.is_some();
+            let passkey = match policy::state(c)? {
+                _ if !system_admin => AdminProof::No,
+                _ if needs == Some(AdminNeeds::Passkey) => AdminProof::Needed,
+                policy::State::On if proven => AdminProof::Yes,
+                policy::State::New if !proven => AdminProof::First,
+                _ => AdminProof::No,
+            };
+            Ok((user, needs_2fa, passkey))
+        })
+        .await?;
     Ok(axum::Json(MeResponse {
         user,
         twofa_enabled,
         is_admin,
         admin_needs_2fa,
+        admin_passkey,
         can_manage,
         access_ttl_secs: state.cfg.access_ttl.as_secs(),
     }))
@@ -329,7 +353,7 @@ pub async fn change_password(
     }
     let (access, refresh) = changed?;
     describe(&state, &refresh, &headers, peer).await;
-    let sec = secure(&state, &headers);
+    let sec = secure_session(&state, &headers, &refresh).await?;
     Ok((
         with_tokens(jar, &state, sec, access, refresh),
         StatusCode::NO_CONTENT,
@@ -371,10 +395,11 @@ pub async fn twofa_disable(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn providers(State(state): State<AppState>) -> axum::Json<ProvidersResponse> {
-    axum::Json(ProvidersResponse {
+pub async fn providers(State(state): State<AppState>) -> ApiResult<axum::Json<ProvidersResponse>> {
+    Ok(axum::Json(ProvidersResponse {
         providers: state.auth.oauth_names(),
-    })
+        admin_passkey: state.db.read(policy::in_force).await?,
+    }))
 }
 
 /// Starts OAuth: state + PKCE verifier in short-lived cookies, then redirect.

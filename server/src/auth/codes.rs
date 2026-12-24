@@ -2,11 +2,11 @@
 //! is signed in, without a password. That is a complete way in, so a code is
 //! good for a short time and once, and only its hash is kept.
 
-use super::passkey::{has_passkey, insert_passkey, new_options, valid_name, NOT_CHECKED};
-use super::tokens::{hash_token, is_signed_in};
+use super::passkey::{insert_passkey, new_options, still_agreed, valid_name};
+use super::tokens::hash_token;
 use super::twofa::{in_groups, plain_code, random_backup_code};
 use super::users::session_epoch;
-use super::{clear_passkeys, get_user, revoke_sessions, Auth, Claims, LoginOutcome};
+use super::{clear_passkeys, get_user, revoke_sessions, Auth, Claims, LoginOutcome, Proof};
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
 use crate::ratelimit::limit_key;
@@ -64,12 +64,7 @@ fn to_use(hash: &str, origin: &str) -> String {
 /// `by` has signed with `passkey`. All that may have changed since the request
 /// began is asked again.
 pub(super) fn issue_agreed(c: &Connection, by: &Claims, passkey: &str, uid: i64) -> Result<String> {
-    if !is_signed_in(c, by)? {
-        return Err(Error::Unauthorized);
-    }
-    if !has_passkey(c, by.uid, passkey)? {
-        return Err(Error::invalid(NOT_CHECKED));
-    }
+    still_agreed(c, by, passkey)?;
     let admins = perm::system_admins(c)?;
     if !admins.contains(&by.uid) {
         return Err(Error::forbidden());
@@ -132,7 +127,7 @@ impl Auth {
         let asked = hash.clone();
         self.if_valid(ip, self.db.read(move |c| find(c, &asked)))
             .await?;
-        let key = self.check_new_passkey(origin, &with.new, &to_use(&hash, origin))?;
+        let (key, _) = self.check_new_passkey(origin, &with.new, &[to_use(&hash, origin)])?;
         let (id, from) = (key.id.clone(), ip.to_string());
         let stored = self.db.write_tx(move |c| {
             let (uid, adds) = find(c, &hash)?;
@@ -155,7 +150,7 @@ impl Auth {
         });
         let (uid, epoch, username) = self.if_valid(ip, stored).await?;
         self.unlock(uid, &username);
-        self.signed_in(uid, epoch, Some(id)).await
+        self.signed_in(uid, epoch, Proof::Passkey(id)).await
     }
 
     /// Runs what needs a valid code. One that is not counts for the address

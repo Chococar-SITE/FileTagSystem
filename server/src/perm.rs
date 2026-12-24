@@ -4,6 +4,7 @@
 //! `admin` is a fallback grant; silence means deny. The whole chain is fetched
 //! with ONE query (§6.3.5) and decided in memory.
 
+use crate::auth::policy;
 use crate::db::placeholders;
 use crate::db::{params, params_from_iter, Connection};
 use crate::error::{Error, Result};
@@ -216,7 +217,8 @@ impl Resolver {
         covers(target) && self.rows.iter().filter(inside).all(|r| covers(&r.path))
     }
 
-    fn system_admin(&self) -> bool {
+    /// [`is_system_admin`], from the rules that are here.
+    pub fn system_admin(&self) -> bool {
         let system = |r: &&Row| r.resource_type == ResourceType::System;
         check(self.rows.iter().filter(system), Action::Admin)
     }
@@ -414,7 +416,13 @@ pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<P
     Ok(p)
 }
 
-/// The active accounts with system `admin`.
+/// Does `uid` have `admin` for the whole system, directly or through a group?
+pub fn is_system_admin(c: &Connection, uid: i64) -> Result<bool> {
+    let groups = crate::auth::user_group_ids(c, uid)?;
+    resolve(c, uid, &groups, 0, "", Action::Admin)
+}
+
+/// The active system administrators.
 pub fn system_admins(c: &Connection) -> Result<Vec<i64>> {
     let users: Vec<i64> = {
         let mut st = c.prepare(
@@ -429,8 +437,7 @@ pub fn system_admins(c: &Connection) -> Result<Vec<i64>> {
     };
     let mut admins = Vec::new();
     for u in users {
-        let groups = crate::auth::user_group_ids(c, u)?;
-        if resolve(c, u, &groups, 0, "", Action::Admin)? {
+        if is_system_admin(c, u)? {
             admins.push(u);
         }
     }
@@ -439,14 +446,20 @@ pub fn system_admins(c: &Connection) -> Result<Vec<i64>> {
 
 /// Fails (so the caller's transaction rolls back) when no active account
 /// would be left with system `admin`: nobody could undo that from the UI.
-/// Call it after every change that can take the right away.
+/// Where it takes a passkey, only those who have one count. Call it after every
+/// change that can take the right, or the passkey, away.
 pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
-    if system_admins(c)?.is_empty() {
-        return Err(Error::conflict(
-            "at least one active system administrator must remain",
-        ));
+    let by_passkey = policy::in_force(c)?;
+    for u in system_admins(c)? {
+        if !by_passkey || policy::has_passkey(c, u)? {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(Error::conflict(if by_passkey {
+        "at least one active system administrator with a passkey must remain"
+    } else {
+        "at least one active system administrator must remain"
+    }))
 }
 
 fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {

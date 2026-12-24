@@ -45,6 +45,22 @@ pub struct LoginResponse {
     pub twofa_required: bool,
 }
 
+/// What administrators only signing in with a passkey (§6.5) means for the
+/// current user in this session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminProof {
+    /// Nothing: no system administrator, or not in force.
+    #[default]
+    No,
+    /// They should make their first one: that brings it into force.
+    First,
+    /// Their rights are locked until they sign in with one.
+    Needed,
+    /// They have signed in with one.
+    Yes,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeResponse {
     pub user: User,
@@ -58,6 +74,8 @@ pub struct MeResponse {
     /// (`REQUIRE_ADMIN_2FA`).
     #[serde(default)]
     pub admin_needs_2fa: bool,
+    #[serde(default)]
+    pub admin_passkey: AdminProof,
     /// System-level `manage`: may edit the vocabulary and add storages.
     #[serde(default)]
     pub can_manage: bool,
@@ -111,13 +129,17 @@ pub struct PasskeyInfo {
     pub last_used_at: Option<String>,
 }
 
-/// Before a passkey is added: who is asking?
+/// Before a passkey is added: who is asking? It takes the password, or a
+/// signature for [`SignFor::Add`], which stands for the second factor as well.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PasskeyStart {
+    #[serde(default)]
     pub password: String,
     /// Of the second factor, if that is on.
     #[serde(default)]
     pub code: String,
+    #[serde(default)]
+    pub signed: Option<PasskeyAssertion>,
 }
 
 /// What the browser made. The binary parts are base64url without padding, here
@@ -145,6 +167,10 @@ pub struct PasskeyAssertion {
 pub enum SignFor {
     /// A one-time code for the account `user`.
     Code { user: i64 },
+    /// Another passkey of one's own.
+    Add,
+    /// That administrators sign in only with a passkey from now on.
+    TurnOn,
 }
 
 /// A new one-time code.
@@ -153,9 +179,24 @@ pub struct PasskeyCode {
     pub code: String,
 }
 
+/// Whether system administrators sign in only with a passkey (§6.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminPolicy {
+    /// Installations from before there was this.
+    #[default]
+    Off,
+    /// A new installation: as `Off`, but the page asks for the passkey first,
+    /// and the first one turns it on.
+    New,
+    /// In force.
+    On,
+}
+
 /// The system administrators, for the page where they give each other codes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminPasskeys {
+    pub state: AdminPolicy,
     pub admins: Vec<AdminPasskey>,
 }
 
@@ -197,6 +238,13 @@ pub fn passkey_domain(origin: &str) -> Option<&str> {
     // One in brackets is IPv6.
     let ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
     (secure && !ip && !host.is_empty()).then_some(host)
+}
+
+/// Is `origin` where a site is really used, so that the first passkey of an
+/// administrator there brings [`AdminPolicy::On`]? One made on the server's own
+/// computer (`localhost`, also with https) works nowhere else.
+pub fn is_site_address(origin: &str) -> bool {
+    origin.starts_with("https://") && passkey_domain(origin).is_some_and(|name| name != "localhost")
 }
 
 // ── administration (§6.3, §7.5, §8.8) ────────────────────────────────────────
@@ -285,6 +333,9 @@ pub struct CodeRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProvidersResponse {
     pub providers: Vec<String>,
+    /// Administrators can sign in only with a passkey (§6.5).
+    #[serde(default)]
+    pub admin_passkey: bool,
 }
 
 // ── storages / files ─────────────────────────────────────────────────────────

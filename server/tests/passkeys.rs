@@ -53,6 +53,7 @@ async fn audited(a: &mut Client, n: usize) -> Vec<(String, Value)> {
 #[tokio::test]
 async fn from_adding_one_to_removing_it() {
     let env = setup();
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     for algorithm in [-48, -49, -50, -8, -7] {
         let mut device = Authenticator::new(HERE, algorithm);
@@ -143,6 +144,7 @@ async fn the_largest_ones_fit() {
 #[tokio::test]
 async fn what_the_browser_is_asked() {
     let env = setup();
+    passkeys_optional(&env);
     let mut nobody = Client::new(&env);
     let q = ask(&mut nobody).await;
     assert_eq!(q["rpId"], "files.example");
@@ -395,6 +397,7 @@ async fn there_is_a_most_and_no_id_twice() {
 #[tokio::test]
 async fn who_gets_an_account_back_gets_it_alone() {
     let env = setup();
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     let (id, mut bob, device) = user_with(&env, &mut a, "bob").await;
     let user = format!("/api/users/{id}");
@@ -442,7 +445,7 @@ async fn who_gets_an_account_back_gets_it_alone() {
     add_passkey(&mut a, ADMIN_PASS, &mut device).await;
     let hash = filetag_server::auth::hash_password("brand-new-pass").unwrap();
     env.db
-        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", &hash))
+        .write_tx_sync(|c| filetag_server::auth::recover_admin(c, "admin", Some(&hash)))
         .unwrap();
     assert_eq!(login_status(&env, &device).await, refused);
     assert_eq!(a.get("/api/auth/me").await.status, refused);
@@ -570,6 +573,7 @@ async fn failures_lock_like_those_of_passwords() {
 #[tokio::test]
 async fn a_passkey_is_not_the_second_factor_admins_need() {
     let env = setup_with(|c| c.require_admin_2fa = true);
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     let mut device = phone();
     add_passkey(&mut a, ADMIN_PASS, &mut device).await;
@@ -664,6 +668,7 @@ fn assert_no_code(r: &Resp) {
 #[tokio::test]
 async fn a_code_replaces_every_passkey() {
     let env = setup();
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     let (id, mut ann, old) = second_admin(&env, &mut a).await;
     // As many as there may be.
@@ -816,7 +821,7 @@ async fn when_a_code_is_no_longer_valid() {
             "issuer no administrator" => no_admin(eve),
             "issuer recovered" => env
                 .db
-                .write_tx_sync(|c| filetag_server::auth::recover_admin(c, &name, "x").map(drop))
+                .write_tx_sync(|c| filetag_server::auth::recover_admin(c, &name, None).map(drop))
                 .unwrap(),
             _ => {
                 let mut by = Client::new(&env);
@@ -858,6 +863,7 @@ async fn a_code_outlives_a_new_password_of_its_account() {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_code_one_passkey() {
     let env = setup_with(|c| c.login_max_fails = 1000);
+    passkeys_optional(&env);
     let code = code_for(&env, 1, None);
     let mut all = Vec::new();
     for _ in 0..10 {
@@ -1034,6 +1040,7 @@ async fn administrators_give_each_other_codes() {
 #[tokio::test]
 async fn who_gets_no_code() {
     let env = setup();
+    passkeys_optional(&env);
     let mut a = admin(&env).await;
     let sid = storage(&mut a, &env.root).await;
     let (ann, _, anns) = second_admin(&env, &mut a).await;
@@ -1073,6 +1080,7 @@ async fn who_gets_no_code() {
 #[tokio::test]
 async fn no_code_without_the_second_factor_admins_need() {
     let env = setup_with(|c| c.require_admin_2fa = true);
+    passkeys_optional(&env);
     let (mut a, device) = first_admin(&env).await;
     let r = code_from(&mut a, &device, 1).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -1101,6 +1109,7 @@ async fn codes_are_for_active_administrators() {
 #[tokio::test]
 async fn a_code_takes_a_signature_for_exactly_that() {
     let env = setup_with(|c| c.login_max_fails = 1000);
+    passkeys_optional(&env);
     let (mut a, mut device) = first_admin(&env).await;
     let (ann, mut anns, other) = second_admin(&env, &mut a).await;
     let mut elsewhere = admin(&env).await;
@@ -1210,6 +1219,7 @@ async fn a_code_asked_for_too_late() {
 #[tokio::test]
 async fn whoever_is_put_out_has_no_codes_left() {
     let env = setup();
+    passkeys_optional(&env);
     let (mut a, _) = first_admin(&env).await;
     let (ann, mut owner, planted) = second_admin(&env, &mut a).await;
     let sessions = "/api/auth/sessions";
