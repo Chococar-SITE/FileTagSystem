@@ -414,10 +414,8 @@ pub fn revoke(c: &Connection, revoker: i64, groups: &[i64], id: i64) -> Result<P
     Ok(p)
 }
 
-/// Fails (so the caller's transaction rolls back) when no active account
-/// would be left with system `admin`: nobody could undo that from the UI.
-/// Call it after every change that can take the right away.
-pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
+/// The active accounts with system `admin`.
+pub fn system_admins(c: &Connection) -> Result<Vec<i64>> {
     let users: Vec<i64> = {
         let mut st = c.prepare(
             "SELECT u.id FROM users u WHERE u.is_active AND EXISTS (
@@ -429,15 +427,26 @@ pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
         let rows = st.query_map([], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    let mut admins = Vec::new();
     for u in users {
         let groups = crate::auth::user_group_ids(c, u)?;
         if resolve(c, u, &groups, 0, "", Action::Admin)? {
-            return Ok(());
+            admins.push(u);
         }
     }
-    Err(Error::conflict(
-        "at least one active system administrator must remain",
-    ))
+    Ok(admins)
+}
+
+/// Fails (so the caller's transaction rolls back) when no active account
+/// would be left with system `admin`: nobody could undo that from the UI.
+/// Call it after every change that can take the right away.
+pub fn ensure_admin_remains(c: &Connection) -> Result<()> {
+    if system_admins(c)?.is_empty() {
+        return Err(Error::conflict(
+            "at least one active system administrator must remain",
+        ));
+    }
+    Ok(())
 }
 
 fn perm_from_row(r: &crate::db::Row) -> rusqlite::Result<Permission> {

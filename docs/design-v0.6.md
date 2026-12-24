@@ -548,6 +548,13 @@ CREATE TABLE user_passkeys (    -- 遷移 0011(§6.5);沒有任何一欄是機�
 
 CREATE INDEX idx_user_passkeys_user ON user_passkeys(user_id);
 
+CREATE TABLE passkey_codes (    -- 一次性代碼(§6.5,遷移 0012);每個帳號最多一個
+  user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  code_hash  TEXT NOT NULL UNIQUE,       -- SHA-256
+  issued_by  INTEGER REFERENCES users(id) ON DELETE CASCADE,  -- NULL = 伺服器的終端機
+  expires_at TEXT NOT NULL
+);
+
 CREATE TABLE refresh_tokens (
   id         INTEGER PRIMARY KEY,
   user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -665,7 +672,7 @@ LIMIT 1;
 | 刪 `field_types` | cascade 刪其 `field_values`、`file_fields`、`tag_rules` |
 | 刪 `field_values` | cascade 刪子孫、別名、`file_fields`、`tag_rules` |
 | 刪 `tag_rules` | 只刪規則;它貼上的標籤保留 |
-| 刪 user / group | cascade 刪其 oauth / 2fa / backup / passkey / token / 工作階段 / 群組關聯;使用者建立的 `tag_rules` 留著但停擺(§5.13)|
+| 刪 user / group | cascade 刪其 oauth / 2fa / backup / passkey / 一次性代碼(給他的與他發出的)/ token / 工作階段 / 群組關聯;使用者建立的 `tag_rules` 留著但停擺(§5.13)|
 
 **刪標籤值的子樹走 `path`,不靠遞迴 cascade**(一句刪完,再由 cascade 清 `file_fields` 與別名):
 
@@ -1119,7 +1126,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **前端核對登入狀態**:登入成功(含第二步、Passkey 與首次設定)後,前端先讀一次 `/api/auth/me` 才進入畫面;得到 401 表示瀏覽器沒有收下 cookie(以 `http://` 開啟,但 cookie 帶 `Secure`,或瀏覽器存有同主機的 `Secure` cookie),留在表單上說明原因,其他錯誤不算。各分頁共用 cookie,因此分頁重新顯示時與主動換新 token 後也會再讀一次,使用者已不同就重新載入頁面。
 - **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔,以及直接放在 `DATA_DIR` 裡的所有檔案(先前的資料庫、匯出檔等,不論名稱;其中的其他資料夾不在此限)即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
-- **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`;它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
+- **管理權不會歸零**:撤銷權限、拒絕 `admin`、加入(被拒絕 `admin` 的)/ 移出 / 刪除群組、停用 / 刪除使用者時,若會讓系統沒有任何啟用中的系統管理員,該操作整筆回滾(409)。被鎖在門外的操作者可在伺服器上執行 `filetag-server recover-admin <帳號>`(加上網站的網址時另給一次性代碼,§6.5);它也會把該帳號移出被拒絕 `admin` 的群組,並列出名稱。
 - **id 重用**:SQLite 會重用已刪除使用者的 id,因此 access token 必須對應到**該使用者**仍有效的 `user_sessions` 列才算數。
 - **代理標頭**:`TRUST_PROXY` 只採信代理自己附加的那一筆 `X-Forwarded-For`(由右往左數;多層代理填層數),最左邊的值由用戶端任意填寫;IPv6 以 /64 為單位限流。
 
@@ -1145,6 +1152,17 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 **與兩步驟驗證**:Passkey 要有裝置,又要指紋或 PIN,等於兩個要素,所以略過驗證碼。但 `REQUIRE_ADMIN_2FA` 看的仍是帳號**有沒有啟用驗證器 App**,與這次用什麼登入無關:只加了 Passkey 的帳號還是能單憑密碼登入。
 
 **管理自己的 Passkey**:每個帳號最多 20 個。新增需要目前的密碼,啟用兩步驟驗證時還要驗證碼或備用碼,所以只拿到別人的工作階段無法留下後門;沒有密碼的帳號(以第三方登入建立)和變更密碼一樣,要先請管理員設定密碼。改名與移除不需要密碼。移除時在同一筆交易登出其他裝置:用那個 Passkey 登入的人不會留在裡面。移除當下正在用它登入的也不會:建立工作階段的交易會再確認那個 Passkey 還在。
+
+**一次性代碼**(`auth/codes.rs`):系統管理員不用密碼就能建立 Passkey 並登入的方法,目前只由 `filetag-server recover-admin [帳號] [網址]` 發出。拿到代碼就等於拿到帳號,所以:
+
+- 80 位元亂數,30 分鐘內有效,只能用一次;只存 SHA-256。每個帳號最多一個,新的取代舊的。
+- 網頁 `/passkey` 不必登入,由連結(代碼在 `#` 之後,瀏覽器不會送出,頁面一開啟就從網址列移除)或手動輸入取得代碼,說明會發生什麼事,按下按鈕才送出。挑戰值綁定代碼的雜湊與網址。
+- 使用時在同一筆交易:再確認代碼有效、帳號仍是啟用中的系統管理員,刪除代碼,移除原有的 Passkey 並登出所有裝置,存入新的 Passkey。同時使用兩次只有一次成功。
+- 資料表另記發出的人(`issued_by`,終端機為 `NULL`),供之後由管理員在網頁上發出;規則已經實作,但還沒有這樣的端點或畫面。為自己發出的代碼只新增 Passkey,什麼都不移除。發出的人在使用當下也必須仍是啟用中的系統管理員;他的工作階段全部撤銷時(停用、重設、救援、變更密碼),他發出的代碼失效。
+- 帳號被停用、其 Passkey 被全部移除(下表第一列)時,給它的代碼失效。帳號**自己**變更密碼時不會,否則知道密碼的人能取消本人的代碼。
+- 無效的代碼一律是同一個回答,不分打錯、過期或用過;失敗只計入來源 IP(§7.4)。
+- **網址只取自命令列**,不取自 `user_passkeys.origin`:那是用戶端聲稱的,連結可能因此指向攻擊者的網站。它必須是能使用 Passkey 的網址,而且之後沒有別的內容,否則在更改任何東西之前就結束。輸出到終端機時另外印出 QR code。
+- 指定網址時仍然重設密碼:密碼還能登入,知道舊密碼的人不能留在裡面。
 
 **收回帳號時**:
 
@@ -1265,6 +1283,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **登入速率限制**:密碼與驗證碼連續失敗達 `LOGIN_MAX_FAILS`(預設 5)次,鎖定 `LOGIN_LOCKOUT`(預設 15 分鐘);以「帳號 + IP」、IP、帳號三種門檻計算(§8.11)。超過長度上限的帳號名稱同樣計入 IP 的失敗次數。
 - **Passkey**:沒有帳號名稱,改以該 Passkey 計算;同一 IP 的失敗與密碼合併計算(§6.5)。
+- **一次性代碼**:只計入 IP 的失敗次數。沒有帳號可以計算;若共用一個計數,任何人都能讓所有代碼被鎖定。
 - **解除鎖定**:管理員重設密碼或 2FA 時,一併解除該帳號的鎖定(IP 的鎖定除外)。`recover-admin` 是另一個程序,無法解除執行中伺服器的鎖定,需等鎖定時間過去或重新啟動。
 - **列舉防護**:登入失敗訊息不區分「帳號不存在」與「密碼錯誤」,OAuth 與 Passkey 同理。
 - **一般限流**:所有 API 以 IP 為單位限流(`API_RATE_PER_SEC`、`API_RATE_BURST`,§8.10)。
@@ -1285,7 +1304,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **記錄對象**:
   - 登入:`login`、`login.pending`、`login.fail`、`login.locked`(§8.11)、`session.revoke`
-  - 帳號:`user.create`、`user.update`、`user.password`、`user.delete`、`user.recover`、`2fa.change`、`passkey.add`、`passkey.remove`、`group.change`
+  - 帳號:`user.create`、`user.update`、`user.password`、`user.delete`、`user.recover`、`2fa.change`、`passkey.add`、`passkey.remove`、`passkey.code`(發出一次性代碼;沒有 `user_id` = 終端機)、`passkey.recover`(以代碼建立 Passkey;記下移除了幾個)、`group.change`
   - 權限:`perm.grant`、`perm.revoke`
   - 標籤:`tag.apply`、`tag.remove`、`tag.batch`、`tag.rule`、`tag_rule.create`、`tag_rule.delete`、`field_value.merge`、`field_value.delete`、`field_type.delete`
   - 檔案與儲存空間:`cover.set`、`file.forget`、`file.relink`、`storage.create`、`storage.update`、`storage.delete`
@@ -1302,7 +1321,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - **分頁**:只有搜尋(`?limit=&cursor=`,§8.7)與稽核紀錄(`?limit=&before=`,§8.11)分頁,兩者都以 id 為游標。其他列表一次回傳全部,由前端分批呈現;遺失清單最多 500 項,`total` 為總數。沒有 `sort` 參數,排序在前端進行。
 - **搜尋 filter**:多個 filter 之間為 **AND**(全部條件需同時滿足)。
-- 除了登入流程(`login`、`2fa/verify`、`refresh`、`logout`、`providers`、`oauth`、`passkey/start`、`passkey/login`)、`/api/health` 與首次設定(§8.12),所有端點都需要登入,未登入回 `401`;無權者回 `403`(§6.3)。
+- 除了登入流程(`login`、`2fa/verify`、`refresh`、`logout`、`providers`、`oauth`、`passkey/start`、`passkey/login`、`passkey/code/start`、`passkey/code`)、`/api/health` 與首次設定(§8.12),所有端點都需要登入,未登入回 `401`;無權者回 `403`(§6.3)。
 - 欄位與標籤值登入即可讀取;新增、修改、刪除、合併與使用次數需系統層 `manage`。
 - `GET /api/health` 供健康檢查使用(§8.11)。
 
@@ -1330,6 +1349,8 @@ POST /api/auth/2fa/disable              停用 2FA
 
 POST   /api/auth/passkey/start          登入用的挑戰值（`navigator.credentials.get` 的選項）
 POST   /api/auth/passkey/login          以 Passkey 登入
+POST   /api/auth/passkey/code/start     一次性代碼的第一步：回傳帳號名稱、是否只新增（`adds`），與 `navigator.credentials.create` 的選項
+POST   /api/auth/passkey/code           以代碼存入新的 Passkey（代碼、名稱與瀏覽器的回答）並登入
 GET    /api/auth/passkeys               列出自己的 Passkey
 POST   /api/auth/passkeys/start         新增的第一步：附目前密碼（與驗證碼），取得 `navigator.credentials.create` 的選項
 POST   /api/auth/passkeys               新增（名稱與瀏覽器的回答）

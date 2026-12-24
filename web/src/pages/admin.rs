@@ -785,6 +785,8 @@ fn action_label(a: &str) -> &str {
         "2fa.change" => "兩步驟驗證異動",
         "passkey.add" => "新增 Passkey",
         "passkey.remove" => "移除 Passkey",
+        "passkey.code" => "發出一次性代碼",
+        "passkey.recover" => "以一次性代碼建立 Passkey",
         "database.move" => "搬移資料庫",
         other => other,
     }
@@ -802,7 +804,7 @@ fn detail_lines(action: &str, detail: &str) -> Option<Vec<String>> {
             text("value")?,
             text("into_value")?
         ),
-        "passkey.add" => format!("{}（{}）", text("name")?, text("origin")?),
+        "passkey.add" | "passkey.recover" => format!("{}（{}）", text("name")?, text("origin")?),
         "passkey.remove" => text("name")?.to_string(),
         "tag.rule" => {
             let ids = d["rules"].as_array()?.iter().map(|id| format!("#{id}"));

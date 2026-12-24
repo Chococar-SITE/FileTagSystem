@@ -76,6 +76,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "0011_passkeys.sql",
         include_str!("db/migrations/0011_passkeys.sql"),
     ),
+    (
+        12,
+        "0012_passkey_codes.sql",
+        include_str!("db/migrations/0012_passkey_codes.sql"),
+    ),
 ];
 
 /// The versions after [`PG_FIRST`], for PostgreSQL. Numbers and meaning are the
@@ -90,6 +95,11 @@ const PG_MIGRATIONS: &[(i64, &str, &str)] = &[
         11,
         "0011_passkeys.sql",
         include_str!("db/postgres/0011_passkeys.sql"),
+    ),
+    (
+        12,
+        "0012_passkey_codes.sql",
+        include_str!("db/postgres/0012_passkey_codes.sql"),
     ),
 ];
 

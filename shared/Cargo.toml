@@ -8,6 +8,4 @@ description = "API types and pure helpers shared by the FileTagSystem server and
 
 [dependencies]
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true

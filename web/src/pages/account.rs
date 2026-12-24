@@ -391,7 +391,7 @@ fn PasskeyRow(p: PasskeyInfo, version: RwSignal<u32>, devices: RwSignal<u32>) ->
 }
 
 /// "Chrome · Windows" from a User-Agent string (best effort, display only).
-fn device_label(ua: Option<&str>) -> String {
+pub(super) fn device_label(ua: Option<&str>) -> String {
     let ua = ua.unwrap_or("");
     let browser = if ua.contains("Edg/") {
         "Edge"

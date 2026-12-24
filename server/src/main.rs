@@ -28,7 +28,10 @@ static ALLOCATOR: pdf::Capped<Allocator> = pdf::Capped(Allocator);
 const USAGE: &str = "\
 filetag-server                         start the server (settings: see .env.example)
 filetag-server healthcheck             does the server on this machine answer?
-filetag-server recover-admin [user]    new password and admin rights, no two-step verification
+filetag-server recover-admin [user] [address]
+                                       new password and admin rights, no two-step verification;
+                                       with the site's address (https://files.example) also a
+                                       one-time code to make a passkey there
 filetag-server export-database <file>  write everything to a new SQLite file
 filetag-server --version";
 
@@ -44,7 +47,7 @@ fn main() {
         std::process::exit(healthcheck(&filetag_server::config::http_addr()));
     }
     match std::env::args().nth(1).as_deref() {
-        Some("recover-admin") => std::process::exit(recover_admin(std::env::args().nth(2))),
+        Some("recover-admin") => std::process::exit(recover_admin(std::env::args().skip(2))),
         Some("export-database") => std::process::exit(export_database(std::env::args().nth(2))),
         Some("--help" | "-h") => println!("{USAGE}"),
         Some("--version") => println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
@@ -111,19 +114,52 @@ fn export_database(file: Option<String>) -> i32 {
     }
 }
 
-/// `filetag-server recover-admin [username]`: for an operator who is locked
-/// out (forgotten password, lost second factor, admin rights gone). Needs
-/// access to the data directory, so it grants nothing a shell would not.
-fn recover_admin(username: Option<String>) -> i32 {
-    let username = username
+/// The address that people open the site at, for a link: with nothing after it
+/// that would lead elsewhere, and one where passkeys work.
+fn site_address(typed: &str) -> std::result::Result<&str, String> {
+    let address = typed.strip_suffix('/').unwrap_or(typed);
+    let other = |c: char| "/?#@:\\".contains(c) || c.is_whitespace() || c.is_control();
+    match filetag_shared::passkey_domain(address) {
+        Some(domain) if !domain.contains(other) => Ok(address),
+        _ => Err(format!(
+            "{typed:?} is no address where passkeys work: https and a name, as in https://files.example"
+        )),
+    }
+}
+
+/// A link as a QR code. Black on white, whatever the colours of the terminal:
+/// not every camera can read it the other way round.
+fn qr_code(link: &str) -> Option<String> {
+    use qrcode::render::unicode::Dense1x2;
+    let code = qrcode::QrCode::new(link).ok()?.render::<Dense1x2>().build();
+    let line = |l| format!("  \x1b[38;5;16;48;5;231m{l}\x1b[0m\n");
+    Some(code.lines().map(line).collect())
+}
+
+/// `filetag-server recover-admin [username] [address]`: for an operator who is
+/// locked out (forgotten password, lost second factor, admin rights gone). Needs
+/// access to the data directory, so it grants nothing a shell would not. With
+/// an address also a one-time code, for a passkey there. It only comes from
+/// here: those in the database are what some client has claimed.
+fn recover_admin(args: impl Iterator<Item = String>) -> i32 {
+    let (addresses, names): (Vec<_>, Vec<_>) = args.partition(|a| a.contains("://"));
+    let username = names
+        .first()
+        .cloned()
         .or_else(|| std::env::var("ADMIN_USERNAME").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "admin".into());
-    let run = || -> std::result::Result<(String, Vec<String>), String> {
+    let run = || {
+        if names.len() > 1 || addresses.len() > 1 {
+            return Err(
+                "one user and one address at most; an address starts with https://".to_string(),
+            );
+        }
+        let address = addresses.first().map(|a| site_address(a)).transpose()?;
         let db = open_beside()?;
         let password = crypto::random_hex(16);
         let hash = filetag_server::auth::hash_password(&password).map_err(|e| e.to_string())?;
-        let left = db
+        let (left, code) = db
             .write_tx_sync(|c| {
                 let (id, left) = filetag_server::auth::recover_admin(c, &username, &hash)?;
                 filetag_server::audit::log(
@@ -134,16 +170,26 @@ fn recover_admin(username: Option<String>) -> i32 {
                     Some(id),
                     (!left.is_empty()).then(|| serde_json::json!({ "left_groups": left })),
                 )?;
-                Ok(left)
+                let code = address.map(|_| filetag_server::auth::issue_code(c, id, None));
+                Ok((left, code.transpose()?))
             })
             .map_err(|e| match e {
                 Error::NotFound => format!("no user named {username:?}"),
                 e => e.to_string(),
             })?;
-        Ok((password, left))
+        Ok((password, left, address.zip(code)))
     };
     match run() {
-        Ok((password, left)) => {
+        Ok((password, left, code)) => {
+            if let Some((address, code)) = code {
+                let link = format!("{address}/passkey#{}", code.replace('-', ""));
+                println!("\n  One-time code / 一次性代碼（30 分鐘內有效，只能用一次）:  {code}");
+                println!("  請確認這是您的網站 / make sure this is your site:  {address}");
+                println!("  {link}\n");
+                if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                    println!("{}", qr_code(&link).unwrap_or_default());
+                }
+            }
             println!("user {username:?}: new password {password:?}; two-step verification and passkeys removed, system admin rights restored. Change the password after signing in.");
             if !left.is_empty() {
                 println!("Taken out of the groups that are denied admin rights: {left:?}.");
