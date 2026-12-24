@@ -347,6 +347,25 @@ pub struct Storage {
     /// When the last full scan completed (RFC 3339), if ever.
     #[serde(default)]
     pub last_scan_at: Option<String>,
+    /// For type `smb`; only system administrators get it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<SmbSettings>,
+}
+
+/// A folder in a share of a NAS, and the account that may read it. Its password
+/// is only ever sent to the server ([`StorageInput::password`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SmbSettings {
+    /// Name or address.
+    pub host: String,
+    pub port: u16,
+    pub share: String,
+    /// In the share; empty for all of it.
+    #[serde(default)]
+    pub folder: String,
+    pub username: String,
+    #[serde(default)]
+    pub domain: String,
 }
 
 /// Per-storage scan settings (§3.1).
@@ -401,6 +420,11 @@ pub struct StorageInput {
     pub root_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan: Option<ScanSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<SmbSettings>,
+    /// Of the NAS account in `smb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 /// Starts a scan; `path` limits it to one folder (and below).
@@ -748,6 +772,21 @@ pub struct BatchTagRequest {
     pub remove_values: Vec<FieldRef>,
 }
 
+/// Items of one folder to be downloaded as one ZIP archive (§9.10).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZipRequest {
+    pub paths: Vec<String>,
+    /// The user's time zone, in minutes east of UTC: ZIP keeps local times.
+    #[serde(default)]
+    pub utc_offset: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ZipReady {
+    /// Where the archive is, for one download, begun within a minute.
+    pub url: String,
+}
+
 // ── automatic tagging rules (§5.13) ──────────────────────────────────────────
 
 /// What a rule looks for in an item's name, regardless of case.
@@ -1010,6 +1049,8 @@ pub enum Transcode {
     /// It has no (working) GPU or ffmpeg.
     #[default]
     Unavailable,
+    /// It can, but only from a storage on its own disks.
+    Remote,
     /// It can, but the caller lacks the right.
     Denied,
     Allowed,
@@ -1188,6 +1229,7 @@ mod tests {
             created_at: "t".into(),
             scan: ScanSettings::default(),
             last_scan_at: None,
+            smb: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["type"], "local");

@@ -496,6 +496,17 @@ pub fn raw_url(storage: i64, path: &str) -> String {
     format!("/api/storages/{storage}/raw?path={}", enc(path))
 }
 
+/// Prepares one ZIP archive of items in one folder; returns its address.
+pub async fn zip(storage: i64, paths: Vec<String>) -> ApiResult<String> {
+    let body = ZipRequest {
+        paths,
+        utc_offset: -js_sys::Date::new_0().get_timezone_offset() as i32,
+    };
+    let url = format!("/api/storages/{storage}/zip");
+    let ready: ZipReady = json(M::Post, &url, to_value(&body)).await?;
+    Ok(ready.url)
+}
+
 /// A video the server converts while sending it; see [`crate::player`].
 pub fn video_url(storage: i64, path: &str) -> String {
     format!("/api/storages/{storage}/video?path={}", enc(path))

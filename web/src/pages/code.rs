@@ -57,11 +57,16 @@ pub fn CodePage() -> impl IntoView {
         ev.prevent_default();
         busy.set(true);
         error.set(None);
-        let code = code.get_untracked();
+        let asked = code.get_untracked();
         spawn_local(async move {
-            match api::ask_with_code(&code).await {
+            let answer = api::ask_with_code(&asked).await;
+            // Another link was opened in the meantime.
+            if code.try_get_untracked().as_ref() != Some(&asked) {
+                return done(None);
+            }
+            match answer {
                 Ok(answer) => {
-                    found.set(Some((code, answer)));
+                    found.set(Some((asked, answer)));
                     done(None);
                 }
                 Err(e) => done(Some(e.to_string())),
@@ -70,7 +75,7 @@ pub fn CodePage() -> impl IntoView {
     };
     let make = move |ev: SubmitEvent| {
         ev.prevent_default();
-        let Some((code, about)) = found.get_untracked() else {
+        let Some((used, about)) = found.get_untracked() else {
             return;
         };
         busy.set(true);
@@ -82,14 +87,29 @@ pub fn CodePage() -> impl IntoView {
                     Ok(new) => new,
                     Err(failed) => return Ok(Err(failed)),
                 };
+                let code = used.clone();
                 let user = api::use_code(&PasskeyCodeUse { code, new }).await?.user;
-                Ok(session.signed_in(user).await.map_err(Failed::Because))
+                Ok(Ok(session.signed_in(user).await))
             };
             let made: api::ApiResult<_> = made.await;
             match made {
                 // Loads the page again: somebody else may have been signed in.
-                Ok(Ok(())) => {
+                Ok(Ok(Ok(()))) => {
                     let _ = window().location().replace("/");
+                }
+                // Not offered again: another passkey would replace this one on
+                // the device, and the server would not take it.
+                Ok(Ok(Err(why))) => {
+                    found.set(None);
+                    code.update(|c| {
+                        if *c == used {
+                            c.clear();
+                        }
+                    });
+                    done(Some(format!(
+                        "Passkey 已經建立，代碼也用掉了，不必再建立一次。\
+                         {why}然後到登入頁按「使用 Passkey 登入」。"
+                    )));
                 }
                 Ok(Err(Failed::Cancelled)) => {
                     done(Some("沒有建立 Passkey。代碼還可以用，請再試一次。".into()))
