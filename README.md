@@ -22,7 +22,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 
 ### 主要特色
 
-- **完全自訂標籤**:欄位種類 + 無限層樹狀欄位值,系統不預設任何 schema。
+- **完全自訂標籤**:欄位種類 + 樹狀欄位值(最多 32 層),系統不預設任何 schema。
 - **路徑式繼承**:標籤只存直接套用的節點,子內容查詢時動態繼承(不寫死、不膨脹)。
 - **強大搜尋**:依檔名(掃描過的檔案,不必貼標籤)或標籤:模糊 / 嚴格模式(可逐欄位設定)、多條件 AND、別名、跨欄位找值、分面 drill-down、可選「含繼承」。
 - **分類管理**:整棵標籤樹、使用次數(給管理分類的人)、欄位說明、別名、移動、合併、刪除前影響預覽;列目錄直接顯示有效標籤。
@@ -33,7 +33,7 @@ A local-first file manager with a **structured, user-defined tagging system** �
 - **管理介面**:使用者(建立、停用、重設密碼)、群組成員、權限規則(允許 / 拒絕,可指定到資料夾)、有效權限檢查、稽核紀錄。
 - **線上預覽**:圖片、文字、影音(HTTP Range 串流)、PDF、zip 列目錄;可直接看上一個 / 下一個檔案;其他格式(含 Office)提供下載。資料夾或選取的多個項目可以打包成一個 ZIP 下載。
 - **GPU 影片轉檔**(選用):瀏覽器無法播放的影片(HEVC、AVI、WMV…)由伺服器的 GPU 即時轉檔播放,只開放給有「影片轉檔」權限的人;瀏覽器能播的影片不受影響。
-- **跨平台**:Windows / Linux,單一 SQLite,易於自部署。
+- **跨平台**:Windows / Linux / macOS,單一 SQLite 檔案(或您的 PostgreSQL 伺服器),易於自部署。
 
 ### 架構
 
@@ -63,6 +63,7 @@ scanner/   Rust 掃描器(函式庫 + filetag-scanner CLI,輸出 NDJSON)
 shared/    前後端共用的 API 型別與純函式
 server/    Rust API Server(資料庫唯一寫者、權限、標籤、搜尋、預覽)
 web/       Leptos 前端(Trunk 建置)
+e2e/       瀏覽器端到端測試(真正的伺服器 + headless Chrome)
 docs/      完整設計規格(design-v0.6.md)
 .github/   CI/CD 與安全掃描工作流程
 ```
@@ -102,7 +103,7 @@ cargo run --release -p filetag-server                          # 監聽 0.0.0.0:
 首次啟動時開啟 http://localhost:8080,網頁會請你選擇資料庫(見下節)並建立第一個管理員;過程中要輸入印在終端機上的**設定碼**,所以別人無法搶先設定。不想用網頁設定的話,先設 `ADMIN_PASSWORD`(帳號為 `admin`,資料庫為 SQLite)即可。
 之後第一次從 https 網址登入時,網頁會請管理員先建立 **Passkey**;從那時起,系統管理員只能用它登入,密碼、GitHub 與 Google 都不行(在 localhost 建立的不算,它在別處無效)。一般使用者不受影響;電視等不能用 Passkey 的裝置,請另外建立一般帳號。更新前就有的安裝維持原樣,可在「管理 → 使用者」啟用。
 登入後在「瀏覽」頁新增儲存空間(伺服器上的資料夾)並掃描,再到「分類管理」建立欄位;頁面上有分類設計建議。
-設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。資料庫每天自動備份到 `<DATA_DIR>/backups`(保留 `BACKUP_KEEP` 份,預設 7;還原方法見 `.env.example`,Docker 見[下文](#用-docker-部署));若要強制管理員使用兩步驟驗證,設 `REQUIRE_ADMIN_2FA=true`。
+設定請複製 `.env.example` 為 `.env`(已被 git 忽略)並填入;**切勿提交真實密鑰**。生產環境請於 TLS 後方執行並設 `COOKIE_SECURE=true`。資料庫每天自動備份到 `<DATA_DIR>/backups`(保留 `BACKUP_KEEP` 份,預設 7;還原方法見 `.env.example`,Docker 見[下文](#用-docker-部署));若要強制管理員使用兩步驟驗證,設 `REQUIRE_ADMIN_2FA=true`(系統管理員只能用 Passkey 登入之後,只對儲存空間或資料夾的管理員有效)。
 忘記管理員密碼、遺失兩步驟驗證或失去管理權限時,在伺服器上執行 `filetag-server recover-admin <帳號>`(Docker:`docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`)會重設密碼、移除兩步驟驗證與 Passkey 並恢復權限,必要時移出被拒絕管理權限的群組。最後再加上網站的網址(例如 `recover-admin admin https://files.example`),會另外印出 30 分鐘內有效的一次性代碼與 QR code,用來直接建立新的 Passkey;有自己 Passkey 的另一位系統管理員,也能在「管理 → 使用者」發出這種代碼。系統管理員只能用 Passkey 登入時,只給代碼、不給密碼(沒有網址也給,請到網站的 `/passkey` 輸入);要回到密碼,執行 `recover-admin --password <帳號>`,其他系統管理員的密碼會同時失效,需要重設。
 Passkey 只在建立時的網址有效。有**第二個網址**,或要**換網域**時,請在搬走之前先到「管理 → 使用者」為自己發一個一次性代碼,再到新的網址使用;原有的 Passkey 會保留。一般使用者遺失兩步驟驗證則由管理員在「管理 → 使用者」重設。
 獨立掃描器 CLI:`cargo run --release -p filetag-scanner -- scan --root <資料夾>` 會輸出 NDJSON。
@@ -168,7 +169,7 @@ services:
     # 其餘(帳號、volume、healthcheck)見檔案
 ```
 
-推送 `v*` 標籤會自動發佈 Linux / Windows / macOS 執行檔與 `ghcr.io` 映像。
+推送 `v*` 標籤會自動發佈執行檔(Linux 與 Windows 為 x86-64,macOS 為 Apple Silicon)與 `ghcr.io` 映像(只有 linux/amd64;ARM 主機請自己建置)。
 
 ### 用 GPU 轉檔播放影片(選用)
 
@@ -240,7 +241,7 @@ Unlike a plain file browser, this system lets users **define their own field typ
 
 ### Key Features
 
-- **Fully custom tags** — field types + unlimited-depth value trees; no built-in schema.
+- **Fully custom tags** — field types + value trees up to 32 levels deep; no built-in schema.
 - **Path-based inheritance** — tags live only on the node they're applied to; descendants inherit dynamically at query time (no write amplification).
 - **Powerful search** — by file name (of scanned files, tagged or not) or by tag: fuzzy / strict modes (per field), multi-condition AND, aliases, cross-field value lookup, facet drill-down, optional "include inherited".
 - **Classification management** — full value tree with usage counts (for those who manage the classification), field descriptions, aliases, move, merge, delete previews; listings show effective tags inline.
@@ -251,7 +252,7 @@ Unlike a plain file browser, this system lets users **define their own field typ
 - **Admin UI** — users (create, deactivate, reset password), group membership, allow/deny permission rules down to a folder, an effective-permission checker, and the audit log.
 - **Online preview** — images, text, audio/video (HTTP Range streaming), PDF, zip listing; step to the previous or next file without closing; other formats (Office included) are offered for download. A folder, or several selected items, can be downloaded as one ZIP.
 - **GPU video conversion** (optional) — videos the browser cannot play (HEVC, AVI, WMV, …) are converted on the server's GPU while they are watched, only for people with the "影片轉檔" (video conversion) right; what the browser can play needs no such right.
-- **Cross-platform** — Windows / Linux, a single SQLite file (or your PostgreSQL server), easy self-hosting.
+- **Cross-platform** — Windows / Linux / macOS, a single SQLite file (or your PostgreSQL server), easy self-hosting.
 
 ### Architecture
 
@@ -281,6 +282,7 @@ scanner/   Rust scanner (library + filetag-scanner CLI emitting NDJSON)
 shared/    API types and pure helpers shared by server and UI
 server/    Rust API server (sole database writer, permissions, tags, search, preview)
 web/       Leptos frontend (built with Trunk)
+e2e/       Browser end-to-end tests (the real server + headless Chrome)
 docs/      Full design spec (design-v0.6.md)
 .github/   CI/CD and security workflows
 ```
@@ -308,7 +310,7 @@ cargo run --release -p filetag-server                          # listens on 0.0.
 # without the setting, signing in and every change are refused (403).
 ```
 
-On the first start, open http://localhost:8080: the page asks for a database (see below) and the first administrator, and for the **setup code** printed on the terminal, so nobody else can get there first. To skip that, set `ADMIN_PASSWORD` (the user is `admin`, the database SQLite). When the administrator first signs in at an https address, the page asks for a **passkey**; from then on system administrators sign in only with one, not with a password, GitHub or Google. (One made at localhost does not count, as it works nowhere else.) Nothing changes for other users; for a TV or anything else that has no passkeys, make an ordinary account. Installations from before the update stay as they are and can turn it on under 管理 → 使用者 (Admin → Users). After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7; `.env.example` says how to restore one, [below](#deploy-with-docker) for Docker); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification. Locked out (forgotten admin password, lost second factor, admin rights gone)? Run `filetag-server recover-admin <user>` on the server (Docker: `docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`): it sets a new password, removes two-step verification and passkeys, and restores the rights, taking the account out of groups that are denied them. With the address of your site at the end (`recover-admin admin https://files.example`) it also prints a one-time code and a QR code, good for 30 minutes, to make a new passkey right away; another system administrator who has a passkey can make such a code too, under 管理 → 使用者 (Admin → Users). Where administrators sign in only with a passkey, it gives the code and no password (without an address too: type it at `/passkey` on your site); `recover-admin --password <user>` goes back to passwords, and those of the other system administrators stop working until they are reset. A passkey works only at the address it was made at: for a **second address**, or before moving to a **new domain**, make a one-time code for yourself under 管理 → 使用者 and use it at the new address; the passkeys you have stay. Admins can reset another user's lost second factor under 管理 → 使用者 (Admin → Users). Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
+On the first start, open http://localhost:8080: the page asks for a database (see below) and the first administrator, and for the **setup code** printed on the terminal, so nobody else can get there first. To skip that, set `ADMIN_PASSWORD` (the user is `admin`, the database SQLite). When the administrator first signs in at an https address, the page asks for a **passkey**; from then on system administrators sign in only with one, not with a password, GitHub or Google. (One made at localhost does not count, as it works nowhere else.) Nothing changes for other users; for a TV or anything else that has no passkeys, make an ordinary account. Installations from before the update stay as they are and can turn it on under 管理 → 使用者 (Admin → Users). After logging in, add a storage (a folder on the server) on the Browse page and scan it, then create fields under "分類管理" (classification) — the page includes modeling advice. Copy `.env.example` to `.env` (git-ignored) and fill it in; **never commit real secrets**, and run behind TLS in production with `COOKIE_SECURE=true`. The database is snapshotted daily to `<DATA_DIR>/backups` (keeping `BACKUP_KEEP`, default 7; `.env.example` says how to restore one, [below](#deploy-with-docker) for Docker); set `REQUIRE_ADMIN_2FA=true` to make admin rights require two-step verification (once system administrators sign in only with a passkey, it applies only to administrators of a storage or folder). Locked out (forgotten admin password, lost second factor, admin rights gone)? Run `filetag-server recover-admin <user>` on the server (Docker: `docker compose exec filetag /usr/local/bin/filetag-server recover-admin admin`): it sets a new password, removes two-step verification and passkeys, and restores the rights, taking the account out of groups that are denied them. With the address of your site at the end (`recover-admin admin https://files.example`) it also prints a one-time code and a QR code, good for 30 minutes, to make a new passkey right away; another system administrator who has a passkey can make such a code too, under 管理 → 使用者 (Admin → Users). Where administrators sign in only with a passkey, it gives the code and no password (without an address too: type it at `/passkey` on your site); `recover-admin --password <user>` goes back to passwords, and those of the other system administrators stop working until they are reset. A passkey works only at the address it was made at: for a **second address**, or before moving to a **new domain**, make a one-time code for yourself under 管理 → 使用者 and use it at the new address; the passkeys you have stay. Admins can reset another user's lost second factor under 管理 → 使用者 (Admin → Users). Standalone scanner CLI: `cargo run --release -p filetag-scanner -- scan --root <dir>` prints NDJSON.
 
 ### Choosing a database
 
@@ -356,7 +358,7 @@ docker compose start filetag
 
 This is for SQLite, the default, and for a PostgreSQL database chosen in the web UI (the server then uses the restored SQLite file; move it from the web UI again if you like). With `DATABASE_URL`, instead move `database.json` away in the same way (if there is one), make a new, empty database, put its address in `DATABASE_URL` and `DB_PATH=/data/backups/<snapshot>` in `.env`, start once with `docker compose up -d`, and remove `DB_PATH` again. Do not leave `DB_PATH` pointing into `backups/`: old snapshots are deleted automatically.
 
-[docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a `v*` tag publishes Linux / Windows / macOS binaries and a `ghcr.io` image.
+[docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a `v*` tag publishes binaries (x86-64 for Linux and Windows, Apple silicon for macOS) and a `ghcr.io` image (linux/amd64 only; build it yourself on ARM).
 
 ### Converting videos on the GPU (optional)
 
