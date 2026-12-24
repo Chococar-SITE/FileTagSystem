@@ -16,7 +16,7 @@
 | 共用型別 | Rust | `shared/` | API 型別 + 純函式(路徑、查詢字串),前後端共用 |
 | API Server | Rust(axum) | `server/` | 網路服務、**資料庫唯一寫者**、權限、標籤、搜尋、預覽 |
 | Web UI | Rust(Leptos CSR → WASM) | `web/` | 瀏覽 / 標籤 / 搜尋 / 分類管理;Trunk 建置 |
-| 資料庫 | SQLite(預設)或 PostgreSQL 14+ | (資料目錄)/ 外部 | rusqlite `bundled`(含 FTS5、WAL);tokio-postgres。選擇、首次設定精靈與搬移見 §2.4(`database.rs`、`api/site.rs`)|
+| 資料庫 | SQLite(預設)或 PostgreSQL(建議 18+)| (資料目錄)/ 外部 | rusqlite `bundled`(含 FTS5、WAL);tokio-postgres。選擇、首次設定精靈與搬移見 §2.4(`database.rs`、`api/site.rs`)|
 | 設計文件 | — | `docs/` | 完整規格 v0.6 |
 
 ## 鐵則(違反即出 bug)
@@ -52,7 +52,7 @@
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
   - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。CI 依測試程式自己列出的清單分成 4 份同時跑,新測試不必登記。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。影片轉檔的測試需要 `ffmpeg`(以 `TRANSCODE=cpu` 執行,不需 GPU),同樣會略過;`FFMPEG_REQUIRED=1` 改為失敗。
-  - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。CI 跑 14、18、19。動到 SQL 時請在本機跑一次最舊的版本。
+  - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。PR 跑 18,`main` 跑 18 與 19;14–17 仍可連線但不再測試,請保留相容的寫法(規則 11)。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作,此外只改 `web/`、`e2e/`(`Cargo.toml` 除外)的略過 PostgreSQL、Windows 與 Docker;其餘與不認得的路徑一律全跑。唯一的必要檢查是 `ci`:新增工作要列入它的 `needs`,可略過時也要加進它的 `may_skip`。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **檔案 I/O 不可佔用資料庫連線**:`Place::open` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。

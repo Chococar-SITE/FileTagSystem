@@ -109,7 +109,7 @@ Passkey 只在建立時的網址有效。有**第二個網址**,或要**換網�
 
 ### 選擇資料庫
 
-預設的 **SQLite** 只是一個檔案,不必另外安裝,多數情況用它就好。要複製這個檔案,請先停止伺服器;執行中請用 `filetag-server export-database <檔案>`。已經有資料庫伺服器(備份、監控都在那裡)的話,可以改用 **PostgreSQL 14 以上**,所有資料都會存在那裡。兩者功能相同,之後也能互換:
+預設的 **SQLite** 只是一個檔案,不必另外安裝,多數情況用它就好。要複製這個檔案,請先停止伺服器;執行中請用 `filetag-server export-database <檔案>`。已經有資料庫伺服器(備份、監控都在那裡)的話,可以改用 **PostgreSQL**(建議 18 以上;14 到 17 仍可使用,但不再測試),所有資料都會存在那裡。兩者功能相同,之後也能互換:
 
 - **首次啟動的網頁**:選 PostgreSQL 並填位址。提供管理者帳號(例如 `postgres`)時,會自動建立資料庫與一個只能用它的低權限帳號;管理者密碼只用這一次,不會儲存。
 - **之後更換**:「管理 → 資料庫」把全部內容搬到另一個資料庫,不必重新啟動。原本的資料庫會保留不動。
@@ -311,7 +311,7 @@ On the first start, open http://localhost:8080: the page asks for a database (se
 
 ### Choosing a database
 
-**SQLite**, the default, is one file and nothing to install; it is the right choice for most. Stop the server before copying that file, or use `filetag-server export-database <file>` while it runs. If you run a database server anyway, with its own backups and monitoring, you can use **PostgreSQL 14 or later**, and everything is kept there. Both do the same, and you can change your mind:
+**SQLite**, the default, is one file and nothing to install; it is the right choice for most. Stop the server before copying that file, or use `filetag-server export-database <file>` while it runs. If you run a database server anyway, with its own backups and monitoring, you can use **PostgreSQL** (18 or later is recommended; 14 to 17 still work, but are no longer tested), and everything is kept there. Both do the same, and you can change your mind:
 
 - **On the first start**, in the web UI: choose PostgreSQL and enter its address. Given an administrator's account (such as `postgres`), it makes the database and an account that can use nothing else; the administrator's password is used once and never stored.
 - **Later**: 管理 → 資料庫 (Admin → Database) moves everything to another database without a restart. The old one is left as it is.
