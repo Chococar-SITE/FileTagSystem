@@ -16,7 +16,7 @@
 | 共用型別 | Rust | `shared/` | API 型別 + 純函式(路徑、查詢字串),前後端共用 |
 | API Server | Rust(axum) | `server/` | 網路服務、**資料庫唯一寫者**、權限、標籤、搜尋、預覽 |
 | Web UI | Rust(Leptos CSR → WASM) | `web/` | 瀏覽 / 標籤 / 搜尋 / 分類管理;Trunk 建置 |
-| 資料庫 | SQLite(預設)或 PostgreSQL(建議 18+)| (資料目錄)/ 外部 | rusqlite `bundled`(含 FTS5、WAL);tokio-postgres。選擇、首次設定精靈與搬移見 §2.4(`database.rs`、`api/site.rs`)|
+| 資料庫 | SQLite(預設)或 PostgreSQL 18+ | (資料目錄)/ 外部 | rusqlite `bundled`(含 FTS5、WAL);tokio-postgres。選擇、首次設定精靈與搬移見 §2.4(`database.rs`、`api/site.rs`)|
 | 設計文件 | — | `docs/` | 完整規格 v0.6 |
 
 ## 鐵則(違反即出 bug)
@@ -31,7 +31,7 @@
 8. **權限解析**:主體 = 使用者 ∪ 其群組;資源鏈最具體→一般(檔案 → 各層父資料夾 → storage → system);停在第一個「提到該 action」的層級,**同層 deny 勝**,整鏈沉默 = **預設拒絕**。**一條 SQL** 載入該儲存空間的全部規則,在記憶體判定(`perm::Resolver`);handler 一律走 `state.resolver` / `Principal::rules`(會套用 `REQUIRE_ADMIN_2FA` 與「系統管理員只能用 Passkey 登入」),不要直接 `Resolver::load`;`admin` 算不算數只由 `Principal::admin_needs` 決定,在儲存層檢查權限的寫入(授予 / 撤銷)先過 `state.admin_gate`。啟用後,給系統管理員 Passkey 或工作階段的每一條路都要在寫入的交易內問 `auth/policy.rs`。**授予權限需 `admin` 且不可超授**(防提權)。(§6.3, §6.4, §6.5)
 9. **missing 清掃限定掃描前綴內**:標 `missing` 的 `UPDATE` 必加前綴條件(`substr(path,1,length(:root)) = :root`),否則重掃子目錄會誤判前綴外舊列為已刪除;`last_scanned IS NULL` 的列也算在內,標記前先到磁碟確認(`ingest::wrong`,也把其實還在的 missing 列恢復)。`files.path` 的前綴比對都用 substr,**不要用 LIKE**(資料夾名含 `_`/`%` 會變萬用字元);LIKE 只用在 `field_values.path`(只含數字與 `/`)。**取消 / 中斷的掃描絕不清掃**;讀不到的地方(`WalkReport.unread`)與空的根目錄也不清掃;被掃描設定排除的路徑也不標 missing(`ingest::excluded_by`)。(§3.4, §8.10)
 10. **Schema 遷移**:**每個版本兩個檔案、同一編號**:`server/src/db/migrations/NNNN_*.sql`(SQLite,登錄於 `db.rs` 的 `MIGRATIONS`,`PRAGMA user_version`,每版單一交易、升級前 `VACUUM INTO` 備份)與 `server/src/db/postgres/NNNN_*.sql`(`PG_MIGRATIONS`,`schema_version` 表,全部同一筆交易);新資料表 / 欄位也要加進 `db/transfer.rs` 的 `TABLES`。**絕不在執行期臨時拼 DDL**、不改已發佈的遷移檔。(§4.4)
-11. **SQL 兩種資料庫都要能跑**(規則在 `db/sql.rs` 開頭):`IS NOT DISTINCT FROM ?`(不是 `IS ?`)、`TRUE` / `FALSE`(不是 1 / 0)、`ON CONFLICT DO NOTHING`(不是 `OR IGNORE`)、`FROM` 的子查詢要取名(PostgreSQL 15 以前必要);新列的 id 用 `c.insert(..)`,逐列寫入大量資料用 `c.execute_many(..)`。型別一律用 `crate::db` 的 `Connection` / `params!`,不直接用 rusqlite 的。(§4.0)
+11. **SQL 兩種資料庫都要能跑**(規則在 `db/sql.rs` 開頭):`IS NOT DISTINCT FROM ?`(不是 `IS ?`)、`TRUE` / `FALSE`(不是 1 / 0)、`ON CONFLICT DO NOTHING`(不是 `OR IGNORE`)、`FROM` 的子查詢要取名;新列的 id 用 `c.insert(..)`,逐列寫入大量資料用 `c.execute_many(..)`。型別一律用 `crate::db` 的 `Connection` / `params!`,不直接用 rusqlite 的。(§4.0)
 
 ## 安全(公開 repo,務必小心)
 
@@ -52,7 +52,7 @@
   - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p filetag-web --target wasm32-unknown-unknown -- -D warnings`、`cargo test --workspace`
   - `web/`:`trunk build --release`(需 `rustup target add wasm32-unknown-unknown`)
   - 瀏覽器端到端:`e2e/`(真的 server 執行檔 + 建好的 `web/dist` + headless Chrome,`headless_chrome` crate);先 `cargo build -p filetag-server` 與 `trunk build`,再 `cargo test -p filetag-e2e`。CI 依測試程式自己列出的清單分成 4 份同時跑,新測試不必登記。缺前置條件時會略過,CI 設 `E2E_REQUIRED=1` 改為失敗。影片轉檔的測試需要 `ffmpeg`(以 `TRANSCODE=cpu` 執行,不需 GPU),同樣會略過;`FFMPEG_REQUIRED=1` 改為失敗。
-  - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。PR 跑 18,`main` 跑 18 與 19;14–17 仍可連線但不再測試,請保留相容的寫法(規則 11)。
+  - PostgreSQL:設 `TEST_DATABASE_URL=postgres://…`(可建立資料庫的帳號)後 `cargo test -p filetag-server`,所有測試改在它上面執行(每個測試一個新資料庫 `ft_test_*`,不會自動刪除);`TEST_DATABASE_CA=<ca.pem>` 另測加密連線。PR 跑 18,`main` 跑 18 與 19;只支援 18 以上(`PG_OLDEST`)。
   - 依賴漏洞 / 供應鏈:`cargo deny check`(`deny.toml`:RustSec 漏洞 + 停止維護、只允許寬鬆授權、只准 crates.io 來源;security workflow)
   - 觸發:只跑 PR(merge commit)與 main 的 push,不跑 feature 分支的 push;只改 `*.md` / `docs/` 的 PR 會略過建置工作,此外只改 `web/`、`e2e/`(`Cargo.toml` 除外)的略過 PostgreSQL、Windows 與 Docker;其餘與不認得的路徑一律全跑。唯一的必要檢查是 `ci`:新增工作要列入它的 `needs`,可略過時也要加進它的 `may_skip`。GitHub Actions 一律釘 commit SHA(`# vX` 註解供 Dependabot 更新)。
 - **檔案 I/O 不可佔用資料庫連線**:`Place::open` 一建立就會碰磁碟,handler 一律走 `state.files(sid, |prov| ..)`(或查使用者路徑的 `state.stat_for(..)`,會先驗權限再碰磁碟),不要在 `db.read` / `db.write_tx` 裡呼叫;否則一個卡住的網路磁碟會拖垮整台伺服器。
