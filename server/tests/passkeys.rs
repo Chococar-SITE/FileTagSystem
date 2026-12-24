@@ -318,7 +318,10 @@ async fn adding_takes_the_password_and_the_code() {
     let secret = bob.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(secret["secret"].as_str().unwrap());
     let codes = bob
-        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .post(
+            "/api/auth/2fa/enable",
+            json!({ "code": code, "password": "password-1" }),
+        )
         .await
         .json();
     let mut with = json!({"password": "password-1"});
@@ -502,7 +505,12 @@ async fn a_request_held_back_does_not_outlive_its_session() {
     let mut thief = Client::new(&env);
     let mut another = phone();
     let change = json!({"current": "password-1", "new": "password-2"});
-    for (uri, mut body) in [(LIST, Value::Null), ("/api/auth/password", change)] {
+    let enable = "/api/auth/2fa/enable";
+    for (uri, mut body) in [
+        (LIST, Value::Null),
+        (enable, Value::Null),
+        ("/api/auth/password", change),
+    ] {
         let mut device = phone();
         add_passkey(&mut bob, "password-1", &mut device).await;
         let id = bob.get(LIST).await.json()[1]["id"].clone();
@@ -512,6 +520,11 @@ async fn a_request_held_back_does_not_outlive_its_session() {
             let with = json!({"password": "password-1"});
             let options = post_from(&mut thief, HERE, START, with).await;
             body = another.create(&options.json());
+        }
+        if uri == enable {
+            let setup = thief.post("/api/auth/2fa/setup", json!({})).await.json();
+            let code = totp(setup["secret"].as_str().unwrap());
+            body = json!({ "code": code, "password": "password-1" });
         }
         let access = &thief.cookies["ft_access"];
         let (app, cookies) = (bob.app.clone(), bob.cookies.clone());
@@ -535,6 +548,7 @@ async fn a_request_held_back_does_not_outlive_its_session() {
     assert_eq!(login_status(&env, &another).await, StatusCode::UNAUTHORIZED);
     let r = Client::new(&env).login("bob", "password-1").await;
     assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["twofa_required"], false);
 }
 
 #[tokio::test]
@@ -588,8 +602,11 @@ async fn a_passkey_is_not_the_second_factor_admins_need() {
     }
     let secret = c.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(secret["secret"].as_str().unwrap());
-    c.post("/api/auth/2fa/enable", json!({ "code": code }))
-        .await;
+    c.post(
+        "/api/auth/2fa/enable",
+        json!({ "code": code, "password": ADMIN_PASS }),
+    )
+    .await;
     let mut c = Client::new(&env);
     passkey_login(&mut c, &device).await;
     assert_eq!(c.get("/api/auth/me").await.json()["is_admin"], true);

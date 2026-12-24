@@ -1,7 +1,7 @@
 use super::error::ApiResult;
 use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFRESH};
 use super::middleware::client_ip;
-use super::passkeys::session;
+use super::passkeys::{origin, session};
 use super::AppState;
 use crate::audit;
 use crate::auth::{policy, AdminNeeds, LoginOutcome, WRONG_PASSWORD};
@@ -14,7 +14,7 @@ use axum_extra::extract::cookie::{Cookie, SameSite};
 use axum_extra::extract::CookieJar;
 use filetag_shared::{
     AdminProof, CodeRequest, CountResponse, LoginRequest, LoginResponse, MeResponse,
-    PasswordChange, ProvidersResponse, SessionInfo, User,
+    PasswordChange, ProvidersResponse, SessionInfo, TwoFaEnable, User,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -379,11 +379,22 @@ pub async fn twofa_setup(
 
 pub async fn twofa_enable(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     p: Principal,
-    Json(req): Json<CodeRequest>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(req): Json<TwoFaEnable>,
 ) -> ApiResult<axum::Json<serde_json::Value>> {
-    let codes = state.auth.enable_twofa(p.user_id, &req.code).await?;
-    Ok(axum::Json(json!({"backup_codes": codes})))
+    let by = session(&state, &jar)?;
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
+    // Only a passkey needs it, and refuses this one.
+    let origin = origin(&headers).unwrap_or_default();
+    let codes = state.auth.enable_twofa(origin, &by, req, &ip).await;
+    if matches!(&codes, Err(Error::Invalid(m)) if m == WRONG_PASSWORD) {
+        let (uid, detail) = (Some(p.user_id), json!({"twofa_enable": true}));
+        record(&state, uid, audit::LOGIN_FAIL, detail, (&headers, peer)).await?;
+    }
+    Ok(axum::Json(json!({"backup_codes": codes?})))
 }
 
 pub async fn twofa_disable(

@@ -115,6 +115,7 @@ fn to_agree(origin: &str, by: &Claims, what: SignFor) -> String {
         SignFor::Code { user } => format!("a code for {user}"),
         SignFor::Add => "another passkey".into(),
         SignFor::TurnOn => "passkeys for administrators".into(),
+        SignFor::TwoFa => "two-step verification".into(),
         SignFor::Session => "being the same person".into(),
     };
     format!(

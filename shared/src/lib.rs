@@ -110,6 +110,19 @@ pub struct BackupCodes {
     pub backup_codes: Vec<String>,
 }
 
+/// Turns two-step verification on. A session alone is not enough, or whoever
+/// has a stolen one could lock the owner out: it takes the password, or of
+/// administrators who sign in with a passkey a signature for [`SignFor::TwoFa`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TwoFaEnable {
+    /// From the app that has just been set up.
+    pub code: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub signed: Option<PasskeyAssertion>,
+}
+
 /// Self-service password change.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PasswordChange {
@@ -171,6 +184,8 @@ pub enum SignFor {
     Add,
     /// That administrators sign in only with a passkey from now on.
     TurnOn,
+    /// That signing in with the password takes a code as well from now on.
+    TwoFa,
     /// Nothing but that it is still the same person ([`CONFIRM`]).
     Session,
 }

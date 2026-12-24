@@ -140,9 +140,12 @@ async fn disabling_2fa_is_throttled() {
     let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(setup["secret"].as_str().unwrap());
     assert_eq!(
-        a.post("/api/auth/2fa/enable", json!({ "code": code }))
-            .await
-            .status,
+        a.post(
+            "/api/auth/2fa/enable",
+            json!({ "code": code, "password": ADMIN_PASS })
+        )
+        .await
+        .status,
         StatusCode::OK
     );
     let mut last = StatusCode::OK;
@@ -155,6 +158,48 @@ async fn disabling_2fa_is_throttled() {
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
 
+/// Whoever finds somebody signed in must not be able to put their own app in
+/// front of the account: its owner could no longer sign in.
+#[tokio::test]
+async fn turning_2fa_on_takes_the_password() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    new_user(&mut a, "bob").await;
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let setup = bob.post("/api/auth/2fa/setup", json!({})).await.json();
+    let code = totp(setup["secret"].as_str().unwrap());
+    for with in [
+        json!({ "code": code }),
+        json!({ "code": code, "password": "guess" }),
+    ] {
+        let r = bob.post("/api/auth/2fa/enable", with).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.json()["error"], "current password is incorrect");
+    }
+    let log = a.get("/api/audit?limit=1").await.json();
+    assert_eq!(log[0]["action"], "login.fail");
+    let detail = log[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("twofa_enable"), "{detail}");
+    let r = Client::new(&env).login("bob", "password-1").await.json();
+    assert_eq!(r["twofa_required"], false);
+
+    // The code has not been used up by that.
+    let with = json!({ "code": code, "password": "password-1" });
+    let r = bob.post("/api/auth/2fa/enable", with).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let r = Client::new(&env).login("bob", "password-1").await.json();
+    assert_eq!(r["twofa_required"], true);
+
+    // Nor may the password be guessed here.
+    let mut last = StatusCode::OK;
+    for _ in 0..6 {
+        let with = json!({ "code": "000000", "password": "guess" });
+        last = a.post("/api/auth/2fa/enable", with).await.status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
 /// Every sign-in leaves a trace: which account, how far it got, from where.
 #[tokio::test]
 async fn sign_ins_are_audited() {
@@ -163,7 +208,10 @@ async fn sign_ins_are_audited() {
     let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(setup["secret"].as_str().unwrap());
     let codes = a
-        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .post(
+            "/api/auth/2fa/enable",
+            json!({ "code": code, "password": ADMIN_PASS }),
+        )
         .await
         .json();
     let backup = codes["backup_codes"][0].as_str().unwrap().to_string();
@@ -582,8 +630,11 @@ async fn admin_can_reset_a_lost_second_factor() {
     kim.login("kim", "password-1").await;
     let s = kim.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(s["secret"].as_str().unwrap());
-    kim.post("/api/auth/2fa/enable", json!({ "code": code }))
-        .await;
+    kim.post(
+        "/api/auth/2fa/enable",
+        json!({ "code": code, "password": "password-1" }),
+    )
+    .await;
     let r = Client::new(&env).login("kim", "password-1").await.json();
     assert_eq!(r["twofa_required"], true);
 
@@ -821,7 +872,10 @@ async fn a_lost_master_key_does_not_lock_everybody_out() {
     let setup = a.post("/api/auth/2fa/setup", json!({})).await.json();
     let code = totp(setup["secret"].as_str().unwrap());
     let codes = a
-        .post("/api/auth/2fa/enable", json!({ "code": code }))
+        .post(
+            "/api/auth/2fa/enable",
+            json!({ "code": code, "password": ADMIN_PASS }),
+        )
         .await
         .json();
     env.db

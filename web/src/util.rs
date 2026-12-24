@@ -186,6 +186,9 @@ pub fn zh_error(msg: &str) -> String {
         "one-time codes are for active system administrators" => {
             "只能為啟用中的系統管理員發出一次性代碼"
         }
+        "turning on two-step verification takes the password" => {
+            "啟用兩步驟驗證需要目前的密碼，請重新載入頁面"
+        }
         "adding a passkey takes the password" => "新增 Passkey 需要目前的密碼，請重新載入頁面",
         "this passkey exists already" => "這個 Passkey 已經登記過了",
         "search for a name of at most 100 characters" => "要找的檔名太長（最多 100 字）",
