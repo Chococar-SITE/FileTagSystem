@@ -66,7 +66,7 @@ rustix = { version = "1", features = ["process"] }
 # like glibc's and, unlike that one, gives memory back after busy times.
 # Not on ARM: there it only runs with the memory page size it was built for.
 [target.'cfg(all(target_env = "musl", target_arch = "x86_64"))'.dependencies]
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
