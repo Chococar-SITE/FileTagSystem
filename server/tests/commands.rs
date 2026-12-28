@@ -495,8 +495,6 @@ fn what_is_the_servers_own_is_not_served_through_links() {
     assert_eq!(list("backups/").0, 404);
 }
 
-/// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
-/// `filetag.db` can be copied by itself.
 /// Others with an account on the machine get to read nothing that it keeps.
 #[cfg(unix)]
 #[test]
@@ -514,6 +512,8 @@ fn what_the_server_makes_is_its_own() {
     }
 }
 
+/// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
+/// `filetag.db` can be copied by itself.
 #[cfg(unix)]
 #[test]
 fn stopping_is_quick_and_leaves_one_complete_file() {

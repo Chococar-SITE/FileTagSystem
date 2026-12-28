@@ -193,11 +193,14 @@ pub fn private_dir(path: &Path) -> std::io::Result<()> {
     if let Some(above) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(above)?;
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut new = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
     match new.create(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        // Whatever the error, as `create_dir_all` has it: for a folder that
+        // is there, not every system says so (Windows of a drive: "denied").
+        Err(_) if path.is_dir() => Ok(()),
         made => made,
     }
 }
@@ -312,6 +315,21 @@ mod tests {
         owner_only_dir(&d.path().join("a")).unwrap();
         owner_only_dir(&d.path().join("c")).unwrap();
         assert_eq!((mode("a"), mode("c")), (0o700, 0o700));
+    }
+
+    /// `DATA_DIR=D:\` is a folder like any other, though Windows will not
+    /// say that it "exists" when asked to make it.
+    #[test]
+    fn a_folder_that_is_there_needs_no_making() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().ancestors().last().unwrap();
+        private_dir(top).unwrap();
+        owner_only_dir(d.path()).unwrap();
+        private_dir(d.path()).unwrap();
+        // A file is in the way, whatever it is called.
+        std::fs::write(d.path().join("f"), b"").unwrap();
+        assert!(private_dir(&d.path().join("f")).is_err());
+        assert!(private_dir(&d.path().join("f/g")).is_err());
     }
 
     #[test]
