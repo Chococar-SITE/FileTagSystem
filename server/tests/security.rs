@@ -130,6 +130,55 @@ async fn only_the_same_client_may_repeat_a_refresh() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
 
+/// A session ended because its refresh token came again is on record, with
+/// where from: its owner only sees the login page. Once, and not for tokens of
+/// a session that was signed out.
+#[tokio::test]
+async fn a_session_ended_by_a_reused_token_is_on_record() {
+    async fn refresh(c: &mut Client, ip: &str) -> StatusCode {
+        let from = [("x-forwarded-for", ip)];
+        c.req(Method::POST, "/api/auth/refresh", None, &from)
+            .await
+            .status
+    }
+    async fn on_record(env: &Env) -> Vec<serde_json::Value> {
+        let log = admin(env).await.get("/api/audit?limit=100").await.json();
+        let all = log.as_array().unwrap().iter();
+        all.filter(|e| e["action"] == "session.replay")
+            .cloned()
+            .collect()
+    }
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let (home, elsewhere) = ("198.51.100.1", "203.0.113.7");
+    let mut owner = admin(&env).await;
+    let me = owner.get("/api/auth/me").await.json()["user"]["id"].clone();
+    let mut thief = Client::new(&env);
+    thief.cookies = owner.cookies.clone();
+    assert_eq!(refresh(&mut owner, home).await, StatusCode::NO_CONTENT);
+    assert_eq!(on_record(&env).await, [] as [serde_json::Value; 0]);
+    let stolen = thief.cookies.clone();
+    for _ in 0..3 {
+        thief.cookies = stolen.clone();
+        let r = refresh(&mut thief, elsewhere).await;
+        assert_eq!(r, StatusCode::UNAUTHORIZED);
+    }
+    let entries = on_record(&env).await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["user_id"], me);
+    let detail = entries[0]["detail"].as_str().unwrap();
+    let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+    assert_eq!(detail, json!({"ip": elsewhere}));
+
+    // Signed out, with another tab still open: nobody's theft.
+    let mut tab = admin(&env).await;
+    let open = tab.cookies.clone();
+    let r = tab.post("/api/auth/logout", json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    tab.cookies = open;
+    assert_eq!(refresh(&mut tab, home).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(on_record(&env).await.len(), 1);
+}
+
 /// PostgreSQL may run on another machine, whose clock is behind (or ahead).
 #[tokio::test]
 async fn the_retry_window_goes_by_the_servers_clock() {

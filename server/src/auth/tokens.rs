@@ -7,18 +7,21 @@
 //! browser): for anybody else it is another one, which makes theirs a reuse
 //! like any other, whether they come just after the owner or just before. A
 //! thief at the owner's address who names the same browser is not told apart
-//! in that time. Each
+//! in that time. A family that ends by a reuse goes into the audit log. Each
 //! family is one signed-in device (`user_sessions`), which its owner can list
 //! and sign out individually.
 
 use super::passkey::has_passkey;
 use super::users::is_current;
 use super::{policy, Auth, Claims};
+use crate::audit;
 use crate::clock;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
+use crate::ratelimit::limit_key;
 use filetag_shared::SessionInfo;
 use rusqlite::OptionalExtension;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 /// What a new session comes from.
@@ -53,8 +56,9 @@ pub(crate) fn derive_refresh_key(jwt_key: &[u8]) -> [u8; 32] {
 }
 
 /// Ends one session: its refresh tokens and (via `sid`) its access tokens.
-pub(crate) fn revoke_family(c: &Connection, family: &str) -> Result<()> {
-    c.execute(
+/// False if it had ended before.
+pub(crate) fn revoke_family(c: &Connection, family: &str) -> Result<bool> {
+    let tokens = c.execute(
         "UPDATE refresh_tokens SET revoked_at=CURRENT_TIMESTAMP WHERE family_id=? AND revoked_at IS NULL",
         [family],
     )?;
@@ -62,7 +66,7 @@ pub(crate) fn revoke_family(c: &Connection, family: &str) -> Result<()> {
         "UPDATE user_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE id=? AND revoked_at IS NULL",
         [family],
     )?;
-    Ok(())
+    Ok(tokens > 0)
 }
 
 /// The session (refresh family) a refresh token belongs to.
@@ -159,7 +163,8 @@ pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<()> {
         return Err(Error::NotFound);
     }
     c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [uid])?;
-    revoke_family(c, sid)
+    revoke_family(c, sid)?;
+    Ok(())
 }
 
 /// Signs out all of the user's sessions but `keep`, and ends the one-time codes
@@ -191,14 +196,17 @@ impl Auth {
         Ok(())
     }
 
-    /// The token that replaces `tok` when `client` rotates it: unguessable
-    /// without the server key, but the same every time.
-    fn successor(&self, tok: &str, client: &str) -> String {
+    /// The token that replaces `tok` when the client at `ip` with this
+    /// `browser` rotates it: unguessable without the server key, but the same
+    /// every time.
+    fn successor(&self, tok: &str, ip: &str, browser: &str) -> String {
         use hmac::{Hmac, KeyInit, Mac};
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.refresh_key).expect("any key length");
         mac.update(tok.as_bytes());
         mac.update(b"\0"); // not in a token
-        mac.update(client.as_bytes());
+        mac.update(limit_key(ip).as_bytes());
+        mac.update(b"\n"); // not in an address
+        mac.update(browser.as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
 
@@ -275,12 +283,13 @@ impl Auth {
     }
 
     /// Validates and rotates a refresh token → (access, refresh, user id).
-    /// `client` is who sends it: only they may repeat it.
+    /// `ip` and `browser` (its User-Agent) are who sends it: only they may
+    /// repeat it.
     pub fn rotate_refresh(
         &self,
         c: &mut Connection,
         refresh: &str,
-        client: &str,
+        (ip, browser): (&str, &str),
     ) -> Result<(String, String, i64)> {
         let tx = c.transaction()?;
         let row: Option<(i64, i64, String, Option<String>, String)> = tx
@@ -294,13 +303,18 @@ impl Auth {
             return Err(Error::Unauthorized);
         };
         // Another client's successor is another token, which nobody was given.
-        let new_refresh = self.successor(refresh, client);
+        let new_refresh = self.successor(refresh, ip, browser);
         let retry = revoked.is_some()
             && Self::just_rotated(&tx, id, &family, &new_refresh)?
             && self.may_repeat(refresh);
         if revoked.is_some() && !retry {
-            // Replay of a rotated token: assume theft, kill the family.
-            revoke_family(&tx, &family)?;
+            // Replay of a rotated token: assume theft, kill the family. Its
+            // owner only sees the login page, so it goes on record; once, as
+            // the token may come many more times.
+            if revoke_family(&tx, &family)? {
+                let (what, on) = (audit::SESSION_REPLAY, Some("user"));
+                audit::log(&tx, Some(uid), what, on, Some(uid), Some(json!({"ip": ip})))?;
+            }
             tx.commit()?;
             return Err(Error::Unauthorized);
         }
