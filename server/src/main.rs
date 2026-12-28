@@ -334,6 +334,25 @@ fn raise_open_files() {
     }
 }
 
+/// As many connections as leave open files for the rest: each may have a file
+/// of a storage open, too.
+fn connections(wanted: usize) -> usize {
+    #[cfg(unix)]
+    {
+        use rustix::process::{getrlimit, Resource};
+        let files = getrlimit(Resource::Nofile).current;
+        let most = files.and_then(|n| usize::try_from(n / 2).ok());
+        if let Some(most) = most.filter(|most| *most < wanted) {
+            tracing::info!(
+                "at most {most} connections at a time, not {wanted}: \
+                 this program may have twice as many open files"
+            );
+            return most;
+        }
+    }
+    wanted
+}
+
 async fn run() -> Result<()> {
     let mut cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
     cfg.itself = std::env::current_exe().ok();
@@ -411,7 +430,11 @@ async fn run() -> Result<()> {
         cfg.http_addr,
         cfg.data_dir.display()
     );
-    let mut limits = Limits::default();
+    let mut limits = Limits {
+        first: cfg.first_request_timeout,
+        total: connections(cfg.max_connections),
+        ..Limits::default()
+    };
     if cfg.trust_proxy > 0 {
         // The proxy's connections are those of everybody.
         limits.connections = usize::MAX;

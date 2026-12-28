@@ -448,6 +448,33 @@ fn it_may_have_many_open_files() {
     drop(open);
 }
 
+/// There is room for so many connections, and those that ask nothing do not
+/// keep it for long.
+#[test]
+fn connections_are_limited_as_set() {
+    let limited = || {
+        let mut c = Command::new(PROGRAM);
+        c.env("MAX_CONNECTIONS", "4")
+            .env("FIRST_REQUEST_TIMEOUT", "4s");
+        c
+    };
+    let server = start_by(limited, String::new());
+    // More than there is room for: the others are closed at once. The first
+    // time, the one that asked whether the server is up may still have a place.
+    let mut silent = Vec::new();
+    for _ in 0..2 {
+        silent.extend((0..8).map(|_| TcpStream::connect(&server.addr).unwrap()));
+        assert!(!healthy(&server.addr), "there is still room");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let start = Instant::now();
+    while !healthy(&server.addr) {
+        assert!(start.elapsed() < Duration::from_secs(30), "stays full");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(silent);
+}
+
 /// Backups and the database may be symlinks to a bigger disk. Whoever may read
 /// that disk must not find them there.
 #[cfg(unix)]

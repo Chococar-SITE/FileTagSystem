@@ -39,6 +39,13 @@ pub const SECRETS: &[&str] = &[
 /// Items one scan takes, unless `SCAN_MAX_ITEMS` says otherwise.
 pub const SCAN_MAX_ITEMS: usize = 10_000_000;
 
+/// Connections at the same time, unless `MAX_CONNECTIONS` says otherwise. An
+/// idle one takes some 10 kB, and an open file.
+pub const MAX_CONNECTIONS: usize = 8192;
+/// How long a new connection has for its first request, unless
+/// `FIRST_REQUEST_TIMEOUT` says otherwise.
+pub const FIRST_REQUEST: Duration = Duration::from_secs(15);
+
 /// What converts videos for browsers that cannot play them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transcode {
@@ -101,6 +108,10 @@ pub struct Config {
     pub trust_proxy: usize,
     pub api_rate_per_sec: f64,
     pub api_rate_burst: f64,
+    /// Connections at the same time, of all clients together.
+    pub max_connections: usize,
+    /// How long a new connection has to send the headers of its first request.
+    pub first_request_timeout: Duration,
     /// Built web UI directory (served as an SPA when present).
     pub web_dist: PathBuf,
     /// Audit entries older than this many days are purged (0 = keep forever).
@@ -157,6 +168,13 @@ impl Config {
             trust_proxy: e.hops("TRUST_PROXY"),
             api_rate_per_sec: e.above_zero("API_RATE_PER_SEC", 30.0),
             api_rate_burst: e.above_zero("API_RATE_BURST", 150.0),
+            max_connections: e.get(
+                "MAX_CONNECTIONS",
+                MAX_CONNECTIONS,
+                "a number above 0",
+                |v| v.parse().ok().filter(|n| *n > 0),
+            ),
+            first_request_timeout: e.dur("FIRST_REQUEST_TIMEOUT", FIRST_REQUEST),
             web_dist: web_dist(),
             audit_retention_days: e.parse("AUDIT_RETENTION_DAYS", 365),
             thumb_cache_mb: e.parse("THUMB_CACHE_MB", 512),
@@ -208,6 +226,8 @@ impl Config {
             trust_proxy: 0,
             api_rate_per_sec: 1000.0,
             api_rate_burst: 1000.0,
+            max_connections: MAX_CONNECTIONS,
+            first_request_timeout: FIRST_REQUEST,
             web_dist: dir.join("no-web"),
             audit_retention_days: 365,
             thumb_cache_mb: 512,
