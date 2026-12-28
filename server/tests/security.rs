@@ -57,6 +57,128 @@ async fn concurrent_refresh_keeps_the_session() {
     );
 }
 
+/// Repeating a refresh is for whoever sent it first. Somebody else with the
+/// cookie, who knows when its owner renews, is caught like any other thief.
+#[tokio::test]
+async fn only_the_same_client_may_repeat_a_refresh() {
+    type From<'a> = [(&'a str, &'a str); 2];
+    async fn refresh(c: &mut Client, from: From<'_>) -> StatusCode {
+        c.req(Method::POST, "/api/auth/refresh", None, &from)
+            .await
+            .status
+    }
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let home: From = [
+        ("x-forwarded-for", "2001:db8:1:2::1"),
+        ("user-agent", "Firefox"),
+    ];
+    let same_network: From = [("x-forwarded-for", "2001:db8:1:2:aaaa::9"), home[1]];
+    let elsewhere: From = [("x-forwarded-for", "203.0.113.7"), home[1]];
+    let other_browser: From = [home[0], ("user-agent", "curl")];
+
+    for (thief_from, thief_first) in [
+        (elsewhere, false),
+        (elsewhere, true),
+        (other_browser, false),
+        (other_browser, true),
+    ] {
+        let what = format!("{thief_from:?}, first: {thief_first}");
+        let mut owner = admin(&env).await;
+        let mut thief = Client::new(&env);
+        thief.cookies = owner.cookies.clone();
+        let (first, second) = match thief_first {
+            true => ((&mut thief, thief_from), (&mut owner, home)),
+            false => ((&mut owner, home), (&mut thief, thief_from)),
+        };
+        assert_eq!(refresh(first.0, first.1).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            refresh(second.0, second.1).await,
+            StatusCode::UNAUTHORIZED,
+            "{what}"
+        );
+        // Neither keeps the session: its owner has to sign in again, and so
+        // learns of it.
+        let r = first.0.get("/api/auth/me").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            refresh(first.0, first.1).await,
+            StatusCode::UNAUTHORIZED,
+            "{what}"
+        );
+    }
+
+    // The owner's other tabs, also from another address of the same network.
+    let mut owner = admin(&env).await;
+    let before = owner.cookies.clone();
+    assert_eq!(refresh(&mut owner, home).await, StatusCode::NO_CONTENT);
+    let mut tabs = Vec::new();
+    for n in 0..50 {
+        let mut tab = Client::new(&env);
+        tab.cookies = before.clone();
+        let from = [home, same_network][n % 2];
+        assert_eq!(refresh(&mut tab, from).await, StatusCode::NO_CONTENT);
+        assert_eq!(tab.cookies["ft_refresh"], owner.cookies["ft_refresh"]);
+        tabs.push(tab);
+    }
+    let r = tabs[49].get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::OK);
+    // But not without end.
+    let mut tab = Client::new(&env);
+    tab.cookies = before;
+    assert_eq!(refresh(&mut tab, home).await, StatusCode::UNAUTHORIZED);
+    let r = owner.get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+/// A session ended because its refresh token came again is on record, with
+/// where from: its owner only sees the login page. Once, and not for tokens of
+/// a session that was signed out.
+#[tokio::test]
+async fn a_session_ended_by_a_reused_token_is_on_record() {
+    async fn refresh(c: &mut Client, ip: &str) -> StatusCode {
+        let from = [("x-forwarded-for", ip)];
+        c.req(Method::POST, "/api/auth/refresh", None, &from)
+            .await
+            .status
+    }
+    async fn on_record(env: &Env) -> Vec<serde_json::Value> {
+        let log = admin(env).await.get("/api/audit?limit=100").await.json();
+        let all = log.as_array().unwrap().iter();
+        all.filter(|e| e["action"] == "session.replay")
+            .cloned()
+            .collect()
+    }
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let (home, elsewhere) = ("198.51.100.1", "203.0.113.7");
+    let mut owner = admin(&env).await;
+    let me = owner.get("/api/auth/me").await.json()["user"]["id"].clone();
+    let mut thief = Client::new(&env);
+    thief.cookies = owner.cookies.clone();
+    assert_eq!(refresh(&mut owner, home).await, StatusCode::NO_CONTENT);
+    assert_eq!(on_record(&env).await, [] as [serde_json::Value; 0]);
+    let stolen = thief.cookies.clone();
+    for _ in 0..3 {
+        thief.cookies = stolen.clone();
+        let r = refresh(&mut thief, elsewhere).await;
+        assert_eq!(r, StatusCode::UNAUTHORIZED);
+    }
+    let entries = on_record(&env).await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["user_id"], me);
+    let detail = entries[0]["detail"].as_str().unwrap();
+    let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+    assert_eq!(detail, json!({"ip": elsewhere}));
+
+    // Signed out, with another tab still open: nobody's theft.
+    let mut tab = admin(&env).await;
+    let open = tab.cookies.clone();
+    let r = tab.post("/api/auth/logout", json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    tab.cookies = open;
+    assert_eq!(refresh(&mut tab, home).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(on_record(&env).await.len(), 1);
+}
+
 /// PostgreSQL may run on another machine, whose clock is behind (or ahead).
 #[tokio::test]
 async fn the_retry_window_goes_by_the_servers_clock() {
@@ -1062,6 +1184,94 @@ async fn cookies_are_secure_over_https() {
     assert_eq!(cookies(&env, &https).await.0, [false; 6]);
 }
 
+/// A page at the http address of an https site is not that site: whoever is
+/// on the way can have written it.
+#[tokio::test]
+async fn an_http_page_cannot_change_an_https_site() {
+    /// A change without a body, which a form on any page can send.
+    async fn change(env: &Env, headers: &[(&str, &str)]) -> Resp {
+        let mut c = admin(env).await;
+        let url = "/api/auth/sessions/revoke-others";
+        c.req(Method::POST, url, None, headers).await
+    }
+    let host = ("host", "files.example");
+    let (http, https) = (
+        ("origin", "http://files.example"),
+        ("origin", "https://files.example"),
+    );
+    let by_https = ("x-forwarded-proto", "https");
+    let hsts = |r: &Resp| r.headers.contains_key("strict-transport-security");
+
+    let env = setup_with(|c| c.cookie_secure = true);
+    let r = change(&env, &[host, http]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], filetag_shared::HTTPS_ONLY);
+    let r = change(&env, &[host, ("origin", "HTTP://files.example")]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(change(&env, &[host, https]).await.status, StatusCode::OK);
+    // The web UI asks for a new access token before it shows the login page.
+    // Also that is a change, and refused in the words the page knows: to it
+    // they mean "no session here", not "no server".
+    let refresh = "/api/auth/refresh";
+    let mut page = Client::new(&env);
+    let r = page.req(Method::POST, refresh, None, &[host, http]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], filetag_shared::HTTPS_ONLY);
+    // A session there is, is neither renewed nor ended by it.
+    let mut c = admin(&env).await;
+    let before = c.cookies.clone();
+    let r = c.req(Method::POST, refresh, None, &[host, http]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(c.cookies, before);
+    let r = c.req(Method::POST, refresh, None, &[host, https]).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_ne!(c.cookies["ft_refresh"], before["ft_refresh"]);
+    // Nobody else can answer at an address of the browser's own machine,
+    // which sends `Secure` cookies there too.
+    for local in [
+        "localhost:8080",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "localhost",
+    ] {
+        let from = [("host", local), ("origin", &*format!("http://{local}"))];
+        assert_eq!(change(&env, &from).await.status, StatusCode::OK, "{local}");
+    }
+    let from = [
+        ("host", "localhost.evil.example"),
+        ("origin", "http://localhost.evil.example"),
+    ];
+    assert_eq!(change(&env, &from).await.status, StatusCode::FORBIDDEN);
+
+    // Behind a proxy that says how each request came.
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let r = change(&env, &[host, http, by_https]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(hsts(&r));
+    let r = change(&env, &[host, https, by_https]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(hsts(&r));
+    let r = change(&env, &[host, http, ("x-forwarded-proto", "http")]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!hsts(&r));
+    // `trunk serve` in front of the server, as when working on the web UI.
+    let from = [
+        ("host", "localhost:8080"),
+        ("x-forwarded-host", "localhost:5173"),
+        ("origin", "http://localhost:5173"),
+    ];
+    let r = change(&env, &from).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!hsts(&r));
+
+    // Without a proxy anybody can send the header: it says nothing.
+    let env = setup();
+    let r = change(&env, &[host, http, by_https]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!hsts(&r));
+    assert_eq!(change(&env, &[host, https]).await.status, StatusCode::OK);
+}
+
 /// Whoever administers a storage, but is denied one folder in it, cannot move
 /// that deny out of the way together with the folder above it.
 #[tokio::test]
@@ -1138,6 +1348,215 @@ async fn relinking_a_parent_lifts_no_deny() {
     assert_eq!(bob.post(&url, body).await.status, StatusCode::OK);
     let (url, body) = relink("Dir/", "Other");
     assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+}
+
+/// Whoever manages a storage, but may not read one folder in it, cannot bring
+/// what is remembered there to a place they do read, nor have it forgotten.
+#[tokio::test]
+async fn what_is_off_limits_is_not_relinked_into_view() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Plain/sub", "Open", "Public/empty", "Public/Kept"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    for f in ["Plain/sub/budget.txt", "Plain/top.txt", "Public/a.txt"] {
+        std::fs::write(root.join(f), b"x").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |path: Option<&str>, set: serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": bob_id, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(None, json!({"read": true, "manage": true}), false),
+        rule(Some("Plain/"), json!({"read": true}), true),
+        rule(Some("Public/Kept/"), json!({"manage": true}), true),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tags = format!("/api/storages/{sid}/tags");
+    let mut ids = std::collections::HashMap::new();
+    for path in [
+        "Plain/sub/",
+        "Plain/sub/budget.txt",
+        "Plain/top.txt",
+        "Open/",
+    ] {
+        let tag = json!({"path": path, "field_type_id": ft, "field_value_id": v});
+        let r = a.post(&tags, tag).await;
+        ids.insert(path, r.json()["file_id"].as_i64().unwrap());
+    }
+    let paths = || {
+        let rows = env.db.read_sync(|c| {
+            let sql =
+                "SELECT f.path FROM files f JOIN file_fields ff ON ff.file_id=f.id ORDER BY 1";
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        rows.unwrap()
+    };
+    let tagged = paths();
+    assert_eq!(tagged.len(), 4);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let relink = |from: &str, to: &str| {
+        let url = format!("/api/files/{}/relink", ids[from]);
+        (url, json!({ "path": to }))
+    };
+    let missing = format!("/api/storages/{sid}/missing");
+    let search = format!("/api/search?storage_id={sid}&name=budget");
+
+    // A folder below the one he may not read, a file in it, and a place in
+    // which he may not manage everything.
+    for (from, to) in [
+        ("Plain/sub/", "Public/empty"),
+        ("Plain/top.txt", "Public/a.txt"),
+        ("Open/", "Public"),
+        ("Open/", "Plain/sub"),
+    ] {
+        let (url, body) = relink(from, to);
+        let r = bob.post(&url, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{from}");
+        assert_eq!(paths(), tagged, "{from}");
+    }
+    assert_eq!(bob.get(&missing).await.json()["total"], 0);
+    let found = bob.get(&search).await.json();
+    assert_eq!(found["results"].as_array().unwrap().len(), 0);
+
+    // Nor are the rows there his to forget, by number or as unused ones.
+    env.db
+        .write_sync(move |c| {
+            let unused =
+                "INSERT INTO files(storage_id,path,is_dir) VALUES (?,'Plain/gone.txt',FALSE)";
+            c.execute(unused, [sid])?;
+            let gone = "UPDATE files SET path_status='missing' WHERE substr(path,1,6)='Plain/'";
+            Ok(c.execute(gone, [])?)
+        })
+        .unwrap();
+    let forget = format!("{missing}/forget");
+    for dry in [true, false] {
+        let named = json!({"ids": [ids["Plain/sub/"]], "dry_run": dry});
+        let r = bob.post(&forget, named).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let unused = json!({"all_unused": true, "dry_run": dry});
+        let r = bob.post(&forget, unused).await;
+        assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(0)));
+    }
+    assert_eq!(paths(), tagged);
+
+    // What he may read and manage he still moves, and an administrator all of it.
+    let (url, body) = relink("Open/", "Public/empty");
+    assert_eq!(bob.post(&url, body).await.status, StatusCode::OK);
+    let (url, body) = relink("Plain/sub/", "Public/Kept");
+    assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+    let unused = json!({"all_unused": true, "dry_run": true});
+    assert_eq!(a.post(&forget, unused).await.json()["count"], 1);
+}
+
+/// A right to tag, manage or administer a folder does not tell what is in it:
+/// without `read`, a name that is there gets the same answer as one that is not.
+#[tokio::test]
+async fn names_are_not_probed_without_read() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Plain/sub")).unwrap();
+    std::fs::write(root.join("Plain/there.txt"), b"x").unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let all = json!({"read": true, "write_meta": true, "write_file": true,
+        "transcode": true, "manage": true, "admin": true});
+    let rule = |who: i64, path: Option<&str>, set: serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(bob_id, None, all, false),
+        rule(bob_id, Some("Plain/"), json!({"read": true}), true),
+        rule(carol_id, None, json!({"manage": true}), false),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tags = format!("/api/storages/{sid}/tags");
+    let tag = |path: &str| json!({"path": path, "field_type_id": ft, "field_value_id": v});
+    let known = a.post(&tags, tag("GameB/")).await.json()["file_id"].clone();
+    let scan = format!("/api/storages/{sid}/scan");
+    let cover = format!("/api/storages/{sid}/cover");
+    let relink = format!("/api/files/{known}/relink");
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let mut answers = Vec::new();
+    for path in ["Plain/there.txt", "Plain/sub", "Plain/nothing"] {
+        // A value that does not exist: nothing is to change.
+        let nothing = json!({"path": path, "field_type_id": ft, "field_value_id": 999_999});
+        let batch = json!({"targets": [{"storage_id": sid, "path": path}],
+            "apply": [{"field_type_id": ft, "field_value_id": 999_999}]});
+        let grant = rule(carol_id, Some(path), json!({"write_file": true}), true);
+        for (what, r) in [
+            ("tag", bob.post(&tags, nothing).await),
+            ("batch", bob.post("/api/tags/batch", batch).await),
+            ("scan", bob.post(&scan, json!({ "path": path })).await),
+            ("cover", bob.put(&cover, json!({ "folder": path })).await),
+            ("relink", bob.post(&relink, json!({ "path": path })).await),
+            ("grant", bob.post("/api/permissions", grant).await),
+        ] {
+            answers.push((what, path, r.status.as_u16(), r.json()["error"].clone()));
+        }
+    }
+    for answer in &answers {
+        let (what, path, ..) = *answer;
+        assert_eq!(
+            *answer,
+            (what, path, 403, json!("forbidden")),
+            "{answers:?}"
+        );
+    }
+
+    // What he may read, he is still told about.
+    let r = bob.post(&tags, tag("GameA/nothing.txt")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = bob.post(&scan, json!({"path": "GameA/readme.txt"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // The storage itself is no secret to whoever manages it: all of it can be
+    // scanned without `read`, but no folder picked out of it.
+    let mut carol = Client::new(&env);
+    carol.login("carol", "password-1").await;
+    for path in ["GameA", "GameA/nothing"] {
+        let r = carol.post(&scan, json!({ "path": path })).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let r = carol.post(&scan, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    while env.state.jobs.is_running(sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 /// A symlink in the library leads nowhere the rules do not.
@@ -1254,6 +1673,131 @@ async fn links_do_not_lead_around_a_deny() {
     assert_eq!(bob.get(&url).await.status, StatusCode::OK);
 }
 
+/// One link leads to the next: a deny holds for every place on the way, not
+/// only for the last.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chain_of_links_does_not_lead_around_a_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Public", "Mid/sub", "Archive"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("Archive/a.txt"), b"kept").unwrap();
+    std::fs::write(root.join("Archive/p.png"), png(9, 9)).unwrap();
+    for (to, link) in [
+        ("../Mid", "Public/l1"),
+        ("../Archive", "Mid/l2"),
+        ("../Archive/a.txt", "Mid/f.txt"),
+        ("../../Archive", "Mid/sub/l3"),
+        // The second link is in what the first one says.
+        ("../Mid/l2", "Public/short"),
+        ("../Mid/sub/../l2/a.txt", "Public/s.txt"),
+        // Nothing of `Mid` is used on this way.
+        ("../Archive", "Public/direct"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join(link)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let mut who = std::collections::HashMap::new();
+    for name in ["bob", "erin", "dave"] {
+        who.insert(name, new_user(&mut a, name).await);
+    }
+    let rule = |name: &str, path: &str, set: &str, deny: bool| {
+        json!({"principal_type": "user", "principal_id": who[name], "grant": {set: true},
+            "is_deny": deny, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    for r in [
+        rule("bob", "Public/", "read", false),
+        rule("erin", "", "admin", false),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let mut erin = Client::new(&env);
+    erin.login("erin", "password-1").await;
+
+    let list = |path: &str| format!("/api/files?storage_id={sid}&path={path}");
+    let get = |what: &str, path: &str| format!("/api/storages/{sid}/{what}?path={path}");
+    let mut through = vec![
+        list("Public/l1/l2"),
+        list("Public/l1/sub/l3"),
+        list("Public/short"),
+        get("thumbnail", "Public/l1/l2/p.png"),
+        get("thumbnail", "Public/short/p.png"),
+    ];
+    for path in [
+        "Public/l1/l2/a.txt",
+        "Public/l1/f.txt",
+        "Public/l1/sub/l3/a.txt",
+        "Public/short/a.txt",
+        "Public/s.txt",
+    ] {
+        for what in ["raw", "preview", "text", "tags"] {
+            through.push(get(what, path));
+        }
+    }
+    let direct = [
+        list("Public/direct"),
+        get("raw", "Public/direct/a.txt"),
+        get("thumbnail", "Public/direct/p.png"),
+    ];
+    // Who is refused nowhere sees no difference.
+    for url in through.iter().chain(&direct) {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    let names = |list: serde_json::Value| -> Vec<String> {
+        let entries = list["entries"].as_array().unwrap().iter();
+        entries
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(bob.get(&list("Public")).await.json()).len(), 4);
+    let r = rule("dave", "Public/l1/l2/", "read", false);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let granted = format!("/api/permissions/{}", r.json()["id"]);
+    assert_eq!(a.delete(&granted).await.status, StatusCode::NO_CONTENT);
+
+    for name in ["bob", "erin"] {
+        let r = a.post("/api/permissions", rule(name, "Mid/", "read", true));
+        assert_eq!(r.await.status, StatusCode::CREATED);
+    }
+    // Nor does he learn what is not there.
+    through.push(list("Public/l1/l2/nothing"));
+    through.push(get("raw", "Public/short/nothing"));
+    for url in &through {
+        assert_eq!(bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    for url in &direct {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    let shown = names(bob.get(&list("Public")).await.json());
+    assert_eq!(shown, ["Public/direct/"]);
+    let explain = "/api/permissions/effective?resource_type=file";
+    for (path, read) in [("Public/l1/l2", false), ("Public/direct", true)] {
+        let url = format!(
+            "{explain}&user_id={}&storage_id={sid}&path={path}",
+            who["bob"]
+        );
+        let set = a.get(&url).await.json();
+        assert_eq!(set["effective"]["read"], read, "{path}");
+    }
+    // Nor can who is refused on the way hand it out.
+    for path in ["Public/l1/l2/", "Public/short/", "Public/s.txt"] {
+        let r = erin.post("/api/permissions", rule("dave", path, "read", false));
+        assert_eq!(r.await.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let r = erin.post(
+        "/api/permissions",
+        rule("dave", "Public/direct/", "read", false),
+    );
+    assert_eq!(r.await.status, StatusCode::CREATED);
+}
+
 /// Nor does a symlink lead around the restrictions of whoever hands out rights:
 /// what is refused to them where it leads, they cannot open to others.
 #[cfg(unix)]
@@ -1365,8 +1909,17 @@ async fn a_link_hands_out_nothing_refused_where_it_leads() {
         assert_eq!(c.delete(&url).await.status, StatusCode::NO_CONTENT);
     }
 
-    // The same for a deny: anybody may set it, but not lift it.
+    // The same for a deny: anybody may set it, but not lift it. By its number:
+    // asking by name would tell her what is in a folder she may not read.
+    let deny_by_id = |name: &str, path: &str, set: &str| {
+        let mut r = by_id(name, path, set);
+        r["is_deny"] = true.into();
+        r
+    };
     let r = rule("dave", "Public/link/", "read", true);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = deny_by_id("dave", "Public/link/", "read");
     let r = erin.post("/api/permissions", r).await;
     assert_eq!(r.status, StatusCode::CREATED);
     let deny = format!("/api/permissions/{}", r.json()["id"]);
@@ -1380,19 +1933,25 @@ async fn a_link_hands_out_nothing_refused_where_it_leads() {
     assert_eq!(a.delete(&deny).await.status, StatusCode::NO_CONTENT);
 
     // Nor may gina, who administers only something in what she moves.
-    let r = a.post("/api/permissions", rule("gina", "", "manage", false));
-    assert_eq!(r.await.status, StatusCode::CREATED);
+    for set in ["read", "manage"] {
+        let r = a.post("/api/permissions", rule("gina", "", set, false));
+        assert_eq!(r.await.status, StatusCode::CREATED);
+    }
     for r in [
         by_id("gina", "Public/part/s.txt", "admin"),
         by_id("gina", "Public/new/s.txt", "admin"),
-        rule("gina", "Top/Secret/", "read", true),
-        rule("dave", "Public/part/s.txt", "read", true),
+        // By their numbers as well: he is refused `read` there himself.
+        deny_by_id("gina", "Top/Secret/", "read"),
+        deny_by_id("dave", "Public/part/s.txt", "read"),
     ] {
         let r = a.post("/api/permissions", r).await;
         assert_eq!(r.status, StatusCode::CREATED);
     }
     let (url, body) = relink("Public/part/", "Public/new");
-    assert_eq!(gina.post(&url, body).await.status, StatusCode::FORBIDDEN);
+    let r = gina.post(&url, body).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let why = r.json()["error"].clone();
+    assert!(why.as_str().unwrap().contains("permission rules"), "{why}");
 
     // Nor does a grant get there by being moved, itself or with what is above.
     let r = rule("dave", "Public/old/Secret/", "read", false);

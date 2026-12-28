@@ -6,7 +6,7 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::*;
-use filetag_server::config::Transcode;
+use filetag_server::config::{Config, Transcode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -33,6 +33,15 @@ struct World {
 /// A server that converts one video at a time, `GameB/old.avi` (20 seconds,
 /// with sound), and "bob", who may read everything.
 async fn world() -> Option<World> {
+    world_of(1).await
+}
+
+/// The same, with so many at a time.
+async fn world_of(places: usize) -> Option<World> {
+    world_with(|c| c.transcode_max = places).await
+}
+
+async fn world_with(change: impl FnOnce(&mut Config)) -> Option<World> {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         assert!(
             std::env::var_os("FFMPEG_REQUIRED").is_none(),
@@ -44,6 +53,7 @@ async fn world() -> Option<World> {
     let env = setup_with(|c| {
         c.transcode = Transcode::Cpu;
         c.transcode_max = 1;
+        change(c);
     });
     let args =
         "-f lavfi -i testsrc2=s=320x240:r=25:d=20 -f lavfi -i sine=440:d=20 -c:v mpeg4 -c:a mp3";
@@ -205,6 +215,67 @@ async fn a_place_is_free_again_when_the_viewer_leaves() {
     assert_eq!(r.status, StatusCode::OK);
     let cut_off = before.into_body().collect().await;
     assert!(cut_off.is_err(), "not to be taken for the end of the video");
+}
+
+/// With two places, one viewer would keep everybody else waiting.
+#[tokio::test]
+async fn one_viewer_does_not_take_every_place() {
+    let Some(mut w) = world_of(2).await else {
+        return;
+    };
+    w.rule(json!({"transcode": true}), None, false).await;
+    let url = w.url("video", "GameB/old.avi");
+    let watching = w.bob.open(Method::GET, &url, None, &[]).await;
+    assert_eq!(watching.status(), StatusCode::OK);
+    // Another player is no other person.
+    let more = w.bob.get(&format!("{url}&player=b")).await;
+    assert_eq!(more.status, StatusCode::CONFLICT);
+    assert_eq!(
+        more.json()["error"],
+        "your other videos are still being converted"
+    );
+    let other = w.admin.open(Method::GET, &url, None, &[]).await;
+    assert_eq!(other.status(), StatusCode::OK);
+    drop(watching);
+    let again = w.bob.open(Method::GET, &url, None, &[]).await;
+    assert_eq!(again.status(), StatusCode::OK);
+}
+
+/// A file's index can claim to need any amount of memory. The programs tell
+/// here how much they may ask for, once they were told, or after ten seconds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_programs_get_limited_memory() {
+    use std::os::unix::fs::PermissionsExt;
+    let programs = tempfile::tempdir().unwrap();
+    let log = programs.path().join("log");
+    for name in ["ffmpeg", "ffprobe"] {
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *file:/dev/fd/0*)\n  i=0\n  \
+             while [ $(ulimit -d) = unlimited ] && [ $i -lt 100 ]; do\n    \
+             sleep 0.1\n    i=$((i+1))\n  done\n  \
+             echo {name} $(ulimit -d) >> '{}';;\nesac\nexec {name} \"$@\"\n",
+            log.display()
+        );
+        let path = programs.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ffmpeg = programs.path().join("ffmpeg");
+    let Some(mut w) = world_with(|c| c.ffmpeg = ffmpeg).await else {
+        return;
+    };
+    let r = w.admin.get(&w.url("video", "GameB/old.avi")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(examine(&r.body).0, "h264 aac");
+    let log = std::fs::read_to_string(log).unwrap();
+    let limit = |name: &str| {
+        let line = log.lines().find_map(|l| l.strip_prefix(name));
+        line.expect(name).trim().parse::<u64>()
+    };
+    // In units of 1024 bytes. Converting takes more: enough for 8K.
+    assert_eq!(limit("ffprobe "), Ok(1 << 20), "{log}");
+    assert!(limit("ffmpeg ").is_ok_and(|kb| kb >= 4 << 20), "{log}");
 }
 
 /// To ffmpeg, a playlist is a list of files to open, whatever its name.

@@ -502,17 +502,21 @@ pub fn pass_over(c: &Connection, ids: &[i64]) -> Result<()> {
 /// remembered below it) to `target`, an existing path of the same kind. Where
 /// the new path already has a row, tags are merged without overriding the
 /// row's own single-value fields, and permissions and covers are repointed.
-/// Returns the number of rows moved or merged. Each permission rule that moves
-/// along takes `may_move(rule, from, to)`. However many rows there are, it takes
-/// a dozen statements: nothing else can be written meanwhile. Run inside a
-/// transaction.
+/// Returns the number of rows moved or merged. The item, where it is now, takes
+/// `may_take(from, to)`, and each permission rule that moves along
+/// `may_move(rule, from, to)`. However many rows there are, it takes a dozen
+/// statements: nothing else can be written meanwhile. Run inside a transaction.
 pub fn relink(
     c: &Connection,
     file_id: i64,
     target: &FileInfo,
+    may_take: &dyn Fn(&str, &str) -> bool,
     may_move: &dyn Fn(&Permission, &str, &str) -> bool,
 ) -> Result<usize> {
     let old = get_file(c, file_id)?;
+    if !may_take(&old.path, &target.path) {
+        return Err(Error::forbidden());
+    }
     if old.is_dir != target.is_dir {
         return Err(Error::invalid(
             "the new path must be the same kind (file or folder)",
@@ -737,6 +741,7 @@ mod tests {
             size: 0,
             modified: None,
             real: None,
+            via: Vec::new(),
         }
     }
 
@@ -762,10 +767,13 @@ mod tests {
             assert_eq!(m.items[0].permissions, 1);
             assert_eq!(m.items[1].candidate.as_deref(), Some("New/a.png"));
             // kind mismatch and self-nesting refused
-            assert!(relink(c, 10, &info("New/a.png"), &|_, _, _| true).is_err());
-            assert!(relink(c, 10, &info("Old/sub/x/"), &|_, _, _| true).is_err());
+            assert!(relink(c, 10, &info("New/a.png"), &|_, _| true, &|_, _, _| true).is_err());
+            assert!(relink(c, 10, &info("Old/sub/x/"), &|_, _| true, &|_, _, _| true).is_err());
 
-            assert_eq!(relink(c, 10, &info("New/"), &|_, _, _| true)?, 3);
+            // not for whoever may not take it from the one place to the other
+            let mine = |from: &str, to: &str| (from, to) != ("Old/", "New/");
+            assert!(matches!(relink(c, 10, &info("New/"), &mine, &|_, _, _| true), Err(Error::Forbidden(_))));
+            assert_eq!(relink(c, 10, &info("New/"), &|_, _| true, &|_, _, _| true)?, 3);
             // single-value 作品 on New/ kept (B), multi 角色 merged in (x)
             let vals: Vec<i64> = c
                 .prepare("SELECT field_value_id FROM file_fields WHERE file_id=20 ORDER BY 1")?
@@ -806,8 +814,8 @@ mod tests {
                  UPDATE files SET thumbnail_path='file:13' WHERE id=12;
                  UPDATE files SET parent_id=14 WHERE id=13;",
             )?;
-            assert!(relink(c, 10, &info("A/"), &|_, _, _| false).is_err(), "has rules");
-            assert_eq!(relink(c, 10, &info("A/"), &|_, _, _| true)?, 5);
+            assert!(relink(c, 10, &info("A/"), &|_, _| true, &|_, _, _| false).is_err(), "has rules");
+            assert_eq!(relink(c, 10, &info("A/"), &|_, _| true, &|_, _, _| true)?, 5);
             let files = c
                 .prepare("SELECT id, path, path_status, COALESCE(thumbnail_path, '') FROM files WHERE parent_id IS NULL ORDER BY path")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?

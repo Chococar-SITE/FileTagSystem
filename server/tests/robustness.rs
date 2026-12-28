@@ -5,6 +5,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::*;
+use filetag_server::config::SCAN_MAX_ITEMS;
 use filetag_server::db::Db;
 use filetag_server::ingest::{run_scan, Jobs};
 use filetag_shared::ScanSettings;
@@ -35,6 +36,7 @@ fn scan(db: &Db, root: &Path) -> filetag_server::error::Result<i64> {
         &AtomicBool::new(false),
         &AtomicI64::new(0),
         false,
+        SCAN_MAX_ITEMS,
     )
     .map(|s| s.items)
 }
@@ -923,6 +925,7 @@ fn a_folder_behind_a_link_is_not_scanned() {
             &AtomicBool::new(false),
             &AtomicI64::new(0),
             false,
+            SCAN_MAX_ITEMS,
         )
     };
     for prefix in ["link/", "link/sub/"] {
@@ -939,6 +942,82 @@ fn a_folder_behind_a_link_is_not_scanned() {
     std::os::unix::fs::symlink("lib", d.path().join("alias")).unwrap();
     assert_eq!(scan(&db, &d.path().join("alias")).unwrap(), 3);
     assert_eq!(below("Real/").unwrap().items, 2);
+}
+
+/// Somebody who can write to the disk swaps a folder for a link time and again
+/// while it is scanned: what the link leads to is never remembered under the
+/// folder's name, where rules for the real place would not apply.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_swapped_for_a_link_during_a_scan_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::Ordering;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    for dir in ["lib/Inbox/d/sub", "lib/Private/sub", "outside/sub"] {
+        std::fs::create_dir_all(d.path().join(dir)).unwrap();
+    }
+    for file in [
+        "lib/Inbox/d/own.txt",
+        "lib/Inbox/d/sub/own.txt",
+        "lib/Private/secret.txt",
+        "lib/Private/sub/secret.txt",
+        "outside/secret.txt",
+        "outside/sub/secret.txt",
+    ] {
+        std::fs::write(d.path().join(file), b"x").unwrap();
+    }
+    // The folder is the last of a batch: the others are saved between finding
+    // it and reading it, which takes a while.
+    for i in 0..998 {
+        std::fs::write(root.join(format!("Inbox/a{i:03}")), b"").unwrap();
+    }
+    let at = |rel: &str| d.path().join(rel);
+    symlink("../Private", at("in")).unwrap();
+    symlink(at("outside"), at("out")).unwrap();
+    let db = open(d.path());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut link = "in";
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::rename(at("lib/Inbox/d"), at("aside")).unwrap();
+                std::fs::rename(at(link), at("lib/Inbox/d")).unwrap();
+                std::thread::yield_now();
+                std::fs::rename(at("lib/Inbox/d"), at(link)).unwrap();
+                std::fs::rename(at("aside"), at("lib/Inbox/d")).unwrap();
+                std::thread::yield_now();
+                link = if link == "in" { "out" } else { "in" };
+            }
+        });
+        let (settings, off) = (ScanSettings::default(), AtomicBool::new(false));
+        for _ in 0..120 {
+            // It may well fail: the folder is not there half of the time.
+            let _ = scan(&db, &root);
+            let count = AtomicI64::new(0);
+            let _ = run_scan(
+                &db,
+                1,
+                root.clone(),
+                "Inbox/d/",
+                &settings,
+                &off,
+                &count,
+                false,
+                SCAN_MAX_ITEMS,
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let led_away: Vec<String> = db
+        .read_sync(|c| {
+            let sql = "SELECT path FROM files WHERE path LIKE 'Inbox/%secret%'";
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(led_away, [""; 0]);
 }
 
 /// Whoever may tag one folder can ask for any path below it. Finding out what
@@ -1296,5 +1375,64 @@ async fn deleted_while_somebody_refers_to_it() {
                 Ok(c.execute(sql, filetag_server::db::params![sid, root])?)
             })
             .unwrap();
+    }
+}
+
+/// A search looks at every name, whoever asks. Those of one user do not take
+/// all the connections that read: the others, and what else that user asks,
+/// are answered meanwhile.
+#[tokio::test]
+async fn searches_leave_the_database_to_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob = json!({"username": "bob", "password": "password-1"});
+    assert_eq!(a.post("/api/users", bob).await.status, StatusCode::CREATED);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    // Long names, with every word in each of them: all are compared, to the end.
+    let rest = format!("{} abcdefghijklmnopqrstuvwxyz.txt", "-".repeat(200));
+    env.db
+        .write_tx_sync(|c| {
+            c.execute_many(
+                &format!("INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},?,FALSE)"),
+                (0..200_000).map(|i| [format!("GameA/{i} {rest}")]),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let words: Vec<String> = ('a'..='y')
+        .map(|c| format!("{c}{}", (c as u8 + 1) as char))
+        .collect();
+    let url = format!("/api/search?name={}", filetag_shared::enc(&words.join(" ")));
+    let done = Arc::new(AtomicUsize::new(0));
+    let searches: Vec<_> = (0..5)
+        .map(|_| {
+            let (url, done) = (url.clone(), done.clone());
+            let mut bob = Client {
+                app: bob.app.clone(),
+                cookies: bob.cookies.clone(),
+            };
+            tokio::spawn(async move {
+                let r = bob.get(&url).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                r.status
+            })
+        })
+        .collect();
+    // By now they are all waiting for the database, or for their turn.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for who in [&mut a, &mut bob] {
+        let r = who.get("/api/auth/me").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(done.load(Ordering::SeqCst), 0, "before any search ended");
+    }
+    // The rest had to wait for a turn: too long, if this machine is slow.
+    for search in searches {
+        let status = search.await.unwrap();
+        let waited = status == StatusCode::TOO_MANY_REQUESTS;
+        assert!(status == StatusCode::OK || waited, "{status}");
     }
 }

@@ -333,6 +333,60 @@ async fn programs_get_little_memory() {
     assert!(limits.lines().all(|l| l == "1048576"), "{limits}");
 }
 
+/// A thumbnail shows what is in a file, so the cache is for the server's
+/// account alone, whoever else has one on the machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_is_kept_is_for_the_server_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = world(|_| {}).await;
+    assert_eq!(w.status("GameA/art/pic.png").await, StatusCode::OK);
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let inside = |p: &Path| -> Vec<_> {
+        let all = std::fs::read_dir(p).unwrap().flatten();
+        all.map(|e| e.path()).collect()
+    };
+    let dir = w.env.state.cfg.data_dir.join("thumbnails");
+    let shards = inside(&dir);
+    let kept = inside(&shards[0]);
+    assert_eq!((shards.len(), kept.len()), (1, 1));
+    assert_eq!((mode(&dir), mode(&shards[0])), (0o700, 0o700));
+    assert_eq!(mode(&kept[0]), 0o600);
+}
+
+/// What the browser is given to ask with is made with a secret. The name in
+/// the cache is not: it comes from where the picture really is, which a link
+/// does not tell, and whoever had it could try the names of folders at home.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_etag_does_not_tell_where_a_picture_is() {
+    let mut w = world(|_| {}).await;
+    let link = Path::new(&w.env.root).join("GameB/link.png");
+    std::os::unix::fs::symlink("../GameA/art/pic.png", link).unwrap();
+    let url = w.url("GameB/link.png");
+    let r = w.admin.get(&url).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let etag = r.headers[header::ETAG].to_str().unwrap().to_string();
+    let dir = w.env.state.cfg.data_dir.join("thumbnails");
+    let shards = std::fs::read_dir(dir).unwrap().flatten();
+    let kept: Vec<_> = shards
+        .flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten())
+        .map(|f| f.file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(!etag.contains(&kept[0]), "{etag}");
+
+    // It still spares sending the picture again, until that changes.
+    let known = [("if-none-match", &*etag)];
+    let r = w.admin.req(Method::GET, &url, None, &known).await;
+    assert_eq!(r.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(r.headers[header::ETAG], *etag);
+    w.put("GameA/art/pic.png", png(300, 600));
+    let r = w.admin.req(Method::GET, &url, None, &known).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_ne!(r.headers[header::ETAG], *etag);
+}
+
 /// What a link's name makes of a file says nothing about the file itself.
 #[cfg(unix)]
 #[tokio::test]

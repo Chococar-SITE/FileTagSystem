@@ -18,7 +18,6 @@
 # single-threaded fat-LTO link with the WASM build (4 cores: 334 s → 276 s).
 # Base images are pinned by digest; Dependabot (docker ecosystem) bumps them.
 
-ARG TRUNK_VERSION=v0.22.2
 # What the final image is built on: the `ffmpeg` stage below, or `scratch`.
 ARG BASE=ffmpeg
 
@@ -53,19 +52,19 @@ RUN --mount=type=cache,id=cargo-registry-server,target=/usr/local/cargo/registry
 
 # ── web UI (WASM, via trunk) ──────────────────────────────────────────────────
 FROM toolchain AS web
-ARG TRUNK_VERSION
 ARG CARGO_PROFILE_RELEASE_LTO=fat
 ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-RUN if [ "$(uname -m)" = "x86_64" ]; then \
-      curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
-        | tar -xz -C /usr/local/bin trunk; \
-    else \
-      cargo install --locked trunk; \
-    fi
+# trunk, wasm-bindgen and wasm-opt by version, each checked against its hash
+# (x86-64 and ARM64). Cargo.lock: the script compares its wasm-bindgen with it.
+COPY .github/install-trunk.sh Cargo.lock /tmp/trunk/
+RUN cd /tmp/trunk && bash install-trunk.sh
 COPY . .
+# --offline: trunk fetches no programs by itself. It tells cargo the same,
+# which therefore gets the crates first.
 RUN --mount=type=cache,id=cargo-registry-web,target=/usr/local/cargo/registry \
     --mount=type=cache,id=target-web,target=/src/target \
-    cd web && trunk build --release && mkdir -p /out/app && cp -r dist /out/app/web
+    cd web && cargo fetch --locked && trunk build --release --offline \
+ && mkdir -p /out/app && cp -r dist /out/app/web
 
 # ── base: ffmpeg, VA-API drivers for Intel and AMD ────────────────────────────
 # NVIDIA's are added by its container toolkit, which this variable speaks to.

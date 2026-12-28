@@ -34,6 +34,17 @@ struct Server {
 }
 
 async fn start(head: Duration, body: Duration, connections: usize) -> Server {
+    start_with(Limits {
+        head,
+        first: head,
+        body,
+        connections,
+        total: usize::MAX,
+    })
+    .await
+}
+
+async fn start_with(limits: Limits) -> Server {
     let taken = Arc::new(AtomicUsize::new(0));
     let last = Arc::new(Notify::new());
     let (count, held) = (taken.clone(), last.clone());
@@ -72,11 +83,6 @@ async fn start(head: Duration, body: Duration, connections: usize) -> Server {
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let limits = Limits {
-        head,
-        body,
-        connections,
-    };
     let (stop, stopped) = oneshot::channel();
     let ended = tokio::spawn(serve(listener, app, limits, async {
         let _ = stopped.await;
@@ -193,6 +199,83 @@ async fn one_client_cannot_have_all_connections() {
         assert!(begin.elapsed() < Duration::from_secs(10), "stays closed");
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// With many addresses, somebody could still open any number: there is room
+/// for so many, whoever they are.
+#[tokio::test]
+async fn all_clients_together_have_a_limit() {
+    let server = start_with(Limits {
+        head: LONG,
+        first: LONG,
+        body: LONG,
+        connections: 100,
+        total: 3,
+    })
+    .await;
+    // Not all of them have said anything yet.
+    let mut open = vec![server.send("").await];
+    for _ in 0..2 {
+        let mut s = server.send(WHO).await;
+        assert!(answer(&mut s).await.starts_with("HTTP/1.1 200"));
+        open.push(s);
+    }
+    let mut more = server.send(WHO).await;
+    assert_eq!(rest(&mut more).await, "");
+    // Those that are open go on, and one that is given up makes room.
+    let mut kept = open.pop().unwrap();
+    kept.write_all(WHO.as_bytes()).await.unwrap();
+    assert!(answer(&mut kept).await.starts_with("HTTP/1.1 200"));
+    drop(open);
+    let begin = Instant::now();
+    loop {
+        let mut s = TcpStream::connect(server.addr).await.unwrap();
+        let _ = s.write_all(WHO.as_bytes()).await;
+        let mut first = [0; 12];
+        if s.read_exact(&mut first).await.is_ok() {
+            assert_eq!(&first, b"HTTP/1.1 200");
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(10), "stays closed");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A connection is there to ask something. One that has done so may then be
+/// idle for longer, as a browser or a proxy keeps it.
+#[tokio::test]
+async fn a_new_connection_has_to_ask_soon() {
+    let server = start_with(Limits {
+        head: LONG,
+        first: SHORT,
+        body: LONG,
+        connections: 100,
+        total: 100,
+    })
+    .await;
+    let mut asked = server.send(WHO).await;
+    assert!(answer(&mut asked).await.starts_with("HTTP/1.1 200"));
+    let mut nothing = server.send("").await;
+    let mut started = server.send("GET /who HTTP/1.1\r\nHost: x\r\n").await;
+    let mut paused = server.send("GET /big HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let begin = Instant::now();
+    let closed = async {
+        assert_eq!(rest(&mut started).await, "");
+        assert_eq!(rest(&mut nothing).await, "");
+    };
+    timeout(SHORT * 5, closed).await.expect("closed soon");
+    assert!(begin.elapsed() >= SHORT / 2);
+    sleep(SHORT * 2).await;
+    asked.write_all(WHO.as_bytes()).await.unwrap();
+    assert!(answer(&mut asked).await.starts_with("HTTP/1.1 200"));
+    // An answer that takes long is not cut off either.
+    paused
+        .write_all(b"GET /who HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let said = rest(&mut paused).await;
+    let (_, body) = said.split_once("\r\n\r\n").unwrap();
+    assert!(body.len() > PART * PARTS, "{}", body.len());
 }
 
 #[tokio::test]

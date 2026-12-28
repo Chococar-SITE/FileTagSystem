@@ -169,7 +169,7 @@ services:
     # 其餘(帳號、volume、healthcheck)見檔案
 ```
 
-推送 `v*` 標籤會自動發佈執行檔(Linux 與 Windows 為 x86-64,macOS 為 Apple Silicon)與 `ghcr.io` 映像(只有 linux/amd64;ARM 主機請自己建置)。
+在 `main` 上的 commit 推送 `v0.6.0` 這樣的標籤,會自動發佈執行檔(Linux 與 Windows 為 x86-64,macOS 為 Apple Silicon)與 `ghcr.io` 映像(只有 linux/amd64;ARM 主機請自己建置)。`v0.6.0-rc1` 是預覽版,不動 `latest`;其他寫法或不在 `main` 上的標籤不會發佈。
 
 ### 用 GPU 轉檔播放影片(選用)
 
@@ -185,7 +185,7 @@ video conversion: h264_nvenc
 - Docker:映像已內含 ffmpeg,只要把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
 - 影片的**縮圖**只需要 ffmpeg,不需要 GPU 或權限;沒有 ffmpeg 時(例如上述的小映像)顯示圖示。PDF 與照片的縮圖不需要另外安裝。
 - NAS(SMB)儲存空間裡的影片不能轉檔,只能播放瀏覽器支援的;影片與 PDF 也沒有縮圖。
-- `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
+- `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2),每位使用者最多佔一半(預設即 1 部)。
 
 ### 放在反向代理後面
 
@@ -358,7 +358,7 @@ docker compose start filetag
 
 This is for SQLite, the default, and for a PostgreSQL database chosen in the web UI (the server then uses the restored SQLite file; move it from the web UI again if you like). With `DATABASE_URL`, instead move `database.json` away in the same way (if there is one), make a new, empty database, put its address in `DATABASE_URL` and `DB_PATH=/data/backups/<snapshot>` in `.env`, start once with `docker compose up -d`, and remove `DB_PATH` again. Do not leave `DB_PATH` pointing into `backups/`: old snapshots are deleted automatically.
 
-[docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a `v*` tag publishes binaries (x86-64 for Linux and Windows, Apple silicon for macOS) and a `ghcr.io` image (linux/amd64 only; build it yourself on ARM).
+[docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a tag like `v0.6.0` on a commit of `main` publishes binaries (x86-64 for Linux and Windows, Apple silicon for macOS) and a `ghcr.io` image (linux/amd64 only; build it yourself on ARM). `v0.6.0-rc1` is a preview and leaves `latest` alone; a tag of any other form, or one that is not on `main`, publishes nothing.
 
 ### Converting videos on the GPU (optional)
 
@@ -368,7 +368,7 @@ Videos that browsers cannot play can be converted by the server. That takes **ff
 - Docker: the image already contains ffmpeg. Just hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
 - **Thumbnails** of videos only take ffmpeg, no GPU and no right; without ffmpeg (as in the small image) there is an icon. Those of PDF files and pictures take nothing extra.
 - Videos in a NAS (SMB) storage cannot be converted; those the browser supports play as usual. Videos and PDF files there have no thumbnails.
-- `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
+- `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2); one user gets at most half of them (1 by default).
 
 ### Behind a reverse proxy
 

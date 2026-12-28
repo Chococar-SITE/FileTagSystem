@@ -174,8 +174,8 @@ fn expand_all(c: &Connection, filters: &[SearchFilter]) -> Result<Vec<Vec<i64>>>
 /// The largest page a search gives.
 const LARGEST_PAGE: usize = 500;
 
-/// How many hits in a row that are not `visible` one search skips at most (it
-/// then returns what it has, with a cursor to continue from).
+/// How many hits in a row that are not `visible` one search skips at most: it
+/// then returns what it has, and only finds out whether there is more.
 const MAX_HIDDEN: usize = 10_000;
 
 /// Searches; returns hits plus the keyset cursor for the next page.
@@ -192,8 +192,9 @@ pub fn search(
     let limit = limit.filter(|n| (1..=LARGEST_PAGE).contains(n));
     let limit = limit.unwrap_or(50);
     let sets = expand_all(c, &q.filters)?;
-    let most = (MAX_HIDDEN + LARGEST_PAGE) as i64;
-    let ids = candidates(c, q, &sets, visible, Some(most), q.cursor.unwrap_or(0))?;
+    let most = MAX_HIDDEN + LARGEST_PAGE;
+    let first = Some(most as i64);
+    let ids = candidates(c, q, &sets, visible, first, q.cursor.unwrap_or(0))?;
     // Any of them may be not visible (or excluded by an override); go on until
     // the page is full and one more is found. Saying that there may be more
     // when it is not visible would tell what is called so.
@@ -204,12 +205,36 @@ pub fn search(
         done += page.len();
         size = LARGEST_PAGE;
     }
-    let mut next = (done < ids.len()).then(|| ids[done - 1]);
     if hits.len() > limit {
         hits.truncate(limit);
-        next = hits.last().map(|h| h.id);
+        let next = hits.last().map(|h| h.id);
+        return Ok((hits, next));
     }
-    Ok((hits, next))
+    // Gave up, or that was all. Of what is left, only a match counts as more:
+    // how many there are that the caller may not see is not theirs to know,
+    // nor is the id of one. The next page starts at that match.
+    let mut more = first_match(c, &ids[done..], &sets, q.inherit, visible)?;
+    if more.is_none() && ids.len() == most {
+        let rest = candidates(c, q, &sets, visible, None, ids[most - 1])?;
+        more = first_match(c, &rest, &sets, q.inherit, visible)?;
+    }
+    Ok((hits, more.map(|id| id - 1)))
+}
+
+/// The first of the candidates `ids` that is visible and does match.
+fn first_match(
+    c: &Connection,
+    ids: &[i64],
+    sets: &[Vec<i64>],
+    inherit: bool,
+    visible: &mut dyn FnMut(i64, &str) -> bool,
+) -> Result<Option<i64>> {
+    for page in ids.chunks(LARGEST_PAGE) {
+        if let Some(hit) = matches(c, page, sets, inherit, visible)?.first() {
+            return Ok(Some(hit.id));
+        }
+    }
+    Ok(None)
 }
 
 /// Those of the candidates `ids` that are visible and do match.

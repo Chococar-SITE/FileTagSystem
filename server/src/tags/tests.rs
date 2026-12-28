@@ -25,6 +25,7 @@ fn dir(p: &str) -> FileInfo {
         size: 0,
         modified: None,
         real: None,
+        via: Vec::new(),
     }
 }
 

@@ -426,9 +426,16 @@ pub async fn missing(
     ))
 }
 
+/// May the caller forget the missing row at `path`? Only one that the list of
+/// missing items shows them: what they may not read is not theirs to clear away.
+fn listed(rules: &Resolver, path: &str) -> bool {
+    rules.check(path, Action::Read) && rules.check(path, Action::Manage)
+}
+
 /// Forgets missing rows (selected ids, also with what is below them, and/or
-/// every one carrying nothing), or just counts them. Dropping an item's
-/// permission rules takes the right to revoke them.
+/// every one carrying nothing), or just counts them. Takes `read` and `manage`
+/// for each row; dropping an item's permission rules takes the right to revoke
+/// them.
 pub async fn forget_missing(
     State(state): State<AppState>,
     p: Principal,
@@ -447,7 +454,7 @@ pub async fn forget_missing(
             .db
             .read(move |c| relink::missing_paths(c, id, &ids))
             .await?;
-        if !named.values().all(|p| rules.check(p, Action::Manage)) {
+        if !named.values().all(|p| listed(&rules, p)) {
             return Err(Error::forbidden().into());
         }
         state
@@ -460,10 +467,12 @@ pub async fn forget_missing(
     }
     let targets = move |c: &Connection| {
         let see = |path: &str| rules.check(path, Action::Read);
-        let manage = |path: &str| rules.check(path, Action::Manage);
+        let manage = |path: &str| listed(&rules, path);
         // It is gone, so where a symlink led is not known.
-        let may =
-            |rule: &Permission, path: &str| admin && rules.may_drop(rule, At { path, real: None });
+        let may = |rule: &Permission, path: &str| {
+            let (real, via) = (None, &[][..]);
+            admin && rules.may_drop(rule, At { path, real, via })
+        };
         let below: Option<&dyn Fn(&str) -> bool> = if req.below { Some(&see) } else { None };
         relink::forgettable(c, id, &req.ids, req.all_unused, below, &manage, &may)
     };
@@ -514,11 +523,20 @@ fn forgotten(c: &Connection, sid: i64, gone: &[i64]) -> Result<serde_json::Value
     Ok(detail)
 }
 
+/// May the caller move what is remembered at `path`, or move something there?
+/// It takes `read` and `manage`, in a folder everywhere: the rows keep their
+/// names and tags, and show up wherever they are taken.
+fn movable(rules: &Resolver, path: &str) -> bool {
+    let both = |path: &str| rules.check(path, Action::Read) && rules.check(path, Action::Manage);
+    rules.throughout(path, both)
+}
+
 /// Relinks a remembered item to its new path; a relinked folder is rescanned,
 /// unless it is behind a link.
-/// Takes `manage` on both places, and for each permission rule that moves along
-/// the right to revoke it in the one and grant it in the other: otherwise a
-/// manager could take a deny off one folder or put a grant on another.
+/// Takes `read` and `manage` on both places (see [`movable`]), and for each
+/// permission rule that moves along the right to revoke it in the one and grant
+/// it in the other: otherwise a manager could take a deny off one folder or put
+/// a grant on another.
 pub async fn relink_file(
     State(state): State<AppState>,
     p: Principal,
@@ -528,10 +546,15 @@ pub async fn relink_file(
     let f = state.db.read(move |c| catalog::get_file(c, fid)).await?;
     let sid = f.storage_id;
     p.require(&state, sid, "", Action::Manage).await?;
-    p.require(&state, sid, &f.path, Action::Manage).await?;
-    let target = state.stat_for(&p, sid, &req.path, Action::Manage).await?;
-    p.require_fresh(&state).await?;
     let rules = state.resolver(&p, sid).await?;
+    if !movable(&rules, &f.path) {
+        return Err(Error::forbidden().into());
+    }
+    let target = state.stat_for(&p, sid, &req.path, Action::Manage).await?;
+    if !movable(&rules, &target.path) {
+        return Err(Error::forbidden().into());
+    }
+    p.require_fresh(&state).await?;
     let admin = state.admin_gate(&p).await.is_ok();
     let uid = p.user_id;
     let (to, from) = (target.path.clone(), f.path.clone());
@@ -543,7 +566,7 @@ pub async fn relink_file(
         let find = move |prov: &dyn storage::Provider| storage::real_place(prov, &f.path);
         state.files(sid, find).await?
     } else {
-        None
+        storage::Linked::default()
     };
     let (is_dir, linked) = (target.is_dir, target.real.is_some());
     // Also to its end if nobody waits for the answer any more: the items would
@@ -559,12 +582,14 @@ pub async fn relink_file(
                         return false;
                     };
                     let real = |top: &Option<String>| Some(format!("{}{below}", top.as_ref()?));
-                    let (real_old, real_new) = (real(&real_from), real(&target.real));
-                    let at = |path, real| At { path, real };
-                    let old = at(old, real_old.as_deref());
-                    admin && rules.may_move(rule, old, at(new, real_new.as_deref()))
+                    let (real_old, real_new) = (real(&real_from.real), real(&target.real));
+                    let at = |path, real, via| At { path, real, via };
+                    let old = at(old, real_old.as_deref(), &real_from.via);
+                    admin && rules.may_move(rule, old, at(new, real_new.as_deref(), &target.via))
                 };
-                let n = relink::relink(c, fid, &target, &may)? as i64;
+                // Asked again: the item may have been moved meanwhile.
+                let takes = |old: &str, new: &str| movable(&rules, old) && movable(&rules, new);
+                let n = relink::relink(c, fid, &target, &takes, &may)? as i64;
                 audit::log(
                     c,
                     Some(uid),

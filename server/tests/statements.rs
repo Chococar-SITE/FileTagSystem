@@ -185,10 +185,11 @@ async fn large_changes_take_few_statements() {
         size: 0,
         modified: None,
         real: None,
+        via: Vec::new(),
     };
     // Not the request: that starts a scan, too.
     let db = counted(&env.db, &url, &n);
-    let moved = db.write_tx_sync(|c| relink(c, 1_000_000, &to, &|_, _, _| true));
+    let moved = db.write_tx_sync(|c| relink(c, 1_000_000, &to, &|_, _| true, &|_, _, _| true));
     assert_eq!(moved.unwrap(), ITEMS + 1);
     few("relinking");
 }

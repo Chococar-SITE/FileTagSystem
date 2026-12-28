@@ -399,6 +399,77 @@ async fn searches_skip_past_unreadable_pages() {
     assert_eq!(found.len(), 6);
 }
 
+/// "There is more" is said only of what the caller may see: after more hidden
+/// hits than one search goes through, it would tell how many those are.
+#[tokio::test]
+async fn a_search_does_not_tell_of_more_that_is_hidden() {
+    let mut w = world().await;
+    let (ft, v) = w.tag("GameB/").await;
+    let sid = w.sid;
+    let tag = |c: &filetag_server::db::Connection, under: &str| {
+        c.execute(
+            "INSERT INTO file_fields(file_id,field_type_id,field_value_id)
+             SELECT id, ?, ? FROM files WHERE storage_id = ? AND substr(path, 1, 6) = ?
+             ON CONFLICT DO NOTHING",
+            filetag_server::db::params![ft, v, sid, under],
+        )
+    };
+    w.env
+        .db
+        .write_sync(|c| {
+            c.execute_many(
+                &format!("INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},?,FALSE)"),
+                (0..10_600).map(|i| [format!("GameA/{i}.txt")]),
+            )?;
+            tag(c, "GameA/")?;
+            Ok(())
+        })
+        .unwrap();
+    let search = |more: &str| format!("/api/search?{}{more}", filter(ft, v));
+    for more in [
+        "",
+        "&inherit=1",
+        "&limit=500",
+        &format!("&storage_id={sid}"),
+    ] {
+        let r = w.admin.get(&search(more)).await.json();
+        assert!(r["next_cursor"].is_i64(), "{more}: there is more for admin");
+    }
+    // Nothing is for bob, ...
+    for more in ["", "&inherit=1", "&limit=500"] {
+        let r = w.bob.get(&search(more)).await.json();
+        assert_eq!(r, json!({"results": [], "next_cursor": null}), "{more}");
+    }
+    // ... or one item before all that is hidden, ...
+    w.rule(Some("GameB/"), false).await;
+    for more in ["", "&inherit=1", &format!("&storage_id={sid}")] {
+        let r = w.bob.get(&search(more)).await.json();
+        assert_eq!(names(&r["results"]), ["GameB/"], "{more}");
+        assert_eq!(r["next_cursor"], Value::Null, "{more}");
+    }
+    // ... or one after it as well, which is then found on the next page.
+    w.env
+        .db
+        .write_sync(|c| {
+            c.execute(
+                "INSERT INTO files(storage_id,path,is_dir) VALUES (?,'GameB/last.txt',FALSE)",
+                [sid],
+            )?;
+            tag(c, "GameB/")?;
+            Ok(())
+        })
+        .unwrap();
+    for more in ["", "&inherit=1"] {
+        let r = w.bob.get(&search(more)).await.json();
+        assert_eq!(names(&r["results"]), ["GameB/"], "{more}");
+        let cursor = r["next_cursor"].as_i64().expect("more for bob");
+        let next = format!("{more}&cursor={cursor}");
+        let r = w.bob.get(&search(&next)).await.json();
+        assert_eq!(names(&r["results"]), ["GameB/last.txt"], "{more}");
+        assert_eq!(r["next_cursor"], Value::Null, "{more}");
+    }
+}
+
 /// A scan elsewhere is no news to someone who may not see that place; a scan
 /// of their own folder they can also stop.
 #[tokio::test]
@@ -618,6 +689,20 @@ async fn entries_say_what_can_be_tagged() {
         let e = entries.iter().find(|e| e["path"] == entry).unwrap();
         assert_eq!(e["can_tag"], !entry.ends_with(".png"), "{entry}");
     }
+    // A folder that is only on the way to one he may read is not his to tag.
+    w.rule(Some("GameA/"), true).await;
+    w.rule(Some("GameA/art/"), false).await;
+    let url = format!("/api/files?storage_id={}&path=", w.sid);
+    let l = w.bob.get(&url).await.json();
+    let entries = l["entries"].as_array().unwrap();
+    let e = entries.iter().find(|e| e["path"] == "GameA/").unwrap();
+    assert_eq!(e["can_tag"], false);
+    let tag = json!({"path": "GameA/", "field_type_id": 1, "field_value_id": 1});
+    let r = w
+        .bob
+        .post(&format!("/api/storages/{}/tags", w.sid), tag)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
 /// The same for a chosen cover that is a link into a folder that is off limits.

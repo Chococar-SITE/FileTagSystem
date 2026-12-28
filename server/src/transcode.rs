@@ -45,8 +45,9 @@ pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(10);
 /// How long a program may take to start, or to be gone when it was ended,
 /// unless it hangs.
 const DYING: Duration = Duration::from_secs(2);
-/// Bytes of memory a program may ask for to make one: the index of a video of
-/// a few hundred bytes can claim to need any amount.
+/// Bytes of memory a program may ask for to make one, or to say what is in a
+/// file: the index of a video of a few hundred bytes can claim to need any
+/// amount.
 #[cfg(target_os = "linux")]
 const PICTURE_MEMORY: u64 = 1 << 30;
 /// Bytes of a [`picture`]: more than any of that size takes.
@@ -232,6 +233,9 @@ pub struct Transcoder {
     /// Can this ffmpeg turn HDR colours into ordinary ones?
     tonemap: bool,
     slots: Arc<Semaphore>,
+    /// How many of them one user may have, and those of each user who has any.
+    per_user: usize,
+    users: Mutex<HashMap<i64, Weak<Semaphore>>>,
     /// How to end what is being converted, by user and player.
     players: Mutex<HashMap<(i64, String), Weak<Notify>>>,
 }
@@ -272,6 +276,28 @@ async fn run(
     Ok((child, out, tokio::spawn(drain(err))))
 }
 
+/// Keeps the program `child` from asking for more than `bytes` of memory.
+#[cfg(target_os = "linux")]
+fn limit_memory(child: &Child, bytes: u64) {
+    use rustix::process::{prlimit, Pid, Resource, Rlimit};
+    if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        let limit = Rlimit {
+            current: Some(bytes),
+            maximum: Some(bytes),
+        };
+        let _ = prlimit(Pid::from_raw(pid), Resource::Data, limit);
+    }
+}
+
+/// Bytes of memory for converting a video without a GPU. A last resort only,
+/// as real videos need much: 8K pictures up to 4 GB, and the encoder some
+/// 60 MB for each of its threads, three for every two processors it counts.
+#[cfg(target_os = "linux")]
+fn convert_memory() -> u64 {
+    let processors = rustix::thread::sched_getaffinity(None).map_or(128, |set| set.count());
+    (4 << 30) + u64::from(processors) * (128 << 20)
+}
+
 /// The start of what is written to `r`. Reads on to the end, so that the
 /// writer never has to wait.
 async fn drain(mut r: impl AsyncRead + Unpin) -> String {
@@ -304,14 +330,10 @@ pub(crate) async fn picture(
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
         use rustix::process::*;
-        let pid = Pid::from_raw(pid);
-        let _ = setpriority_process(pid, 10);
-        #[cfg(target_os = "linux")]
-        {
-            let (current, maximum) = (Some(PICTURE_MEMORY), Some(PICTURE_MEMORY));
-            let _ = prlimit(pid, Resource::Data, Rlimit { current, maximum });
-        }
+        let _ = setpriority_process(Pid::from_raw(pid), 10);
     }
+    #[cfg(target_os = "linux")]
+    limit_memory(&child, PICTURE_MEMORY);
     let mut data = Vec::new();
     let ended = async {
         out.take(PICTURE_LIMIT).read_to_end(&mut data).await?;
@@ -439,6 +461,9 @@ impl Transcoder {
                             .iter()
                             .all(|f| filters.contains(f)),
                         slots: Arc::new(Semaphore::new(cfg.transcode_max)),
+                        // Half: whoever watches several leaves room for others.
+                        per_user: cfg.transcode_max.div_ceil(2),
+                        users: Mutex::default(),
                         players: Mutex::default(),
                     });
                 }
@@ -482,15 +507,42 @@ impl Transcoder {
         if !player.1.is_empty() {
             let mut players = self.players.lock().unwrap_or_else(PoisonError::into_inner);
             players.retain(|_, p| p.strong_count() > 0);
-            let before = players.insert(player, Arc::downgrade(&replaced));
+            let before = players.insert(player.clone(), Arc::downgrade(&replaced));
             if let Some(before) = before.and_then(|p| p.upgrade()) {
                 before.notify_one();
             }
         }
         tokio::select! {
-            r = self.convert(file, path, start, replaced.clone()) => r,
+            r = self.convert(file, path, start, player.0, replaced.clone()) => r,
             _ = replaced.notified() => Err(Error::conflict("the player asked for something else")),
         }
+    }
+
+    /// A place for `user`: one of their own first, so that whoever waits for
+    /// that keeps nobody else out.
+    async fn place(&self, user: i64) -> Result<[OwnedSemaphorePermit; 2]> {
+        let own = {
+            let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+            users.retain(|_, places| places.strong_count() > 0);
+            let known = users.get(&user).and_then(Weak::upgrade);
+            known.unwrap_or_else(|| {
+                let places = Arc::new(Semaphore::new(self.per_user));
+                users.insert(user, Arc::downgrade(&places));
+                places
+            })
+        };
+        let end = Instant::now() + QUEUE;
+        let own = timeout_at(end, own.acquire_owned())
+            .await
+            .map_err(|_| Error::conflict("your other videos are still being converted"))?
+            .map_err(Error::internal)?;
+        let slot = timeout_at(end, self.slots.clone().acquire_owned())
+            .await
+            .map_err(|_| {
+                Error::conflict("the server is converting as many videos as it can, try later")
+            })?
+            .map_err(Error::internal)?;
+        Ok([own, slot])
     }
 
     async fn convert(
@@ -498,14 +550,10 @@ impl Transcoder {
         mut file: Held<File>,
         path: PathBuf,
         start: f64,
+        user: i64,
         replaced: Arc<Notify>,
     ) -> Result<Converted> {
-        let slot = timeout(QUEUE, self.slots.clone().acquire_owned())
-            .await
-            .map_err(|_| {
-                Error::conflict("the server is converting as many videos as it can, try later")
-            })?
-            .map_err(Error::internal)?;
+        let slot = self.place(user).await?;
         let probe = self.probe(&mut file, &path, start).await?;
         let Some(video) = probe.video() else {
             return Err(cannot());
@@ -515,6 +563,11 @@ impl Transcoder {
         c.args(self.arguments(video, sound, start, &input(&path)))
             .stdin(stdin_of(&mut file)?);
         let (mut child, mut out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
+        // What a GPU's driver needs is not known.
+        #[cfg(target_os = "linux")]
+        if !self.encoder.on_gpu() {
+            limit_memory(&child, convert_memory());
+        }
 
         // Wait for the first bytes: until then a failure can still be told.
         let first = timeout(PATIENCE, chunk(&mut out)).await;
@@ -566,6 +619,8 @@ impl Transcoder {
             .args(["-i", &input(path)])
             .stdin(stdin_of(file)?);
         let (mut child, out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
+        #[cfg(target_os = "linux")]
+        limit_memory(&child, PICTURE_MEMORY);
         let mut json = Vec::new();
         let ended = async {
             out.take(PROBE_LIMIT).read_to_end(&mut json).await?;
@@ -705,7 +760,7 @@ async fn pump(
     mut out: impl AsyncRead + Unpin,
     mut next: Bytes,
     tx: mpsc::Sender<Bytes>,
-    _slot: OwnedSemaphorePermit,
+    _slot: [OwnedSemaphorePermit; 2],
 ) {
     while !next.is_empty() {
         if tx.send_timeout(next, IDLE).await.is_err() {

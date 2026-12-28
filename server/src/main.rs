@@ -334,6 +334,25 @@ fn raise_open_files() {
     }
 }
 
+/// As many connections as leave open files for the rest: each may have a file
+/// of a storage open, too.
+fn connections(wanted: usize) -> usize {
+    #[cfg(unix)]
+    {
+        use rustix::process::{getrlimit, Resource};
+        let files = getrlimit(Resource::Nofile).current;
+        let most = files.and_then(|n| usize::try_from(n / 2).ok());
+        if let Some(most) = most.filter(|most| *most < wanted) {
+            tracing::info!(
+                "at most {most} connections at a time, not {wanted}: \
+                 this program may have twice as many open files"
+            );
+            return most;
+        }
+    }
+    wanted
+}
+
 async fn run() -> Result<()> {
     let mut cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
     cfg.itself = std::env::current_exe().ok();
@@ -343,8 +362,15 @@ async fn run() -> Result<()> {
             tracing::warn!("{name}_OAUTH_* is incomplete: CLIENT_ID, CLIENT_SECRET and REDIRECT_URL are all needed");
         }
     }
-    let made = std::fs::create_dir_all(&cfg.data_dir).map_err(Into::into);
+    // Made for this account only. One that is there may be so on purpose.
+    let made = crypto::private_dir(&cfg.data_dir).map_err(Into::into);
     at("DATA_DIR", &cfg.data_dir, made)?;
+    // Thumbnails show what is in the files, and earlier versions left them
+    // for everybody on this machine to read.
+    let thumbnails = cfg.data_dir.join("thumbnails");
+    if let Err(e) = crypto::owner_only_dir(&thumbnails) {
+        tracing::warn!("{}: {e}", thumbnails.display());
+    }
 
     // Master key: env or an out-of-tree keyfile (§7.2).
     let master = crypto::load_or_create_master_key(&cfg.master_key_b64, &cfg.keyfile_path);
@@ -404,7 +430,11 @@ async fn run() -> Result<()> {
         cfg.http_addr,
         cfg.data_dir.display()
     );
-    let mut limits = Limits::default();
+    let mut limits = Limits {
+        first: cfg.first_request_timeout,
+        total: connections(cfg.max_connections),
+        ..Limits::default()
+    };
     if cfg.trust_proxy > 0 {
         // The proxy's connections are those of everybody.
         limits.connections = usize::MAX;

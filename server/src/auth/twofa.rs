@@ -191,11 +191,16 @@ impl Auth {
     /// Disables 2FA. Requires a current code (or backup code) so a stolen
     /// session alone cannot strip the second factor.
     pub async fn disable_twofa(&self, uid: i64, code: &str) -> Result<()> {
-        if self.twofa_enabled(uid).await? {
+        let checked = self.twofa_enabled(uid).await?;
+        if checked {
             self.confirm_twofa(uid, code).await?;
         }
         self.db
             .write_tx(move |c| {
+                // Turned on since we looked: no code was asked for that.
+                if !checked && Self::has_2fa(c, uid)? {
+                    return Err(Error::invalid("invalid code"));
+                }
                 super::users::clear_twofa(c, uid)?;
                 audit_change(c, uid, false)
             })
@@ -353,6 +358,39 @@ mod tests {
         db.write_sync(|c| Ok(c.execute("UPDATE user_2fa SET is_enabled=TRUE", [])?))
             .unwrap();
         assert!(auth.setup_twofa(uid, "alice").await.is_err());
+        assert!(auth.twofa_enabled(uid).await.unwrap());
+    }
+
+    /// Without a code only what was never turned on is removed: not what is
+    /// turned on while that waits for its turn to write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_turned_on_meanwhile_takes_a_code_to_turn_off() {
+        use std::sync::mpsc::channel;
+        let (_d, db) = test_db();
+        let auth = std::sync::Arc::new(test_auth(&db));
+        let uid = db
+            .write_sync(|c| create_user(c, "alice", "a@x", "password123"))
+            .unwrap();
+        auth.setup_twofa(uid, "alice").await.unwrap();
+        // Its owner is turning it on: that is being written.
+        let (started, has_started) = channel();
+        let (finish, may_finish) = channel::<()>();
+        let owner = db.clone();
+        let owner = std::thread::spawn(move || {
+            owner.write_tx_sync(|c| {
+                started.send(()).unwrap();
+                may_finish.recv().unwrap();
+                Ok(c.execute("UPDATE user_2fa SET is_enabled=TRUE", [])?)
+            })
+        });
+        has_started.recv().unwrap();
+        let other = auth.clone();
+        let off = tokio::spawn(async move { other.disable_twofa(uid, "000000").await });
+        // Long enough for it to see that nothing is turned on yet.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        finish.send(()).unwrap();
+        owner.join().unwrap().unwrap();
+        assert!(off.await.unwrap().is_err(), "turned off without a code");
         assert!(auth.twofa_enabled(uid).await.unwrap());
     }
 

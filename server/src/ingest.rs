@@ -359,6 +359,18 @@ pub fn confirm_gone(prov: &dyn Provider, items: HashMap<i64, String>) -> Result<
 /// Why a folder is not scanned.
 pub const BEHIND_LINK: &str = "this folder is reached through a link; scan the real folder";
 
+/// Why a scan stopped early.
+pub const TOO_MANY: &str = "more items than one scan takes; nothing was marked missing";
+const TOO_MANY_FOLDERS: &str =
+    "more folders than a scan can keep track of; nothing was marked missing";
+/// Bytes of path that the items of a scan may have, for each that it takes:
+/// with long ones, fewer would fill the database as well.
+const PATH_BYTES: usize = 512;
+/// Bytes of the paths that the scan of another machine keeps for later: the
+/// folders it has yet to read, and those it could not. Enough for 500 000
+/// folders in one, which is as many as a NAS may list.
+const PENDING: usize = 128 << 20;
+
 /// What a completed scan covered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scanned {
@@ -384,15 +396,19 @@ fn has_known_items(db: &Db, storage_id: i64, settings: &ScanSettings) -> Result<
 }
 
 /// [`walk`] for a storage on another machine, below the folder `prefix`. Fails
-/// if that machine cannot be reached.
+/// if that machine cannot be reached, or names more folders than `pending`
+/// bytes hold: it may say whatever it likes.
 fn walk_remote(
     prov: &dyn Provider,
     prefix: &str,
     settings: &ScanSettings,
+    pending: usize,
     mut visit: impl FnMut(FileRecord) -> bool,
 ) -> Result<WalkReport> {
     let mut report = WalkReport::default();
     let mut todo = vec![String::new()];
+    // Bytes of the paths in `todo` and `report.unread`.
+    let mut kept = 0;
     while let Some(dir) = todo.pop() {
         let items = match prov.list_dir(&format!("{prefix}{dir}")) {
             Ok(items) => items,
@@ -403,6 +419,7 @@ fn walk_remote(
                 continue;
             }
         };
+        kept -= dir.len();
         for fi in items {
             let path = fi.path[prefix.len()..].to_string();
             if excluded_by(settings, &path) {
@@ -419,6 +436,10 @@ fn walk_remote(
                 return Ok(report);
             }
             if fi.is_dir {
+                kept += path.len();
+                if kept > pending {
+                    return Err(Error::invalid(TOO_MANY_FOLDERS));
+                }
                 todo.push(path);
             }
         }
@@ -427,8 +448,9 @@ fn walk_remote(
     Ok(report)
 }
 
-/// Walks the folder `prefix` of the storage at `place` and ingests as it goes.
-/// `require_2fa` is the policy for administrators, who may have made rules.
+/// Walks the folder `prefix` of the storage at `place` and ingests as it goes,
+/// up to `max_items`. `require_2fa` is the policy for administrators, who may
+/// have made rules.
 #[allow(clippy::too_many_arguments)]
 pub fn run_scan(
     db: &Db,
@@ -439,6 +461,7 @@ pub fn run_scan(
     cancel: &AtomicBool,
     progress: &AtomicI64,
     require_2fa: bool,
+    max_items: usize,
 ) -> Result<Scanned> {
     // Depth is relative to the storage root, so shrink it for a subfolder.
     let depth = prefix.matches('/').count() as u32;
@@ -452,10 +475,19 @@ pub fn run_scan(
     let mut ing = Ingestor::with_settings(db, storage_id, prefix, settings.clone(), cancel);
     ing.rules = RuleRun::new(require_2fa, None);
     let mut failure: Option<Error> = None;
-    let visit = |r| {
+    let mut room = max_items.saturating_mul(PATH_BYTES);
+    // A number too large to count to is no limit, not one below zero.
+    let most = i64::try_from(max_items).unwrap_or(i64::MAX);
+    let visit = |r: FileRecord| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
+        let fits = room.checked_sub(r.path.len());
+        let Some(left) = fits.filter(|_| ing.processed() < most) else {
+            failure = Some(Error::invalid(TOO_MANY));
+            return false;
+        };
+        room = left;
         if let Err(e) = ing.push(r) {
             failure = Some(e);
             return false;
@@ -464,14 +496,16 @@ pub fn run_scan(
         true
     };
     let prov = place.into().open()?;
-    let local = prov.local_path(prefix)?;
-    let report = if let Some(root) = local.clone() {
+    let local = prov.real_path(prefix)?;
+    let report = if let Some((root, linked)) = local.clone() {
         // The walk starts where the link leads, and would remember names that
         // may be denied there. A NAS follows none.
-        if prov.stat(prefix)?.real.is_some() {
+        if linked {
             return Err(Error::invalid(BEHIND_LINK));
         }
         let mut opts = ScanOptions::new(root);
+        // Nor where one leads that takes the folder's place just now.
+        opts.exact_root = true;
         opts.skip = crate::storage::is_private;
         opts.skip_hidden = settings.skip_hidden;
         opts.exclude = settings.exclude.clone();
@@ -490,7 +524,7 @@ pub fn run_scan(
             max_depth,
             ..settings.clone()
         };
-        walk_remote(&*prov, prefix, &below, visit)?
+        walk_remote(&*prov, prefix, &below, PENDING, visit)?
     };
     if let Some(e) = failure {
         return Err(e);
@@ -580,18 +614,27 @@ impl Job {
 }
 
 /// At most one running scan per storage.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct Jobs {
     inner: Arc<Mutex<HashMap<i64, Job>>>,
     /// `REQUIRE_ADMIN_2FA`
     require_2fa: bool,
+    /// `SCAN_MAX_ITEMS`
+    max_items: usize,
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Jobs::new(false, crate::config::SCAN_MAX_ITEMS)
+    }
 }
 
 impl Jobs {
-    pub fn new(require_2fa: bool) -> Self {
+    pub fn new(require_2fa: bool, max_items: usize) -> Self {
         Jobs {
+            inner: Arc::default(),
             require_2fa,
-            ..Default::default()
+            max_items,
         }
     }
 
@@ -659,6 +702,7 @@ impl Jobs {
                     &cancel,
                     &progress,
                     jobs.require_2fa,
+                    jobs.max_items,
                 )
             }))
             .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
@@ -751,6 +795,16 @@ impl Jobs {
         })
     }
 
+    /// Did the last scan of the whole storage stop because there was too much?
+    pub fn too_large(&self, id: i64) -> bool {
+        self.jobs().get(&id).is_some_and(|j| {
+            let why = j.status.error.as_deref();
+            j.status.path.is_empty()
+                && j.status.state == "error"
+                && [TOO_MANY, TOO_MANY_FOLDERS].map(Some).contains(&why)
+        })
+    }
+
     /// Drops what is known about scans of a storage that is deleted, or gets
     /// another folder. One that has only just begun ends, too.
     pub fn forget(&self, id: i64) {
@@ -797,6 +851,8 @@ mod tests {
             created_at_fs: None,
         }
     }
+
+    const MANY: usize = crate::config::SCAN_MAX_ITEMS;
 
     fn status(db: &Db, path: &str) -> String {
         db.read_sync(|c| {
@@ -904,16 +960,16 @@ mod tests {
         .unwrap();
         let settings = ScanSettings::default();
         let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
-        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false).unwrap();
+        let n = run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false, MANY).unwrap();
         assert_eq!(n.items, 6, "node_modules excluded by default");
         // A pre-cancelled rescan ingests nothing and sweeps nothing.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let yes = AtomicBool::new(true);
-        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p, false).is_err());
+        assert!(run_scan(&db, 1, root.clone(), "", &settings, &yes, &p, false, MANY).is_err());
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Subfolder scan maps paths back and respects depth relative to root.
         std::fs::remove_file(root.join("A/deep/2.txt")).unwrap();
-        let n = run_scan(&db, 1, root.clone(), "A/", &settings, &no, &p, false).unwrap();
+        let n = run_scan(&db, 1, root.clone(), "A/", &settings, &no, &p, false, MANY).unwrap();
         assert_eq!(n.items, 2);
         assert_eq!(status(&db, "A/deep/2.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
@@ -926,7 +982,7 @@ mod tests {
         })
         .unwrap();
         std::fs::remove_file(root.join("A/1.txt")).unwrap();
-        run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false).unwrap();
+        run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false, MANY).unwrap();
         assert_eq!(status(&db, "A/1.txt"), "missing");
         assert_eq!(status(&db, "B/3.txt"), "ok");
         // Excluding a folder after it was indexed does not make it "missing".
@@ -935,7 +991,7 @@ mod tests {
             ..ScanSettings::default()
         };
         std::thread::sleep(std::time::Duration::from_millis(2));
-        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p, false).unwrap();
+        run_scan(&db, 1, root.clone(), "", &no_b, &no, &p, false, MANY).unwrap();
         assert_eq!(status(&db, "B/3.txt"), "ok");
         assert_eq!(status(&db, "B/"), "ok");
         assert!(excluded_by(&no_b, "x/B/y.txt"));
@@ -951,7 +1007,164 @@ mod tests {
             max_depth: Some(0),
             ..ScanSettings::default()
         };
-        assert!(run_scan(&db, 1, root.clone(), "A/deep/", &shallow, &no, &p, false).is_err());
+        let deep = run_scan(
+            &db,
+            1,
+            root.clone(),
+            "A/deep/",
+            &shallow,
+            &no,
+            &p,
+            false,
+            MANY,
+        );
+        assert!(deep.is_err());
+    }
+
+    /// A storage may be larger than a scan takes. What was found is kept, and
+    /// nothing is missing for not having been reached.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_takes_only_so_many_items() {
+        let (dir, db) = test_db();
+        let root = dir.path().join("lib");
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        for f in ["A/1.txt", "A/2.txt", "3.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        db.write_sync(|c| {
+            Ok(c.execute(
+                "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r')",
+                [],
+            )?)
+        })
+        .unwrap();
+        let settings = ScanSettings::default();
+        let (no, p) = (AtomicBool::new(false), AtomicI64::new(0));
+        let scan = |max| {
+            std::thread::sleep(Duration::from_millis(2));
+            run_scan(&db, 1, root.clone(), "", &settings, &no, &p, false, max)
+        };
+        assert_eq!(scan(4).unwrap().items, 4, "as many as there are");
+        std::fs::remove_file(root.join("3.txt")).unwrap();
+        for f in ["A/4.txt", "A/5.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        let e = scan(4).unwrap_err();
+        assert!(matches!(&e, Error::Invalid(m) if m == TOO_MANY), "{e}");
+        assert_eq!(status(&db, "3.txt"), "ok");
+        assert_eq!(scan(5).unwrap().items, 5);
+        assert_eq!(status(&db, "3.txt"), "missing");
+
+        // By itself, such a scan is not tried again: each would leave more.
+        let jobs = Jobs::new(false, 4);
+        let start = || jobs.start(db.clone(), 1, root.clone(), "".into(), settings.clone());
+        start().unwrap();
+        while jobs.is_running(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs.status(1).error.as_deref(), Some(TOO_MANY));
+        assert!(jobs.too_large(1));
+        std::fs::remove_file(root.join("A/5.txt")).unwrap();
+        start().unwrap();
+        while jobs.is_running(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs.status(1).state, "done");
+        assert!(!jobs.too_large(1));
+
+        // Nor does a scan take names that are much longer than names are: 16
+        // items here, with more than 512 bytes of path each on average.
+        if cfg!(unix) {
+            let deep = root.join("a".repeat(250)).join("b".repeat(250));
+            std::fs::create_dir_all(&deep).unwrap();
+            for i in 0..10 {
+                std::fs::write(deep.join(format!("{i}{}", "c".repeat(249))), b"x").unwrap();
+            }
+            let e = scan(16).unwrap_err();
+            assert!(matches!(&e, Error::Invalid(m) if m == TOO_MANY), "{e}");
+            assert_eq!(scan(17).unwrap().items, 16);
+        }
+    }
+
+    /// A machine that makes up folders: each has `width` more, all the way down.
+    struct Endless {
+        width: usize,
+        /// Those in the folders of its own folder cannot be read.
+        locked: bool,
+    }
+
+    impl Provider for Endless {
+        fn kind(&self) -> &'static str {
+            "smb"
+        }
+        fn list_dir(&self, rel: &str) -> Result<Vec<crate::storage::FileInfo>> {
+            if self.locked && rel.matches('/').count() >= 2 {
+                return Err(Error::forbidden());
+            }
+            let folder = |i| crate::storage::FileInfo {
+                path: format!("{rel}{i:0100}/"),
+                is_dir: true,
+                size: 0,
+                modified: None,
+                real: None,
+                via: Vec::new(),
+            };
+            Ok((0..self.width).map(folder).collect())
+        }
+        fn stat(&self, rel: &str) -> Result<crate::storage::FileInfo> {
+            Ok(crate::storage::FileInfo {
+                path: rel.into(),
+                is_dir: true,
+                size: 0,
+                modified: None,
+                real: None,
+                via: Vec::new(),
+            })
+        }
+        fn open(&self, _: &str) -> Result<(crate::storage::Content, crate::storage::FileInfo)> {
+            Err(Error::NotFound)
+        }
+        fn link(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    /// What another machine says is there may have no end. The scan stops
+    /// before the names it keeps for later take too much memory.
+    #[test]
+    fn a_remote_walk_keeps_only_so_many_folders() {
+        let settings = ScanSettings::default();
+        for locked in [false, true] {
+            let endless = Endless { width: 50, locked };
+            let mut seen = 0;
+            let count = |_| {
+                seen += 1;
+                seen < 5_000
+            };
+            let e = walk_remote(&endless, "", &settings, 64 << 10, count).unwrap_err();
+            assert!(
+                matches!(&e, Error::Invalid(m) if m == TOO_MANY_FOLDERS),
+                "{e}"
+            );
+            assert!(seen < 1_000, "{seen}");
+        }
+        // Folders that have an end are all found.
+        let shallow = ScanSettings {
+            max_depth: Some(1),
+            ..settings
+        };
+        let endless = Endless {
+            width: 50,
+            locked: false,
+        };
+        let mut seen = 0;
+        let count = |_| {
+            seen += 1;
+            true
+        };
+        let report = walk_remote(&endless, "", &shallow, 64 << 10, count).unwrap();
+        assert!(report.completed);
+        assert_eq!(seen, 50 + 50 * 50);
     }
 
     /// A scan that waits (here for the database, elsewhere for a dead network

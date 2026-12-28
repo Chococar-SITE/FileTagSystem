@@ -141,6 +141,9 @@ pub fn zh_error(msg: &str) -> String {
         "the server is converting as many videos as it can, try later" => {
             "伺服器同時轉檔的影片已達上限，請稍後再試"
         }
+        "your other videos are still being converted" => {
+            "您的其他影片還在轉檔中，請先關閉或等它們結束後再試"
+        }
         "the server is sending as many ZIP downloads as it can, try later" => {
             "伺服器同時進行的 ZIP 下載已達上限，請稍後再試"
         }
@@ -266,6 +269,9 @@ pub fn zh_error(msg: &str) -> String {
         "name too long" | "value too long" | "alias too long" => "名稱太長（最多 200 字）",
         "no scan running" => "目前沒有掃描在進行",
         "only folders can be scanned" => "只能掃描資料夾",
+        filetag_shared::HTTPS_ONLY => {
+            "這個網站只能用 https:// 的網址開啟，請把網址開頭的 http:// 改成 https://"
+        }
         "parent is in a different field type" => "上層分類屬於別的欄位",
         "password must be at least 8 characters" => "密碼至少要 8 個字元",
         "password must be at most 72 bytes" => "密碼太長（最多 72 位元組，約 24 個中文字）",
@@ -317,6 +323,12 @@ pub fn zh_error(msg: &str) -> String {
             "這個資料夾是經由連結進入的，請改為掃描實際的資料夾"
         }
         "this folder has too many items" => "這個資料夾的項目太多，無法顯示",
+        "more items than one scan takes; nothing was marked missing" => {
+            "項目數量超過一次掃描的上限（SCAN_MAX_ITEMS），掃描已停止，沒有把任何項目標為遺失"
+        }
+        "more folders than a scan can keep track of; nothing was marked missing" => {
+            "NAS 回報的資料夾多到無法逐一記下，掃描已停止，沒有把任何項目標為遺失"
+        }
         "the type of a storage cannot be changed" => "儲存空間的類型不能變更",
         "videos on this storage cannot be converted" => "NAS 上的影片無法由伺服器轉檔",
         "the storage folder is empty; nothing was marked missing" => {
@@ -520,6 +532,8 @@ mod tests {
             "還有 3 個項目在這個欄位有多個值，請先移除多餘的"
         );
         assert_eq!(zh_error("something new"), "something new");
+        // The login page is where this one is seen.
+        assert!(zh_error(filetag_shared::HTTPS_ONLY).contains("https://"));
         assert_eq!(
             zh_error("PostgreSQL 17 is too old: 18 or later is needed"),
             "PostgreSQL 17 太舊，需要 18 以上的版本"

@@ -26,6 +26,13 @@ const KEEP: f64 = 30.0;
 /// sound has stopped, say, and the server has to be told to go on without.
 const FRUITLESS: u32 = 8 << 20;
 
+thread_local! {
+    /// Tells this page from the viewer's others. The server converts one video
+    /// at a time for it: the next takes the place of the last at once, also
+    /// while that one's connection is still being closed.
+    static PAGE: f64 = js_sys::Math::random();
+}
+
 /// Conversion in progress, from one point of the video on.
 struct Connection {
     abort: AbortController,
@@ -211,7 +218,7 @@ pub async fn play(
     .await;
     let _ = Url::revoke_object_url(&link);
 
-    let url = format!("{url}&player={}", js_sys::Math::random());
+    let url = format!("{url}&player={}", PAGE.with(|page| *page));
     let from = (start - 1.0).max(0.0);
     let (first, mime, duration) = Connection::open(&url, from).await?;
     let mut connection = Some(first);

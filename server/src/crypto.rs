@@ -177,6 +177,45 @@ pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A new, empty file that only its owner can open (on Unix), from the moment
+/// it is there; an error if there is one already.
+pub fn new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    new.open(path)
+}
+
+/// Makes the folder at `path`, for its owner only (on Unix), and those above
+/// it as any other. One that is there already stays as it is.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(above) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(above)?;
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut new = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    match new.create(path) {
+        // Whatever the error, as `create_dir_all` has it: for a folder that
+        // is there, not every system says so (Windows of a drive: "denied").
+        Err(_) if path.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
+/// [`private_dir`], which also takes a folder that is there from the others.
+pub fn owner_only_dir(path: &Path) -> std::io::Result<()> {
+    private_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Random lowercase hex string of `n` characters.
 pub fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n.div_ceil(2)];
@@ -251,6 +290,46 @@ mod tests {
         std::fs::create_dir(d.path().join("k/x.key.tmp")).unwrap();
         assert!(write_secret_file(&f, b"three").is_err());
         assert_eq!(std::fs::read(&f).unwrap(), b"two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_and_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mode = |p: &str| {
+            let meta = std::fs::metadata(d.path().join(p)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        let open = std::fs::Permissions::from_mode(0o755);
+        private_dir(&d.path().join("a/b")).unwrap();
+        std::fs::set_permissions(d.path().join("a"), open.clone()).unwrap();
+        assert_eq!(mode("a/b"), 0o700);
+        new_private_file(&d.path().join("a/b/f")).unwrap();
+        assert_eq!(mode("a/b/f"), 0o600);
+        assert!(new_private_file(&d.path().join("a/b/f")).is_err());
+        assert!(private_dir(&d.path().join("a/b/f")).is_err());
+        // What is there stays as somebody made it, unless told otherwise.
+        private_dir(&d.path().join("a")).unwrap();
+        assert_eq!(mode("a"), 0o755);
+        owner_only_dir(&d.path().join("a")).unwrap();
+        owner_only_dir(&d.path().join("c")).unwrap();
+        assert_eq!((mode("a"), mode("c")), (0o700, 0o700));
+    }
+
+    /// `DATA_DIR=D:\` is a folder like any other, though Windows will not
+    /// say that it "exists" when asked to make it.
+    #[test]
+    fn a_folder_that_is_there_needs_no_making() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path().ancestors().last().unwrap();
+        private_dir(top).unwrap();
+        owner_only_dir(d.path()).unwrap();
+        private_dir(d.path()).unwrap();
+        // A file is in the way, whatever it is called.
+        std::fs::write(d.path().join("f"), b"").unwrap();
+        assert!(private_dir(&d.path().join("f")).is_err());
+        assert!(private_dir(&d.path().join("f/g")).is_err());
     }
 
     #[test]

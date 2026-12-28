@@ -1,6 +1,6 @@
 use super::error::ApiResult;
 use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFRESH};
-use super::middleware::client_ip;
+use super::middleware::{by_https, client_ip};
 use super::passkeys::{origin, session};
 use super::AppState;
 use crate::audit;
@@ -25,12 +25,7 @@ const COOKIE_OAUTH_STATE: &str = "ft_oauth_state";
 const COOKIE_OAUTH_VERIFIER: &str = "ft_oauth_verifier";
 
 fn secure(state: &AppState, headers: &HeaderMap) -> bool {
-    state.cfg.cookie_secure
-        || (state.cfg.trust_proxy > 0
-            && headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                == Some("https"))
+    by_https(&state.cfg, headers)
 }
 
 /// [`secure`] for the session of `refresh`. One that has proven a passkey may
@@ -271,14 +266,20 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<
 
 pub async fn refresh(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     jar: CookieJar,
 ) -> ApiResult<Response> {
     let Some(tok) = jar.get(COOKIE_REFRESH).map(|c| c.value().to_string()) else {
         return Err(Error::Unauthorized.into());
     };
-    let auth = state.auth.clone();
-    match state.db.write(move |c| auth.rotate_refresh(c, &tok)).await {
+    // Who may repeat it (see `auth::tokens`).
+    let ip = client_ip(&state.cfg, &headers, Some(peer));
+    let browser = headers.get(header::USER_AGENT);
+    let browser = String::from_utf8_lossy(browser.map(|v| v.as_bytes()).unwrap_or_default());
+    let (auth, browser) = (state.auth.clone(), browser.into_owned());
+    let rotate = move |c: &mut Connection| auth.rotate_refresh(c, &tok, (&ip, &browser));
+    match state.db.write(rotate).await {
         Ok((access, refresh, _)) => {
             let sec = secure_session(&state, &headers, &refresh).await?;
             Ok((

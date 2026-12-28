@@ -22,6 +22,10 @@ use filetag_shared::{
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 
 async fn vocab_admin(state: &AppState, p: &Principal) -> ApiResult<()> {
     p.require_system(state, Action::Manage).await
@@ -367,6 +371,71 @@ fn parse_search(pairs: &[(String, String)]) -> Result<SearchQuery> {
     Ok(q)
 }
 
+/// Searches at one time, for everybody and for one user. Each reads much of
+/// the database on one of its few connections, whatever the caller may see;
+/// one connection is left for everything else, like telling who sent a request.
+const AT_ONCE: usize = crate::db::READERS - 1;
+const PER_USER: usize = 2;
+/// How long a search waits for its turn before the caller is told to come
+/// back, and how long it may take then: what PostgreSQL gives one statement.
+const PATIENCE: Duration = Duration::from_secs(10);
+const TIME: Duration = Duration::from_secs(60);
+
+/// The searches that are running.
+#[derive(Clone)]
+pub struct Searches {
+    all: Arc<Semaphore>,
+    /// Of each user, held first: nobody has to wait for all that one user
+    /// asked for.
+    users: Arc<Mutex<HashMap<i64, Weak<Semaphore>>>>,
+}
+
+impl Default for Searches {
+    fn default() -> Self {
+        Searches {
+            all: Arc::new(Semaphore::new(AT_ONCE)),
+            users: Arc::default(),
+        }
+    }
+}
+
+impl Searches {
+    /// Waits for a turn of `user`'s, which lasts until the result is dropped.
+    async fn turn(&self, user: i64) -> Result<[OwnedSemaphorePermit; 2]> {
+        let own = {
+            let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+            users.retain(|_, s| s.strong_count() > 0);
+            let known = users.get(&user).and_then(Weak::upgrade);
+            known.unwrap_or_else(|| {
+                let new = Arc::new(Semaphore::new(PER_USER));
+                users.insert(user, Arc::downgrade(&new));
+                new
+            })
+        };
+        let turn = async {
+            let own = own.acquire_owned().await.map_err(Error::internal)?;
+            let all = self.all.clone().acquire_owned().await;
+            Ok([own, all.map_err(Error::internal)?])
+        };
+        timeout(PATIENCE, turn).await.unwrap_or(Err(Error::Busy))
+    }
+}
+
+/// Runs a search of `p` when it is its turn. It keeps the turn until it has
+/// ended, also if the caller has gone: the database goes on reading.
+async fn searching<T, F>(state: &AppState, p: &Principal, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+{
+    let turn = state.searches.turn(p.user_id).await?;
+    let search = move |c: &Connection| {
+        let _turn = turn;
+        f(c)
+    };
+    Ok(state.db.read_within(TIME, search).await?)
+}
+
 /// A search must be bounded by something readable: one storage, or system-wide.
 /// Every hit is checked on its own, so a search may cover all storages; only a
 /// storage in which the caller can see nothing is refused outright.
@@ -408,31 +477,30 @@ pub async fn search(
         return Err(Error::invalid("at least one filter is required").into());
     }
     search_scope(&state, &p, &q).await?;
-    let resp = state
-        .db
-        .read(move |c| {
-            let (hits, next) = search::search(c, &q, &mut readable(c, &p, q.storage_id)?)?;
-            let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-            let mut chips = tags::direct_chips(c, &ids)?;
-            let results = hits
-                .into_iter()
-                .map(|h| SearchResult {
-                    tags: chips.remove(&h.id).unwrap_or_default(),
-                    id: h.id,
-                    storage_id: h.storage_id,
-                    path: h.path,
-                    is_dir: h.is_dir,
-                    thumbnail_path: h.thumbnail_path,
-                    via: h.via,
-                    missing: h.missing,
-                })
-                .collect();
-            Ok(SearchResponse {
-                results,
-                next_cursor: next,
+    let who = p.clone();
+    let resp = searching(&state, &who, move |c| {
+        let (hits, next) = search::search(c, &q, &mut readable(c, &p, q.storage_id)?)?;
+        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        let mut chips = tags::direct_chips(c, &ids)?;
+        let results = hits
+            .into_iter()
+            .map(|h| SearchResult {
+                tags: chips.remove(&h.id).unwrap_or_default(),
+                id: h.id,
+                storage_id: h.storage_id,
+                path: h.path,
+                is_dir: h.is_dir,
+                thumbnail_path: h.thumbnail_path,
+                via: h.via,
+                missing: h.missing,
             })
+            .collect();
+        Ok(SearchResponse {
+            results,
+            next_cursor: next,
         })
-        .await?;
+    })
+    .await?;
     Ok(axum::Json(resp))
 }
 
@@ -446,9 +514,48 @@ pub async fn facets(
     let q = parse_search(&pairs)?;
     search_scope(&state, &p, &q).await?;
     let per_field = q.limit.unwrap_or(30).clamp(1, 200) as usize;
-    let facets = state
-        .db
-        .read(move |c| search::facets(c, &q, per_field, &mut readable(c, &p, q.storage_id)?))
-        .await?;
+    let who = p.clone();
+    let facets = searching(&state, &who, move |c| {
+        search::facets(c, &q, per_field, &mut readable(c, &p, q.storage_id)?)
+    })
+    .await?;
     Ok(axum::Json(facets))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn searches_take_turns() {
+        let searches = Searches::default();
+        let busy = |r: Result<_>| assert!(matches!(r, Err(Error::Busy)));
+        let mut first: Vec<_> = Vec::new();
+        for _ in 0..PER_USER {
+            first.push(searches.turn(1).await.unwrap());
+        }
+        // One more of the same user waits, and is refused in the end, ...
+        let start = tokio::time::Instant::now();
+        busy(searches.turn(1).await);
+        assert_eq!(start.elapsed(), PATIENCE);
+        // ... but not that of another, until one connection is left.
+        let mut others = Vec::new();
+        for user in 2..=AT_ONCE - PER_USER + 1 {
+            others.push(searches.turn(user as i64).await.unwrap());
+        }
+        busy(searches.turn(100).await);
+        // Whoever waits is next when one has ended.
+        let waiting = tokio::spawn({
+            let searches = searches.clone();
+            async move { searches.turn(1).await.map(drop) }
+        });
+        tokio::time::sleep(PATIENCE / 2).await;
+        assert!(!waiting.is_finished());
+        first.pop();
+        waiting.await.unwrap().unwrap();
+        // Nothing is kept of those who are done.
+        drop((first, others));
+        let _last = searches.turn(100).await.unwrap();
+        assert_eq!(searches.users.lock().unwrap().len(), 1);
+    }
 }

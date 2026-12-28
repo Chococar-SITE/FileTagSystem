@@ -20,7 +20,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TRUNK_VERSION: v0.22.2
 
 # Without a limit of its own a job that hangs would go on for six hours, and
 # the checks of the next commits on main would wait for it.
@@ -66,7 +65,7 @@ jobs:
               *) run=all ;;
             esac
             case "$path" in
-              Dockerfile | .dockerignore | .github/image-test.sh) dockerfile=true ;;
+              Dockerfile | .dockerignore | .github/image-test.sh | .github/install-trunk.sh) dockerfile=true ;;
             esac
           done < "$changed"
           { echo "run=$run"; echo "dockerfile=$dockerfile"; } | tee -a "$GITHUB_OUTPUT"
@@ -194,14 +193,16 @@ jobs:
           # PRs restore main's cache but never save their own (no cache thrash).
           # The parts share one cache; the first saves it.
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      # With wasm-bindgen and wasm-opt, each checked against its hash.
       - name: Install trunk
-        run: |
-          set -euo pipefail
-          curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
-          sudo install trunk /usr/local/bin/trunk
+        run: bash .github/install-trunk.sh
+      # --offline: trunk fetches no programs by itself. It tells cargo the
+      # same, which therefore gets the crates first.
       - name: Build
         working-directory: web
-        run: trunk build --release
+        run: |
+          cargo fetch --locked
+          trunk build --release --offline
       - name: Install ffmpeg (video conversion test)
         run: bash .github/install-ffmpeg.sh
       - name: Browser end-to-end tests (real server + headless Chrome)
@@ -307,10 +308,61 @@ jobs:
             echo "$i: $(docker save "$i" | gzip | wc -c) bytes to pull"
           done
 
+  # Committed secrets, in the whole history and in what a PR adds. Documents can
+  # hold them too, so this one is never skipped.
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        # Pinned version (bump deliberately), verified against the release's
+        # published checksums before it runs.
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "$base/$tarball"
+          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" | grep " ${tarball}\$" | sha256sum -c -
+          tar -xzf "$tarball" gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+      - name: Scan
+        run: gitleaks detect --source . --redact --no-banner --verbose --exit-code 1
+
+  # Supply-chain policy (deny.toml): RustSec advisories (vulnerable, unmaintained,
+  # unsound, yanked; the same database cargo audit reads), permissive licences
+  # only, crates.io as the only source, no wildcards, and the banned crates
+  # (§7.2). What it looks at (Cargo.toml, Cargo.lock, deny.toml) makes `changes`
+  # say `all`. security.yml runs the same check every week, for advisories about
+  # what main already uses.
+  cargo-deny:
+    name: Rust supply chain (cargo deny)
+    needs: changes
+    if: needs.changes.outputs.run == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # PRs restore main's cache but never save their own (no cache thrash).
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # rust-cache keeps ~/.cargo/bin: a no-op unless a newer release exists.
+      - run: cargo install --locked cargo-deny
+      - run: cargo deny check
+
   # Single stable status check for branch protection: PRs merge by themselves
   # when it is green. A job may be skipped only where `changes` said so.
   ci:
-    needs: [changes, rust, postgres, web, windows, docker]
+    needs: [changes, rust, postgres, web, windows, docker, secret-scan, cargo-deny]
     # Not `!cancelled()`: GitHub counts a required check that is skipped as
     # passed, so this one has to run, and fail, in a cancelled run too.
     if: ${{ always() }}
@@ -328,8 +380,8 @@ jobs:
           printf 'run: %s, dockerfile: %s\n%s\n' "$RUN" "$DOCKERFILE" "$results"
           case "$RUN $DOCKERFILE" in
             "all true" | "all false") may_skip="" ;;
-            "web false") may_skip="postgres windows docker" ;;
-            "none false") may_skip="rust postgres web windows docker" ;;
+            "web false") may_skip="postgres windows docker cargo-deny" ;;
+            "none false") may_skip="rust postgres web windows docker cargo-deny" ;;
             *) echo "::error::Unexpected answer of the change detection"; exit 1 ;;
           esac
           while read -r job result; do

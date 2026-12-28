@@ -1160,6 +1160,11 @@ pub const NOT_ANSWERING: &str = "the storage does not answer";
 /// Error message for what an administrator has to confirm first.
 pub const CONFIRM: &str = "confirm with your passkey";
 
+/// Error message for a change that a page at the http address of an https
+/// site asks for. Such a page has no session either: the cookies stay with
+/// https.
+pub const HTTPS_ONLY: &str = "open this site with https://";
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SetupRequest {
     /// From the server's log: only its operator can set it up.

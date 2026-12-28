@@ -786,6 +786,7 @@ fn action_label(a: &str) -> &str {
         "group.change" => "群組異動",
         "user.recover" => "救援管理員帳號",
         "session.revoke" => "登出裝置",
+        "session.replay" => "登入憑證被重複使用，已登出該裝置",
         "storage.create" => "新增儲存空間",
         "storage.update" => "修改儲存空間",
         "storage.delete" => "刪除儲存空間",

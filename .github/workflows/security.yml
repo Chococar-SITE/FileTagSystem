@@ -1,8 +1,8 @@
 name: Security
 
+# The checks a pull request has to pass (the secret scan and `cargo deny`) are
+# jobs of ci.yml, under its one required check. Here is what only informs.
 on:
-  push:
-    branches: [main]
   pull_request:
   schedule:
     - cron: "0 6 * * 1" # weekly, Monday 06:00 UTC
@@ -16,31 +16,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Scan the full git history + working tree for committed secrets.
-  # Uses the gitleaks binary directly (no org license required).
-  secret-scan:
-    name: Secret scan (gitleaks)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-      - name: Install gitleaks
-        # Pinned version (bump deliberately), verified against the release's
-        # published checksums before it runs.
-        env:
-          GITLEAKS_VERSION: "8.30.1"
-        run: |
-          set -euo pipefail
-          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
-          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -sSfLO "$base/$tarball"
-          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" | grep " ${tarball}\$" | sha256sum -c -
-          tar -xzf "$tarball" gitleaks
-          sudo install gitleaks /usr/local/bin/gitleaks
-      - name: Scan
-        run: gitleaks detect --source . --redact --no-banner --verbose --exit-code 1
-
   # Review dependencies introduced by a PR for known vulnerabilities.
   # Requires the repo's Dependency Graph to be enabled (Settings → Security &
   # analysis). It is currently non-blocking so a disabled graph can't red-flag
@@ -57,11 +32,11 @@ jobs:
         with:
           fail-on-severity: high
 
-  # Supply-chain policy (deny.toml): RustSec advisories (vulnerable, unmaintained,
-  # unsound, yanked; the same database cargo audit reads), permissive licences
-  # only, crates.io as the only source, no wildcards.
+  # The `cargo-deny` job of ci.yml once more, on main as it is: an advisory
+  # may come out about a dependency long after it was merged.
   cargo-deny:
     name: Rust supply chain (cargo deny)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -70,7 +45,6 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # PRs restore main's cache but never save their own (no cache thrash).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # rust-cache keeps ~/.cargo/bin: a no-op unless a newer release exists.
       - run: cargo install --locked cargo-deny

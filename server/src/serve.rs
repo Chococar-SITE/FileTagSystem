@@ -15,19 +15,25 @@ use hyper_util::service::TowerToHyperService;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 use tower_http::timeout::TimeoutBody;
 
 /// There is none for answers: a paused video is not read for a long time.
 pub struct Limits {
-    /// From the end of an answer, or the start of the connection, until the
-    /// next request has all its headers.
+    /// From the end of an answer until the next request has all its headers.
     pub head: Duration,
+    /// The same from the start of a connection: whoever connects has something
+    /// to ask.
+    pub first: Duration,
     /// Until more of a request body comes.
     pub body: Duration,
     /// Open at the same time, per client (see [`limit_key`]).
     pub connections: usize,
+    /// And for all clients together.
+    pub total: usize,
 }
 
 impl Default for Limits {
@@ -36,9 +42,11 @@ impl Default for Limits {
             // Longer than proxies keep an idle connection (Caddy: 2 minutes).
             // One that we close just when they use it again is an error.
             head: Duration::from_secs(150),
+            first: crate::config::FIRST_REQUEST,
             body: Duration::from_secs(30),
             // A browser has about 6.
             connections: 256,
+            total: crate::config::MAX_CONNECTIONS,
         }
     }
 }
@@ -54,7 +62,8 @@ pub async fn serve(
     http.timer(TokioTimer::new())
         .header_read_timeout(limits.head);
     let clients = AtOnce::new(limits.connections);
-    let mut warned = false;
+    let everybody = AtOnce::new(limits.total);
+    let (mut warned, mut full) = (false, false);
     let open = GracefulShutdown::new();
     let mut stop = pin!(stop);
     loop {
@@ -72,17 +81,41 @@ pub async fn serve(
             }
             continue;
         };
-        let service = app.clone().map_request(move |req: Request<Incoming>| {
-            let mut req = req.map(|body| Body::new(TimeoutBody::new(limits.body, body)));
-            req.extensions_mut().insert(ConnectInfo(peer));
-            req
+        // With many addresses, somebody could still use up the open files.
+        let Some(room) = everybody.enter("") else {
+            if !std::mem::replace(&mut full, true) {
+                tracing::warn!(
+                    "{} connections are open, and no more are taken (MAX_CONNECTIONS)",
+                    limits.total
+                );
+            }
+            continue;
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        let service = app.clone().map_request({
+            let asked = asked.clone();
+            move |req: Request<Incoming>| {
+                asked.store(true, Ordering::Relaxed);
+                let mut req = req.map(|body| Body::new(TimeoutBody::new(limits.body, body)));
+                req.extensions_mut().insert(ConnectInfo(peer));
+                req
+            }
         });
         let connection = http.serve_connection(TokioIo::new(io), TowerToHyperService::new(service));
         let connection = open.watch(connection);
         tokio::spawn(async move {
-            let _place = place;
+            let _places = (place, room);
+            let mut connection = pin!(connection);
             // An error is a client that has gone, or was too slow.
-            let _ = connection.await;
+            tokio::select! {
+                _ = &mut connection => return,
+                _ = tokio::time::sleep(limits.first) => {}
+            }
+            // One that has asked nothing by now is closed; the others take
+            // as long as they like, as their answers may.
+            if asked.load(Ordering::Relaxed) {
+                let _ = connection.await;
+            }
         });
     }
     drop(listener);

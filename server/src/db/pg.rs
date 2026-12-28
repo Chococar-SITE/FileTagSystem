@@ -515,6 +515,8 @@ pub fn error(e: tokio_postgres::Error) -> rusqlite::Error {
         Some(c) if *c == SqlState::DISK_FULL => ErrorCode::DiskFull,
         // Shutting down, or not up yet.
         Some(c) if c.code().starts_with("57P") => ErrorCode::SystemIoFailure,
+        // `statement_timeout`.
+        Some(c) if *c == SqlState::QUERY_CANCELED => super::sql::GIVEN_UP,
         Some(c) if c.code().starts_with("40") || *c == SqlState::LOCK_NOT_AVAILABLE => {
             ErrorCode::DatabaseBusy
         }

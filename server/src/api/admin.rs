@@ -10,7 +10,7 @@ use crate::db::Connection;
 use crate::error::Error;
 use crate::models::{Action, Group, PermSet, Permission, PrincipalType, ResourceType};
 use crate::perm::{self, At};
-use crate::storage::{self, Provider};
+use crate::storage::{self, Linked, Provider};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use filetag_shared::{
@@ -319,13 +319,13 @@ fn rule_detail(c: &Connection, p: &Permission) -> Result<Option<serde_json::Valu
 }
 
 /// The path of the item that the rule `p` is about, and where that really is
-/// ([`crate::storage::FileInfo::real`]), as [`perm::grant`] and [`perm::revoke`]
-/// need it. The disk is asked only if the answer matters to the caller.
+/// ([`crate::storage::FileInfo::real`] and `via`), as [`perm::grant`] and
+/// [`perm::revoke`] need it. The disk is asked only if the answer matters to the caller.
 async fn place_of(
     state: &AppState,
     caller: &Principal,
     p: Permission,
-) -> ApiResult<Option<(String, Option<String>)>> {
+) -> ApiResult<Option<(String, Linked)>> {
     if p.resource_type != ResourceType::File {
         return Ok(None);
     }
@@ -342,17 +342,20 @@ async fn place_of(
     });
     let (sid, path, matters) = known.await?;
     if !matters {
-        return Ok(Some((path, None)));
+        return Ok(Some((path, Linked::default())));
     }
     let find = move |prov: &dyn Provider| Ok((storage::real_place(prov, &path)?, path));
     let (real, path) = state.files(sid, find).await?;
     Ok(Some((path, real)))
 }
 
-fn found(place: &Option<(String, Option<String>)>) -> Option<At<'_>> {
-    let (path, real) = place.as_ref()?;
-    let real = real.as_deref();
-    Some(At { path, real })
+fn found(place: &Option<(String, Linked)>) -> Option<At<'_>> {
+    let (path, linked) = place.as_ref()?;
+    Some(At {
+        path,
+        real: linked.real.as_deref(),
+        via: &linked.via,
+    })
 }
 
 /// Grants (or denies) on behalf of the caller with anti-escalation (§6.3.1).
@@ -383,7 +386,10 @@ pub async fn grant(
         is_deny: req.is_deny,
     };
     let place = match &target {
-        Some((_, fi)) => Some((fi.path.clone(), fi.real.clone())),
+        Some((_, fi)) => {
+            let (real, via) = (fi.real.clone(), fi.via.clone());
+            Some((fi.path.clone(), Linked { real, via }))
+        }
         None if rule.is_deny => None,
         None => place_of(&state, &p, rule.clone()).await?,
     };

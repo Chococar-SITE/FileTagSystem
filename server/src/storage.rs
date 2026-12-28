@@ -30,6 +30,24 @@ pub struct FileInfo {
     /// A deny on a folder must hold whichever way one gets into it: see
     /// [`crate::perm::Resolver::check_item`].
     pub real: Option<String>,
+    /// Where the other symlinks used on the way there really are, in the same
+    /// form: one link may lead to the next, and a deny holds for each of them.
+    pub via: Vec<String>,
+}
+
+impl FileInfo {
+    /// The places other than `path` where a deny counts: `real` and `via`.
+    pub fn real_places(&self) -> impl Iterator<Item = &str> + Clone {
+        let via = self.via.iter().map(String::as_str);
+        self.real.as_deref().into_iter().chain(via)
+    }
+}
+
+/// Where symlinks lead to an item: [`FileInfo::real`] and [`FileInfo::via`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Linked {
+    pub real: Option<String>,
+    pub via: Vec<String>,
 }
 
 /// The server's own files — database, backups, thumbnails, key files. If a
@@ -152,6 +170,10 @@ pub trait Provider: Send + Sync {
     }
     /// The validated on-disk path, if it is on this machine.
     fn local_path(&self, _rel: &str) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    /// The same without symlinks, and whether one leads there.
+    fn real_path(&self, _rel: &str) -> Result<Option<(PathBuf, bool)>> {
         Ok(None)
     }
 }
@@ -283,17 +305,16 @@ pub fn stat_permitted(
     let found = prov.stat(rel);
     let ok = match &found {
         Ok(fi) => may(fi),
-        Err(_) => {
-            let real = real_of_absent(prov, rel);
-            real.is_none()
-                || may(&FileInfo {
-                    path: rel.to_string(),
-                    is_dir: false,
-                    size: 0,
-                    modified: None,
-                    real,
-                })
-        }
+        Err(_) => real_of_absent(prov, rel).is_none_or(|at| {
+            may(&FileInfo {
+                path: rel.to_string(),
+                is_dir: false,
+                size: 0,
+                modified: None,
+                real: at.real,
+                via: at.via,
+            })
+        }),
     };
     if ok {
         found
@@ -302,25 +323,31 @@ pub fn stat_permitted(
     }
 }
 
-/// [`FileInfo::real`] of the remembered item `rel`, also if it is gone.
-pub fn real_place(prov: &dyn Provider, rel: &str) -> Result<Option<String>> {
+/// Where symlinks lead to the remembered item `rel`, also if it is gone.
+pub fn real_place(prov: &dyn Provider, rel: &str) -> Result<Linked> {
     match prov.stat(rel) {
-        Ok(fi) => Ok(fi.real),
-        Err(Error::NotFound | Error::PathEscape) => Ok(real_of_absent(prov, rel)),
+        Ok(FileInfo { real, via, .. }) => Ok(Linked { real, via }),
+        Err(Error::NotFound | Error::PathEscape) => {
+            Ok(real_of_absent(prov, rel).unwrap_or_default())
+        }
         Err(e) => Err(e),
     }
 }
 
 /// Where `rel`, which is not there, would be if a symlink on the way leads
 /// somewhere else.
-fn real_of_absent(prov: &dyn Provider, rel: &str) -> Option<String> {
+fn real_of_absent(prov: &dyn Provider, rel: &str) -> Option<Linked> {
     // The last folder that is there. Below one that is not, there is
     // nothing either, so this takes a few looks however deep `rel` is.
     let ends: Vec<usize> = rel.match_indices('/').map(|(i, _)| i).collect();
     let there = ends.partition_point(|&i| prov.stat(&rel[..i]).is_ok());
     let (dir, below) = rel.split_at(ends[there.checked_sub(1)?] + 1);
-    let real = normalize_dir(&prov.stat(dir).ok()?.real?);
-    Some(format!("{real}{below}"))
+    let found = prov.stat(dir).ok()?;
+    let real = normalize_dir(&found.real?);
+    Some(Linked {
+        real: Some(format!("{real}{below}")),
+        via: found.via,
+    })
 }
 
 /// [`Provider::open`] for someone who only `may` read certain items. What was
@@ -353,7 +380,13 @@ struct Located {
     canonical: PathBuf,
     /// [`FileInfo::real`], in the form of [`clean_rel`].
     real: Option<String>,
+    /// [`FileInfo::via`].
+    via: Vec<String>,
 }
+
+/// Linux follows as many symlinks for one path; more, and they lead in a
+/// circle.
+const LINKS: usize = 40;
 
 impl LocalProvider {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
@@ -395,11 +428,12 @@ impl LocalProvider {
             abs: self.root.clone(),
             canonical: self.real_root.clone(),
             real: None,
+            via: Vec::new(),
         };
         let mut linked = false;
         for name in clean.split('/').filter(|s| !s.is_empty()) {
             let entry = entry_named(&at.abs, name, seen)?;
-            linked |= self.enter(&mut at, &entry)?;
+            linked |= self.enter(&mut at, &entry, linked, seen)?;
         }
         if linked {
             at.real = Some(self.real_rel(&at.canonical, seen)?);
@@ -408,15 +442,22 @@ impl LocalProvider {
     }
 
     /// One step down, to the `entry` that the folder `at` lists. Was it a
-    /// symlink? `at.real` is left to the caller.
-    fn enter(&self, at: &mut Located, entry: &OsStr) -> Result<bool> {
+    /// symlink? `at.real` is left to the caller. `linked`: one led to `at`.
+    fn enter(&self, at: &mut Located, entry: &OsStr, linked: bool, seen: &Seen) -> Result<bool> {
         at.abs.push(entry);
         let link = std::fs::symlink_metadata(&at.abs)?.is_symlink();
         if link {
+            let place = at.canonical.join(entry);
             at.canonical = std::fs::canonicalize(&at.abs)?;
             if !at.canonical.starts_with(&self.real_root) {
                 return Err(Error::PathEscape);
             }
+            // The link is not where the path says if another led to it.
+            if linked {
+                self.passed(&place, &mut at.via, seen)?;
+            }
+            let mut left = LINKS;
+            self.links_in(&place, &mut at.via, &mut left, seen)?;
         } else {
             at.canonical.push(entry);
         }
@@ -424,6 +465,67 @@ impl LocalProvider {
             return Err(Error::NotFound);
         }
         Ok(link)
+    }
+
+    /// Notes the symlinks that the one at the canonical path `link` leads
+    /// through: those named in what it says, and in what they say. The disk
+    /// tells only where all of them end.
+    fn links_in(
+        &self,
+        link: &Path,
+        via: &mut Vec<String>,
+        left: &mut usize,
+        seen: &Seen,
+    ) -> Result<()> {
+        *left = left.checked_sub(1).ok_or(Error::NotFound)?;
+        // Without links up to here, so `..` is simply the folder above.
+        let mut at = link.parent().ok_or(Error::NotFound)?.to_path_buf();
+        for part in std::fs::read_link(link)?.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    at.pop();
+                }
+                Component::Normal(name) => {
+                    at.push(name);
+                    if std::fs::symlink_metadata(&at)?.is_symlink() {
+                        // Spelled as the disk does, where the link need not.
+                        let dir = at.parent().map(std::fs::canonicalize);
+                        let place = dir.ok_or(Error::NotFound)??.join(name);
+                        self.passed(&place, via, seen)?;
+                        self.links_in(&place, via, left, seen)?;
+                        at = std::fs::canonicalize(&place)?;
+                    }
+                }
+                Component::Prefix(_) => at.push(part),
+                // From the top.
+                Component::RootDir => {
+                    at.push(part);
+                    at = std::fs::canonicalize(&at)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes the symlink at the canonical path `place` for [`FileInfo::via`].
+    /// Outside the storage, no rule is about it.
+    fn passed(&self, place: &Path, via: &mut Vec<String>, seen: &Seen) -> Result<()> {
+        if is_private(place) {
+            return Err(Error::NotFound);
+        }
+        if !place.starts_with(&self.real_root) {
+            return Ok(());
+        }
+        let rel = self.real_rel(place, seen)?;
+        let rel = match std::fs::metadata(place)?.is_dir() {
+            true => normalize_dir(&rel),
+            false => rel,
+        };
+        if !via.contains(&rel) {
+            via.push(rel);
+        }
+        Ok(())
     }
 
     /// The canonical path `real` relative to the root. A link may spell the
@@ -642,7 +744,7 @@ impl LocalProvider {
             (meta, self.locate(rel, seen)? == at)
         };
         let rel = clean_rel(rel)?;
-        Ok(same.then(|| to_info(rel, at.real, &meta)))
+        Ok(same.then(|| to_info(rel, at.real, at.via, &meta)))
     }
 
     /// [`Provider::stat`] of the symlink `entry`, just listed in the folder
@@ -652,8 +754,9 @@ impl LocalProvider {
             abs: dir.abs.clone(),
             canonical: dir.canonical.clone(),
             real: None,
+            via: dir.via.clone(),
         };
-        self.enter(&mut at, entry)?;
+        self.enter(&mut at, entry, dir.real.is_some(), seen)?;
         at.real = Some(self.real_rel(&at.canonical, seen)?);
         self.look(rel, at, seen)?.ok_or(Error::NotFound)
     }
@@ -719,7 +822,7 @@ impl LocalProvider {
         if meta.is_dir() {
             return Err(Error::IsDir);
         }
-        Ok(Some((f, to_info(clean_rel(rel)?, at.real, &meta))))
+        Ok(Some((f, to_info(clean_rel(rel)?, at.real, at.via, &meta))))
     }
 }
 
@@ -781,7 +884,12 @@ fn lexical_clean(p: &Path) -> PathBuf {
 }
 
 /// `rel` and `real` in the form of [`clean_rel`].
-fn to_info(rel: String, real: Option<String>, meta: &std::fs::Metadata) -> FileInfo {
+fn to_info(
+    rel: String,
+    real: Option<String>,
+    via: Vec<String>,
+    meta: &std::fs::Metadata,
+) -> FileInfo {
     let is_dir = meta.is_dir();
     let shown = |p: String| {
         if is_dir {
@@ -793,6 +901,7 @@ fn to_info(rel: String, real: Option<String>, meta: &std::fs::Metadata) -> FileI
     FileInfo {
         path: shown(rel),
         real: real.map(shown),
+        via,
         is_dir,
         size: if is_dir { 0 } else { meta.len() as i64 },
         modified: time_of(meta.modified().ok()),
@@ -861,7 +970,12 @@ impl Provider for LocalProvider {
                     Err(_) => continue,
                 }
             } else {
-                to_info(child_rel, at.real.as_deref().map(below), &meta)
+                to_info(
+                    child_rel,
+                    at.real.as_deref().map(below),
+                    at.via.clone(),
+                    &meta,
+                )
             };
             out.push(info);
         }
@@ -909,6 +1023,11 @@ impl Provider for LocalProvider {
 
     fn local_path(&self, rel: &str) -> Result<Option<PathBuf>> {
         self.resolve(rel).map(Some)
+    }
+
+    fn real_path(&self, rel: &str) -> Result<Option<(PathBuf, bool)>> {
+        let at = self.locate(rel, &Seen::default())?;
+        Ok(Some((at.canonical, at.real.is_some())))
     }
 }
 
@@ -1190,11 +1309,45 @@ mod tests {
         assert_eq!(real("loop").as_deref(), Some(""));
         assert_eq!(real("loop/loop/top.txt").as_deref(), Some("top.txt"));
         assert_eq!(p.open("file").unwrap().1.real, real("file"));
-        for dir in ["", "a", "folder", "folder/b", "loop"] {
+        // And where the other links on the way are.
+        link("file", "again");
+        link("../again", "a/up");
+        symlink(p.root().join("folder/b"), p.root().join("whole")).unwrap();
+        let via = |rel: &str| p.stat(rel).unwrap().via;
+        for direct in ["a/b/f.txt", "folder", "folder/b", "loop"] {
+            assert_eq!(via(direct), [""; 0], "{direct}");
+        }
+        assert_eq!(via("file"), ["folder/"]);
+        assert_eq!(via("again"), ["file", "folder/"]);
+        assert_eq!(via("folder/up"), ["a/up", "again", "file", "folder/"]);
+        assert_eq!(via("whole/f.txt"), ["folder/"]);
+        assert_eq!(via("loop/loop/top.txt"), ["loop/"]);
+        assert_eq!(real("folder/up").as_deref(), Some("a/b/f.txt"));
+        assert_eq!(p.open("again").unwrap().1.via, via("again"));
+        for dir in ["", "a", "folder", "folder/b", "loop", "whole"] {
             for f in p.list_dir(dir).unwrap() {
                 assert_eq!(p.stat(&f.path).unwrap(), f);
             }
         }
+    }
+
+    /// A link may lead out of the storage and back: no rule is about what is
+    /// out there.
+    #[cfg(unix)]
+    #[test]
+    fn links_outside_are_not_places_in_the_storage() {
+        use std::os::unix::fs::symlink;
+        let (d, p) = tree();
+        symlink(p.root().join("a"), d.path().join("back")).unwrap();
+        symlink("../back/b", p.root().join("out")).unwrap();
+        let found = p.stat("out/f.txt").unwrap();
+        assert_eq!(found.real.as_deref(), Some("a/b/f.txt"));
+        assert_eq!(found.via, [""; 0]);
+        // Without an end, there is nothing.
+        symlink("round", p.root().join("round")).unwrap();
+        symlink("round/x", p.root().join("to-round")).unwrap();
+        assert!(p.stat("round").is_err());
+        assert!(p.stat("to-round").is_err());
     }
 
     #[test]

@@ -123,7 +123,17 @@ const PG_FIRST: (i64, &str, &str) = (
 /// The oldest PostgreSQL that is supported.
 const PG_OLDEST: i64 = 18;
 
-const READERS: usize = 4;
+/// The connections that read. Whoever has one keeps the others waiting.
+pub const READERS: usize = 4;
+
+/// How often SQLite asks whether a statement still has time, in steps of its
+/// own: many times a millisecond.
+const ASK_EVERY: i32 = 1000;
+
+/// Was this read given up because it took too long ([`Db::read_within`])?
+pub fn ran_out(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == sql::GIVEN_UP)
+}
 
 /// SQLite's extended code for a foreign key without the row it refers to.
 /// [`pg`] uses it as well.
@@ -137,7 +147,7 @@ pub fn is_dangling(e: &rusqlite::Error) -> bool {
 
 /// Applies the per-connection PRAGMAs (rule 3 in CLAUDE.md). `foreign_keys` in
 /// particular is per-connection and OFF by default.
-fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> {
+fn configure(conn: &mut rusqlite::Connection, writer: bool) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     if writer {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
@@ -148,7 +158,33 @@ fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> 
     // never pass such a condition as a value.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     conn.set_prepared_statement_cache_capacity(64);
+    // SQLite has no time limit for a statement; this ends one that is still
+    // running when the time for it is over.
+    conn.progress_handler(ASK_EVERY, Some(sql::out_of_time))?;
     Ok(())
+}
+
+/// Makes the SQLite file at `path`, unless it is there. Password hashes and
+/// (encrypted) secrets are nobody else's business, not for a moment: whoever
+/// has opened the file can go on reading it. So it is not left to SQLite,
+/// which gives -wal and -shm the same mode.
+#[cfg(unix)]
+fn make_private(path: &Path) -> std::io::Result<()> {
+    // Where SQLite would make it: a link leads there, and Linux follows 40.
+    let mut file = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&file) else {
+            break;
+        };
+        file.pop();
+        file.push(to);
+    }
+    // One that is there is not opened: closing it would take the locks from
+    // another connection of this process.
+    match crate::crypto::new_private_file(&file) {
+        Err(e) if !file.exists() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// The one connection that writes to the file at `path`, up to date.
@@ -156,12 +192,10 @@ fn open_file(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let fresh = !path.exists();
-    let c = rusqlite::Connection::open(path)?;
-    if fresh {
-        owner_only(path)?; // SQLite gives -wal and -shm the same mode
-    }
-    configure(&c, true)?;
+    #[cfg(unix)]
+    make_private(path)?;
+    let mut c = rusqlite::Connection::open(path)?;
+    configure(&mut c, true)?;
     let mut c = Connection(Backend::Lite(c));
     migrate(&mut c)?;
     Ok(c)
@@ -223,13 +257,13 @@ impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         let writer = open_file(path)?;
         let readers = (0..READERS).map(|_| {
-            let r = rusqlite::Connection::open_with_flags(
+            let mut r = rusqlite::Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_URI,
             )?;
-            configure(&r, false)?;
+            configure(&mut r, false)?;
             Ok(Connection(Backend::Lite(r)))
         });
         let readers = readers.collect::<Result<_>>()?;
@@ -334,6 +368,21 @@ impl Db {
         tokio::task::spawn_blocking(move || db.read_sync(f))
             .await
             .map_err(|e| Error::internal(format!("blocking task: {e}")))?
+    }
+
+    /// [`Db::read`] for what may take long, like a search: all that `f` reads
+    /// has `time` together, and then fails with an error that [`ran_out`]
+    /// knows. PostgreSQL also ends each statement by itself (`pg::READER`).
+    pub async fn read_within<T, F>(&self, time: std::time::Duration, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let limited = move |c: &Connection| {
+            let _limit = sql::Limit::new(time);
+            f(c)
+        };
+        self.read(limited).await
     }
 
     /// Runs `f` on the write connection off the async runtime.
@@ -556,11 +605,7 @@ pub fn export(conn: &Connection, target: &Path, step: impl Fn(transfer::Progress
     let write = || {
         // Before there is anything in it. SQLite gives those beside it the
         // same mode, and `VACUUM INTO` accepts a file that is empty.
-        let mut new = std::fs::OpenOptions::new();
-        new.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
-        new.open(&tmp)?;
+        crate::crypto::new_private_file(&tmp)?;
         match &conn.0 {
             Backend::Lite(c) => {
                 c.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
@@ -588,18 +633,6 @@ pub fn beside(path: &Path, end: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(end);
     p.into()
-}
-
-/// Password hashes and (encrypted) secrets are nobody else's business.
-fn owner_only(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 /// Builds `?,?,?` with `n` placeholders.
@@ -729,6 +762,43 @@ mod tests {
         .unwrap();
     }
 
+    /// Counts without end, until stopped.
+    const ENDLESS: &str = "WITH RECURSIVE n(i) AS
+            (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i + 1 FROM n)
+        SELECT count(*) FROM n";
+
+    #[tokio::test]
+    async fn a_read_with_a_limit_is_given_up_in_time() {
+        use std::time::{Duration, Instant};
+        let (_d, db) = file_db();
+        let start = Instant::now();
+        let count = |c: &Connection| Ok(c.query_row(ENDLESS, [], |r| r.get::<_, i64>(0))?);
+        let r = db.read_within(Duration::from_millis(200), count).await;
+        assert!(matches!(&r, Err(Error::Db(e)) if ran_out(e)), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        // So are many short statements, ...
+        let many = |c: &Connection| loop {
+            c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?;
+        };
+        let r: Result<()> = db.read_within(Duration::from_millis(200), many).await;
+        assert!(matches!(&r, Err(Error::Db(e)) if ran_out(e)), "{r:?}");
+        // ... but nothing else, on any of the connections or threads.
+        let long = "WITH RECURSIVE n(i) AS
+                (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+            SELECT count(*) FROM n";
+        for _ in 0..2 * READERS {
+            let all = |c: &Connection| Ok(c.query_row(long, [], |r| r.get::<_, i64>(0))?);
+            let n = tokio::task::spawn_blocking({
+                let db = db.clone();
+                move || db.read_sync(all)
+            });
+            assert_eq!(n.await.unwrap().unwrap(), 100_000);
+        }
+        let quick = |c: &Connection| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?);
+        let r = db.read_within(Duration::from_secs(60), quick).await;
+        assert_eq!(r.unwrap(), 1);
+    }
+
     #[test]
     fn nothing_is_written_once_replaced() {
         let (_d, db) = file_db();
@@ -833,6 +903,58 @@ mod tests {
         assert!(d.path().join("t.db-wal").exists());
         drop(db);
         assert!(!d.path().join("t.db-wal").exists());
+    }
+
+    /// Whoever opened the file in that moment could read on for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+        let d = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..40).map(|i| d.path().join(format!("{i}.db"))).collect();
+        let (at, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let modes = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                let mut modes = std::collections::BTreeSet::new();
+                while !done.load(Ordering::Relaxed) {
+                    let file = &files[at.load(Ordering::Relaxed)];
+                    modes.extend(file.metadata().map(|m| m.permissions().mode() & 0o777));
+                }
+                modes
+            });
+            for (i, file) in files.iter().enumerate() {
+                at.store(i, Ordering::Relaxed);
+                drop(open_file(file).unwrap());
+            }
+            done.store(true, Ordering::Relaxed);
+            watch.join().unwrap()
+        });
+        assert_eq!(Vec::from_iter(modes), [0o600]);
+    }
+
+    /// `DB_PATH` may be a link to another disk, where SQLite makes the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_behind_a_link_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("disk")).unwrap();
+        for (link, to) in [("a.db", "disk/a.db"), ("b.db", "a.db")] {
+            std::os::unix::fs::symlink(to, d.path().join(link)).unwrap();
+        }
+        let mode = |p: &str| {
+            let meta = d.path().join(p).symlink_metadata().unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        drop(open_file(&d.path().join("b.db")).unwrap());
+        assert_eq!(mode("disk/a.db"), 0o600);
+        // And one that is there is as it was, link or not.
+        let open = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(d.path().join("disk/a.db"), open).unwrap();
+        drop(open_file(&d.path().join("b.db")).unwrap());
+        drop(open_file(&d.path().join("disk/a.db")).unwrap());
+        assert_eq!(mode("disk/a.db"), 0o640);
     }
 
     #[cfg(unix)]

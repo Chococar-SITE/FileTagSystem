@@ -46,6 +46,8 @@ thread_local! {
     /// storage, nor an error out of what has worked: both clicks get the same
     /// answer.
     static SENDING: RefCell<HashMap<String, Promise>> = RefCell::default();
+    /// The renewal on its way, and its answer to come.
+    static RENEWING: RefCell<Option<Promise>> = const { RefCell::new(None) };
 }
 
 /// Registers what to do when the session is gone (show the login page).
@@ -116,15 +118,54 @@ fn is_sign_in(url: &str) -> bool {
     .contains(&url)
 }
 
+/// Does this answer to a refresh say that there is no session? A page at the
+/// http address of an https site has none: the browser keeps the cookies to
+/// https, and the server takes no changes from there, not even this one.
+fn no_session(e: &ApiError) -> bool {
+    e.status == 401 || (e.status == 403 && e.message == HTTPS_ONLY)
+}
+
 /// Renews the access token from the refresh cookie. `Ok(false)`: the session
 /// is over. Any other failure (rate limit, network) is an error and must not
-/// be mistaken for one. Safe to call in parallel, also from other tabs.
+/// be mistaken for one. Whoever calls while one is on its way gets its answer:
+/// the server lets a refresh be repeated (other tabs do), but only from the
+/// same address, and not all requests of a page need to leave by the same.
 pub async fn renew() -> ApiResult<bool> {
+    let answer = RENEWING.with(|r| {
+        let start = || {
+            future_to_promise(async {
+                let r = renew_once().await;
+                RENEWING.with(|r| r.borrow_mut().take());
+                r.map(JsValue::from).map_err(thrown)
+            })
+        };
+        r.borrow_mut().get_or_insert_with(start).clone()
+    });
+    let renewed = JsFuture::from(answer).await.map_err(caught)?;
+    Ok(renewed.is_truthy())
+}
+
+async fn renew_once() -> ApiResult<bool> {
     let r = send_once(M::Post, "/api/auth/refresh", None).await?;
-    if r.status() == 401 {
-        return Ok(false);
+    match check(r).await {
+        Ok(_) => Ok(true),
+        Err(e) if no_session(&e) => Ok(false),
+        Err(e) => Err(e),
     }
-    check(r).await.map(|_| true)
+}
+
+/// An error as what a promise is rejected with (a promise carries JavaScript
+/// values), and back.
+fn thrown(e: ApiError) -> JsValue {
+    Array::of2(&e.status.into(), &e.message.into()).into()
+}
+
+fn caught(e: JsValue) -> ApiError {
+    let e: Array = e.unchecked_into();
+    ApiError {
+        status: e.get(0).as_f64().unwrap_or_default() as u16,
+        message: e.get(1).as_string().unwrap_or_default(),
+    }
 }
 
 /// Returns the text of the answer.
@@ -140,9 +181,7 @@ async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
             future_to_promise(async move {
                 let r = request(m, &url, body).await;
                 SENDING.with(|s| s.borrow_mut().remove(&key));
-                // A promise carries JavaScript values.
-                r.map(JsValue::from)
-                    .map_err(|e| Array::of2(&e.status.into(), &e.message.into()).into())
+                r.map(JsValue::from).map_err(thrown)
             })
         };
         sending.entry(key.clone()).or_insert_with(start).clone()
@@ -150,13 +189,7 @@ async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
     JsFuture::from(answer)
         .await
         .map(|text| text.as_string().unwrap_or_default())
-        .map_err(|e| {
-            let e: Array = e.unchecked_into();
-            ApiError {
-                status: e.get(0).as_f64().unwrap_or_default() as u16,
-                message: e.get(1).as_string().unwrap_or_default(),
-            }
-        })
+        .map_err(caught)
 }
 
 async fn request(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
@@ -876,4 +909,32 @@ pub async fn facets(q: &SearchQuery) -> ApiResult<Facets> {
         None,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the app asks before it shows anything: "no session" leads to the
+    /// login page, any other failure to "cannot reach the server".
+    #[test]
+    fn answers_that_mean_no_session() {
+        let answer = |status, message: &str| ApiError {
+            status,
+            message: message.into(),
+        };
+        assert!(no_session(&answer(401, "unauthorized")));
+        // The page was opened with http://, where the cookies are not sent.
+        assert!(no_session(&answer(403, HTTPS_ONLY)));
+        for other in [
+            answer(403, "cross-origin request refused"),
+            answer(403, "forbidden"),
+            answer(429, "rate limit exceeded"),
+            answer(500, HTTPS_ONLY),
+            answer(503, MOVING),
+            answer(0, "offline"),
+        ] {
+            assert!(!no_session(&other), "{other}");
+        }
+    }
 }
