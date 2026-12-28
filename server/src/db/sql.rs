@@ -11,7 +11,39 @@
 use super::pg;
 use rusqlite::types::{FromSql, Value, ValueRef};
 use rusqlite::Result;
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+thread_local! {
+    /// When what this thread reads must be done, if it has a limit.
+    static UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The time that the statements of this thread have from now, all together,
+/// until it is dropped (see `Db::read_within`).
+pub(super) struct Limit(Option<Instant>);
+
+impl Limit {
+    pub fn new(time: Duration) -> Self {
+        Limit(UNTIL.replace(Some(Instant::now() + time)))
+    }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        UNTIL.set(self.0);
+    }
+}
+
+/// Is that time over? SQLite asks while it runs a statement (`configure`).
+pub(super) fn out_of_time() -> bool {
+    UNTIL.get().is_some_and(|until| Instant::now() >= until)
+}
+
+/// What SQLite says of a statement it gave up, and PostgreSQL of one that took
+/// longer than it may there.
+pub(super) const GIVEN_UP: rusqlite::ErrorCode = rusqlite::ErrorCode::OperationInterrupted;
 
 /// A connection to the database, whichever it is.
 pub struct Connection(pub(super) Backend);
@@ -184,6 +216,11 @@ enum Prepared<'c> {
 
 impl Statement<'_> {
     pub fn query(&mut self, params: impl Params) -> Result<Rows<'_>> {
+        // Many short statements take long as well.
+        if out_of_time() {
+            let given_up = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT);
+            return Err(rusqlite::Error::SqliteFailure(given_up, None));
+        }
         let values = params.values();
         Ok(match &mut self.0 {
             Prepared::Lite(st) => Rows::Lite(st.query(lite(&values))?),

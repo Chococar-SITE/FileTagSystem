@@ -1373,3 +1373,62 @@ async fn deleted_while_somebody_refers_to_it() {
             .unwrap();
     }
 }
+
+/// A search looks at every name, whoever asks. Those of one user do not take
+/// all the connections that read: the others, and what else that user asks,
+/// are answered meanwhile.
+#[tokio::test]
+async fn searches_leave_the_database_to_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob = json!({"username": "bob", "password": "password-1"});
+    assert_eq!(a.post("/api/users", bob).await.status, StatusCode::CREATED);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    // Long names, with every word in each of them: all are compared, to the end.
+    let rest = format!("{} abcdefghijklmnopqrstuvwxyz.txt", "-".repeat(200));
+    env.db
+        .write_tx_sync(|c| {
+            c.execute_many(
+                &format!("INSERT INTO files(storage_id,path,is_dir) VALUES ({sid},?,FALSE)"),
+                (0..200_000).map(|i| [format!("GameA/{i} {rest}")]),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let words: Vec<String> = ('a'..='y')
+        .map(|c| format!("{c}{}", (c as u8 + 1) as char))
+        .collect();
+    let url = format!("/api/search?name={}", filetag_shared::enc(&words.join(" ")));
+    let done = Arc::new(AtomicUsize::new(0));
+    let searches: Vec<_> = (0..5)
+        .map(|_| {
+            let (url, done) = (url.clone(), done.clone());
+            let mut bob = Client {
+                app: bob.app.clone(),
+                cookies: bob.cookies.clone(),
+            };
+            tokio::spawn(async move {
+                let r = bob.get(&url).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                r.status
+            })
+        })
+        .collect();
+    // By now they are all waiting for the database, or for their turn.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for who in [&mut a, &mut bob] {
+        let r = who.get("/api/auth/me").await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(done.load(Ordering::SeqCst), 0, "before any search ended");
+    }
+    // The rest had to wait for a turn: too long, if this machine is slow.
+    for search in searches {
+        let status = search.await.unwrap();
+        let waited = status == StatusCode::TOO_MANY_REQUESTS;
+        assert!(status == StatusCode::OK || waited, "{status}");
+    }
+}

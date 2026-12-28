@@ -123,7 +123,17 @@ const PG_FIRST: (i64, &str, &str) = (
 /// The oldest PostgreSQL that is supported.
 const PG_OLDEST: i64 = 18;
 
-const READERS: usize = 4;
+/// The connections that read. Whoever has one keeps the others waiting.
+pub const READERS: usize = 4;
+
+/// How often SQLite asks whether a statement still has time, in steps of its
+/// own: many times a millisecond.
+const ASK_EVERY: i32 = 1000;
+
+/// Was this read given up because it took too long ([`Db::read_within`])?
+pub fn ran_out(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == sql::GIVEN_UP)
+}
 
 /// SQLite's extended code for a foreign key without the row it refers to.
 /// [`pg`] uses it as well.
@@ -137,7 +147,7 @@ pub fn is_dangling(e: &rusqlite::Error) -> bool {
 
 /// Applies the per-connection PRAGMAs (rule 3 in CLAUDE.md). `foreign_keys` in
 /// particular is per-connection and OFF by default.
-fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> {
+fn configure(conn: &mut rusqlite::Connection, writer: bool) -> rusqlite::Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     if writer {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
@@ -148,6 +158,9 @@ fn configure(conn: &rusqlite::Connection, writer: bool) -> rusqlite::Result<()> 
     // never pass such a condition as a value.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     conn.set_prepared_statement_cache_capacity(64);
+    // SQLite has no time limit for a statement; this ends one that is still
+    // running when the time for it is over.
+    conn.progress_handler(ASK_EVERY, Some(sql::out_of_time))?;
     Ok(())
 }
 
@@ -157,11 +170,11 @@ fn open_file(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(dir)?;
     }
     let fresh = !path.exists();
-    let c = rusqlite::Connection::open(path)?;
+    let mut c = rusqlite::Connection::open(path)?;
     if fresh {
         owner_only(path)?; // SQLite gives -wal and -shm the same mode
     }
-    configure(&c, true)?;
+    configure(&mut c, true)?;
     let mut c = Connection(Backend::Lite(c));
     migrate(&mut c)?;
     Ok(c)
@@ -223,13 +236,13 @@ impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         let writer = open_file(path)?;
         let readers = (0..READERS).map(|_| {
-            let r = rusqlite::Connection::open_with_flags(
+            let mut r = rusqlite::Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_URI,
             )?;
-            configure(&r, false)?;
+            configure(&mut r, false)?;
             Ok(Connection(Backend::Lite(r)))
         });
         let readers = readers.collect::<Result<_>>()?;
@@ -334,6 +347,21 @@ impl Db {
         tokio::task::spawn_blocking(move || db.read_sync(f))
             .await
             .map_err(|e| Error::internal(format!("blocking task: {e}")))?
+    }
+
+    /// [`Db::read`] for what may take long, like a search: all that `f` reads
+    /// has `time` together, and then fails with an error that [`ran_out`]
+    /// knows. PostgreSQL also ends each statement by itself (`pg::READER`).
+    pub async fn read_within<T, F>(&self, time: std::time::Duration, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let limited = move |c: &Connection| {
+            let _limit = sql::Limit::new(time);
+            f(c)
+        };
+        self.read(limited).await
     }
 
     /// Runs `f` on the write connection off the async runtime.
@@ -727,6 +755,43 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Counts without end, until stopped.
+    const ENDLESS: &str = "WITH RECURSIVE n(i) AS
+            (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i + 1 FROM n)
+        SELECT count(*) FROM n";
+
+    #[tokio::test]
+    async fn a_read_with_a_limit_is_given_up_in_time() {
+        use std::time::{Duration, Instant};
+        let (_d, db) = file_db();
+        let start = Instant::now();
+        let count = |c: &Connection| Ok(c.query_row(ENDLESS, [], |r| r.get::<_, i64>(0))?);
+        let r = db.read_within(Duration::from_millis(200), count).await;
+        assert!(matches!(&r, Err(Error::Db(e)) if ran_out(e)), "{r:?}");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        // So are many short statements, ...
+        let many = |c: &Connection| loop {
+            c.query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?;
+        };
+        let r: Result<()> = db.read_within(Duration::from_millis(200), many).await;
+        assert!(matches!(&r, Err(Error::Db(e)) if ran_out(e)), "{r:?}");
+        // ... but nothing else, on any of the connections or threads.
+        let long = "WITH RECURSIVE n(i) AS
+                (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+            SELECT count(*) FROM n";
+        for _ in 0..2 * READERS {
+            let all = |c: &Connection| Ok(c.query_row(long, [], |r| r.get::<_, i64>(0))?);
+            let n = tokio::task::spawn_blocking({
+                let db = db.clone();
+                move || db.read_sync(all)
+            });
+            assert_eq!(n.await.unwrap().unwrap(), 100_000);
+        }
+        let quick = |c: &Connection| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?);
+        let r = db.read_within(Duration::from_secs(60), quick).await;
+        assert_eq!(r.unwrap(), 1);
     }
 
     #[test]

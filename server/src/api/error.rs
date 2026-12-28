@@ -56,11 +56,30 @@ impl IntoResponse for ApiError {
                 tracing::info!("gone meanwhile: {e}");
                 error_response(S::NOT_FOUND, "not found")
             }
+            // A search that was given up (`Db::read_within`), or whatever
+            // else PostgreSQL would not go on with.
+            Error::Db(e) if crate::db::ran_out(&e) => {
+                tracing::warn!("reading took too long: {e}");
+                error_response(S::SERVICE_UNAVAILABLE, "this took too long")
+            }
             e @ (Error::Db(_) | Error::Io(_) | Error::Internal(_)) => {
                 // Real cause stays in the server log (§7.2).
                 tracing::error!("internal error: {e}");
                 error_response(S::INTERNAL_SERVER_ERROR, "internal error")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_that_was_given_up_is_no_internal_error() {
+        let given_up = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT);
+        let e = rusqlite::Error::SqliteFailure(given_up, None);
+        let r = ApiError(Error::Db(e)).into_response();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

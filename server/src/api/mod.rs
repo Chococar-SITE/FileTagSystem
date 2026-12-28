@@ -67,6 +67,8 @@ pub struct AppState {
     bundles: bundle::Bundles,
     /// Going through everything known for a tagging rule: one at a time.
     rule_slot: Arc<tokio::sync::Semaphore>,
+    /// Searches and their counts, which have turns.
+    searches: tags::Searches,
     /// See [`AppState::transcoder`].
     transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
@@ -131,6 +133,7 @@ impl AppState {
             disks: Arc::new(Disks::new(crate::disk::PATIENCE)),
             bundles: Default::default(),
             rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            searches: Default::default(),
             transcoder: Arc::default(),
         })
     }
