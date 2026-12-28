@@ -183,10 +183,11 @@ impl AppState {
         Ok(self.db.read(move |c| p.rules(c, sid)).await?)
     }
 
-    /// Looks up a caller-supplied path, requiring `action` on it. The rights
-    /// are checked before the disk is touched, so that someone who may not see
-    /// a folder cannot probe which names exist in it — and again on the item
-    /// found (see [`crate::perm::Resolver::check_item`]).
+    /// Looks up a caller-supplied path, requiring `action` on it, and `read`
+    /// too (see [`crate::perm::Resolver::check_named`]). The rights are checked
+    /// before the disk is touched, so that someone who may not see a folder
+    /// cannot probe which names exist in it — and again on the item found (see
+    /// [`crate::perm::Resolver::check_item`]).
     pub async fn stat_for(
         &self,
         p: &Principal,
@@ -197,11 +198,11 @@ impl AppState {
         let path = crate::storage::clean_rel(raw)?;
         let rules = self.resolver(p, sid).await?;
         let as_dir = filetag_shared::paths::normalize_dir(&path);
-        if !rules.check(&path, action) && !rules.check(&as_dir, action) {
+        if !rules.check_named(&path, action) && !rules.check_named(&as_dir, action) {
             return Err(Error::forbidden().into());
         }
         self.files(sid, move |prov| {
-            stat_permitted(prov, &path, |fi| rules.check_item(fi, action))
+            stat_permitted(prov, &path, |fi| rules.check_named_item(fi, action))
         })
         .await
     }

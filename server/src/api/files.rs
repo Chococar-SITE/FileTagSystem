@@ -76,7 +76,8 @@ pub async fn list(
             let paths: Vec<&str> = readable.map(|(e, _)| e.path.as_str()).collect();
             let mut chips = tags::effective_chips_batch(c, sid, &paths)?.into_iter();
             for (e, may) in entries.iter_mut().zip(rights) {
-                e.can_tag = may.write_meta;
+                // Tagging takes `read` too (see `Resolver::check_named`).
+                e.can_tag = may.read && may.write_meta;
                 if may.read {
                     e.tags = chips.next().unwrap_or_default();
                 } else {
@@ -266,7 +267,7 @@ pub async fn batch(
     let mut infos = Vec::with_capacity(req.targets.len());
     for (sid, paths) in by_storage {
         let rules = state.resolver(&p, sid).await?;
-        let may = |path: &str| rules.check(path, Action::WriteMeta);
+        let may = |path: &str| rules.check_named(path, Action::WriteMeta);
         if !paths.iter().all(|p| may(p) || may(&normalize_dir(p))) {
             return Err(Error::forbidden().into());
         }
@@ -275,7 +276,7 @@ pub async fn batch(
                 paths
                     .iter()
                     .map(|p| {
-                        let may = |fi: &_| rules.check_item(fi, Action::WriteMeta);
+                        let may = |fi: &_| rules.check_named_item(fi, Action::WriteMeta);
                         stat_permitted(prov, p, may).map_err(|e| match e {
                             Error::NotFound => Error::invalid("path not found"),
                             e => e,

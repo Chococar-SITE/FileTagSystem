@@ -1257,6 +1257,98 @@ async fn what_is_off_limits_is_not_relinked_into_view() {
     assert_eq!(a.post(&forget, unused).await.json()["count"], 1);
 }
 
+/// A right to tag, manage or administer a folder does not tell what is in it:
+/// without `read`, a name that is there gets the same answer as one that is not.
+#[tokio::test]
+async fn names_are_not_probed_without_read() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Plain/sub")).unwrap();
+    std::fs::write(root.join("Plain/there.txt"), b"x").unwrap();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let carol_id = new_user(&mut a, "carol").await;
+    let all = json!({"read": true, "write_meta": true, "write_file": true,
+        "transcode": true, "manage": true, "admin": true});
+    let rule = |who: i64, path: Option<&str>, set: serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": who, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(bob_id, None, all, false),
+        rule(bob_id, Some("Plain/"), json!({"read": true}), true),
+        rule(carol_id, None, json!({"manage": true}), false),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tags = format!("/api/storages/{sid}/tags");
+    let tag = |path: &str| json!({"path": path, "field_type_id": ft, "field_value_id": v});
+    let known = a.post(&tags, tag("GameB/")).await.json()["file_id"].clone();
+    let scan = format!("/api/storages/{sid}/scan");
+    let cover = format!("/api/storages/{sid}/cover");
+    let relink = format!("/api/files/{known}/relink");
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let mut answers = Vec::new();
+    for path in ["Plain/there.txt", "Plain/sub", "Plain/nothing"] {
+        // A value that does not exist: nothing is to change.
+        let nothing = json!({"path": path, "field_type_id": ft, "field_value_id": 999_999});
+        let batch = json!({"targets": [{"storage_id": sid, "path": path}],
+            "apply": [{"field_type_id": ft, "field_value_id": 999_999}]});
+        let grant = rule(carol_id, Some(path), json!({"write_file": true}), true);
+        for (what, r) in [
+            ("tag", bob.post(&tags, nothing).await),
+            ("batch", bob.post("/api/tags/batch", batch).await),
+            ("scan", bob.post(&scan, json!({ "path": path })).await),
+            ("cover", bob.put(&cover, json!({ "folder": path })).await),
+            ("relink", bob.post(&relink, json!({ "path": path })).await),
+            ("grant", bob.post("/api/permissions", grant).await),
+        ] {
+            answers.push((what, path, r.status.as_u16(), r.json()["error"].clone()));
+        }
+    }
+    for answer in &answers {
+        let (what, path, ..) = *answer;
+        assert_eq!(
+            *answer,
+            (what, path, 403, json!("forbidden")),
+            "{answers:?}"
+        );
+    }
+
+    // What he may read, he is still told about.
+    let r = bob.post(&tags, tag("GameA/nothing.txt")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = bob.post(&scan, json!({"path": "GameA/readme.txt"})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // The storage itself is no secret to whoever manages it: all of it can be
+    // scanned without `read`, but no folder picked out of it.
+    let mut carol = Client::new(&env);
+    carol.login("carol", "password-1").await;
+    for path in ["GameA", "GameA/nothing"] {
+        let r = carol.post(&scan, json!({ "path": path })).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let r = carol.post(&scan, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    while env.state.jobs.is_running(sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// A symlink in the library leads nowhere the rules do not.
 #[cfg(unix)]
 #[tokio::test]
@@ -1482,8 +1574,17 @@ async fn a_link_hands_out_nothing_refused_where_it_leads() {
         assert_eq!(c.delete(&url).await.status, StatusCode::NO_CONTENT);
     }
 
-    // The same for a deny: anybody may set it, but not lift it.
+    // The same for a deny: anybody may set it, but not lift it. By its number:
+    // asking by name would tell her what is in a folder she may not read.
+    let deny_by_id = |name: &str, path: &str, set: &str| {
+        let mut r = by_id(name, path, set);
+        r["is_deny"] = true.into();
+        r
+    };
     let r = rule("dave", "Public/link/", "read", true);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = deny_by_id("dave", "Public/link/", "read");
     let r = erin.post("/api/permissions", r).await;
     assert_eq!(r.status, StatusCode::CREATED);
     let deny = format!("/api/permissions/{}", r.json()["id"]);
@@ -1497,19 +1598,25 @@ async fn a_link_hands_out_nothing_refused_where_it_leads() {
     assert_eq!(a.delete(&deny).await.status, StatusCode::NO_CONTENT);
 
     // Nor may gina, who administers only something in what she moves.
-    let r = a.post("/api/permissions", rule("gina", "", "manage", false));
-    assert_eq!(r.await.status, StatusCode::CREATED);
+    for set in ["read", "manage"] {
+        let r = a.post("/api/permissions", rule("gina", "", set, false));
+        assert_eq!(r.await.status, StatusCode::CREATED);
+    }
     for r in [
         by_id("gina", "Public/part/s.txt", "admin"),
         by_id("gina", "Public/new/s.txt", "admin"),
-        rule("gina", "Top/Secret/", "read", true),
-        rule("dave", "Public/part/s.txt", "read", true),
+        // By their numbers as well: he is refused `read` there himself.
+        deny_by_id("gina", "Top/Secret/", "read"),
+        deny_by_id("dave", "Public/part/s.txt", "read"),
     ] {
         let r = a.post("/api/permissions", r).await;
         assert_eq!(r.status, StatusCode::CREATED);
     }
     let (url, body) = relink("Public/part/", "Public/new");
-    assert_eq!(gina.post(&url, body).await.status, StatusCode::FORBIDDEN);
+    let r = gina.post(&url, body).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let why = r.json()["error"].clone();
+    assert!(why.as_str().unwrap().contains("permission rules"), "{why}");
 
     // Nor does a grant get there by being moved, itself or with what is above.
     let r = rule("dave", "Public/old/Secret/", "read", false);

@@ -618,6 +618,20 @@ async fn entries_say_what_can_be_tagged() {
         let e = entries.iter().find(|e| e["path"] == entry).unwrap();
         assert_eq!(e["can_tag"], !entry.ends_with(".png"), "{entry}");
     }
+    // A folder that is only on the way to one he may read is not his to tag.
+    w.rule(Some("GameA/"), true).await;
+    w.rule(Some("GameA/art/"), false).await;
+    let url = format!("/api/files?storage_id={}&path=", w.sid);
+    let l = w.bob.get(&url).await.json();
+    let entries = l["entries"].as_array().unwrap();
+    let e = entries.iter().find(|e| e["path"] == "GameA/").unwrap();
+    assert_eq!(e["can_tag"], false);
+    let tag = json!({"path": "GameA/", "field_type_id": 1, "field_value_id": 1});
+    let r = w
+        .bob
+        .post(&format!("/api/storages/{}/tags", w.sid), tag)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
 /// The same for a chosen cover that is a link into a folder that is off limits.

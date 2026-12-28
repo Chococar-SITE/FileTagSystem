@@ -1077,6 +1077,8 @@ System（全域）
 | `manage` | 管理該層級設定（觸發掃描、處理遺失項目;系統層:新增來源、管理欄位與標籤值）|
 | `admin` | 包含以上全部 + 指派權限給其他使用者 |
 
+指名資料夾或檔案來做 `read` 以外的動作時,另需該處的 `read`(儲存空間的根目錄除外,§6.4)。
+
 #### 6.3.4 解析演算法（明確、逐 action 判定）
 
 > 對「主體 P 在資源 R 上是否擁有動作 A」:
@@ -1120,7 +1122,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 同樣的規則適用於儲存空間清單、搜尋(可跨全部儲存空間,逐筆驗 `read`;看不到的跳過,往後找到湊滿一頁)、分面計數與遺失清單。分類的使用次數不逐筆過濾,改為只提供給具系統層 `manage` 者。掃描狀態較嚴格:對被掃描的資料夾(整個儲存空間則為根目錄)有 `read` 或 `manage` 才看得到細節,否則只回傳 `state` 與 `phase`,不含路徑、數量、時間與錯誤訊息;只是通往可讀項目的資料夾不算。
 
-列表另附 `can`(呼叫者在該資料夾的有效權限),每個項目另附 `can_tag`(呼叫者能否為該項目編輯標籤;依項目自己的規則判定,可能與所在資料夾不同),介面只提供做得到的操作。
+列表另附 `can`(呼叫者在該資料夾的有效權限),每個項目另附 `can_tag`(呼叫者能否為該項目編輯標籤,需 `read` 與 `write_meta`;依項目自己的規則判定,可能與所在資料夾不同),介面只提供做得到的操作。
 
 ### 6.4 驗證與授權強化
 
@@ -1137,6 +1139,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 - **Refresh token 輪替**:§6.2 已存 hash 且可撤銷,再加「每次使用即輪替 + 重放偵測」——偵測到舊 refresh 被重放即視為外洩,撤銷整個 token family。**例外**:輪替後 20 秒內重複使用同一個 token(同頁並行請求、第二個分頁、回應遺失)會得到**同一個**後繼 token(以伺服器金鑰 HMAC 推導,僅在後繼 token 尚未被使用或撤銷時),不會產生第二條鏈,因此仍抓得到竊用;登出後立即失效。前端在 access token 壽命過三分之二時主動換新,任何 API 收到 401 也會先換新再重試。
 - **前端核對登入狀態**:登入成功(含第二步、Passkey 與首次設定)後,前端先讀一次 `/api/auth/me` 才進入畫面;得到 401 表示瀏覽器沒有收下 cookie(以 `http://` 開啟,但 cookie 帶 `Secure`,或瀏覽器存有同主機的 `Secure` cookie),留在表單上說明原因,其他錯誤不算。各分頁共用 cookie,因此分頁重新顯示時與主動換新 token 後也會再讀一次,使用者已不同就重新載入頁面。結果和原來一樣時畫面不動,輸入到一半的內容會留著。
 - **伺服器自己的檔案**:資料庫(含 `-wal`、備份)、縮圖快取與金鑰檔,以及直接放在 `DATA_DIR` 裡的所有檔案(先前的資料庫、匯出檔等,不論名稱;其中的其他資料夾不在此限)即使落在某個儲存空間的根目錄之下,也不會被列出、讀取或掃描(`storage::is_private`)。查詢路徑前先檢查權限,沒有權限的人無法從 404 / 403 的差別探測檔名。
+- **不靠 `read` 以外的權限探測檔名**:指名儲存空間裡的資料夾或檔案來做事(貼標、批次貼標、封面、掃描單一資料夾、`relink`、依路徑授予權限、轉檔)時,除了該動作之外另需該處的 `read`(`Resolver::check_named`,`state.stat_for` 內建)。被拒絕 `read`、仍有 `write_meta` / `manage` / `admin` 的人(系統管理員也一樣),不論那個名稱存不存在都得到 403;那裡的權限規則仍可用 `resource_id` 指定,或依規則的 id 撤銷。儲存空間的根目錄例外(它一定存在):只有 `manage` 的人仍可掃描整個儲存空間,並依 §6.3.6 看掃描狀態;自動貼標籤規則則連根目錄也要 `read`(試算會列出名稱,§5.13)。
 - **授權提權防護**:見 §6.3.1——授予權限本身需 `admin` 且不可超授;撤銷「拒絕」規則等同授予,非系統管理員不能解除限制自己的拒絕規則。更改儲存空間的根目錄決定伺服器磁碟的哪個部分對外開放,因此與新增儲存空間一樣需要**系統層** `manage`;`root_path` 只回傳給有該儲存空間 `manage` 的人。
 - **重要操作要剛證明過 Passkey**(`Principal::require_fresh`):沒有登出的瀏覽器或被偷走的 cookie,不應足以更改權限、使用者或儲存空間。系統管理員只能用 Passkey 登入時(§6.5),若上次證明(`user_sessions.passkey_at`:以 Passkey 登入、建立 Passkey 或確認)不在最近 5 分鐘內,下列操作回 403 `confirm with your passkey`(`filetag_shared::CONFIRM`),什麼都不做;網頁詢問一次後重送同一個請求。以伺服器的時鐘為準,時間在未來(時鐘被調回)不算;期限不因操作而延長,換新 token 與變更密碼都保留原來的時間。
 
@@ -1583,7 +1586,7 @@ POST   /api/tag-rules/:id/apply           套用到現有項目 → {count}
 POST   /api/storages                      新增(需系統層 `manage`);`type` 為 `local`(預設)時 root_path 必須是伺服器上既有的絕對路徑資料夾,為 `smb` 時改帶 smb {host, port, share, folder?, username, domain?} 與 password,連得上才會新增;可帶 scan 設定
 PUT    /api/storages/:id                  部分更新 name / root_path(限 local)/ smb、password(限 smb)/ scan;需該儲存空間的 `manage`;更改 root_path 或 smb 設定另需系統層 `manage`(§6.4),掃描進行中時回 409;host、port、username、domain 有變就必須附 password。類型不能改。smb 只出現在列表,且只給系統層級的 manage;password 一律不傳回
 DELETE /api/storages/:id?dry_run=1        刪除影響數 {files, tagged, permissions}(不刪)
-POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage)
+POST   /api/storages/:id/scan             {path?}:整個儲存空間或單一資料夾(需該路徑的 manage;單一資料夾另需 read,§6.4)
 GET    /api/storages/:id/missing          {total, can_manage, items:[{file, tags, permissions, only_below, candidate}]},依序為本身帶有權限規則、本身或其下帶有標籤 / 封面 / 權限、其餘
 POST   /api/storages/:id/missing/forget   {ids?, all_unused?, below?, dry_run?}:清除遺失紀錄(標籤一併刪除);`all_unused` 不會刪除底下仍帶有資料的資料夾;`below` 連同 `ids` 中資料夾底下的遺失紀錄;`dry_run` 只回傳會清除幾筆
 POST   /api/files/:id/relink              {path}:把標籤、封面、權限接到新位置;資料夾連同底下紀錄一起搬,回應前先到磁碟確認它們在不在(不等掃描),之後自動重掃(新位置經由符號連結到達,或已有掃描在進行時除外,§3.4)

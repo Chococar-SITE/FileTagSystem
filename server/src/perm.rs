@@ -293,6 +293,19 @@ impl Resolver {
         self.check(&fi.path, action) && !fi.real.as_deref().is_some_and(refused)
     }
 
+    /// [`check`](Self::check) for a path that the subject names. Anywhere but
+    /// at the storage's root, which is always there, every action takes `read`
+    /// as well: whether there is something at a path is not to be learned
+    /// without it.
+    pub fn check_named(&self, target: &str, action: Action) -> bool {
+        self.check(target, action) && (target.is_empty() || self.check(target, Action::Read))
+    }
+
+    /// [`check_named`](Self::check_named) for an item on disk.
+    pub fn check_named_item(&self, fi: &FileInfo, action: Action) -> bool {
+        self.check_item(fi, action) && (fi.path.is_empty() || self.check_item(fi, Action::Read))
+    }
+
     /// [`can_see`](Self::can_see) for an item on disk.
     pub fn can_see_item(&self, fi: &FileInfo) -> bool {
         let hidden = |real: &str| {
@@ -713,6 +726,25 @@ mod tests {
         assert!(check(rows.iter(), Action::Read));
         let rows = [g(ResourceType::System, "", READ)];
         assert!(!check(rows.iter(), Action::Admin));
+    }
+
+    #[test]
+    fn a_named_path_takes_read_but_for_the_root() {
+        let manage = PermSet {
+            manage: true,
+            ..Default::default()
+        };
+        let rules = Resolver {
+            rows: vec![
+                g(ResourceType::Storage, "", manage),
+                g(ResourceType::File, "a/", READ),
+            ],
+        };
+        assert!(rules.check("b/", Action::Manage));
+        assert!(!rules.check_named("b/", Action::Manage));
+        assert!(rules.check_named("a/x", Action::Manage));
+        assert!(rules.check_named("", Action::Manage));
+        assert!(!rules.check_named("", Action::WriteMeta));
     }
 
     fn seed(c: &Connection) {
