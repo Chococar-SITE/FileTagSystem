@@ -501,8 +501,10 @@ fn expired_access_token_does_not_sign_out() {
     assert_eq!(ui.count("input[autocomplete=current-password]"), 0);
 }
 
-/// The right password, but the browser refuses the cookies: the form says so
-/// instead of coming back empty. A network error is no reason to.
+/// An https site opened with http://, where the browser keeps no cookies and
+/// the server signs nobody in: the login page still comes, and says so instead
+/// of coming back empty. Not at the browser's own machine, where a network
+/// error is no reason to say so either.
 #[test]
 fn cookies_refused_over_http() {
     let Some(server) = start_server_with(&[("COOKIE_SECURE", "true")]) else {

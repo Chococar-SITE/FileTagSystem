@@ -1156,10 +1156,27 @@ async fn an_http_page_cannot_change_an_https_site() {
     let env = setup_with(|c| c.cookie_secure = true);
     let r = change(&env, &[host, http]).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    assert_eq!(r.json()["error"], "open this site with https://");
+    assert_eq!(r.json()["error"], filetag_shared::HTTPS_ONLY);
     let r = change(&env, &[host, ("origin", "HTTP://files.example")]).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(change(&env, &[host, https]).await.status, StatusCode::OK);
+    // The web UI asks for a new access token before it shows the login page.
+    // Also that is a change, and refused in the words the page knows: to it
+    // they mean "no session here", not "no server".
+    let refresh = "/api/auth/refresh";
+    let mut page = Client::new(&env);
+    let r = page.req(Method::POST, refresh, None, &[host, http]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], filetag_shared::HTTPS_ONLY);
+    // A session there is, is neither renewed nor ended by it.
+    let mut c = admin(&env).await;
+    let before = c.cookies.clone();
+    let r = c.req(Method::POST, refresh, None, &[host, http]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(c.cookies, before);
+    let r = c.req(Method::POST, refresh, None, &[host, https]).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_ne!(c.cookies["ft_refresh"], before["ft_refresh"]);
     // Nobody else can answer at an address of the browser's own machine,
     // which sends `Secure` cookies there too.
     for local in [

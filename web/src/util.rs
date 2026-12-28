@@ -266,7 +266,7 @@ pub fn zh_error(msg: &str) -> String {
         "name too long" | "value too long" | "alias too long" => "名稱太長（最多 200 字）",
         "no scan running" => "目前沒有掃描在進行",
         "only folders can be scanned" => "只能掃描資料夾",
-        "open this site with https://" => {
+        filetag_shared::HTTPS_ONLY => {
             "這個網站只能用 https:// 的網址開啟，請把網址開頭的 http:// 改成 https://"
         }
         "parent is in a different field type" => "上層分類屬於別的欄位",
@@ -524,7 +524,7 @@ mod tests {
         );
         assert_eq!(zh_error("something new"), "something new");
         // The login page is where this one is seen.
-        assert!(zh_error("open this site with https://").contains("https://"));
+        assert!(zh_error(filetag_shared::HTTPS_ONLY).contains("https://"));
         assert_eq!(
             zh_error("PostgreSQL 17 is too old: 18 or later is needed"),
             "PostgreSQL 17 太舊，需要 18 以上的版本"

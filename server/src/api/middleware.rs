@@ -187,7 +187,7 @@ async fn origin_check(State(front): State<Front>, req: Request, next: Next) -> R
                 && !scheme.eq_ignore_ascii_case("https")
                 && !is_local(origin_host)
             {
-                return error_response(StatusCode::FORBIDDEN, "open this site with https://");
+                return error_response(StatusCode::FORBIDDEN, filetag_shared::HTTPS_ONLY);
             }
         }
     }
