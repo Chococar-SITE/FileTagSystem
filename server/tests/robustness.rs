@@ -5,6 +5,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::*;
+use filetag_server::config::SCAN_MAX_ITEMS;
 use filetag_server::db::Db;
 use filetag_server::ingest::{run_scan, Jobs};
 use filetag_shared::ScanSettings;
@@ -35,6 +36,7 @@ fn scan(db: &Db, root: &Path) -> filetag_server::error::Result<i64> {
         &AtomicBool::new(false),
         &AtomicI64::new(0),
         false,
+        SCAN_MAX_ITEMS,
     )
     .map(|s| s.items)
 }
@@ -923,6 +925,7 @@ fn a_folder_behind_a_link_is_not_scanned() {
             &AtomicBool::new(false),
             &AtomicI64::new(0),
             false,
+            SCAN_MAX_ITEMS,
         )
     };
     for prefix in ["link/", "link/sub/"] {

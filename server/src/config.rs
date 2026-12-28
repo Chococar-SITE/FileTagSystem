@@ -36,6 +36,9 @@ pub const SECRETS: &[&str] = &[
     "GOOGLE_OAUTH_CLIENT_SECRET",
 ];
 
+/// Items one scan takes, unless `SCAN_MAX_ITEMS` says otherwise.
+pub const SCAN_MAX_ITEMS: usize = 10_000_000;
+
 /// What converts videos for browsers that cannot play them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transcode {
@@ -113,6 +116,8 @@ pub struct Config {
     pub backup_keep: usize,
     /// Admin rights (system or storage) only count once the account has 2FA.
     pub require_admin_2fa: bool,
+    /// The most items one scan takes: a storage may claim to have any number.
+    pub scan_max_items: usize,
     pub transcode: Transcode,
     /// Videos converted at the same time.
     pub transcode_max: usize,
@@ -159,6 +164,9 @@ impl Config {
             oauth_allow_signup: e.bool("OAUTH_ALLOW_SIGNUP", false),
             backup_keep: e.parse("BACKUP_KEEP", 7),
             require_admin_2fa: e.bool("REQUIRE_ADMIN_2FA", false),
+            scan_max_items: e.get("SCAN_MAX_ITEMS", SCAN_MAX_ITEMS, "a number above 0", |v| {
+                v.parse().ok().filter(|n| *n > 0)
+            }),
             transcode: e.get(
                 "TRANSCODE",
                 Transcode::Auto,
@@ -207,6 +215,7 @@ impl Config {
             oauth_allow_signup: false,
             backup_keep: 7,
             require_admin_2fa: false,
+            scan_max_items: SCAN_MAX_ITEMS,
             transcode: Transcode::Off,
             transcode_max: 2,
             ffmpeg: "ffmpeg".into(),

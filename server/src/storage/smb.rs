@@ -33,6 +33,8 @@ const PAUSE: Duration = Duration::from_secs(10);
 const REFUSED_PAUSE: Duration = Duration::from_secs(300);
 /// Entries of one folder. They are held in memory to be sorted.
 const MAX_ENTRIES: usize = 500_000;
+/// Bytes of their paths: a NAS can give names of any length.
+const MAX_LISTING: usize = 256 << 20;
 /// The most one read asks for.
 const PIECE: usize = 1 << 20;
 
@@ -383,13 +385,17 @@ impl Share {
             Err(e) => return Err(self.failed(up, e).await),
         };
         let mut out = Vec::new();
+        let mut bytes = 0;
         loop {
             match ask(reader.next_batch()).await {
-                Ok(Some(batch)) => out.extend(batch),
+                Ok(Some(batch)) => {
+                    bytes += batch.iter().map(|e| at.len() + e.name.len()).sum::<usize>();
+                    out.extend(batch);
+                }
                 Ok(None) => break,
                 Err(e) => return Err(self.failed(up, e).await),
             }
-            if out.len() > MAX_ENTRIES {
+            if out.len() > MAX_ENTRIES || bytes > MAX_LISTING {
                 return Err(Error::invalid("this folder has too many items"));
             }
         }

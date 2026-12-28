@@ -663,6 +663,28 @@ async fn slow_files_do_not_stop_the_storage() {
     nas.stop().await;
 }
 
+/// A NAS may say that it holds any number of items. A scan takes so many and
+/// stops; nothing is missing for not having been reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nas_with_more_than_a_scan_takes() {
+    let env = setup_with(|c| c.scan_max_items = 9);
+    let (env, mut a, nas, id) = with_nas_in(env).await;
+    let s = scan(&mut a, id).await;
+    assert_eq!((&s["state"], &s["processed"]), (&json!("done"), &json!(9)));
+    let root = PathBuf::from(&env.root);
+    std::fs::remove_dir_all(root.join("GameB")).unwrap();
+    for i in 0..4 {
+        std::fs::write(root.join(format!("GameA/{i}.txt")), b"").unwrap();
+    }
+    let s = scan(&mut a, id).await;
+    let why = "more items than one scan takes; nothing was marked missing";
+    assert_eq!((&s["state"], &s["error"]), (&json!("error"), &json!(why)));
+    assert_eq!(missing(&mut a, id).await, 0);
+    // Nor is it tried again by itself.
+    assert!(env.state.jobs.too_large(id));
+    nas.stop().await;
+}
+
 /// Nothing is missing because the NAS went away during a scan, and that scan
 /// is forgotten once the settings lead elsewhere.
 #[tokio::test(flavor = "multi_thread")]

@@ -122,7 +122,7 @@ impl AppState {
         }
         Ok(AppState {
             site: None,
-            jobs: Jobs::new(cfg.require_admin_2fa),
+            jobs: Jobs::new(cfg.require_admin_2fa, cfg.scan_max_items),
             cfg: Arc::new(cfg),
             db,
             auth: Arc::new(auth),

@@ -231,6 +231,11 @@ pub fn start_due_scans(
         if !due || jobs.is_running(st.id) || jobs.gave_up_within(st.id, interval) {
             continue;
         }
+        // One that found too much waits for somebody to ask: what it found
+        // stays, and a storage that makes up new names would fill the database.
+        if jobs.too_large(st.id) {
+            continue;
+        }
         // Not looked at here: if the folder is gone, the scan reports it, where
         // people look, and is not tried again on every tick; and a dead disk
         // would stop all upkeep, of other storages too.

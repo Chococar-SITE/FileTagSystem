@@ -323,6 +323,12 @@ pub fn zh_error(msg: &str) -> String {
             "這個資料夾是經由連結進入的，請改為掃描實際的資料夾"
         }
         "this folder has too many items" => "這個資料夾的項目太多，無法顯示",
+        "more items than one scan takes; nothing was marked missing" => {
+            "項目數量超過一次掃描的上限（SCAN_MAX_ITEMS），掃描已停止，沒有把任何項目標為遺失"
+        }
+        "more folders than a scan can keep track of; nothing was marked missing" => {
+            "NAS 回報的資料夾多到無法逐一記下，掃描已停止，沒有把任何項目標為遺失"
+        }
         "the type of a storage cannot be changed" => "儲存空間的類型不能變更",
         "videos on this storage cannot be converted" => "NAS 上的影片無法由伺服器轉檔",
         "the storage folder is empty; nothing was marked missing" => {
