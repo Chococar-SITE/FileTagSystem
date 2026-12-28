@@ -1309,7 +1309,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
 
 - 做不到的部分:網站憑證仍以 ECDSA / RSA 簽署,因為公開的憑證機構還沒有簽發抗量子憑證。偽造它必須在連線當下就有量子電腦,無法事後破解。TOTP(RFC 6238)固定用 HMAC-SHA1,否則多數驗證器 App 不相容;同樣是對稱式。
 - **Passkey 是唯一的例外**:多數裝置只會 P-256(ES256)或 Ed25519,不接受就等於沒有這個功能。簽章只在登入的當下有效,錄下來日後破解也沒有用;要偽造,必須在當時就有量子電腦並知道該 Passkey 的公開金鑰。因此只在 `auth/webauthn.rs` 驗證 Passkey 時允許,其餘照舊;裝置支援 ML-DSA(FIPS 204)時優先使用。
-- `deny.toml` 禁止 `p256`、`rsa`、`ring` 等函式庫再經由其他依賴進來。
+- `deny.toml` 禁止 `p256`、`rsa`、`ring` 等函式庫再經由其他依賴進來。`cargo deny check` 是 PR 唯一必要檢查 `ci` 的一部分:動到 `Cargo.toml`、`Cargo.lock`、`deny.toml` 的 PR 必跑,沒通過就不能合併;另外每週對 `main` 再跑一次(新公告的漏洞)。
 
 **到 PostgreSQL 的 TLS**:
 
@@ -1621,7 +1621,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 - **大型標籤樹**:分類管理與標籤選擇器把樹攤平成清單、每次呈現 200 列;超過 200 個值的欄位先收合,篩選時自動展開命中的分支。標籤樹最多 32 層。
 - **排序**:檔名與標籤值以自然順序排列(第2話在第10話之前、不分大小寫,`paths::natural_cmp`);瀏覽頁可改依修改時間或大小。
 - **稽核紀錄**:登入分為 `login`(完成)、`login.pending`(密碼正確,待第二步)、`login.fail`(密碼或驗證碼錯誤)、`login.locked`(失敗過多而鎖定;每次鎖定記一筆,細節寫明鎖定的是帳號 + IP、IP、帳號,或已登入者的密碼 / 驗證碼 / Passkey 確認)。第三方登入同樣記錄,被拒絕的記為 `login.fail`(附 `provider`);變更密碼時輸錯目前的密碼也是(附 `password_change`),新增 Passkey 與啟用兩步驟驗證時亦同(附 `passkey_add`、`twofa_enable`)。以 Passkey 登入的附 `passkey`。`GET /api/audit?limit=&before=<id>`(limit 預設 100,最多 1000)逐頁往前翻。
-- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 在 PR 以 PostgreSQL 18、在 `main` 以 18 與 19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。
+- **測試**:`e2e/` 以 headless Chrome 驅動真正的 server 執行檔與前端,只要改的不只是文件,CI 必跑(分成 4 份同時執行)。設了 `TEST_DATABASE_URL`(可建立資料庫的 PostgreSQL 帳號)時,伺服器的測試改在 PostgreSQL 上執行,每個測試各用一個新資料庫;CI 在 PR 以 PostgreSQL 18、在 `main` 以 18 與 19 各跑一次,只改 `web/`、`e2e/`(`Cargo.toml` 除外)或文件的 PR 略過。秘密掃描(gitleaks)與 `cargo deny check`(§7.2)也是 `ci` 的工作:前者每個 PR 都跑,只改文件的也一樣。
 
 ### 8.12 資料庫的設定與搬移(§2.4)
 
