@@ -20,7 +20,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TRUNK_VERSION: v0.22.2
 
 # Without a limit of its own a job that hangs would go on for six hours, and
 # the checks of the next commits on main would wait for it.
@@ -66,7 +65,7 @@ jobs:
               *) run=all ;;
             esac
             case "$path" in
-              Dockerfile | .dockerignore | .github/image-test.sh) dockerfile=true ;;
+              Dockerfile | .dockerignore | .github/image-test.sh | .github/install-trunk.sh) dockerfile=true ;;
             esac
           done < "$changed"
           { echo "run=$run"; echo "dockerfile=$dockerfile"; } | tee -a "$GITHUB_OUTPUT"
@@ -194,14 +193,16 @@ jobs:
           # PRs restore main's cache but never save their own (no cache thrash).
           # The parts share one cache; the first saves it.
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
+      # With wasm-bindgen and wasm-opt, each checked against its hash.
       - name: Install trunk
-        run: |
-          set -euo pipefail
-          curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
-          sudo install trunk /usr/local/bin/trunk
+        run: bash .github/install-trunk.sh
+      # --offline: trunk fetches no programs by itself. It tells cargo the
+      # same, which therefore gets the crates first.
       - name: Build
         working-directory: web
-        run: trunk build --release
+        run: |
+          cargo fetch --locked
+          trunk build --release --offline
       - name: Install ffmpeg (video conversion test)
         run: bash .github/install-ffmpeg.sh
       - name: Browser end-to-end tests (real server + headless Chrome)

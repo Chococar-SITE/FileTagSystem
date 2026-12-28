@@ -21,7 +21,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  TRUNK_VERSION: v0.22.2
 
 jobs:
   # May this run publish, and is it a release or a preview? Everything else
@@ -76,12 +75,16 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # With wasm-bindgen and wasm-opt, each checked against its hash.
       - name: Install trunk
-        run: |
-          curl -sSfL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" | tar -xz
-          sudo install trunk /usr/local/bin/trunk
-      - run: trunk build --release
+        run: bash .github/install-trunk.sh
+      # --offline: trunk fetches no programs by itself. It tells cargo the
+      # same, which therefore gets the crates first.
+      - name: Build
         working-directory: web
+        run: |
+          cargo fetch --locked
+          trunk build --release --offline
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: web-dist
