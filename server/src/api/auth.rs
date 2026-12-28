@@ -1,6 +1,6 @@
 use super::error::ApiResult;
 use super::extract::{Json, Principal, COOKIE_ACCESS, COOKIE_PENDING, COOKIE_REFRESH};
-use super::middleware::client_ip;
+use super::middleware::{by_https, client_ip};
 use super::passkeys::{origin, session};
 use super::AppState;
 use crate::audit;
@@ -25,12 +25,7 @@ const COOKIE_OAUTH_STATE: &str = "ft_oauth_state";
 const COOKIE_OAUTH_VERIFIER: &str = "ft_oauth_verifier";
 
 fn secure(state: &AppState, headers: &HeaderMap) -> bool {
-    state.cfg.cookie_secure
-        || (state.cfg.trust_proxy > 0
-            && headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                == Some("https"))
+    by_https(&state.cfg, headers)
 }
 
 /// [`secure`] for the session of `refresh`. One that has proven a passkey may

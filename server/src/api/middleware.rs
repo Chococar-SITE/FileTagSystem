@@ -117,6 +117,28 @@ fn public_hosts<'a>(cfg: &Config, headers: &'a HeaderMap) -> impl Iterator<Item 
     host.into_iter().chain(forwarded)
 }
 
+/// Did the browser send this request by https? `COOKIE_SECURE` says so of
+/// all of them, a trusted proxy of each.
+pub fn by_https(cfg: &Config, headers: &HeaderMap) -> bool {
+    cfg.cookie_secure
+        || (cfg.trust_proxy > 0
+            && headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                == Some("https"))
+}
+
+/// Is `host` (of an Origin, with its port) the browser's own machine? Nobody
+/// on the network can answer there, so browsers take http for safe too.
+fn is_local(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn peer(req: &Request) -> Option<SocketAddr> {
     req.extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -152,12 +174,20 @@ async fn origin_check(State(front): State<Front>, req: Request, next: Next) -> R
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         {
-            let origin_host = origin.split_once("://").map(|(_, h)| h).unwrap_or("");
+            let (scheme, origin_host) = origin.split_once("://").unwrap_or_default();
             if origin_host.is_empty()
                 || !public_hosts(&front.cfg, req.headers())
                     .any(|h| h.eq_ignore_ascii_case(origin_host))
             {
                 return error_response(StatusCode::FORBIDDEN, "cross-origin request refused");
+            }
+            // The same name by http is another site: whoever is on the way
+            // there can have written the page.
+            if by_https(&front.cfg, req.headers())
+                && !scheme.eq_ignore_ascii_case("https")
+                && !is_local(origin_host)
+            {
+                return error_response(StatusCode::FORBIDDEN, "open this site with https://");
             }
         }
     }
@@ -165,6 +195,7 @@ async fn origin_check(State(front): State<Front>, req: Request, next: Next) -> R
 }
 
 async fn security_headers(State(front): State<Front>, req: Request, next: Next) -> Response {
+    let https = by_https(&front.cfg, req.headers());
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     // Process isolation: no cross-origin window may script us, and no other
@@ -177,7 +208,7 @@ async fn security_headers(State(front): State<Front>, req: Request, next: Next) 
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    if front.cfg.cookie_secure {
+    if https {
         // Served over HTTPS: pin browsers to it.
         h.insert(
             header::STRICT_TRANSPORT_SECURITY,
@@ -239,5 +270,30 @@ mod tests {
         );
         assert_eq!(forwarded_ip(&xff(&["not-an-ip"]), 1), None);
         assert_eq!(forwarded_ip(&xff(&[]), 1), None);
+    }
+
+    #[test]
+    fn the_browsers_own_machine() {
+        for host in [
+            "localhost",
+            "LOCALHOST:8080",
+            "127.0.0.1",
+            "127.9.9.9:80",
+            "[::1]:8080",
+            "[::1]",
+        ] {
+            assert!(is_local(host), "{host}");
+        }
+        for host in [
+            "",
+            "files.example",
+            "localhost.example:80",
+            "10.0.0.1",
+            "[::2]:80",
+            "[",
+            "1:localhost",
+        ] {
+            assert!(!is_local(host), "{host}");
+        }
     }
 }

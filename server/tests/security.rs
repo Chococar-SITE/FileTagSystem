@@ -1062,6 +1062,77 @@ async fn cookies_are_secure_over_https() {
     assert_eq!(cookies(&env, &https).await.0, [false; 6]);
 }
 
+/// A page at the http address of an https site is not that site: whoever is
+/// on the way can have written it.
+#[tokio::test]
+async fn an_http_page_cannot_change_an_https_site() {
+    /// A change without a body, which a form on any page can send.
+    async fn change(env: &Env, headers: &[(&str, &str)]) -> Resp {
+        let mut c = admin(env).await;
+        let url = "/api/auth/sessions/revoke-others";
+        c.req(Method::POST, url, None, headers).await
+    }
+    let host = ("host", "files.example");
+    let (http, https) = (
+        ("origin", "http://files.example"),
+        ("origin", "https://files.example"),
+    );
+    let by_https = ("x-forwarded-proto", "https");
+    let hsts = |r: &Resp| r.headers.contains_key("strict-transport-security");
+
+    let env = setup_with(|c| c.cookie_secure = true);
+    let r = change(&env, &[host, http]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "open this site with https://");
+    let r = change(&env, &[host, ("origin", "HTTP://files.example")]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(change(&env, &[host, https]).await.status, StatusCode::OK);
+    // Nobody else can answer at an address of the browser's own machine,
+    // which sends `Secure` cookies there too.
+    for local in [
+        "localhost:8080",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "localhost",
+    ] {
+        let from = [("host", local), ("origin", &*format!("http://{local}"))];
+        assert_eq!(change(&env, &from).await.status, StatusCode::OK, "{local}");
+    }
+    let from = [
+        ("host", "localhost.evil.example"),
+        ("origin", "http://localhost.evil.example"),
+    ];
+    assert_eq!(change(&env, &from).await.status, StatusCode::FORBIDDEN);
+
+    // Behind a proxy that says how each request came.
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let r = change(&env, &[host, http, by_https]).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(hsts(&r));
+    let r = change(&env, &[host, https, by_https]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(hsts(&r));
+    let r = change(&env, &[host, http, ("x-forwarded-proto", "http")]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!hsts(&r));
+    // `trunk serve` in front of the server, as when working on the web UI.
+    let from = [
+        ("host", "localhost:8080"),
+        ("x-forwarded-host", "localhost:5173"),
+        ("origin", "http://localhost:5173"),
+    ];
+    let r = change(&env, &from).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!hsts(&r));
+
+    // Without a proxy anybody can send the header: it says nothing.
+    let env = setup();
+    let r = change(&env, &[host, http, by_https]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!hsts(&r));
+    assert_eq!(change(&env, &[host, https]).await.status, StatusCode::OK);
+}
+
 /// Whoever administers a storage, but is denied one folder in it, cannot move
 /// that deny out of the way together with the folder above it.
 #[tokio::test]
