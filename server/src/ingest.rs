@@ -464,14 +464,16 @@ pub fn run_scan(
         true
     };
     let prov = place.into().open()?;
-    let local = prov.local_path(prefix)?;
-    let report = if let Some(root) = local.clone() {
+    let local = prov.real_path(prefix)?;
+    let report = if let Some((root, linked)) = local.clone() {
         // The walk starts where the link leads, and would remember names that
         // may be denied there. A NAS follows none.
-        if prov.stat(prefix)?.real.is_some() {
+        if linked {
             return Err(Error::invalid(BEHIND_LINK));
         }
         let mut opts = ScanOptions::new(root);
+        // Nor where one leads that takes the folder's place just now.
+        opts.exact_root = true;
         opts.skip = crate::storage::is_private;
         opts.skip_hidden = settings.skip_hidden;
         opts.exclude = settings.exclude.clone();

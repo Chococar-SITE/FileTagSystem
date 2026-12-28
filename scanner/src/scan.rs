@@ -1,5 +1,6 @@
 use crate::ndjson::FileRecord;
 use std::collections::HashSet;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,6 +19,9 @@ pub struct ScanOptions {
     pub exclude: Vec<String>,
     /// Decides by absolute (canonical) path what else to leave out.
     pub skip: fn(&Path) -> bool,
+    /// `root` is given without symlinks and is meant as that very folder: if
+    /// one leads there by now, the walk fails rather than start elsewhere.
+    pub exact_root: bool,
 }
 
 impl ScanOptions {
@@ -32,6 +36,7 @@ impl ScanOptions {
             follow_symlinks: false,
             exclude: Vec::new(),
             skip: |_| false,
+            exact_root: false,
         }
     }
 
@@ -62,8 +67,27 @@ pub struct WalkReport {
 /// the followed symlink that led here, if any.
 struct Frame {
     entries: std::vec::IntoIter<std::fs::DirEntry>,
+    /// Its path, by way of followed links.
+    path: PathBuf,
+    /// The same without symlinks.
+    real: PathBuf,
+    /// The open folder that the entries are looked up in, where there can be
+    /// one (see [`open_folder`]).
+    held: Option<File>,
     depth: u32,
     link: Option<PathBuf>,
+}
+
+/// A folder to read.
+struct Place<'a> {
+    /// Its path, by way of followed links.
+    path: &'a Path,
+    /// The same without symlinks.
+    real: &'a Path,
+    /// Its entry in the open folder above. `None` for the root, for a followed
+    /// link, and where that folder is not held open.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    entry: Option<&'a Path>,
 }
 
 /// Walks `opts.root`, handing each record to `visit` as soon as it is read
@@ -85,11 +109,23 @@ pub fn walk(
     if !root.is_dir() {
         return Err(format!("root {:?} is not a directory", opts.root));
     }
+    if opts.exact_root && root != opts.root {
+        return Err(format!("root {:?} is behind a symbolic link", opts.root));
+    }
     let mut report = WalkReport::default();
     // Folders reached through followed links (and the root), to detect loops.
     let mut visited: HashSet<PathBuf> = HashSet::from([root.clone()]);
+    let top = Place {
+        path: &root,
+        real: &root,
+        entry: None,
+    };
+    let (entries, held) = read_sorted(&top, "", &mut report.unread);
     let mut stack = vec![Frame {
-        entries: read_sorted(&root, "", &mut report.unread),
+        entries,
+        path: root.clone(),
+        real: root.clone(),
+        held,
         depth: 0,
         link: None,
     }];
@@ -101,7 +137,8 @@ pub fn walk(
             }
             continue;
         };
-        let Some(item) = examine(&root, &entry, opts, &visited, &mut report.unread) else {
+        let found = examine(&root, &top.path, &entry, opts, &visited, &mut report.unread);
+        let Some(item) = found else {
             continue;
         };
         let (path, is_dir) = (item.record.path.clone(), item.record.is_dir);
@@ -112,8 +149,27 @@ pub fn walk(
             if let Some(canon) = &item.link {
                 visited.insert(canon.clone());
             }
+            let real = match &item.link {
+                Some(canon) => canon.clone(),
+                None => top.real.join(entry.file_name()),
+            };
+            let listed = entry.path();
+            let place = Place {
+                path: &item.real_path,
+                real: &real,
+                entry: (top.held.is_some() && item.link.is_none()).then_some(&*listed),
+            };
+            let (entries, held) = read_sorted(&place, &path, &mut report.unread);
+            // Nothing more is looked up in it. Not one handle for each folder
+            // on the way: a tree may be thousands deep.
+            if top.entries.len() == 0 {
+                top.held = None;
+            }
             stack.push(Frame {
-                entries: read_sorted(&item.real_path, &path, &mut report.unread),
+                entries,
+                path: item.real_path,
+                real,
+                held,
                 depth: depth + 1,
                 link: item.link,
             });
@@ -123,16 +179,72 @@ pub fn walk(
     Ok(report)
 }
 
-/// The folder's entries sorted by name (deterministic order). A folder that
-/// cannot be listed, even partly, is added to `unread`.
+/// Opens a folder that was just found to be one, and makes sure it still is:
+/// whoever can write there may have put a symlink in its place since, or in
+/// that of a folder above, to have what is elsewhere listed under this path.
+///
+/// Linux reads the opened folder itself (`/proc/self/fd`), whatever is at its
+/// path by now, and opens its entries through it, too. Elsewhere we look again
+/// once it is open, which only somebody who swaps it back in time could get
+/// around.
+fn open_folder(at: &Place) -> std::io::Result<(std::fs::ReadDir, Option<File>)> {
+    let changed = || std::io::Error::other("a symbolic link has taken its place");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        // With the dot it opens nothing but folders: a named pipe would block.
+        let dir = File::open(at.entry.unwrap_or(at.path).join("."))?;
+        let held = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        if let Ok(entries) = std::fs::read_dir(&held) {
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            let opened = id(dir.metadata()?);
+            let same = match at.entry {
+                // Only the name itself can have changed in the open folder.
+                Some(entry) => {
+                    let now = std::fs::symlink_metadata(entry)?;
+                    now.is_dir() && id(now) == opened
+                }
+                // Where the kernel says it is. On a disk that ignores case it
+                // may spell a name differently: then by looking again.
+                None => {
+                    std::fs::read_link(&held).is_ok_and(|now| now == at.real)
+                        || (id(std::fs::metadata(at.real)?) == opened
+                            && at.path.canonicalize()? == at.real)
+                }
+            };
+            return match same {
+                true => Ok((entries, Some(dir))),
+                false => Err(changed()),
+            };
+        }
+    }
+    // Extended-length form on Windows, as the canonical root is.
+    #[cfg(windows)]
+    let path = &crate::windows::to_extended_path(at.path);
+    #[cfg(not(windows))]
+    let path = at.path;
+    let entries = std::fs::read_dir(path)?;
+    if path.canonicalize()? != at.real {
+        return Err(changed());
+    }
+    Ok((entries, None))
+}
+
+/// The folder's entries sorted by name (deterministic order), and the folder
+/// held open for them, if any. A folder that cannot be listed, even partly, is
+/// added to `unread`.
 fn read_sorted(
-    dir: &Path,
+    at: &Place,
     rel: &str,
     unread: &mut Vec<String>,
-) -> std::vec::IntoIter<std::fs::DirEntry> {
+) -> (std::vec::IntoIter<std::fs::DirEntry>, Option<File>) {
+    let dir = at.path;
     let mut out: Vec<std::fs::DirEntry> = Vec::new();
-    match std::fs::read_dir(dir) {
-        Ok(entries) => {
+    let mut held = None;
+    match open_folder(at) {
+        Ok((entries, open)) => {
+            held = open;
             let mut partial = false;
             for e in entries {
                 match e {
@@ -153,7 +265,7 @@ fn read_sorted(
         }
     }
     out.sort_by_key(|e| e.file_name());
-    out.into_iter()
+    (out.into_iter(), held)
 }
 
 /// Scan `opts.root` and return every record, sorted by path (directories
@@ -199,16 +311,19 @@ struct Item {
     link: Option<PathBuf>,
 }
 
-/// Turns a directory entry into a record; `None` when it is skipped (hidden,
-/// excluded, unfollowed link, unreadable …). Unreadable ones go to `unread`.
+/// Turns an entry of the folder `dir` into a record; `None` when it is skipped
+/// (hidden, excluded, unfollowed link, unreadable …). Unreadable ones go to
+/// `unread`.
 fn examine(
     root: &Path,
+    dir: &Path,
     entry: &std::fs::DirEntry,
     opts: &ScanOptions,
     visited: &HashSet<PathBuf>,
     unread: &mut Vec<String>,
 ) -> Option<Item> {
-    let entry_path = entry.path();
+    // Not `entry.path()`: that may be in the open folder (see [`open_folder`]).
+    let entry_path = dir.join(entry.file_name());
 
     // Names are kept verbatim so that paths still resolve on disk (§3.2): a
     // full-width slash (U+FF0F) or, except on Windows, a backslash is an
@@ -482,6 +597,7 @@ mod tests {
             follow_symlinks,
             exclude: Vec::new(),
             skip: |_| false,
+            exact_root: false,
         };
 
         let mut buf: Vec<u8> = Vec::new();
@@ -845,6 +961,7 @@ mod tests {
             follow_symlinks: false,
             exclude: Vec::new(),
             skip: |_| false,
+            exact_root: false,
         };
 
         let mut buf: Vec<u8> = Vec::new();
@@ -895,6 +1012,7 @@ mod tests {
             follow_symlinks: false,
             exclude: Vec::new(),
             skip: |_| false,
+            exact_root: false,
         };
 
         let mut buf: Vec<u8> = Vec::new();
@@ -939,6 +1057,79 @@ mod tests {
         let root = named.as_object_mut().unwrap().remove("root");
         assert_eq!(root, Some("E:\\".into()));
         assert_eq!(named, plain);
+    }
+
+    /// Between finding a folder and reading it, somebody puts a symlink in its
+    /// place, or in that of the folder above: what is elsewhere must not be
+    /// listed under its name.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_is_not_walked() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let root = top.join("root");
+        for dir in ["root/private/deep", "root/x", "root/y/deep", "outside"] {
+            fs::create_dir_all(top.join(dir)).unwrap();
+        }
+        for file in [
+            "root/private/deep/s.txt",
+            "root/x/mine.txt",
+            "root/y/deep/mine.txt",
+            "outside/secret.txt",
+        ] {
+            fs::write(top.join(file), b"x").unwrap();
+        }
+        let mut seen = Vec::new();
+        let report = walk(&ScanOptions::new(&root), |r| {
+            if r.path == "x/" {
+                fs::rename(root.join("x"), top.join("was-x")).unwrap();
+                symlink(top.join("outside"), root.join("x")).unwrap();
+            }
+            if r.path == "y/deep/" {
+                fs::rename(root.join("y"), top.join("was-y")).unwrap();
+                symlink("private", root.join("y")).unwrap();
+            }
+            seen.push(r.path);
+            true
+        })
+        .unwrap();
+        assert!(report.completed);
+        let own = ["private/", "private/deep/", "private/deep/s.txt", "x/"];
+        assert_eq!(seen[..4], own);
+        assert_eq!(seen[4..6], ["y/", "y/deep/"]);
+        // The folder that was there may still be read, or be given up.
+        match &seen[6..] {
+            [] => assert_eq!(report.unread, ["x/", "y/deep/"]),
+            rest => {
+                assert_eq!(rest, ["y/deep/mine.txt"]);
+                assert_eq!(report.unread, ["x/"]);
+            }
+        }
+    }
+
+    /// The server names a folder that no symlink leads to, and means that one.
+    #[cfg(unix)]
+    #[test]
+    fn an_exact_root_is_not_reached_through_a_link() {
+        let tmp = TempDir::new().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(top.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink("real", top.join("link")).unwrap();
+        let scan = |root: &str, exact_root| {
+            let opts = ScanOptions {
+                exact_root,
+                ..ScanOptions::new(top.join(root))
+            };
+            scan_records(&opts).map(|found| found.len())
+        };
+        for root in ["link", "link/sub"] {
+            assert!(scan(root, false).is_ok(), "{root}");
+            let e = scan(root, true).unwrap_err();
+            assert!(e.contains("symbolic link"), "{root}: {e}");
+        }
+        assert_eq!(scan("real", true), Ok(1));
+        assert_eq!(scan("real/sub", true), Ok(0));
     }
 
     #[cfg(unix)]

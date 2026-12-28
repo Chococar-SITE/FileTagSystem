@@ -67,6 +67,7 @@ fn main() {
                 follow_symlinks,
                 exclude,
                 skip: |_| false,
+                exact_root: false,
             };
             let stdout = std::io::stdout();
             let mut out = stdout.lock();

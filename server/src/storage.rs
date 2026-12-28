@@ -172,6 +172,10 @@ pub trait Provider: Send + Sync {
     fn local_path(&self, _rel: &str) -> Result<Option<PathBuf>> {
         Ok(None)
     }
+    /// The same without symlinks, and whether one leads there.
+    fn real_path(&self, _rel: &str) -> Result<Option<(PathBuf, bool)>> {
+        Ok(None)
+    }
 }
 
 /// An opened file.
@@ -1019,6 +1023,11 @@ impl Provider for LocalProvider {
 
     fn local_path(&self, rel: &str) -> Result<Option<PathBuf>> {
         self.resolve(rel).map(Some)
+    }
+
+    fn real_path(&self, rel: &str) -> Result<Option<(PathBuf, bool)>> {
+        let at = self.locate(rel, &Seen::default())?;
+        Ok(Some((at.canonical, at.real.is_some())))
     }
 }
 

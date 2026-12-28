@@ -941,6 +941,81 @@ fn a_folder_behind_a_link_is_not_scanned() {
     assert_eq!(below("Real/").unwrap().items, 2);
 }
 
+/// Somebody who can write to the disk swaps a folder for a link time and again
+/// while it is scanned: what the link leads to is never remembered under the
+/// folder's name, where rules for the real place would not apply.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_swapped_for_a_link_during_a_scan_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::Ordering;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("lib");
+    for dir in ["lib/Inbox/d/sub", "lib/Private/sub", "outside/sub"] {
+        std::fs::create_dir_all(d.path().join(dir)).unwrap();
+    }
+    for file in [
+        "lib/Inbox/d/own.txt",
+        "lib/Inbox/d/sub/own.txt",
+        "lib/Private/secret.txt",
+        "lib/Private/sub/secret.txt",
+        "outside/secret.txt",
+        "outside/sub/secret.txt",
+    ] {
+        std::fs::write(d.path().join(file), b"x").unwrap();
+    }
+    // The folder is the last of a batch: the others are saved between finding
+    // it and reading it, which takes a while.
+    for i in 0..998 {
+        std::fs::write(root.join(format!("Inbox/a{i:03}")), b"").unwrap();
+    }
+    let at = |rel: &str| d.path().join(rel);
+    symlink("../Private", at("in")).unwrap();
+    symlink(at("outside"), at("out")).unwrap();
+    let db = open(d.path());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut link = "in";
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::rename(at("lib/Inbox/d"), at("aside")).unwrap();
+                std::fs::rename(at(link), at("lib/Inbox/d")).unwrap();
+                std::thread::yield_now();
+                std::fs::rename(at("lib/Inbox/d"), at(link)).unwrap();
+                std::fs::rename(at("aside"), at("lib/Inbox/d")).unwrap();
+                std::thread::yield_now();
+                link = if link == "in" { "out" } else { "in" };
+            }
+        });
+        let (settings, off) = (ScanSettings::default(), AtomicBool::new(false));
+        for _ in 0..120 {
+            // It may well fail: the folder is not there half of the time.
+            let _ = scan(&db, &root);
+            let count = AtomicI64::new(0);
+            let _ = run_scan(
+                &db,
+                1,
+                root.clone(),
+                "Inbox/d/",
+                &settings,
+                &off,
+                &count,
+                false,
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let led_away: Vec<String> = db
+        .read_sync(|c| {
+            let sql = "SELECT path FROM files WHERE path LIKE 'Inbox/%secret%'";
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(led_away, [""; 0]);
+}
+
 /// Whoever may tag one folder can ask for any path below it. Finding out what
 /// is there must not take a look at each of thousands of folders that are not.
 #[cfg(unix)]
