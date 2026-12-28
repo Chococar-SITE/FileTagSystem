@@ -7,6 +7,7 @@ use crate::audit;
 use crate::auth::{policy, AdminNeeds, LoginOutcome, WRONG_PASSWORD};
 use crate::db::Connection;
 use crate::error::Error;
+use crate::ratelimit::limit_key;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -264,16 +265,27 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> ApiResult<
     Ok((clear_all(jar), StatusCode::NO_CONTENT).into_response())
 }
 
+/// Who may repeat the refresh they send (see `auth::tokens`): the address, as
+/// the rate limit sees it, and the browser.
+fn client(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> String {
+    let ip = limit_key(&client_ip(&state.cfg, headers, Some(peer)));
+    let browser = headers.get(header::USER_AGENT);
+    let browser = browser.map(|v| v.as_bytes()).unwrap_or_default();
+    format!("{ip}\n{}", String::from_utf8_lossy(browser))
+}
+
 pub async fn refresh(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     jar: CookieJar,
 ) -> ApiResult<Response> {
     let Some(tok) = jar.get(COOKIE_REFRESH).map(|c| c.value().to_string()) else {
         return Err(Error::Unauthorized.into());
     };
-    let auth = state.auth.clone();
-    match state.db.write(move |c| auth.rotate_refresh(c, &tok)).await {
+    let (auth, from) = (state.auth.clone(), client(&state, &headers, peer));
+    let rotate = move |c: &mut Connection| auth.rotate_refresh(c, &tok, &from);
+    match state.db.write(rotate).await {
         Ok((access, refresh, _)) => {
             let sec = secure_session(&state, &headers, &refresh).await?;
             Ok((

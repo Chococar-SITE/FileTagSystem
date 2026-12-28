@@ -1,9 +1,13 @@
 //! Refresh tokens: stored hashed, rotated on every use; reuse of a rotated
 //! token revokes its whole family (theft detection, §6.4) — except right after
 //! the rotation, when parallel requests, a second tab or a lost response
-//! legitimately repeat it. Such a repeat gets the SAME successor (derived from
-//! the token with a server key), so no second chain appears and a thief is
-//! still caught on the next rotation. Each
+//! legitimately repeat it. Such a repeat gets the SAME successor, so no second
+//! chain appears. It is derived with a server key from the token and from the
+//! client that sent it (its address as the rate limit sees it, and its
+//! browser): for anybody else it is another one, which makes theirs a reuse
+//! like any other, whether they come just after the owner or just before. A
+//! thief at the owner's address who names the same browser is not told apart
+//! in that time. Each
 //! family is one signed-in device (`user_sessions`), which its owner can list
 //! and sign out individually.
 
@@ -28,7 +32,11 @@ pub enum Proof {
 }
 
 /// How long a just-rotated token may be repeated (SQLite datetime modifier).
-const RETRY_WINDOW: clock::Duration = clock::Duration::seconds(20);
+pub(super) const RETRY_WINDOW: clock::Duration = clock::Duration::seconds(20);
+
+/// How often. A page sends as many as it has requests under way when its
+/// access token runs out, and every other tab one when the computer wakes up.
+pub(super) const MAX_RETRIES: u32 = 50;
 
 pub(crate) fn random_token() -> String {
     let mut b = [0u8; 32];
@@ -183,13 +191,23 @@ impl Auth {
         Ok(())
     }
 
-    /// The token that replaces `tok` when it is rotated: unguessable without
-    /// the server key, but the same every time.
-    fn successor(&self, tok: &str) -> String {
+    /// The token that replaces `tok` when `client` rotates it: unguessable
+    /// without the server key, but the same every time.
+    fn successor(&self, tok: &str, client: &str) -> String {
         use hmac::{Hmac, KeyInit, Mac};
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.refresh_key).expect("any key length");
         mac.update(tok.as_bytes());
+        mac.update(b"\0"); // not in a token
+        mac.update(client.as_bytes());
         hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Counts one more repeat of `tok`; false if those were too many.
+    fn may_repeat(&self, tok: &str) -> bool {
+        let key = hash_token(tok);
+        let may = self.repeats.allowed(&key);
+        self.repeats.fail(&key);
+        may
     }
 
     /// Was `tok` rotated moments ago, with its successor still unused? (False
@@ -257,10 +275,12 @@ impl Auth {
     }
 
     /// Validates and rotates a refresh token → (access, refresh, user id).
+    /// `client` is who sends it: only they may repeat it.
     pub fn rotate_refresh(
         &self,
         c: &mut Connection,
         refresh: &str,
+        client: &str,
     ) -> Result<(String, String, i64)> {
         let tx = c.transaction()?;
         let row: Option<(i64, i64, String, Option<String>, String)> = tx
@@ -273,8 +293,11 @@ impl Auth {
         let Some((id, uid, family, revoked, expires)) = row else {
             return Err(Error::Unauthorized);
         };
-        let new_refresh = self.successor(refresh);
-        let retry = revoked.is_some() && Self::just_rotated(&tx, id, &family, &new_refresh)?;
+        // Another client's successor is another token, which nobody was given.
+        let new_refresh = self.successor(refresh, client);
+        let retry = revoked.is_some()
+            && Self::just_rotated(&tx, id, &family, &new_refresh)?
+            && self.may_repeat(refresh);
         if revoked.is_some() && !retry {
             // Replay of a rotated token: assume theft, kill the family.
             revoke_family(&tx, &family)?;

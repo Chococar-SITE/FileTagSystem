@@ -57,6 +57,79 @@ async fn concurrent_refresh_keeps_the_session() {
     );
 }
 
+/// Repeating a refresh is for whoever sent it first. Somebody else with the
+/// cookie, who knows when its owner renews, is caught like any other thief.
+#[tokio::test]
+async fn only_the_same_client_may_repeat_a_refresh() {
+    type From<'a> = [(&'a str, &'a str); 2];
+    async fn refresh(c: &mut Client, from: From<'_>) -> StatusCode {
+        c.req(Method::POST, "/api/auth/refresh", None, &from)
+            .await
+            .status
+    }
+    let env = setup_with(|c| c.trust_proxy = 1);
+    let home: From = [
+        ("x-forwarded-for", "2001:db8:1:2::1"),
+        ("user-agent", "Firefox"),
+    ];
+    let same_network: From = [("x-forwarded-for", "2001:db8:1:2:aaaa::9"), home[1]];
+    let elsewhere: From = [("x-forwarded-for", "203.0.113.7"), home[1]];
+    let other_browser: From = [home[0], ("user-agent", "curl")];
+
+    for (thief_from, thief_first) in [
+        (elsewhere, false),
+        (elsewhere, true),
+        (other_browser, false),
+        (other_browser, true),
+    ] {
+        let what = format!("{thief_from:?}, first: {thief_first}");
+        let mut owner = admin(&env).await;
+        let mut thief = Client::new(&env);
+        thief.cookies = owner.cookies.clone();
+        let (first, second) = match thief_first {
+            true => ((&mut thief, thief_from), (&mut owner, home)),
+            false => ((&mut owner, home), (&mut thief, thief_from)),
+        };
+        assert_eq!(refresh(first.0, first.1).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            refresh(second.0, second.1).await,
+            StatusCode::UNAUTHORIZED,
+            "{what}"
+        );
+        // Neither keeps the session: its owner has to sign in again, and so
+        // learns of it.
+        let r = first.0.get("/api/auth/me").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            refresh(first.0, first.1).await,
+            StatusCode::UNAUTHORIZED,
+            "{what}"
+        );
+    }
+
+    // The owner's other tabs, also from another address of the same network.
+    let mut owner = admin(&env).await;
+    let before = owner.cookies.clone();
+    assert_eq!(refresh(&mut owner, home).await, StatusCode::NO_CONTENT);
+    let mut tabs = Vec::new();
+    for n in 0..50 {
+        let mut tab = Client::new(&env);
+        tab.cookies = before.clone();
+        let from = [home, same_network][n % 2];
+        assert_eq!(refresh(&mut tab, from).await, StatusCode::NO_CONTENT);
+        assert_eq!(tab.cookies["ft_refresh"], owner.cookies["ft_refresh"]);
+        tabs.push(tab);
+    }
+    let r = tabs[49].get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::OK);
+    // But not without end.
+    let mut tab = Client::new(&env);
+    tab.cookies = before;
+    assert_eq!(refresh(&mut tab, home).await, StatusCode::UNAUTHORIZED);
+    let r = owner.get("/api/auth/me").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
 /// PostgreSQL may run on another machine, whose clock is behind (or ahead).
 #[tokio::test]
 async fn the_retry_window_goes_by_the_servers_clock() {

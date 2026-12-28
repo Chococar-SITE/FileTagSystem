@@ -100,6 +100,8 @@ pub struct Auth {
     jwt: Jwt,
     /// Derives refresh-token successors (see `tokens`).
     refresh_key: [u8; 32],
+    /// How often each rotated refresh token was repeated.
+    repeats: Lockout,
     refresh_ttl: Duration,
     /// Per user+IP pair (and 2FA / password-change attempts): the normal
     /// threshold. Keyed by pair, so a stranger cannot lock the real user out.
@@ -134,6 +136,8 @@ impl Auth {
             keys,
             jwt: Jwt::new(jwt_key, access_ttl)?,
             refresh_key: tokens::derive_refresh_key(jwt_key),
+            // Counted for longer than they can come.
+            repeats: Lockout::new(tokens::MAX_RETRIES, tokens::RETRY_WINDOW.unsigned_abs() * 2),
             refresh_ttl,
             limiter: Lockout::new(max_fails, lockout),
             ip_limiter: Lockout::new(max_fails.saturating_mul(4), lockout),
