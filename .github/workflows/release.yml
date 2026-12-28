@@ -3,8 +3,14 @@ name: Release
 # Push a tag like v0.6.0 to publish binaries (Linux, Windows, macOS) with the
 # web UI bundled, and a container image on GHCR. A tag with a suffix, such as
 # v0.6.0-rc1, becomes a pre-release and leaves the image's `latest` alone.
+# The tag has to be on main: only what went through the checks of a pull
+# request is published. Any other v* tag fails in `check`, before a build.
 # "Run workflow" on any branch builds and packages everything, publishing
 # nothing: a rehearsal of the release.
+#
+# The workflow of the tagged commit is the one that runs, so this stops a
+# mistake, not somebody who may push tags and rewrites this file: restrict who
+# may create v* tags with a ruleset of the repository.
 on:
   push:
     tags: ["v*"]
@@ -18,7 +24,50 @@ env:
   TRUNK_VERSION: v0.22.2
 
 jobs:
+  # May this run publish, and is it a release or a preview? Everything else
+  # waits for the answer.
+  check:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.tag.outputs.publish }}
+      latest: ${{ steps.tag.outputs.latest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - id: tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != tag ]; then
+            echo "A rehearsal: nothing is published."
+            { echo "publish=false"; echo "latest=false"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # vX.Y.Z, or vX.Y.Z-rc1 / vX.Y.Z-rc.1 for a preview. Somebody chose
+          # the name: quoted where it is printed.
+          release='v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+          preview='-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*'
+          if [[ "$GITHUB_REF_NAME" =~ ^${release}$ ]]; then
+            latest=true
+          elif [[ "$GITHUB_REF_NAME" =~ ^${release}${preview}$ ]]; then
+            latest=false
+          else
+            printf '::error::Not a release tag (vX.Y.Z or vX.Y.Z-rc1): %q\n' "$GITHUB_REF_NAME"
+            exit 1
+          fi
+          # HEAD is the tagged commit. Any other answer than "yes" stops here.
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::The tagged commit $(git rev-parse HEAD) is not on main"
+            exit 1
+          fi
+          { echo "publish=true"; echo "latest=$latest"; } | tee -a "$GITHUB_OUTPUT"
+
   web:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -85,8 +134,8 @@ jobs:
           path: filetag-*.*z*
 
   publish:
-    needs: binaries
-    if: github.ref_type == 'tag'
+    needs: [check, binaries]
+    if: needs.check.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -105,7 +154,9 @@ jobs:
           gh release create "$GITHUB_REF_NAME" filetag-* SHA256SUMS "${pre[@]}" \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
 
+  # After the binaries: no image of a release whose build failed.
   image:
+    needs: [check, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -125,8 +176,8 @@ jobs:
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
-            type=raw,value=rehearsal,enable=${{ github.ref_type != 'tag' }}
+            type=raw,value=latest,enable=${{ needs.check.outputs.latest == 'true' }}
+            type=raw,value=rehearsal,enable=${{ needs.check.outputs.publish != 'true' }}
       # Started once before anybody gets it. The build that pushes takes
       # everything from this one. APT_STAMP is new in each run, so the first
       # build installs the current ffmpeg, whatever the cache of main holds; it
@@ -145,7 +196,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.ref_type == 'tag' }}
+          push: ${{ needs.check.outputs.publish == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: APT_STAMP=${{ github.run_id }}-${{ github.run_attempt }}

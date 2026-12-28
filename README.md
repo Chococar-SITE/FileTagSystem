@@ -169,7 +169,7 @@ services:
     # 其餘(帳號、volume、healthcheck)見檔案
 ```
 
-推送 `v*` 標籤會自動發佈執行檔(Linux 與 Windows 為 x86-64,macOS 為 Apple Silicon)與 `ghcr.io` 映像(只有 linux/amd64;ARM 主機請自己建置)。
+在 `main` 上的 commit 推送 `v0.6.0` 這樣的標籤,會自動發佈執行檔(Linux 與 Windows 為 x86-64,macOS 為 Apple Silicon)與 `ghcr.io` 映像(只有 linux/amd64;ARM 主機請自己建置)。`v0.6.0-rc1` 是預覽版,不動 `latest`;其他寫法或不在 `main` 上的標籤不會發佈。
 
 ### 用 GPU 轉檔播放影片(選用)
 
@@ -358,7 +358,7 @@ docker compose start filetag
 
 This is for SQLite, the default, and for a PostgreSQL database chosen in the web UI (the server then uses the restored SQLite file; move it from the web UI again if you like). With `DATABASE_URL`, instead move `database.json` away in the same way (if there is one), make a new, empty database, put its address in `DATABASE_URL` and `DB_PATH=/data/backups/<snapshot>` in `.env`, start once with `docker compose up -d`, and remove `DB_PATH` again. Do not leave `DB_PATH` pointing into `backups/`: old snapshots are deleted automatically.
 
-[docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a `v*` tag publishes binaries (x86-64 for Linux and Windows, Apple silicon for macOS) and a `ghcr.io` image (linux/amd64 only; build it yourself on ARM).
+[docker-compose.yml](docker-compose.yml) has a PostgreSQL 18 service ready to use: add `POSTGRES_PASSWORD` to `.env` (`openssl rand -hex 32`) and uncomment the marked parts (see the example above). Pushing a tag like `v0.6.0` on a commit of `main` publishes binaries (x86-64 for Linux and Windows, Apple silicon for macOS) and a `ghcr.io` image (linux/amd64 only; build it yourself on ARM). `v0.6.0-rc1` is a preview and leaves `latest` alone; a tag of any other form, or one that is not on `main`, publishes nothing.
 
 ### Converting videos on the GPU (optional)
 
