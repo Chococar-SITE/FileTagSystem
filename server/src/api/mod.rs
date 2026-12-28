@@ -69,6 +69,8 @@ pub struct AppState {
     rule_slot: Arc<tokio::sync::Semaphore>,
     /// Searches and their counts, which have turns.
     searches: tags::Searches,
+    /// See [`preview::etag_key`].
+    etag_key: [u8; 32],
     /// See [`AppState::transcoder`].
     transcoder: Arc<tokio::sync::OnceCell<Option<Transcoder>>>,
 }
@@ -134,6 +136,7 @@ impl AppState {
             bundles: Default::default(),
             rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             searches: Default::default(),
+            etag_key: preview::etag_key(jwt_key),
             transcoder: Arc::default(),
         })
     }
