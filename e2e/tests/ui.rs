@@ -6,7 +6,7 @@
 //! `E2E_SERVER_BIN`, `E2E_WEB_DIST` and `CHROME`. Without the prerequisites
 //! the tests skip — unless `E2E_REQUIRED=1` (CI), where that is a failure.
 
-use headless_chrome::protocol::cdp::{Emulation, Input, Page, WebAuthn};
+use headless_chrome::protocol::cdp::{Emulation, Input, Network, Page, WebAuthn};
 use headless_chrome::{Browser, LaunchOptions, Tab};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -499,6 +499,41 @@ fn expired_access_token_does_not_sign_out() {
         ui.see("依分類瀏覽");
     }
     assert_eq!(ui.count("input[autocomplete=current-password]"), 0);
+}
+
+/// A page whose access token has run out asks for a new one once, however
+/// many requests wait for it. Each asking for itself repeats the refresh
+/// token, which is theft to the server where they come from several addresses.
+#[test]
+fn one_renewal_for_all_requests_of_a_page() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    ui.run(
+        "window.renewals = 0; window.waiting = 0; window.answer = fetch;
+         window.fetch = r => {
+           if (r.url.includes('/auth/refresh')) window.renewals++;
+           window.waiting++;
+           return answer(r).finally(() => window.waiting--) }",
+    );
+    // As if it had run out.
+    let access = Network::DeleteCookies {
+        name: "ft_access".into(),
+        url: None,
+        domain: None,
+        path: None,
+        partition_key: None,
+    };
+    ui.tab.delete_cookies(vec![access]).unwrap();
+    ui.nav("/search"); // fires several requests at once
+    ui.wait_text("`${renewals > 0 && waiting == 0}`", "true");
+    assert_eq!(ui.text_of("`${renewals}`"), "1");
+    ui.see("依分類瀏覽");
+    ui.xpath("//nav//a[contains(., 'admin')]");
 }
 
 /// An https site opened with http://, where the browser keeps no cookies and

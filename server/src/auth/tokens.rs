@@ -34,8 +34,8 @@ pub enum Proof {
 /// How long a just-rotated token may be repeated (SQLite datetime modifier).
 pub(super) const RETRY_WINDOW: clock::Duration = clock::Duration::seconds(20);
 
-/// How often. A page sends as many as it has requests under way when its
-/// access token runs out, and every other tab one when the computer wakes up.
+/// How often. Every open tab sends one when the computer wakes up, and a page
+/// from before they were sent together, one for each request it has under way.
 pub(super) const MAX_RETRIES: u32 = 50;
 
 pub(crate) fn random_token() -> String {

@@ -46,6 +46,8 @@ thread_local! {
     /// storage, nor an error out of what has worked: both clicks get the same
     /// answer.
     static SENDING: RefCell<HashMap<String, Promise>> = RefCell::default();
+    /// The renewal on its way, and its answer to come.
+    static RENEWING: RefCell<Option<Promise>> = const { RefCell::new(None) };
 }
 
 /// Registers what to do when the session is gone (show the login page).
@@ -125,13 +127,44 @@ fn no_session(e: &ApiError) -> bool {
 
 /// Renews the access token from the refresh cookie. `Ok(false)`: the session
 /// is over. Any other failure (rate limit, network) is an error and must not
-/// be mistaken for one. Safe to call in parallel, also from other tabs.
+/// be mistaken for one. Whoever calls while one is on its way gets its answer:
+/// the server lets a refresh be repeated (other tabs do), but only from the
+/// same address, and not all requests of a page need to leave by the same.
 pub async fn renew() -> ApiResult<bool> {
+    let answer = RENEWING.with(|r| {
+        let start = || {
+            future_to_promise(async {
+                let r = renew_once().await;
+                RENEWING.with(|r| r.borrow_mut().take());
+                r.map(JsValue::from).map_err(thrown)
+            })
+        };
+        r.borrow_mut().get_or_insert_with(start).clone()
+    });
+    let renewed = JsFuture::from(answer).await.map_err(caught)?;
+    Ok(renewed.is_truthy())
+}
+
+async fn renew_once() -> ApiResult<bool> {
     let r = send_once(M::Post, "/api/auth/refresh", None).await?;
     match check(r).await {
         Ok(_) => Ok(true),
         Err(e) if no_session(&e) => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// An error as what a promise is rejected with (a promise carries JavaScript
+/// values), and back.
+fn thrown(e: ApiError) -> JsValue {
+    Array::of2(&e.status.into(), &e.message.into()).into()
+}
+
+fn caught(e: JsValue) -> ApiError {
+    let e: Array = e.unchecked_into();
+    ApiError {
+        status: e.get(0).as_f64().unwrap_or_default() as u16,
+        message: e.get(1).as_string().unwrap_or_default(),
     }
 }
 
@@ -148,9 +181,7 @@ async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
             future_to_promise(async move {
                 let r = request(m, &url, body).await;
                 SENDING.with(|s| s.borrow_mut().remove(&key));
-                // A promise carries JavaScript values.
-                r.map(JsValue::from)
-                    .map_err(|e| Array::of2(&e.status.into(), &e.message.into()).into())
+                r.map(JsValue::from).map_err(thrown)
             })
         };
         sending.entry(key.clone()).or_insert_with(start).clone()
@@ -158,13 +189,7 @@ async fn send(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
     JsFuture::from(answer)
         .await
         .map(|text| text.as_string().unwrap_or_default())
-        .map_err(|e| {
-            let e: Array = e.unchecked_into();
-            ApiError {
-                status: e.get(0).as_f64().unwrap_or_default() as u16,
-                message: e.get(1).as_string().unwrap_or_default(),
-            }
-        })
+        .map_err(caught)
 }
 
 async fn request(m: M, url: &str, body: Option<Value>) -> ApiResult<String> {
