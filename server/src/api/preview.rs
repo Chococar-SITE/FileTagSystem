@@ -1049,14 +1049,20 @@ fn kept(thumb: Vec<u8>) -> Result<Vec<u8>> {
 
 /// Puts a thumbnail in the cache, all of it at once: another request may be
 /// about to read it. Without a cache (a full disk, say) things only take longer.
+/// Only the server's account can read there: a thumbnail shows what is in a
+/// file, to whoever may read that or not.
 fn keep(cache: &std::path::Path, thumb: &[u8]) {
+    use crate::crypto::{new_private_file, private_dir};
+    use std::io::Write;
     let part = cache.with_extension(crate::crypto::random_hex(8));
-    let written = cache
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&part, thumb))
-        .and_then(|()| std::fs::rename(&part, cache));
-    if written.is_err() {
+    let write = || {
+        // `thumbnails`, and the folder in it.
+        let dirs: Vec<_> = cache.ancestors().skip(1).take(2).collect();
+        dirs.into_iter().rev().try_for_each(private_dir)?;
+        new_private_file(&part)?.write_all(thumb)?;
+        std::fs::rename(&part, cache)
+    };
+    if write().is_err() {
         let _ = std::fs::remove_file(&part);
     }
 }

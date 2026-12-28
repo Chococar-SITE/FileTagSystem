@@ -333,6 +333,27 @@ async fn programs_get_little_memory() {
     assert!(limits.lines().all(|l| l == "1048576"), "{limits}");
 }
 
+/// A thumbnail shows what is in a file, so the cache is for the server's
+/// account alone, whoever else has one on the machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_is_kept_is_for_the_server_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = world(|_| {}).await;
+    assert_eq!(w.status("GameA/art/pic.png").await, StatusCode::OK);
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let inside = |p: &Path| -> Vec<_> {
+        let all = std::fs::read_dir(p).unwrap().flatten();
+        all.map(|e| e.path()).collect()
+    };
+    let dir = w.env.state.cfg.data_dir.join("thumbnails");
+    let shards = inside(&dir);
+    let kept = inside(&shards[0]);
+    assert_eq!((shards.len(), kept.len()), (1, 1));
+    assert_eq!((mode(&dir), mode(&shards[0])), (0o700, 0o700));
+    assert_eq!(mode(&kept[0]), 0o600);
+}
+
 /// What a link's name makes of a file says nothing about the file itself.
 #[cfg(unix)]
 #[tokio::test]

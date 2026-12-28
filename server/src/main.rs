@@ -343,8 +343,15 @@ async fn run() -> Result<()> {
             tracing::warn!("{name}_OAUTH_* is incomplete: CLIENT_ID, CLIENT_SECRET and REDIRECT_URL are all needed");
         }
     }
-    let made = std::fs::create_dir_all(&cfg.data_dir).map_err(Into::into);
+    // Made for this account only. One that is there may be so on purpose.
+    let made = crypto::private_dir(&cfg.data_dir).map_err(Into::into);
     at("DATA_DIR", &cfg.data_dir, made)?;
+    // Thumbnails show what is in the files, and earlier versions left them
+    // for everybody on this machine to read.
+    let thumbnails = cfg.data_dir.join("thumbnails");
+    if let Err(e) = crypto::owner_only_dir(&thumbnails) {
+        tracing::warn!("{}: {e}", thumbnails.display());
+    }
 
     // Master key: env or an out-of-tree keyfile (§7.2).
     let master = crypto::load_or_create_master_key(&cfg.master_key_b64, &cfg.keyfile_path);

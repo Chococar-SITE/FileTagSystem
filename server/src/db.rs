@@ -169,11 +169,14 @@ fn open_file(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let fresh = !path.exists();
-    let mut c = rusqlite::Connection::open(path)?;
-    if fresh {
-        owner_only(path)?; // SQLite gives -wal and -shm the same mode
+    // Password hashes and (encrypted) secrets are nobody else's business, not
+    // for a moment: whoever has opened the file can go on reading it. So it is
+    // made here, not by SQLite, which gives -wal and -shm the same mode.
+    match crate::crypto::new_private_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => {}
     }
+    let mut c = rusqlite::Connection::open(path)?;
     configure(&mut c, true)?;
     let mut c = Connection(Backend::Lite(c));
     migrate(&mut c)?;
@@ -584,11 +587,7 @@ pub fn export(conn: &Connection, target: &Path, step: impl Fn(transfer::Progress
     let write = || {
         // Before there is anything in it. SQLite gives those beside it the
         // same mode, and `VACUUM INTO` accepts a file that is empty.
-        let mut new = std::fs::OpenOptions::new();
-        new.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
-        new.open(&tmp)?;
+        crate::crypto::new_private_file(&tmp)?;
         match &conn.0 {
             Backend::Lite(c) => {
                 c.execute("VACUUM INTO ?", [tmp.to_string_lossy()])?;
@@ -616,18 +615,6 @@ pub fn beside(path: &Path, end: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(end);
     p.into()
-}
-
-/// Password hashes and (encrypted) secrets are nobody else's business.
-fn owner_only(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 /// Builds `?,?,?` with `n` placeholders.
@@ -898,6 +885,34 @@ mod tests {
         assert!(d.path().join("t.db-wal").exists());
         drop(db);
         assert!(!d.path().join("t.db-wal").exists());
+    }
+
+    /// Whoever opened the file in that moment could read on for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+        let d = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..40).map(|i| d.path().join(format!("{i}.db"))).collect();
+        let (at, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let modes = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                let mut modes = std::collections::BTreeSet::new();
+                while !done.load(Ordering::Relaxed) {
+                    let file = &files[at.load(Ordering::Relaxed)];
+                    modes.extend(file.metadata().map(|m| m.permissions().mode() & 0o777));
+                }
+                modes
+            });
+            for (i, file) in files.iter().enumerate() {
+                at.store(i, Ordering::Relaxed);
+                drop(open_file(file).unwrap());
+            }
+            done.store(true, Ordering::Relaxed);
+            watch.join().unwrap()
+        });
+        assert_eq!(Vec::from_iter(modes), [0o600]);
     }
 
     #[cfg(unix)]

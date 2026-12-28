@@ -497,6 +497,23 @@ fn what_is_the_servers_own_is_not_served_through_links() {
 
 /// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
 /// `filetag.db` can be copied by itself.
+/// Others with an account on the machine get to read nothing that it keeps.
+#[cfg(unix)]
+#[test]
+fn what_the_server_makes_is_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = start(new_database());
+    let mode = |p: &str| {
+        let meta = server.dir.path().join(p).metadata().unwrap();
+        meta.permissions().mode() & 0o777
+    };
+    assert_eq!(mode("data"), 0o700);
+    assert_eq!(mode("data/thumbnails"), 0o700);
+    if server.url.is_empty() {
+        assert_eq!(mode("data/filetag.db"), 0o600);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn stopping_is_quick_and_leaves_one_complete_file() {
