@@ -568,6 +568,7 @@ mod tests {
             size: 0,
             modified: None,
             real: None,
+            via: Vec::new(),
         };
         let start = std::time::Instant::now();
         let named = named(all.map(item).collect(), "");

@@ -185,6 +185,7 @@ async fn large_changes_take_few_statements() {
         size: 0,
         modified: None,
         real: None,
+        via: Vec::new(),
     };
     // Not the request: that starts a scan, too.
     let db = counted(&env.db, &url, &n);

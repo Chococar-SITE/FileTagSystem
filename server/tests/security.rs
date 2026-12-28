@@ -1463,6 +1463,131 @@ async fn links_do_not_lead_around_a_deny() {
     assert_eq!(bob.get(&url).await.status, StatusCode::OK);
 }
 
+/// One link leads to the next: a deny holds for every place on the way, not
+/// only for the last.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chain_of_links_does_not_lead_around_a_deny() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Public", "Mid/sub", "Archive"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("Archive/a.txt"), b"kept").unwrap();
+    std::fs::write(root.join("Archive/p.png"), png(9, 9)).unwrap();
+    for (to, link) in [
+        ("../Mid", "Public/l1"),
+        ("../Archive", "Mid/l2"),
+        ("../Archive/a.txt", "Mid/f.txt"),
+        ("../../Archive", "Mid/sub/l3"),
+        // The second link is in what the first one says.
+        ("../Mid/l2", "Public/short"),
+        ("../Mid/sub/../l2/a.txt", "Public/s.txt"),
+        // Nothing of `Mid` is used on this way.
+        ("../Archive", "Public/direct"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join(link)).unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let mut who = std::collections::HashMap::new();
+    for name in ["bob", "erin", "dave"] {
+        who.insert(name, new_user(&mut a, name).await);
+    }
+    let rule = |name: &str, path: &str, set: &str, deny: bool| {
+        json!({"principal_type": "user", "principal_id": who[name], "grant": {set: true},
+            "is_deny": deny, "resource_type": "file", "storage_id": sid, "path": path})
+    };
+    for r in [
+        rule("bob", "Public/", "read", false),
+        rule("erin", "", "admin", false),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let mut erin = Client::new(&env);
+    erin.login("erin", "password-1").await;
+
+    let list = |path: &str| format!("/api/files?storage_id={sid}&path={path}");
+    let get = |what: &str, path: &str| format!("/api/storages/{sid}/{what}?path={path}");
+    let mut through = vec![
+        list("Public/l1/l2"),
+        list("Public/l1/sub/l3"),
+        list("Public/short"),
+        get("thumbnail", "Public/l1/l2/p.png"),
+        get("thumbnail", "Public/short/p.png"),
+    ];
+    for path in [
+        "Public/l1/l2/a.txt",
+        "Public/l1/f.txt",
+        "Public/l1/sub/l3/a.txt",
+        "Public/short/a.txt",
+        "Public/s.txt",
+    ] {
+        for what in ["raw", "preview", "text", "tags"] {
+            through.push(get(what, path));
+        }
+    }
+    let direct = [
+        list("Public/direct"),
+        get("raw", "Public/direct/a.txt"),
+        get("thumbnail", "Public/direct/p.png"),
+    ];
+    // Who is refused nowhere sees no difference.
+    for url in through.iter().chain(&direct) {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    let names = |list: serde_json::Value| -> Vec<String> {
+        let entries = list["entries"].as_array().unwrap().iter();
+        entries
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names(bob.get(&list("Public")).await.json()).len(), 4);
+    let r = rule("dave", "Public/l1/l2/", "read", false);
+    let r = erin.post("/api/permissions", r).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let granted = format!("/api/permissions/{}", r.json()["id"]);
+    assert_eq!(a.delete(&granted).await.status, StatusCode::NO_CONTENT);
+
+    for name in ["bob", "erin"] {
+        let r = a.post("/api/permissions", rule(name, "Mid/", "read", true));
+        assert_eq!(r.await.status, StatusCode::CREATED);
+    }
+    // Nor does he learn what is not there.
+    through.push(list("Public/l1/l2/nothing"));
+    through.push(get("raw", "Public/short/nothing"));
+    for url in &through {
+        assert_eq!(bob.get(url).await.status, StatusCode::FORBIDDEN, "{url}");
+    }
+    for url in &direct {
+        assert_eq!(bob.get(url).await.status, StatusCode::OK, "{url}");
+    }
+    let shown = names(bob.get(&list("Public")).await.json());
+    assert_eq!(shown, ["Public/direct/"]);
+    let explain = "/api/permissions/effective?resource_type=file";
+    for (path, read) in [("Public/l1/l2", false), ("Public/direct", true)] {
+        let url = format!(
+            "{explain}&user_id={}&storage_id={sid}&path={path}",
+            who["bob"]
+        );
+        let set = a.get(&url).await.json();
+        assert_eq!(set["effective"]["read"], read, "{path}");
+    }
+    // Nor can who is refused on the way hand it out.
+    for path in ["Public/l1/l2/", "Public/short/", "Public/s.txt"] {
+        let r = erin.post("/api/permissions", rule("dave", path, "read", false));
+        assert_eq!(r.await.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let r = erin.post(
+        "/api/permissions",
+        rule("dave", "Public/direct/", "read", false),
+    );
+    assert_eq!(r.await.status, StatusCode::CREATED);
+}
+
 /// Nor does a symlink lead around the restrictions of whoever hands out rights:
 /// what is refused to them where it leads, they cannot open to others.
 #[cfg(unix)]

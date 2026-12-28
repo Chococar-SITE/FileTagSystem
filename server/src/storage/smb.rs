@@ -538,6 +538,7 @@ fn to_info(path: String, is_dir: bool, size: u64, modified: smb2::pack::FileTime
         size: if is_dir { 0 } else { size as i64 },
         modified: super::time_of(modified.to_system_time()),
         real: None,
+        via: Vec::new(),
     }
 }
 

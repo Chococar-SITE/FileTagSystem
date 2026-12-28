@@ -469,8 +469,10 @@ pub async fn forget_missing(
         let see = |path: &str| rules.check(path, Action::Read);
         let manage = |path: &str| listed(&rules, path);
         // It is gone, so where a symlink led is not known.
-        let may =
-            |rule: &Permission, path: &str| admin && rules.may_drop(rule, At { path, real: None });
+        let may = |rule: &Permission, path: &str| {
+            let (real, via) = (None, &[][..]);
+            admin && rules.may_drop(rule, At { path, real, via })
+        };
         let below: Option<&dyn Fn(&str) -> bool> = if req.below { Some(&see) } else { None };
         relink::forgettable(c, id, &req.ids, req.all_unused, below, &manage, &may)
     };
@@ -564,7 +566,7 @@ pub async fn relink_file(
         let find = move |prov: &dyn storage::Provider| storage::real_place(prov, &f.path);
         state.files(sid, find).await?
     } else {
-        None
+        storage::Linked::default()
     };
     let (is_dir, linked) = (target.is_dir, target.real.is_some());
     // Also to its end if nobody waits for the answer any more: the items would
@@ -580,10 +582,10 @@ pub async fn relink_file(
                         return false;
                     };
                     let real = |top: &Option<String>| Some(format!("{}{below}", top.as_ref()?));
-                    let (real_old, real_new) = (real(&real_from), real(&target.real));
-                    let at = |path, real| At { path, real };
-                    let old = at(old, real_old.as_deref());
-                    admin && rules.may_move(rule, old, at(new, real_new.as_deref()))
+                    let (real_old, real_new) = (real(&real_from.real), real(&target.real));
+                    let at = |path, real, via| At { path, real, via };
+                    let old = at(old, real_old.as_deref(), &real_from.via);
+                    admin && rules.may_move(rule, old, at(new, real_new.as_deref(), &target.via))
                 };
                 // Asked again: the item may have been moved meanwhile.
                 let takes = |old: &str, new: &str| movable(&rules, old) && movable(&rules, new);

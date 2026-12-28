@@ -125,6 +125,8 @@ pub struct At<'a> {
     pub path: &'a str,
     /// [`FileInfo::real`], as far as it is known.
     pub real: Option<&'a str>,
+    /// [`FileInfo::via`], likewise.
+    pub via: &'a [String],
 }
 
 /// A user's permission rules for one storage, loaded with ONE query (§6.3.5)
@@ -213,7 +215,8 @@ impl Resolver {
     /// subject lacks? `admin` stands for every action (see [`check`]), and a
     /// right on a folder reaches the places in it where the subject's own end.
     /// If a symlink leads to the target, only what is refused where it really
-    /// is counts there, as in [`check_item`](Self::check_item).
+    /// is counts there, and where the links on the way are, as in
+    /// [`check_item`](Self::check_item).
     fn may_hand_out(&self, target: At, set: &PermSet) -> bool {
         let given = |a: &Action| set.admin || set.has(*a);
         let covers = |path: &str| {
@@ -225,7 +228,9 @@ impl Resolver {
             let mut given = Action::ALL.into_iter().filter(given);
             !given.any(|a| refuses(there.iter().copied(), a))
         };
-        self.throughout(target.path, covers) && target.real.is_none_or(|r| self.throughout(r, open))
+        self.throughout(target.path, covers)
+            && target.real.is_none_or(|r| self.throughout(r, open))
+            && target.via.iter().all(|v| open(v))
     }
 
     /// Does `ok` hold for `target` and, in a folder, wherever a rule of the
@@ -286,11 +291,12 @@ impl Resolver {
     }
 
     /// [`check`](Self::check) for an item on disk: a symlink opens nothing
-    /// that is refused where it leads. If the rules there say nothing, those
-    /// for the link decide, so that links can share a selection.
+    /// that is refused where it leads, or where another link on the way is. If
+    /// the rules there say nothing, those for the link decide, so that links
+    /// can share a selection.
     pub fn check_item(&self, fi: &FileInfo, action: Action) -> bool {
         let refused = |real: &str| refuses(self.rows_for(real).into_iter(), action);
-        self.check(&fi.path, action) && !fi.real.as_deref().is_some_and(refused)
+        self.check(&fi.path, action) && !fi.real_places().any(refused)
     }
 
     /// [`check`](Self::check) for a path that the subject names. Anywhere but
@@ -311,19 +317,16 @@ impl Resolver {
         let hidden = |real: &str| {
             refuses(self.rows_for(real).into_iter(), Action::Read) && !self.leads_to_readable(real)
         };
-        self.can_see(&fi.path) && !fi.real.as_deref().is_some_and(hidden)
+        self.can_see(&fi.path) && !fi.real_places().any(hidden)
     }
 
     /// [`effective`](Self::effective) for an item on disk.
     pub fn effective_item(&self, fi: &FileInfo) -> PermSet {
-        let set = self.effective(&fi.path);
-        match &fi.real {
-            Some(real) => {
+        fi.real_places()
+            .fold(self.effective(&fi.path), |set, real| {
                 let there = self.rows_for(real);
                 set.and(&set_of(|a| !refuses(there.iter().copied(), a)))
-            }
-            None => set,
-        }
+            })
     }
 }
 
@@ -395,7 +398,11 @@ pub fn resource_context(c: &Connection, p: &Permission) -> Result<(i64, String)>
 /// before the transaction. If it has moved since, that says nothing about it.
 fn as_found<'a>(path: &'a str, found: Option<At<'a>>) -> Result<At<'a>> {
     match found {
-        None => Ok(At { path, real: None }),
+        None => Ok(At {
+            path,
+            real: None,
+            via: &[],
+        }),
         Some(at) if at.path == path => Ok(at),
         Some(_) => Err(Error::NotFound),
     }
@@ -745,6 +752,45 @@ mod tests {
         assert!(rules.check_named("a/x", Action::Manage));
         assert!(rules.check_named("", Action::Manage));
         assert!(!rules.check_named("", Action::WriteMeta));
+    }
+
+    /// Every place that symlinks lead through counts, as far as it refuses.
+    #[test]
+    fn a_refusal_on_the_way_through_links_counts() {
+        let item = |real: &str, via: &[&str]| FileInfo {
+            path: "Public/l1/l2/".into(),
+            is_dir: true,
+            size: 0,
+            modified: None,
+            real: Some(real.into()),
+            via: via.iter().map(|v| v.to_string()).collect(),
+        };
+        let rules = Resolver {
+            rows: vec![
+                g(ResourceType::File, "Public/", ADMIN),
+                d(ResourceType::File, "Mid/", READ),
+                g(ResourceType::File, "Mid/open/", READ),
+            ],
+        };
+        let at = item("Archive/", &[]);
+        assert!(rules.check_item(&at, Action::Read) && rules.can_see_item(&at));
+        assert!(rules.effective_item(&at).read);
+        for refused in [item("Archive/", &["Mid/l2/"]), item("Mid/x/", &[])] {
+            assert!(!rules.check_item(&refused, Action::Read));
+            assert!(!rules.can_see_item(&refused));
+            let set = rules.effective_item(&refused);
+            assert!(!set.read && set.manage);
+            assert!(rules.check_item(&refused, Action::Manage));
+        }
+        // A closer rule decides there, as anywhere.
+        let open = item("Archive/", &["Mid/open/l2/"]);
+        assert!(rules.check_item(&open, Action::Read));
+        let hand_out = |via: &[String]| {
+            let (path, real) = ("Public/l1/l2/", Some("Archive/"));
+            rules.may_hand_out(At { path, real, via }, &READ)
+        };
+        assert!(hand_out(&[]) && hand_out(&open.via));
+        assert!(!hand_out(&["Mid/l2/".to_string()]));
     }
 
     fn seed(c: &Connection) {
