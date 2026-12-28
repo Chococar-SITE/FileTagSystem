@@ -59,7 +59,7 @@ tokio-postgres-rustls = { version = "0.14.0", default-features = false }
 postgres-protocol = "0.6.13"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "thread"] }
 
 # What we release for Linux is linked with musl, whose memory allocator has one
 # lock for all threads: more cores do not answer more requests. jemalloc scales

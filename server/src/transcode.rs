@@ -45,8 +45,9 @@ pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(10);
 /// How long a program may take to start, or to be gone when it was ended,
 /// unless it hangs.
 const DYING: Duration = Duration::from_secs(2);
-/// Bytes of memory a program may ask for to make one: the index of a video of
-/// a few hundred bytes can claim to need any amount.
+/// Bytes of memory a program may ask for to make one, or to say what is in a
+/// file: the index of a video of a few hundred bytes can claim to need any
+/// amount.
 #[cfg(target_os = "linux")]
 const PICTURE_MEMORY: u64 = 1 << 30;
 /// Bytes of a [`picture`]: more than any of that size takes.
@@ -275,6 +276,28 @@ async fn run(
     Ok((child, out, tokio::spawn(drain(err))))
 }
 
+/// Keeps the program `child` from asking for more than `bytes` of memory.
+#[cfg(target_os = "linux")]
+fn limit_memory(child: &Child, bytes: u64) {
+    use rustix::process::{prlimit, Pid, Resource, Rlimit};
+    if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        let limit = Rlimit {
+            current: Some(bytes),
+            maximum: Some(bytes),
+        };
+        let _ = prlimit(Pid::from_raw(pid), Resource::Data, limit);
+    }
+}
+
+/// Bytes of memory for converting a video without a GPU. A last resort only,
+/// as real videos need much: 8K pictures up to 4 GB, and the encoder some
+/// 60 MB for each of its threads, three for every two processors it counts.
+#[cfg(target_os = "linux")]
+fn convert_memory() -> u64 {
+    let processors = rustix::thread::sched_getaffinity(None).map_or(128, |set| set.count());
+    (4 << 30) + u64::from(processors) * (128 << 20)
+}
+
 /// The start of what is written to `r`. Reads on to the end, so that the
 /// writer never has to wait.
 async fn drain(mut r: impl AsyncRead + Unpin) -> String {
@@ -307,14 +330,10 @@ pub(crate) async fn picture(
     #[cfg(unix)]
     if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
         use rustix::process::*;
-        let pid = Pid::from_raw(pid);
-        let _ = setpriority_process(pid, 10);
-        #[cfg(target_os = "linux")]
-        {
-            let (current, maximum) = (Some(PICTURE_MEMORY), Some(PICTURE_MEMORY));
-            let _ = prlimit(pid, Resource::Data, Rlimit { current, maximum });
-        }
+        let _ = setpriority_process(Pid::from_raw(pid), 10);
     }
+    #[cfg(target_os = "linux")]
+    limit_memory(&child, PICTURE_MEMORY);
     let mut data = Vec::new();
     let ended = async {
         out.take(PICTURE_LIMIT).read_to_end(&mut data).await?;
@@ -544,6 +563,11 @@ impl Transcoder {
         c.args(self.arguments(video, sound, start, &input(&path)))
             .stdin(stdin_of(&mut file)?);
         let (mut child, mut out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
+        // What a GPU's driver needs is not known.
+        #[cfg(target_os = "linux")]
+        if !self.encoder.on_gpu() {
+            limit_memory(&child, convert_memory());
+        }
 
         // Wait for the first bytes: until then a failure can still be told.
         let first = timeout(PATIENCE, chunk(&mut out)).await;
@@ -595,6 +619,8 @@ impl Transcoder {
             .args(["-i", &input(path)])
             .stdin(stdin_of(file)?);
         let (mut child, out, complaints) = run(c, Instant::now() + PATIENCE, ()).await?;
+        #[cfg(target_os = "linux")]
+        limit_memory(&child, PICTURE_MEMORY);
         let mut json = Vec::new();
         let ended = async {
             out.take(PROBE_LIMIT).read_to_end(&mut json).await?;
