@@ -232,6 +232,9 @@ pub struct Transcoder {
     /// Can this ffmpeg turn HDR colours into ordinary ones?
     tonemap: bool,
     slots: Arc<Semaphore>,
+    /// How many of them one user may have, and those of each user who has any.
+    per_user: usize,
+    users: Mutex<HashMap<i64, Weak<Semaphore>>>,
     /// How to end what is being converted, by user and player.
     players: Mutex<HashMap<(i64, String), Weak<Notify>>>,
 }
@@ -439,6 +442,9 @@ impl Transcoder {
                             .iter()
                             .all(|f| filters.contains(f)),
                         slots: Arc::new(Semaphore::new(cfg.transcode_max)),
+                        // Half: whoever watches several leaves room for others.
+                        per_user: cfg.transcode_max.div_ceil(2),
+                        users: Mutex::default(),
                         players: Mutex::default(),
                     });
                 }
@@ -482,15 +488,42 @@ impl Transcoder {
         if !player.1.is_empty() {
             let mut players = self.players.lock().unwrap_or_else(PoisonError::into_inner);
             players.retain(|_, p| p.strong_count() > 0);
-            let before = players.insert(player, Arc::downgrade(&replaced));
+            let before = players.insert(player.clone(), Arc::downgrade(&replaced));
             if let Some(before) = before.and_then(|p| p.upgrade()) {
                 before.notify_one();
             }
         }
         tokio::select! {
-            r = self.convert(file, path, start, replaced.clone()) => r,
+            r = self.convert(file, path, start, player.0, replaced.clone()) => r,
             _ = replaced.notified() => Err(Error::conflict("the player asked for something else")),
         }
+    }
+
+    /// A place for `user`: one of their own first, so that whoever waits for
+    /// that keeps nobody else out.
+    async fn place(&self, user: i64) -> Result<[OwnedSemaphorePermit; 2]> {
+        let own = {
+            let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+            users.retain(|_, places| places.strong_count() > 0);
+            let known = users.get(&user).and_then(Weak::upgrade);
+            known.unwrap_or_else(|| {
+                let places = Arc::new(Semaphore::new(self.per_user));
+                users.insert(user, Arc::downgrade(&places));
+                places
+            })
+        };
+        let end = Instant::now() + QUEUE;
+        let own = timeout_at(end, own.acquire_owned())
+            .await
+            .map_err(|_| Error::conflict("your other videos are still being converted"))?
+            .map_err(Error::internal)?;
+        let slot = timeout_at(end, self.slots.clone().acquire_owned())
+            .await
+            .map_err(|_| {
+                Error::conflict("the server is converting as many videos as it can, try later")
+            })?
+            .map_err(Error::internal)?;
+        Ok([own, slot])
     }
 
     async fn convert(
@@ -498,14 +531,10 @@ impl Transcoder {
         mut file: Held<File>,
         path: PathBuf,
         start: f64,
+        user: i64,
         replaced: Arc<Notify>,
     ) -> Result<Converted> {
-        let slot = timeout(QUEUE, self.slots.clone().acquire_owned())
-            .await
-            .map_err(|_| {
-                Error::conflict("the server is converting as many videos as it can, try later")
-            })?
-            .map_err(Error::internal)?;
+        let slot = self.place(user).await?;
         let probe = self.probe(&mut file, &path, start).await?;
         let Some(video) = probe.video() else {
             return Err(cannot());
@@ -705,7 +734,7 @@ async fn pump(
     mut out: impl AsyncRead + Unpin,
     mut next: Bytes,
     tx: mpsc::Sender<Bytes>,
-    _slot: OwnedSemaphorePermit,
+    _slot: [OwnedSemaphorePermit; 2],
 ) {
     while !next.is_empty() {
         if tx.send_timeout(next, IDLE).await.is_err() {

@@ -33,6 +33,11 @@ struct World {
 /// A server that converts one video at a time, `GameB/old.avi` (20 seconds,
 /// with sound), and "bob", who may read everything.
 async fn world() -> Option<World> {
+    world_of(1).await
+}
+
+/// The same, with so many at a time.
+async fn world_of(places: usize) -> Option<World> {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         assert!(
             std::env::var_os("FFMPEG_REQUIRED").is_none(),
@@ -43,7 +48,7 @@ async fn world() -> Option<World> {
     }
     let env = setup_with(|c| {
         c.transcode = Transcode::Cpu;
-        c.transcode_max = 1;
+        c.transcode_max = places;
     });
     let args =
         "-f lavfi -i testsrc2=s=320x240:r=25:d=20 -f lavfi -i sine=440:d=20 -c:v mpeg4 -c:a mp3";
@@ -205,6 +210,30 @@ async fn a_place_is_free_again_when_the_viewer_leaves() {
     assert_eq!(r.status, StatusCode::OK);
     let cut_off = before.into_body().collect().await;
     assert!(cut_off.is_err(), "not to be taken for the end of the video");
+}
+
+/// With two places, one viewer would keep everybody else waiting.
+#[tokio::test]
+async fn one_viewer_does_not_take_every_place() {
+    let Some(mut w) = world_of(2).await else {
+        return;
+    };
+    w.rule(json!({"transcode": true}), None, false).await;
+    let url = w.url("video", "GameB/old.avi");
+    let watching = w.bob.open(Method::GET, &url, None, &[]).await;
+    assert_eq!(watching.status(), StatusCode::OK);
+    // Another player is no other person.
+    let more = w.bob.get(&format!("{url}&player=b")).await;
+    assert_eq!(more.status, StatusCode::CONFLICT);
+    assert_eq!(
+        more.json()["error"],
+        "your other videos are still being converted"
+    );
+    let other = w.admin.open(Method::GET, &url, None, &[]).await;
+    assert_eq!(other.status(), StatusCode::OK);
+    drop(watching);
+    let again = w.bob.open(Method::GET, &url, None, &[]).await;
+    assert_eq!(again.status(), StatusCode::OK);
 }
 
 /// To ffmpeg, a playlist is a list of files to open, whatever its name.

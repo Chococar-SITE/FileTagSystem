@@ -141,6 +141,9 @@ pub fn zh_error(msg: &str) -> String {
         "the server is converting as many videos as it can, try later" => {
             "伺服器同時轉檔的影片已達上限，請稍後再試"
         }
+        "your other videos are still being converted" => {
+            "您的其他影片還在轉檔中，請先關閉或等它們結束後再試"
+        }
         "the server is sending as many ZIP downloads as it can, try later" => {
             "伺服器同時進行的 ZIP 下載已達上限，請稍後再試"
         }

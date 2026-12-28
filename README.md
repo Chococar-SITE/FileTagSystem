@@ -185,7 +185,7 @@ video conversion: h264_nvenc
 - Docker:映像已內含 ffmpeg,只要把 GPU 交給容器,寫法見 [docker-compose.yml](docker-compose.yml) 的註解。
 - 影片的**縮圖**只需要 ffmpeg,不需要 GPU 或權限;沒有 ffmpeg 時(例如上述的小映像)顯示圖示。PDF 與照片的縮圖不需要另外安裝。
 - NAS(SMB)儲存空間裡的影片不能轉檔,只能播放瀏覽器支援的;影片與 PDF 也沒有縮圖。
-- `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2)。
+- `TRANSCODE` 可指定編碼器、設 `off` 關閉,或設 `cpu` 改用處理器(很吃資源,不建議多人使用);`TRANSCODE_MAX` 是同時轉檔的影片數(預設 2),每位使用者最多佔一半(預設即 1 部)。
 
 ### 放在反向代理後面
 
@@ -368,7 +368,7 @@ Videos that browsers cannot play can be converted by the server. That takes **ff
 - Docker: the image already contains ffmpeg. Just hand the GPU to the container, as shown in the comments of [docker-compose.yml](docker-compose.yml).
 - **Thumbnails** of videos only take ffmpeg, no GPU and no right; without ffmpeg (as in the small image) there is an icon. Those of PDF files and pictures take nothing extra.
 - Videos in a NAS (SMB) storage cannot be converted; those the browser supports play as usual. Videos and PDF files there have no thumbnails.
-- `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2).
+- `TRANSCODE` picks an encoder, turns the feature off (`off`) or uses the processor (`cpu`; heavy, not for many viewers). `TRANSCODE_MAX` is the number of videos converted at the same time (default 2); one user gets at most half of them (1 by default).
 
 ### Behind a reverse proxy
 
