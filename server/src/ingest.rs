@@ -476,12 +476,14 @@ pub fn run_scan(
     ing.rules = RuleRun::new(require_2fa, None);
     let mut failure: Option<Error> = None;
     let mut room = max_items.saturating_mul(PATH_BYTES);
+    // A number too large to count to is no limit, not one below zero.
+    let most = i64::try_from(max_items).unwrap_or(i64::MAX);
     let visit = |r: FileRecord| {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
         let fits = room.checked_sub(r.path.len());
-        let Some(left) = fits.filter(|_| ing.processed() < max_items as i64) else {
+        let Some(left) = fits.filter(|_| ing.processed() < most) else {
             failure = Some(Error::invalid(TOO_MANY));
             return false;
         };
