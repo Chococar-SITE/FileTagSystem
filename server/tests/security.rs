@@ -1140,6 +1140,123 @@ async fn relinking_a_parent_lifts_no_deny() {
     assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
 }
 
+/// Whoever manages a storage, but may not read one folder in it, cannot bring
+/// what is remembered there to a place they do read, nor have it forgotten.
+#[tokio::test]
+async fn what_is_off_limits_is_not_relinked_into_view() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    for d in ["Plain/sub", "Open", "Public/empty", "Public/Kept"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    for f in ["Plain/sub/budget.txt", "Plain/top.txt", "Public/a.txt"] {
+        std::fs::write(root.join(f), b"x").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |path: Option<&str>, set: serde_json::Value, deny: bool| {
+        let mut v = json!({"principal_type": "user", "principal_id": bob_id, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid});
+        if let Some(p) = path {
+            v["resource_type"] = "file".into();
+            v["storage_id"] = sid.into();
+            v["path"] = p.into();
+        }
+        v
+    };
+    for r in [
+        rule(None, json!({"read": true, "manage": true}), false),
+        rule(Some("Plain/"), json!({"read": true}), true),
+        rule(Some("Public/Kept/"), json!({"manage": true}), true),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let tags = format!("/api/storages/{sid}/tags");
+    let mut ids = std::collections::HashMap::new();
+    for path in [
+        "Plain/sub/",
+        "Plain/sub/budget.txt",
+        "Plain/top.txt",
+        "Open/",
+    ] {
+        let tag = json!({"path": path, "field_type_id": ft, "field_value_id": v});
+        let r = a.post(&tags, tag).await;
+        ids.insert(path, r.json()["file_id"].as_i64().unwrap());
+    }
+    let paths = || {
+        let rows = env.db.read_sync(|c| {
+            let sql =
+                "SELECT f.path FROM files f JOIN file_fields ff ON ff.file_id=f.id ORDER BY 1";
+            let mut st = c.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+        });
+        rows.unwrap()
+    };
+    let tagged = paths();
+    assert_eq!(tagged.len(), 4);
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let relink = |from: &str, to: &str| {
+        let url = format!("/api/files/{}/relink", ids[from]);
+        (url, json!({ "path": to }))
+    };
+    let missing = format!("/api/storages/{sid}/missing");
+    let search = format!("/api/search?storage_id={sid}&name=budget");
+
+    // A folder below the one he may not read, a file in it, and a place in
+    // which he may not manage everything.
+    for (from, to) in [
+        ("Plain/sub/", "Public/empty"),
+        ("Plain/top.txt", "Public/a.txt"),
+        ("Open/", "Public"),
+        ("Open/", "Plain/sub"),
+    ] {
+        let (url, body) = relink(from, to);
+        let r = bob.post(&url, body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{from}");
+        assert_eq!(paths(), tagged, "{from}");
+    }
+    assert_eq!(bob.get(&missing).await.json()["total"], 0);
+    let found = bob.get(&search).await.json();
+    assert_eq!(found["results"].as_array().unwrap().len(), 0);
+
+    // Nor are the rows there his to forget, by number or as unused ones.
+    env.db
+        .write_sync(move |c| {
+            let unused =
+                "INSERT INTO files(storage_id,path,is_dir) VALUES (?,'Plain/gone.txt',FALSE)";
+            c.execute(unused, [sid])?;
+            let gone = "UPDATE files SET path_status='missing' WHERE substr(path,1,6)='Plain/'";
+            Ok(c.execute(gone, [])?)
+        })
+        .unwrap();
+    let forget = format!("{missing}/forget");
+    for dry in [true, false] {
+        let named = json!({"ids": [ids["Plain/sub/"]], "dry_run": dry});
+        let r = bob.post(&forget, named).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        let unused = json!({"all_unused": true, "dry_run": dry});
+        let r = bob.post(&forget, unused).await;
+        assert_eq!((r.status, &r.json()["count"]), (StatusCode::OK, &json!(0)));
+    }
+    assert_eq!(paths(), tagged);
+
+    // What he may read and manage he still moves, and an administrator all of it.
+    let (url, body) = relink("Open/", "Public/empty");
+    assert_eq!(bob.post(&url, body).await.status, StatusCode::OK);
+    let (url, body) = relink("Plain/sub/", "Public/Kept");
+    assert_eq!(a.post(&url, body).await.status, StatusCode::OK);
+    let unused = json!({"all_unused": true, "dry_run": true});
+    assert_eq!(a.post(&forget, unused).await.json()["count"], 1);
+}
+
 /// A symlink in the library leads nowhere the rules do not.
 #[cfg(unix)]
 #[tokio::test]
