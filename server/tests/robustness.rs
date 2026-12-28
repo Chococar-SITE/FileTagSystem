@@ -1004,6 +1004,7 @@ fn a_folder_swapped_for_a_link_during_a_scan_is_not_followed() {
                 &off,
                 &count,
                 false,
+                SCAN_MAX_ITEMS,
             );
         }
         stop.store(true, Ordering::Relaxed);

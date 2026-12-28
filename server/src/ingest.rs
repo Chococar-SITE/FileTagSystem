@@ -1105,6 +1105,7 @@ mod tests {
                 size: 0,
                 modified: None,
                 real: None,
+                via: Vec::new(),
             };
             Ok((0..self.width).map(folder).collect())
         }
@@ -1115,6 +1116,7 @@ mod tests {
                 size: 0,
                 modified: None,
                 real: None,
+                via: Vec::new(),
             })
         }
         fn open(&self, _: &str) -> Result<(crate::storage::Content, crate::storage::FileInfo)> {
