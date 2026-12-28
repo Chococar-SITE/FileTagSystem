@@ -164,18 +164,36 @@ fn configure(conn: &mut rusqlite::Connection, writer: bool) -> rusqlite::Result<
     Ok(())
 }
 
+/// Makes the SQLite file at `path`, unless it is there. Password hashes and
+/// (encrypted) secrets are nobody else's business, not for a moment: whoever
+/// has opened the file can go on reading it. So it is not left to SQLite,
+/// which gives -wal and -shm the same mode.
+#[cfg(unix)]
+fn make_private(path: &Path) -> std::io::Result<()> {
+    // Where SQLite would make it: a link leads there, and Linux follows 40.
+    let mut file = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(to) = std::fs::read_link(&file) else {
+            break;
+        };
+        file.pop();
+        file.push(to);
+    }
+    // One that is there is not opened: closing it would take the locks from
+    // another connection of this process.
+    match crate::crypto::new_private_file(&file) {
+        Err(e) if !file.exists() => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// The one connection that writes to the file at `path`, up to date.
 fn open_file(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    // Password hashes and (encrypted) secrets are nobody else's business, not
-    // for a moment: whoever has opened the file can go on reading it. So it is
-    // made here, not by SQLite, which gives -wal and -shm the same mode.
-    match crate::crypto::new_private_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
-        _ => {}
-    }
+    #[cfg(unix)]
+    make_private(path)?;
     let mut c = rusqlite::Connection::open(path)?;
     configure(&mut c, true)?;
     let mut c = Connection(Backend::Lite(c));
@@ -913,6 +931,30 @@ mod tests {
             watch.join().unwrap()
         });
         assert_eq!(Vec::from_iter(modes), [0o600]);
+    }
+
+    /// `DB_PATH` may be a link to another disk, where SQLite makes the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_behind_a_link_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("disk")).unwrap();
+        for (link, to) in [("a.db", "disk/a.db"), ("b.db", "a.db")] {
+            std::os::unix::fs::symlink(to, d.path().join(link)).unwrap();
+        }
+        let mode = |p: &str| {
+            let meta = d.path().join(p).symlink_metadata().unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        drop(open_file(&d.path().join("b.db")).unwrap());
+        assert_eq!(mode("disk/a.db"), 0o600);
+        // And one that is there is as it was, link or not.
+        let open = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(d.path().join("disk/a.db"), open).unwrap();
+        drop(open_file(&d.path().join("b.db")).unwrap());
+        drop(open_file(&d.path().join("disk/a.db")).unwrap());
+        assert_eq!(mode("disk/a.db"), 0o640);
     }
 
     #[cfg(unix)]
