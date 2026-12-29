@@ -1767,6 +1767,75 @@ fn search_by_name() {
     ui.see("沒有符合的項目");
 }
 
+/// Who may manage everything without being a system administrator is sent to
+/// where they can scan, not to the administrators' pages.
+#[test]
+fn search_leads_a_manager_to_the_scan() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    for (name, root) in [("lib", "作品A"), ("other", "作品B")] {
+        ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": server.library.join(root)}),
+        );
+    }
+    let bob = serde_json::json!({"username": "bob", "password": "bob-pass-1"});
+    let bob = ui.api("POST", "/api/users", bob);
+    ui.api(
+        "POST",
+        "/api/permissions",
+        serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+            "resource_type": "system", "grant": {"read": true, "manage": true}}),
+    );
+    let links = "[...document.querySelectorAll('#about-names a')].map(a => a.getAttribute('href')).join(' ')";
+    ui.go("/search");
+    ui.see("「lib」「other」還沒有完整掃描過");
+    ui.wait_text(links, "/admin?tab=storages");
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/search");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+    ui.see("「lib」「other」還沒有完整掃描過");
+    ui.wait_text(links, "/browser?s=1&p= /browser?s=2&p=");
+    ui.xpath("//*[@id='about-names']//a[contains(., 'other')]")
+        .click()
+        .unwrap();
+    ui.click_text("button", "⟳ 掃描");
+    ui.see("掃描完成");
+    assert!(!ui.text_of("document.body.innerText").contains("系統管理員"));
+    // Only the other one is left.
+    ui.nav("/search");
+    ui.see("「lib」還沒有完整掃描過");
+    ui.wait_text(links, "/browser?s=1&p=");
+
+    // Nothing to follow for who cannot scan.
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    ui.login();
+    let carol = serde_json::json!({"username": "carol", "password": "carol-pass-1"});
+    let carol = ui.api("POST", "/api/users", carol);
+    ui.api(
+        "POST",
+        "/api/permissions",
+        serde_json::json!({"principal_type": "user", "principal_id": carol["id"],
+            "resource_type": "system", "grant": {"read": true}}),
+    );
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    ui.go("/search");
+    ui.fill("input[autocomplete=username]", "carol");
+    ui.fill("input[autocomplete=current-password]", "carol-pass-1");
+    ui.click_text("button", "登入");
+    ui.see("「lib」還沒有完整掃描過，有些檔案會找不到。請管理員掃描。");
+    assert_eq!(ui.count("#about-names a"), 0);
+}
+
 /// An open preview is a step of its own in the browser's history: "back" closes
 /// it and stays in the folder, and however it is closed, "back" leads on.
 #[test]
