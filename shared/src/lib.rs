@@ -82,6 +82,11 @@ pub struct MeResponse {
     /// Access-token lifetime in seconds, so the UI can renew ahead of expiry.
     #[serde(default)]
     pub access_ttl_secs: u64,
+    /// Of those, how many the token of this request has left: a page may
+    /// start with one that was issued long before. None from a server that
+    /// does not say.
+    #[serde(default)]
+    pub access_left_secs: Option<u64>,
 }
 
 /// One signed-in device of the current user.

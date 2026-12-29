@@ -4,7 +4,7 @@ use super::middleware::{by_https, client_ip};
 use super::passkeys::{origin, session};
 use super::AppState;
 use crate::audit;
-use crate::auth::{policy, AdminNeeds, Ended, LoginOutcome, WRONG_PASSWORD};
+use crate::auth::{policy, AdminNeeds, Claims, Ended, LoginOutcome, WRONG_PASSWORD};
 use crate::db::Connection;
 use crate::error::{Error, Result};
 use axum::extract::{ConnectInfo, Path, Query, State};
@@ -297,7 +297,11 @@ pub async fn refresh(
     }
 }
 
-pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::Json<MeResponse>> {
+pub async fn me(
+    State(state): State<AppState>,
+    p: Principal,
+    claims: Claims,
+) -> ApiResult<axum::Json<MeResponse>> {
     let uid = p.user_id;
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
@@ -329,6 +333,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         admin_passkey,
         can_manage,
         access_ttl_secs: state.cfg.access_ttl.as_secs(),
+        access_left_secs: Some(claims.left_secs()),
     }))
 }
 

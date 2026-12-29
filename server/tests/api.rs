@@ -1434,6 +1434,31 @@ async fn admin_rights_need_2fa_when_required() {
     assert_eq!(a.delete(&field).await.status, StatusCode::NO_CONTENT);
 }
 
+/// A page that starts with a token issued earlier has to know when to renew it.
+#[tokio::test]
+async fn me_says_how_long_the_access_token_has_left() {
+    let env = setup_with(|c| c.access_ttl = std::time::Duration::from_secs(60));
+    let mut c = Client::new(&env);
+    c.login("admin", ADMIN_PASS).await;
+    let left = async |c: &mut Client| {
+        let me = c.get("/api/auth/me").await.json();
+        assert_eq!(me["access_ttl_secs"], 60);
+        me["access_left_secs"].as_u64().expect("access_left_secs")
+    };
+    let new = left(&mut c).await;
+    assert!((58..=60).contains(&new), "{new}");
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let later = left(&mut c).await;
+    assert!((new - 4..=new - 2).contains(&later), "{new} then {later}");
+    // A new token starts over.
+    assert_eq!(
+        c.post("/api/auth/refresh", json!({})).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let renewed = left(&mut c).await;
+    assert!((58..=60).contains(&renewed), "{renewed}");
+}
+
 /// Browsers keep copies and continue downloads that broke off, but never show
 /// or put together what belongs to another version of the file.
 #[tokio::test]

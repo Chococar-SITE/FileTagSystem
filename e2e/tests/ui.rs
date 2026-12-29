@@ -536,6 +536,36 @@ fn one_renewal_for_all_requests_of_a_page() {
     ui.xpath("//nav//a[contains(., 'admin')]");
 }
 
+/// A page that is opened with an access token that is no longer new renews it
+/// before it runs out, not as late as for a new one: what the browser asks for
+/// by itself (thumbnails, videos, downloads) cannot renew it and would fail.
+#[test]
+fn reloaded_page_renews_its_token_in_time() {
+    const TTL: u64 = 30;
+    let Some(server) = start_server_with(&[("ACCESS_TTL", "30s")]) else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    let issued = Instant::now();
+    ui.login();
+    // More than a third of its life is over when the page starts again.
+    std::thread::sleep(Duration::from_secs(TTL / 2));
+    ui.go("/account");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    // As an <img> asks: with the cookie or without, and nobody tries again.
+    let asks = "fetch('/api/auth/me').then(r => String(r.status))";
+    while issued.elapsed() < Duration::from_secs(TTL + 5) {
+        let answer = ui.tab.evaluate(asks, true).unwrap().value;
+        let after = issued.elapsed().as_secs();
+        assert_eq!(answer, Some("200".into()), "after {after} s");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// An https site opened with http://, where the browser keeps no cookies and
 /// the server signs nobody in: the login page still comes, and says so instead
 /// of coming back empty. Not at the browser's own machine, where a network
