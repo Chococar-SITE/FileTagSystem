@@ -3,12 +3,20 @@
 //! being decoded share. The pictures here are made for what their decoders
 //! keep besides the pixels; most are a few hundred bytes for millions of
 //! pixels. One test only: the memory of the whole program is counted.
+//!
+//! Some also have to take no less than they did. Where that fails, a decoder
+//! has become more frugal, and what is asked for it can be lowered.
 
+mod common;
+
+use axum::http::StatusCode;
 use filetag_server::error::Error;
 use filetag_server::thumbnail::{generate, needs};
 use image::{DynamicImage, ImageFormat};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const MIB: u64 = 1 << 20;
@@ -336,6 +344,54 @@ fn animation(w: u32, h: u32) -> Vec<u8> {
     ])
 }
 
+/// What the server does with pictures whose decoder may take any amount of
+/// memory for its tables: `real` is one that an encoder made, `hostile` one
+/// with all the tables there can be. Another copy of the program draws them,
+/// held to what such a picture usually takes, and none of that is the
+/// server's memory.
+async fn drawn_apart(real: &[u8], hostile: &[u8]) {
+    let itself = env!("CARGO_BIN_EXE_filetag-server");
+    let env = common::setup_state(|c| c.itself = Some(itself.into()), |_| {});
+    let mut admin = common::admin(&env).await;
+    let sid = common::storage(&mut admin, &env.root).await;
+    let mut look = async |name: &str, data: &[u8]| {
+        std::fs::write(Path::new(&env.root).join(name), data).unwrap();
+        let url = format!("/api/storages/{sid}/thumbnail?path={name}");
+        let before = NOW.load(Relaxed);
+        MOST.store(before, Relaxed);
+        let answer = admin.get(&url).await;
+        let took = MOST.load(Relaxed).saturating_sub(before) as u64;
+        // The file itself, once or twice, and no picture.
+        let most = 2 * data.len() as u64 + 8 * MIB;
+        assert!(took < most, "{name}: the server took {} MiB", took / MIB);
+        answer
+    };
+    let thumb = look("real.webp", real).await;
+    assert_eq!(thumb.status, StatusCode::OK);
+    let thumb = image::load_from_memory(&thumb.body).unwrap();
+    assert_eq!((thumb.width(), thumb.height()), (256, 156));
+    let none = look("hostile.webp", hostile).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+    // Remembered as one that has none.
+    let cache = env.state.cfg.data_dir.join("thumbnails");
+    let kept = std::fs::read_dir(cache).unwrap().flatten();
+    let kept = kept.flat_map(|shard| std::fs::read_dir(shard.path()).unwrap().flatten());
+    let mut kept: Vec<u64> = kept.map(|file| file.metadata().unwrap().len()).collect();
+    kept.sort();
+    assert!(kept.len() == 2 && kept[0] == 0 && kept[1] > 0, "{kept:?}");
+
+    // It is the limit that ends the other copy: here it is given what the
+    // tables of an ordinary picture take three times over.
+    let mut draw = Command::new(itself);
+    draw.args(["draw-picture", "256", &(192 * MIB).to_string()]);
+    draw.stdin(Stdio::piped()).stderr(Stdio::piped());
+    let mut draw = draw.spawn().unwrap();
+    let _ = draw.stdin.take().unwrap().write_all(hostile);
+    let out = draw.wait_with_output().unwrap();
+    let complaint = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && complaint.contains("memory allocation"));
+}
+
 /// Decodes `data` and holds its memory against what was asked for.
 fn within(name: &str, data: &[u8]) -> u64 {
     let asked = needs(data).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -443,8 +499,18 @@ fn decoding_takes_no_more_than_it_asks_for() {
     ]));
     assert!(asked.is_ok_and(|asked| asked > 700 * MIB));
 
-    // What would take more than there is for all pictures together is not
-    // decoded at all: the same tables in a file half as large again.
+    // A picture of noise that an encoder made, in more than 5 MiB, and the
+    // one with all the tables: for another copy of the program.
+    let real = encoded(noise(1800, 1100).into(), ImageFormat::WebP);
+    assert!(real.len() > 5 << 20, "{}", real.len());
+    let hostile = webp(&[riff_chunk(b"VP8L", &sets)]);
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_all().build().unwrap();
+    runtime.block_on(drawn_apart(&real, &hostile));
+
+    // Without one, what would take more than there is for all pictures
+    // together is not decoded at all: the same tables in a file half as
+    // large again.
     let padded = [&sets[..], &vec![0; sets.len() / 2]].concat();
     let padded = webp(&[riff_chunk(b"VP8L", &padded)]);
     assert!(needs(&padded).unwrap() > all);

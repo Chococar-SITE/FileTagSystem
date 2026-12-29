@@ -1,6 +1,8 @@
 //! Thumbnails (§9.8). The pixel count is checked from the header BEFORE
 //! decoding, and so is the memory that decoding takes: all the pictures being
-//! decoded share one allowance (decompression-bomb defence, §9.5).
+//! decoded share one allowance (decompression-bomb defence, §9.5). Where the
+//! header does not tell what a picture takes, only what it could take at the
+//! worst, another copy of this program decodes it (see [`apart`]).
 
 use crate::error::{Error, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -30,9 +32,17 @@ const COPIES: u64 = 3;
 /// Bytes for each pixel of the width: the rows a decoder is working on.
 const ROWS: u64 = 1024;
 /// Bytes of Huffman tables that `image-webp` makes of one byte of a picture
-/// coded without loss: 2 KiB for a table that takes 93 bits to describe, and
-/// up to 327 680 of them whatever the size of the picture.
+/// coded without loss: 2 KiB for a table that some 90 bits describe, and up
+/// to 327 680 of them whatever the size of the picture. Found by trying, with
+/// little to spare: nothing says that it is the most there can be.
 const TABLES: u64 = 200;
+/// Bytes of them that a picture may come to at the worst and still be decoded
+/// here: an icon or a sticker, of up to 20 KiB.
+const FEW_TABLES: u64 = 4 << 20;
+/// Bytes of them that there is room for elsewhere (see [`apart`]). A picture
+/// that an encoder made has less, however large it is: `libwebp` writes 2600
+/// sets of five tables at most, some 30 MiB.
+const USUAL_TABLES: u64 = 64 << 20;
 
 /// An allowance that is taken in turn: whoever asks first gets it first, so
 /// that a large picture is not kept waiting by small ones for ever.
@@ -102,6 +112,10 @@ fn unsupported<E>(_: E) -> Error {
 
 fn too_large() -> Error {
     Error::invalid("image exceeds pixel limit")
+}
+
+fn too_much() -> Error {
+    Error::invalid("decoding the image would exceed the memory limit")
 }
 
 /// A decoder for `data` that has read no more than its header, and the format.
@@ -188,8 +202,10 @@ fn webp_lossless(data: &[u8]) -> u64 {
 
 /// The size of the picture in `data`, and the bytes that decoding it takes at
 /// most: for the pixels, and for what the decoder of its format keeps besides.
-/// Measured in `tests/thumbnail_memory.rs`.
-fn measure(data: &[u8]) -> Result<(u32, u32, u64)> {
+/// Measured in `tests/thumbnail_memory.rs`. Last, the bytes that a program of
+/// its own gets for it, if much of the first number is tables that an
+/// ordinary picture does not have: enough for one that has the usual.
+fn measure(data: &[u8]) -> Result<(u32, u32, u64, Option<u64>)> {
     let (format, decoder) = open(data)?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
@@ -198,6 +214,7 @@ fn measure(data: &[u8]) -> Result<(u32, u32, u64)> {
     let len = data.len() as u64;
     // Decoders work on whole blocks, of up to 32 pixels.
     let (w, h) = (u64::from(width) + 32, u64::from(height) + 32);
+    let mut tables = 0;
     let besides = match format {
         ImageFormat::Png => 2 * BESIDES,
         ImageFormat::Gif => 2 * BESIDES + len,
@@ -208,17 +225,58 @@ fn measure(data: &[u8]) -> Result<(u32, u32, u64)> {
         }
         // The planes of a lossy picture (1.5), its transparency while that is
         // made out (5), and the canvas of an animation (4).
-        ImageFormat::WebP => 2 * len + 11 * w * h + TABLES * webp_lossless(data),
+        ImageFormat::WebP => {
+            tables = TABLES * webp_lossless(data);
+            2 * len + 11 * w * h + tables
+        }
         _ => return Err(unsupported(())),
     };
-    let pixels = decoder.total_bytes();
-    Ok((width, height, pixels + besides + ROWS * w + SMALL))
+    let need = decoder.total_bytes() + besides + ROWS * w + SMALL;
+    // The other program reads the file too, into a buffer that grows.
+    let apart = need - tables + tables.min(USUAL_TABLES) + 2 * len;
+    let apart = (tables > FEW_TABLES && apart <= ALL_DECODING).then_some(apart);
+    Ok((width, height, need, apart))
 }
 
 /// Bytes that making a thumbnail of `data` takes at most, of the allowance
 /// that all pictures share.
 pub fn needs(data: &[u8]) -> Result<u64> {
     Ok(measure(data)?.2)
+}
+
+/// Bytes of memory for another copy of this program to make the thumbnail of
+/// `data` with (`pdf::thumbnail`), if that is the way to make it: of a WebP
+/// picture with enough coded without loss for tables of many MiB, up to
+/// hundreds, as no picture has that an encoder made. Waiting for all of that
+/// here would let such pictures be decoded one at a time, and turn away
+/// those of more than some 5 MiB; and tables are many small pieces of memory,
+/// which stay with this program long after they are given back. The other
+/// program is held to what the picture takes with the usual tables, and a
+/// crafted one only ends it.
+pub fn apart(data: &[u8]) -> Option<u64> {
+    // The header of these is a few bytes, read without leave.
+    match image::guess_format(data) {
+        Ok(ImageFormat::WebP) => measure(data).ok()?.3,
+        _ => None,
+    }
+}
+
+/// A part of the allowance that another program takes, until this is dropped.
+pub struct Lent {
+    pub bytes: u64,
+    _taken: Taken<'static>,
+}
+
+/// Waits for `bytes` of the allowance. `None` if that is more than there is.
+pub fn lend(bytes: u64) -> Option<Lent> {
+    let _taken = DECODING.take(bytes)?;
+    Some(Lent { bytes, _taken })
+}
+
+/// As [`generate`], in a program that does nothing else and is held to its
+/// memory as a whole: there is nobody to wait for.
+pub fn generate_alone(data: &[u8], max_dim: u32) -> Result<Vec<u8>> {
+    generate_within(&Budget::new(u64::MAX), data, max_dim)
 }
 
 /// Decodes `data`, turns it upright (phones store photos sideways and say so
@@ -234,11 +292,11 @@ fn generate_within(budget: &Budget, data: &[u8], max_dim: u32) -> Result<Vec<u8>
     // Reading the header takes memory, too: a PNG has its colour profile
     // there. That decoder goes before the rest is waited for.
     let header = (COPIES * data.len() as u64).saturating_add(2 * BESIDES);
-    let (w, h, need) = {
-        let _taken = budget.take(header).ok_or_else(too_large)?;
+    let (w, h, need, _) = {
+        let _taken = budget.take(header).ok_or_else(too_much)?;
         measure(data)?
     };
-    let _taken = budget.take(need.max(header)).ok_or_else(too_large)?;
+    let _taken = budget.take(need.max(header)).ok_or_else(too_much)?;
     let (_, mut decoder) = open(data)?;
     let orientation = decoder.orientation().map_err(unsupported)?;
     let mut img = DynamicImage::from_decoder(decoder).map_err(unsupported)?;
@@ -386,11 +444,60 @@ mod tests {
         assert_eq!(enough.turns().free, enough.all);
         for short in [2 * BESIDES + (2 << 20), 2 * BESIDES - 1] {
             let refused = generate_within(&Budget::new(short), &data, 256);
-            assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("limit")));
+            assert!(matches!(refused, Err(Error::Invalid(why)) if why.contains("memory")));
         }
         // Read with the same limits, and given back when it fails.
         assert!(generate_within(&enough, &data[..data.len() / 2], 256).is_err());
         assert_eq!(enough.turns().free, enough.all);
+    }
+
+    /// A WebP picture of noise, which an encoder cannot make smaller: nearly
+    /// 3 bytes for each pixel, coded without loss.
+    fn noise(w: u32, h: u32) -> Vec<u8> {
+        let mut seed = 1u32;
+        let img = image::RgbaImage::from_fn(w, h, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgba(seed.to_be_bytes())
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn which_pictures_another_program_decodes() {
+        // Their tables could take 200 times the file: 3 MiB for the first.
+        let (small, large) = (noise(70, 70), noise(400, 400));
+        assert!(small.len() > 15_000 && small.len() < 20_000);
+        assert_eq!(apart(&small), None);
+        assert!(large.len() > 500_000, "{}", large.len());
+        let (here, there) = (needs(&large).unwrap(), apart(&large).unwrap());
+        assert!(here > TABLES * 500_000);
+        // The usual tables, the pixels and the file, a few times each.
+        let rest = 15 * 432 * 432 + 4 * large.len() as u64 + (ROWS << 9) + SMALL;
+        assert!(there > USUAL_TABLES && there < USUAL_TABLES + rest);
+        // Transparency without loss in a lossy picture counts, too.
+        let alpha = [&b"ALPH"[..], &40_000u32.to_le_bytes(), &[0; 40_000]].concat();
+        let lossy = [0, 0, 0, 0x9d, 0x01, 0x2a, 64, 0, 64, 0];
+        let lossy = [&b"VP8 "[..], &10u32.to_le_bytes(), &lossy].concat();
+        let extended = [0x10, 0, 0, 0, 63, 0, 0, 63, 0, 0];
+        let extended = [&b"VP8X"[..], &10u32.to_le_bytes(), &extended].concat();
+        let mixed = [&b"RIFF....WEBP"[..], &extended, &alpha, &lossy].concat();
+        let there = needs(&mixed).unwrap() + 2 * mixed.len() as u64;
+        assert_eq!(apart(&mixed), Some(there));
+        // No other kind, and nothing that is no picture.
+        assert_eq!(apart(&png(600, 300)), None);
+        assert_eq!(apart(&large[..20]), None);
+        assert_eq!(apart(b"not an image"), None);
+
+        // Of the allowance, and no more than there is.
+        assert!(lend(ALL_DECODING + 1).is_none());
+        assert_eq!(lend(there).unwrap().bytes, there);
+        // The other program decodes it whatever it was said to take.
+        let thumb = generate_alone(&large, 256).unwrap();
+        assert_eq!(mime(&thumb), "image/png");
+        assert!(generate_alone(b"not an image", 256).is_err());
     }
 
     fn segment(marker: u8, body: &[u8]) -> Vec<u8> {

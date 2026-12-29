@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::models::Action;
 use crate::perm::Resolver;
 use crate::storage::{open_permitted, Content, FileInfo, Place, Provider, Remote};
+use crate::thumbnail;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -27,6 +28,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
@@ -923,18 +925,40 @@ async fn thumb_for(
     // Not before: a disk that hangs must not hold up the pictures of others.
     let slot = state.thumb_slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
+    let (itself, runtime) = (state.cfg.itself.clone(), Handle::current());
     let thumb = tokio::task::spawn_blocking(move || {
         // Held until the work is done, also if the viewer has gone.
-        let _held = (picture, slot);
+        let _held = slot;
         // Somebody may have asked for the same one meanwhile.
         if let Ok(data) = std::fs::read(&cache) {
             return kept(data);
         }
-        finish(Ok(buf), &cache, same)
+        let thumb = draw(itself.as_deref(), &disk, &runtime, picture, buf);
+        finish(thumb, &cache, same)
     })
     .await
     .map_err(Error::internal)??;
     Ok(thumb_response(etag, thumb))
+}
+
+/// The thumbnail of the picture `data`, which is in memory by `leave`. Another
+/// copy of the program, `itself`, makes it of a picture whose decoder may take
+/// any amount of memory (see [`thumbnail::apart`]). Without one, such a picture
+/// waits for all of that.
+fn draw(
+    itself: Option<&std::path::Path>,
+    disk: &Arc<Disk>,
+    runtime: &Handle,
+    leave: crate::disk::Taken,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let Some((itself, bytes)) = itself.zip(thumbnail::apart(&data)) else {
+        return thumbnail::generate(&data, THUMB_MAX_DIM);
+    };
+    let place = Arc::new(disk.drawing(leave)?);
+    let lent = thumbnail::lend(bytes).ok_or_else(|| Error::invalid("too large"))?;
+    let made = crate::pdf::thumbnail(itself, data, THUMB_MAX_DIM, lent, place);
+    runtime.block_on(made)
 }
 
 /// A key for [`etag_of`], separated from the JWT signing key it comes from.
@@ -998,7 +1022,10 @@ async fn media_thumb(
                 return Err(Error::NotAnswering.into());
             }
         }
-        let work = move || finish(picture, &cache, is_current);
+        let work = move || {
+            let thumb = picture.and_then(|p| thumbnail::generate(&p, THUMB_MAX_DIM));
+            finish(thumb, &cache, is_current)
+        };
         let thumb = tokio::task::spawn_blocking(work).await;
         Ok(thumb.map_err(Error::internal)??)
     });
@@ -1041,11 +1068,10 @@ fn on_disk(prov: &dyn Provider, path: &str) -> Result<std::path::PathBuf> {
     }
 }
 
-/// Makes the thumbnail out of `picture`, and keeps it if that `is_current`. If
-/// there cannot be one, it keeps an empty file: finding out again each time
-/// somebody opens the folder would cost most for the worst files.
-fn finish(picture: Result<Vec<u8>>, cache: &std::path::Path, is_current: bool) -> Result<Vec<u8>> {
-    let thumb = picture.and_then(|p| crate::thumbnail::generate(&p, THUMB_MAX_DIM));
+/// Keeps the thumbnail `thumb` if that `is_current`. If there cannot be one,
+/// it keeps an empty file: finding out again each time somebody opens the
+/// folder would cost most for the worst files.
+fn finish(thumb: Result<Vec<u8>>, cache: &std::path::Path, is_current: bool) -> Result<Vec<u8>> {
     let thumb = match thumb {
         Err(Error::Invalid(_)) => Vec::new(),
         thumb => thumb?,
@@ -1119,7 +1145,7 @@ pub async fn check_cover(state: &AppState, sid: i64, fi: &FileInfo) -> ApiResult
 }
 
 fn thumb_response(etag: String, data: Vec<u8>) -> Response {
-    let mime = [(header::CONTENT_TYPE, crate::thumbnail::mime(&data))];
+    let mime = [(header::CONTENT_TYPE, thumbnail::mime(&data))];
     (thumb_headers(etag), mime, data).into_response()
 }
 

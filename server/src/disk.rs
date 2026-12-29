@@ -284,6 +284,20 @@ impl Disk {
         })
     }
 
+    /// The same for a program that makes the thumbnail of a picture which is
+    /// in memory already, by the `leave` for that (see [`Disk::picture`]). It
+    /// keeps that for a place, and so does not wait for videos and PDFs.
+    pub fn drawing(self: &Arc<Self>, leave: Taken) -> Result<Program> {
+        if self.hanging.load(SeqCst) >= PROGRAMS {
+            return Err(Error::NotAnswering);
+        }
+        Ok(Program {
+            _place: leave,
+            hangs: AtomicBool::new(false),
+            disk: self.clone(),
+        })
+    }
+
     /// Waits for `done`, which takes this disk, unless a call hangs there, by
     /// its `silence`: then it fails at once, until that call returns.
     async fn wait<T>(
@@ -457,6 +471,42 @@ mod tests {
         assert!(disk.run(|| Ok(())).await.is_ok());
         drop(first);
         assert!(disk.program().await.is_ok());
+    }
+
+    /// Programs for pictures do not wait for the others, and keep the leave
+    /// that their picture has.
+    #[tokio::test]
+    async fn pictures_have_programs_of_their_own() {
+        let disk = Disks::new(PATIENCE).at("");
+        let all = PICTURES + PROGRAMS;
+        let pictures = async || {
+            let mut taken = Vec::new();
+            while let Ok(picture) = timeout(MOMENT / 50, disk.picture(1)).await {
+                taken.push(picture.unwrap());
+            }
+            taken
+        };
+        let (first, second) = (disk.program().await, disk.program().await);
+        let mut programs = Vec::new();
+        for picture in pictures().await {
+            programs.push(disk.drawing(picture).unwrap());
+        }
+        assert_eq!(programs.len(), PICTURES);
+        assert!(pictures().await.is_empty());
+        // One that hangs is one of the disk's.
+        programs[0].hangs();
+        first.as_ref().unwrap().hangs();
+        programs.truncate(2);
+        let more = pictures().await;
+        assert_eq!(more.len(), PICTURES - 2);
+        for picture in more {
+            assert!(matches!(disk.drawing(picture), Err(Error::NotAnswering)));
+        }
+        drop((first, second));
+        let picture = disk.picture(1).await.unwrap();
+        assert!(disk.drawing(picture).is_ok());
+        drop(programs);
+        assert_eq!(pictures().await.len() + PROGRAMS, all);
     }
 
     /// Long computing is no silence of the disk.
