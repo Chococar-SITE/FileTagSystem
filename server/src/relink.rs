@@ -553,8 +553,10 @@ pub fn relink(
             None => renamed.push(r.id),
         }
     }
+    // Also where no row is met: a scan of one folder remembers what is in it,
+    // and not the folder itself.
+    make_way(c, old.storage_id, target, &rows)?;
     if !merged.is_empty() {
-        make_way(c, old.storage_id, target, &rows)?;
         merge(c, &old.path, &target.path, &merged, &stay)?;
     }
     rename(c, &old.path, &target.path, &renamed)?;
@@ -612,7 +614,9 @@ fn moving(c: &Connection, old: &FileRow, target: &str) -> Result<Vec<Moving>> {
 /// and what is in it. They did not know what is remembered about `rows`: their
 /// tags go where one of these, or a folder it is in, has any in the same field.
 /// That is so for an item that only the new place knows, too: it is in a folder
-/// that now has a tag, which a rule would have left alone.
+/// that now has a tag, which a rule would have left alone. Whether any of
+/// `rows` meets a row there makes no difference. Reads the paths of the storage
+/// once, as [`moving`] does, unless `rows` bring no tags at all.
 fn make_way(c: &Connection, storage_id: i64, target: &FileInfo, rows: &[Moving]) -> Result<()> {
     let places: HashMap<i64, &str> = rows.iter().map(|r| (r.id, &*r.new_path)).collect();
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -622,6 +626,9 @@ fn make_way(c: &Connection, storage_id: i64, target: &FileInfo, rows: &[Moving])
     )?;
     let tagged = st.query_map([id_list(&ids)], |r| Ok((places[&r.get(0)?], r.get(1)?)))?;
     let tagged = tagged.collect::<rusqlite::Result<HashSet<(&str, i64)>>>()?;
+    if tagged.is_empty() {
+        return Ok(());
+    }
     let there = match target.is_dir {
         true => "substr(f.path, 1, length(?2)) = ?2",
         false => "f.path = ?2",
@@ -630,17 +637,20 @@ fn make_way(c: &Connection, storage_id: i64, target: &FileInfo, rows: &[Moving])
         "SELECT f.id, ff.field_type_id, f.path FROM file_fields ff JOIN files f ON f.id=ff.file_id
          WHERE ff.by_rule AND f.storage_id=?1 AND {there}"
     ))?;
-    let by_rule = st.query_map(params![storage_id, target.path], |r| {
-        let (id, field, path) = (r.get(0)?, r.get(1)?, r.text(2)?);
+    let mut gone: Vec<[i64; 2]> = Vec::new();
+    let mut by_rule = st.query(params![storage_id, target.path])?;
+    while let Some(r) = by_rule.next()? {
+        let (id, field) = (r.get(0)?, r.get(1)?);
         // What moves keeps what it has.
-        let go =
-            !places.contains_key(&id) && ancestor_paths(path).any(|p| tagged.contains(&(p, field)));
-        Ok(go.then_some([id, field]))
-    })?;
-    let gone = by_rule.collect::<rusqlite::Result<Vec<Option<[i64; 2]>>>>()?;
+        let stays = places.contains_key(&id);
+        if !stays && ancestor_paths(r.text(2)?).any(|p| tagged.contains(&(p, field))) {
+            gone.push([id, field]);
+        }
+    }
+    drop(by_rule);
     c.execute_many(
         "DELETE FROM file_fields WHERE by_rule AND file_id=? AND field_type_id=?",
-        gone.into_iter().flatten(),
+        gone,
     )?;
     Ok(())
 }
@@ -855,6 +865,53 @@ mod tests {
         .unwrap();
     }
 
+    /// A scan of just the new folder remembers what is in it, and not the
+    /// folder: no row is met there. What rules set gives way all the same.
+    #[test]
+    fn tags_of_rules_give_way_whether_or_not_the_new_folder_is_known() {
+        let (_d, db) = test_db();
+        let by_rule = |c: &Connection| -> Result<Vec<(String, i64)>> {
+            let mut st = c.prepare(
+                "SELECT f.path, ff.field_value_id FROM file_fields ff JOIN files f ON f.id=ff.file_id
+                 WHERE ff.by_rule ORDER BY 1, 2",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        for known in [true, false] {
+            let left = db.write_tx_sync(|c| {
+                for t in ["storage_providers", "field_types"] {
+                    c.execute(&format!("DELETE FROM {t}"), [])?;
+                }
+                c.execute_batch(
+                    "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r');
+                     INSERT INTO field_types(id,name,allow_multi) VALUES (1,'one',FALSE),(2,'many',TRUE);
+                     INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'a','/1/'),(2,1,'b','/2/'),(3,2,'x','/3/'),(4,2,'y','/4/');
+                     INSERT INTO files(id,storage_id,path,is_dir,path_status) VALUES
+                       (10,1,'Old/',TRUE,'missing'),(11,1,'Old/a.txt',FALSE,'missing'),(12,1,'Old/sub/',TRUE,'missing'),
+                       (20,1,'New/',TRUE,'ok'),(21,1,'New/b.txt',FALSE,'ok'),(22,1,'New/part/',TRUE,'ok'),
+                       (23,1,'New/part/c.txt',FALSE,'ok'),(24,1,'New/sub2/d.txt',FALSE,'ok'),(25,1,'Newer/b.txt',FALSE,'ok'),
+                       (30,1,'was.txt',FALSE,'missing');
+                     INSERT INTO file_fields(file_id,field_type_id,field_value_id,by_rule) VALUES
+                       (10,1,1,FALSE),(12,2,3,FALSE),(30,1,1,FALSE),
+                       (21,1,2,TRUE),(21,2,4,TRUE),(22,1,2,TRUE),(23,2,4,TRUE),(24,1,2,TRUE),(25,1,2,TRUE);",
+                )?;
+                if !known {
+                    c.execute("DELETE FROM files WHERE id=20", [])?;
+                }
+                assert_eq!(relink(c, 10, &info("New/"), &|_, _| true, &|_, _, _| true)?, 3);
+                // A file that goes where nothing is known takes nothing away.
+                assert_eq!(relink(c, 30, &info("New/is.txt"), &|_, _| true, &|_, _, _| true)?, 1);
+                by_rule(c)
+            });
+            // `Old/` brought a value of the first field, `Old/sub/` one of the
+            // second: nothing is below `New/sub/`.
+            let want = [("New/b.txt", 4), ("New/part/c.txt", 4), ("Newer/b.txt", 2)];
+            let want = want.map(|(p, v)| (p.to_string(), v));
+            assert_eq!(left.unwrap(), want, "the new folder is known: {known}");
+        }
+    }
+
     /// Random moves. What neither moves nor has a row coming to its place keeps
     /// its tags, in whichever storage; only those of rules give way, and just
     /// below a folder that brings a tag in the same field.
@@ -928,7 +985,7 @@ mod tests {
                     true => &folders,
                     false => &here,
                 };
-                let (old, _, from) = *pick.choose(rng).unwrap();
+                let (old, _, from) = (*pick.choose(rng).unwrap()).clone();
                 let folder = from.ends_with('/');
                 let paths: BTreeSet<String> = here.iter().map(|f| f.2.clone()).collect();
                 let same: Vec<&String> = paths.iter().filter(|p| p.ends_with('/') == folder).collect();
@@ -936,8 +993,14 @@ mod tests {
                     true => same.choose(rng).unwrap().to_string(),
                     false => path(rng, &paths, folder),
                 };
+                // A scan of one folder knows what is in it, and not the folder.
+                if to != from && rng.random_bool(0.3) {
+                    let sql = "DELETE FROM files WHERE storage_id=1 AND path=?";
+                    c.execute(sql, [&to])?;
+                    files.retain(|f| (f.1, &f.2) != (1, &to));
+                }
                 let before = tags(c)?;
-                match relink(c, *old, &info(&to), &|_, _| true, &|_, _, _| true) {
+                match relink(c, old, &info(&to), &|_, _| true, &|_, _, _| true) {
                     Ok(_) => {}
                     Err(Error::Invalid(_)) => return Ok(0),
                     Err(e) => return Err(e),
@@ -947,7 +1010,7 @@ mod tests {
                 // Where the rows that move end up, and the fields they have.
                 let moves = |f: &&(i64, i64, String)| match folder {
                     true => f.1 == 1 && f.2.starts_with(from.as_str()),
-                    false => f.0 == *old,
+                    false => f.0 == old,
                 };
                 let moving: Vec<(i64, String)> = files
                     .iter()
@@ -956,7 +1019,6 @@ mod tests {
                     .collect();
                 let moved = |id: i64| moving.iter().any(|m| m.0 == id);
                 let met = |f: &(i64, i64, String)| f.1 == 1 && moving.iter().any(|m| m.1 == f.2);
-                let merges = files.iter().any(|f| !moved(f.0) && met(f));
                 let brought: BTreeSet<(&str, i64)> = moving
                     .iter()
                     .flat_map(|(id, to)| before.get(id).into_iter().flatten().map(|t| (&**to, t.0)))
@@ -964,7 +1026,7 @@ mod tests {
                 let mut n = 0;
                 for f in files.iter().filter(|f| !moved(f.0) && !met(f)) {
                     let mut want = before.get(&f.0).cloned().unwrap_or_default();
-                    if merges && f.1 == 1 && f.2.starts_with(&to) {
+                    if f.1 == 1 && f.2.starts_with(&to) {
                         let size = want.len();
                         want.retain(|(field, _, by_rule)| {
                             !(*by_rule && ancestor_paths(&f.2).any(|p| brought.contains(&(p, *field))))

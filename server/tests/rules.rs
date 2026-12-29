@@ -52,11 +52,17 @@ fn rule(text: &str, value: i64) -> Value {
 
 impl World {
     async fn scan(&self) {
+        self.scan_at("").await
+    }
+
+    /// Scans the folder `path` and what is in it.
+    async fn scan_at(&self, path: &str) {
         // stamps have microsecond resolution; make each scan strictly later
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         let mut a = admin(&self.env).await;
         let uri = format!("/api/storages/{}/scan", self.sid);
-        assert_eq!(a.post(&uri, json!({})).await.status, StatusCode::ACCEPTED);
+        let r = a.post(&uri, json!({"path": path})).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
         while self.env.state.jobs.is_running(self.sid) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -566,6 +572,54 @@ async fn relinking_a_folder_counts_for_what_is_new_in_it() {
     assert_eq!(w.relink("was.log", "is.log").await, StatusCode::OK);
     let want = [("is.log", w.y), ("is.log.gz", w.x)];
     assert_eq!(at(&w, "is.log"), set(&want));
+}
+
+/// Scanning just the folders that changed remembers what is in the renamed
+/// one, and not the folder itself: nothing was known at the new place of
+/// anything that moves there. The tags that move in count all the same.
+#[tokio::test]
+async fn relinking_counts_where_the_folder_itself_was_not_known() {
+    let mut w = world().await;
+    for path in ["P/Old/a.txt", "P/Old/sub/c.txt", "P/keep.md", "Q/keep.md"] {
+        w.write(path);
+    }
+    w.scan().await;
+    w.tag("P/Old/", w.y, "apply").await;
+    w.tag("P/Old/sub/", w.n, "apply").await;
+    w.add(rule("txt", w.x)).await;
+    w.add(rule("txt", w.m)).await;
+    let root = std::path::Path::new(&w.env.root).to_owned();
+    std::fs::rename(root.join("P/Old"), root.join("Q/New")).unwrap();
+    std::fs::rename(root.join("Q/New/a.txt"), root.join("Q/New/b.txt")).unwrap();
+    std::fs::rename(root.join("Q/New/sub"), root.join("Q/New/part")).unwrap();
+    w.scan_at("Q/New/").await;
+    w.scan_at("P/").await;
+    let found = [
+        ("P/Old/", w.y),
+        ("P/Old/sub/", w.n),
+        ("Q/New/b.txt", w.x),
+        ("Q/New/b.txt", w.m),
+        ("Q/New/part/c.txt", w.x),
+        ("Q/New/part/c.txt", w.m),
+    ];
+    assert_eq!(w.tags(), set(&found));
+    let known = w.env.db.read_sync(|c| {
+        let sql = "SELECT count(*) FROM files WHERE path='Q/New/'";
+        Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+    });
+    assert_eq!(known.unwrap(), 0, "only what is in the folder");
+    assert_eq!(w.relink("P/Old/", "Q/New/").await, StatusCode::OK);
+    while w.env.state.jobs.is_running(w.sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // `sub` is still missing: whoever relinks that decides about `part`.
+    let want = [
+        ("Q/New/", w.y),
+        ("Q/New/b.txt", w.m),
+        ("Q/New/part/c.txt", w.m),
+        ("Q/New/sub/", w.n),
+    ];
+    assert_eq!(w.tags(), set(&want));
 }
 
 #[tokio::test]
