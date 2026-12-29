@@ -10,7 +10,18 @@ use filetag_shared::SmbSettings;
 use serde::{Deserialize, Serialize};
 use smb2::client::connection::Connection;
 use smb2::client::stream::FileReader;
-use smb2::{ClientConfig, ErrorKind, ListOptions, SmbClient, Tree};
+use smb2::msg::create::{
+    CreateDisposition, CreateRequest, CreateResponse, ImpersonationLevel, ShareAccess,
+};
+use smb2::msg::directory_info::parse_entries;
+use smb2::msg::query_directory::{
+    FileInformationClass, QueryDirectoryFlags, QueryDirectoryRequest, QueryDirectoryResponse,
+};
+use smb2::pack::{ReadCursor, Unpack};
+use smb2::types::flags::FileAccessMask;
+use smb2::types::status::NtStatus;
+use smb2::types::{Command, FileId, OplockLevel};
+use smb2::{ClientConfig, ErrorKind, FileAttributes, ReparseTag, SmbClient, Tree};
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Seek, SeekFrom};
@@ -37,10 +48,18 @@ const MAX_ENTRIES: usize = 500_000;
 const MAX_LISTING: usize = 256 << 20;
 /// The most one read asks for.
 const PIECE: usize = 1 << 20;
+/// The most one answer to a listing may hold. One credit pays for it.
+const ANSWER_BYTES: u32 = 65536;
+/// An entry of a listing with the item's index number, and one without
+/// (MS-FSCC 2.4.22 and 2.4.8).
+const WITH_IDS: FileInformationClass = FileInformationClass::FileIdBothDirectoryInformation;
+const PLAIN: FileInformationClass = FileInformationClass::FileBothDirectoryInformation;
 
 const UNREACHABLE: &str = "the NAS cannot be reached";
 const REFUSED: &str = "the NAS refused the account or its password";
 const NO_FOLDER: &str = "the storage's folder is not available";
+const BAD_LISTING: &str = "the NAS sent a list of this folder that makes no sense";
+const TOO_MANY: &str = "this folder has too many items";
 
 /// Something that ends in time, whatever comes of it, so that a call always
 /// gets on (see [`crate::disk`]) and tells what is wrong.
@@ -143,6 +162,8 @@ struct Up {
     tree: Arc<Tree>,
     /// It broke; the next call makes a new one.
     lost: AtomicBool,
+    /// The NAS has no index numbers in its listings.
+    no_ids: AtomicBool,
 }
 
 impl Up {
@@ -250,6 +271,7 @@ impl Share {
                 client,
                 tree: Arc::new(tree),
                 lost: AtomicBool::new(false),
+                no_ids: AtomicBool::new(false),
             });
         }
         Err(why)
@@ -370,6 +392,44 @@ impl Share {
         Ok(!entries.is_empty())
     }
 
+    /// Everything in the open folder `folder`, which is at `at`. The first
+    /// error is the NAS's, the second is what is wrong with what it sent.
+    async fn listed(
+        &self,
+        up: &Up,
+        folder: FileId,
+        at: &str,
+    ) -> smb2::Result<Result<Vec<smb2::DirectoryEntry>>> {
+        let asked = up
+            .conn()
+            .params()
+            .map_or(ANSWER_BYTES, |p| p.max_transact_size);
+        let asked = asked.min(ANSWER_BYTES);
+        let mut form = match up.no_ids.load(Ordering::Relaxed) {
+            true => PLAIN,
+            false => WITH_IDS,
+        };
+        let mut out = Vec::new();
+        let (mut bytes, mut answers) = (0, 0);
+        loop {
+            let answer = ask(answer(up, folder, &mut form, answers == 0, asked)).await?;
+            let Some(data) = answer else {
+                return Ok(Ok(out));
+            };
+            let Some(batch) = entries(form, &data, asked as usize) else {
+                tracing::warn!("{}: {BAD_LISTING}", shown(&self.settings));
+                return Ok(Err(Error::invalid(BAD_LISTING)));
+            };
+            // One with nothing in it counts too: a NAS could send them for ever.
+            answers += 1;
+            bytes += batch.iter().map(|e| at.len() + e.name.len()).sum::<usize>();
+            out.extend(batch);
+            if out.len() > MAX_ENTRIES || answers > MAX_ENTRIES || bytes > MAX_LISTING {
+                return Ok(Err(Error::invalid(TOO_MANY)));
+            }
+        }
+    }
+
     /// Reads the folder `at`, last changed at the time `modified`, and
     /// remembers its names.
     async fn read(
@@ -378,27 +438,21 @@ impl Share {
         at: &str,
         modified: smb2::pack::FileTime,
     ) -> Result<(Vec<smb2::DirectoryEntry>, Arc<Names>)> {
-        let options = ListOptions::new().index_numbers(true);
-        let reader = up.tree.open_directory_reader_with(up.conn(), at, options);
-        let mut reader = match ask(reader).await {
-            Ok(reader) => reader,
+        let folder = match ask(open_folder(up, at)).await {
+            Ok(folder) => folder,
             Err(e) => return Err(self.failed(up, e).await),
         };
-        let mut out = Vec::new();
-        let mut bytes = 0;
-        loop {
-            match ask(reader.next_batch()).await {
-                Ok(Some(batch)) => {
-                    bytes += batch.iter().map(|e| at.len() + e.name.len()).sum::<usize>();
-                    out.extend(batch);
-                }
-                Ok(None) => break,
-                Err(e) => return Err(self.failed(up, e).await),
-            }
-            if out.len() > MAX_ENTRIES || bytes > MAX_LISTING {
-                return Err(Error::invalid("this folder has too many items"));
-            }
-        }
+        let listed = self.listed(up, folder, at).await;
+        // The NAS keeps the folder open until it is told, or the connection
+        // ends, as it soon does with a NAS that no longer answers.
+        let closed = match &listed {
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionLost) => Ok(()),
+            _ => ask(up.tree.close_handle(&mut up.conn(), folder)).await,
+        };
+        let mut out = match (listed, closed) {
+            (Ok(out), Ok(())) => out?,
+            (Err(e), _) | (_, Err(e)) => return Err(self.failed(up, e).await),
+        };
         // What cannot be asked for by its name is left out: `.` and `..`,
         // and names that are not valid Unicode.
         out.retain(|e| !e.name.contains('/') && clean_rel(&e.name).is_ok_and(|n| n == e.name));
@@ -527,6 +581,174 @@ impl Share {
     }
 }
 
+/// `at` as a request has to name it. A share that is part of a DFS wants the
+/// names of the server and the share first (MS-SMB2 3.2.4.3), as `smb2` puts
+/// them before the paths of its own requests.
+fn wire_path(tree: &Tree, at: &str) -> String {
+    let at = smb2::encode_path(at);
+    match tree.is_dfs {
+        true => in_dfs(&tree.server, &tree.share_name, &at),
+        false => at,
+    }
+}
+
+/// `server` is the address that `connect` gave, with its port.
+fn in_dfs(server: &str, share: &str, at: &str) -> String {
+    let host = match server.parse::<SocketAddr>() {
+        Ok(addr) => addr.ip().to_string(),
+        Err(_) => server.to_string(),
+    };
+    match at {
+        "" => format!("{host}\\{share}"),
+        at => format!("{host}\\{share}\\{at}"),
+    }
+}
+
+/// Opens the folder `at` to list it. `smb2` has a reader for folders, but it
+/// makes entries of whatever the NAS sends before anyone can look at it (see
+/// [`sound`]), so the listing is asked for here, one answer at a time.
+/// Nothing renews a connection in place (`auto_reconnect` is off), so what
+/// was opened on it stays its own.
+async fn open_folder(up: &Up, at: &str) -> smb2::Result<FileId> {
+    let open = CreateRequest {
+        requested_oplock_level: OplockLevel::None,
+        impersonation_level: ImpersonationLevel::Impersonation,
+        desired_access: FileAccessMask::new(
+            FileAccessMask::FILE_READ_DATA
+                | FileAccessMask::FILE_READ_ATTRIBUTES
+                | FileAccessMask::SYNCHRONIZE,
+        ),
+        file_attributes: 0,
+        share_access: ShareAccess(
+            ShareAccess::FILE_SHARE_READ
+                | ShareAccess::FILE_SHARE_WRITE
+                | ShareAccess::FILE_SHARE_DELETE,
+        ),
+        create_disposition: CreateDisposition::FileOpen,
+        create_options: 1, // FILE_DIRECTORY_FILE: a folder, or nothing
+        name: wire_path(&up.tree, at),
+        create_contexts: Vec::new(),
+    };
+    let (command, tree) = (Command::Create, Some(up.tree.tree_id));
+    let frame = up.conn().execute(command, &open, tree).await?;
+    match frame.header.status {
+        NtStatus::SUCCESS => Ok(CreateResponse::unpack(&mut ReadCursor::new(&frame.body))?.file_id),
+        status => Err(smb2::Error::Protocol { status, command }),
+    }
+}
+
+/// The next answer to the listing of the open folder `folder`: its entries as
+/// the NAS sent them, in the form `form`, or `None` after the last. It was
+/// asked for no more than `asked` bytes; the first one starts from the top.
+async fn answer(
+    up: &Up,
+    folder: FileId,
+    form: &mut FileInformationClass,
+    first: bool,
+    asked: u32,
+) -> smb2::Result<Option<Vec<u8>>> {
+    let (command, tree) = (Command::QueryDirectory, Some(up.tree.tree_id));
+    loop {
+        let query = QueryDirectoryRequest {
+            file_information_class: *form,
+            flags: QueryDirectoryFlags(match first {
+                true => QueryDirectoryFlags::RESTART_SCANS,
+                false => 0,
+            }),
+            file_index: 0,
+            file_id: folder,
+            output_buffer_length: asked,
+            file_name: "*".into(),
+        };
+        let frame = up.conn().execute(command, &query, tree).await?;
+        match frame.header.status {
+            NtStatus::SUCCESS => {
+                let got = QueryDirectoryResponse::unpack(&mut ReadCursor::new(&frame.body))?;
+                return Ok(Some(got.output_buffer));
+            }
+            NtStatus::NO_MORE_FILES => return Ok(None),
+            // It has no index numbers in its listings: without them then, on
+            // this connection.
+            NtStatus::INVALID_INFO_CLASS | NtStatus::NOT_SUPPORTED
+                if first && *form == WITH_IDS =>
+            {
+                up.no_ids.store(true, Ordering::Relaxed);
+                *form = PLAIN;
+            }
+            status => return Err(smb2::Error::Protocol { status, command }),
+        }
+    }
+}
+
+/// Whether entries may be made of `data`, one answer to a listing that asked
+/// for `asked` bytes of them, each with `fixed` bytes before its name. `smb2`
+/// takes the NAS at its word for every length: of an answer of any size in
+/// which an entry starts every few bytes, each with the rest of the answer as
+/// its name, it makes gigabytes of names, and that is the end of the server.
+/// So an answer has no more than was asked for, and every name ends in the
+/// answer and before the next entry, which leaves no more names than bytes.
+fn sound(data: &[u8], fixed: usize, asked: usize) -> bool {
+    let number = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| data[at + i])) as usize;
+    if data.len() > asked {
+        return false;
+    }
+    let mut at = 0;
+    // As `smb2` goes through them: what is too short for an entry ends it.
+    while data.len() - at >= fixed {
+        // NextEntryOffset and FileNameLength.
+        let (next, name) = (number(at), number(at + 60));
+        if name % 2 != 0 || name > data.len() - at - fixed {
+            return false;
+        }
+        if next == 0 || next > data.len() - at {
+            break;
+        }
+        if next < fixed + name {
+            return false;
+        }
+        at += next;
+    }
+    true
+}
+
+/// The entries in `data`, one answer to a listing that asked for `asked`
+/// bytes of them in the form `form`. `None` if they make no sense.
+fn entries(
+    form: FileInformationClass,
+    data: &[u8],
+    asked: usize,
+) -> Option<Vec<smb2::DirectoryEntry>> {
+    let fixed = if form == WITH_IDS { 104 } else { 94 };
+    if !sound(data, fixed, asked) {
+        return None;
+    }
+    let entry = |e: smb2::msg::directory_info::DirectoryInfoEntry| {
+        // As `smb2` makes them of its own listings.
+        let attributes = FileAttributes::new(e.file_attributes);
+        let mut entry = smb2::DirectoryEntry::default();
+        entry.name = smb2::decode_name(&e.file_name).into_owned();
+        entry.size = e.end_of_file;
+        entry.is_directory = attributes.is_directory();
+        entry.created = e.creation_time;
+        entry.modified = e.last_write_time;
+        entry.changed = e.change_time;
+        entry.attributes = attributes;
+        // Zero is none.
+        entry.index_number = e.file_id.filter(|&id| id != 0);
+        // Where the size of other items' extended attributes is.
+        let tag = attributes.is_reparse_point();
+        entry.reparse_tag = tag.then_some(ReparseTag(e.ea_size));
+        entry
+    };
+    Some(
+        parse_entries(form, data)
+            .ok()?
+            .into_iter()
+            .map(entry)
+            .collect(),
+    )
+}
+
 /// Whether the item the NAS calls `item` is right in the folder it calls `dir`,
 /// as far as it tells (see [`Share::named`]).
 fn inside(dir: &Option<String>, item: &Option<String>) -> bool {
@@ -646,6 +868,120 @@ mod tests {
             ("a", "-", true),
         ] {
             assert_eq!(inside(&name(dir), &name(item)), want, "{dir} {item}");
+        }
+    }
+
+    #[test]
+    fn paths_in_a_dfs() {
+        assert_eq!(in_dfs("192.0.2.7:445", "media", ""), "192.0.2.7\\media");
+        let at = smb2::encode_path("Docs/a:b.pdf");
+        let want = "fe80::1\\media\\Docs\\a\u{f022}b.pdf";
+        assert_eq!(in_dfs("[fe80::1]:1445", "media", &at), want);
+    }
+
+    /// A listing answer of `len` bytes in which an entry starts every 8
+    /// bytes, each with everything after it as its name.
+    fn overlapping(len: usize, fixed: usize) -> Vec<u8> {
+        let mut data = vec![0u8; len];
+        for at in (0..=len - fixed).step_by(8) {
+            data[at..at + 4].copy_from_slice(&8u32.to_le_bytes());
+            let name = ((len - at - fixed) & !1) as u32;
+            data[at + 60..at + 64].copy_from_slice(&name.to_le_bytes());
+        }
+        data
+    }
+
+    fn item(name: &str, id: u64) -> smb2::msg::directory_info::DirectoryInfoEntry {
+        smb2::msg::directory_info::DirectoryInfoEntry {
+            end_of_file: name.len() as u64,
+            file_attributes: if name.ends_with('.') { 0x10 } else { 0x20 },
+            file_id: Some(id),
+            file_name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// `smb2` 0.45 makes 2 000 entries with 12 MB of names of the first of
+    /// these, 200 MB of 64 KiB and 3 GB of 256 KiB, before anything of ours
+    /// sees them.
+    #[test]
+    fn a_listing_is_checked_before_it_is_parsed() {
+        let asked = ANSWER_BYTES as usize;
+        for (form, fixed) in [(WITH_IDS, 104), (PLAIN, 94)] {
+            assert!(entries(form, &overlapping(16 << 10, fixed), asked).is_none());
+            assert!(entries(form, &overlapping(asked, fixed), asked).is_none());
+            // More than was asked for, however it looks.
+            let many: Vec<_> = (0..300).map(|n| item(&format!("{n:0100}"), n)).collect();
+            let long = smb2::msg::directory_info::pack_entries(form, &many).unwrap();
+            assert!(long.len() > asked && long.len() < 2 * asked);
+            assert!(entries(form, &long, asked).is_none());
+            assert_eq!(entries(form, &long, 2 * asked).unwrap().len(), 300);
+
+            let two = [item("first.txt", 1), item("second.txt", 2)];
+            let good = smb2::msg::directory_info::pack_entries(form, &two).unwrap();
+            let next = u32::from_le_bytes(good[..4].try_into().unwrap()) as usize;
+            let set = |at: usize, to: usize| {
+                let mut bad = good.clone();
+                bad[at..at + 4].copy_from_slice(&(to as u32).to_le_bytes());
+                bad
+            };
+            // The second entry starts in the name of the first, or in itself.
+            assert!(entries(form, &set(0, fixed + 2), asked).is_none());
+            assert!(entries(form, &set(0, 8), asked).is_none());
+            // A name that goes on into the next entry, past the end, or ends
+            // in half a character.
+            assert!(entries(form, &set(60, next), asked).is_none());
+            assert!(entries(form, &set(next + 60, 4096), asked).is_none());
+            assert!(entries(form, &set(next + 60, u32::MAX as usize), asked).is_none());
+            assert!(entries(form, &set(60, 17), asked).is_none());
+            // Nothing is made of what is after the last entry.
+            let mut padded = good.clone();
+            padded.resize(good.len() + 50, 0);
+            assert_eq!(entries(form, &padded, asked).unwrap().len(), 2);
+            assert_eq!(entries(form, &set(next, 4096), asked).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn what_a_nas_lists() {
+        let asked = ANSWER_BYTES as usize;
+        let names = [".", "..", "「夜」 100%.txt", "a\u{f026}b", "𝄞.flac", "x"];
+        let items: Vec<_> = (1..).zip(names).map(|(n, name)| item(name, n)).collect();
+        for form in [WITH_IDS, PLAIN] {
+            let data = smb2::msg::directory_info::pack_entries(form, &items).unwrap();
+            let got = entries(form, &data, asked).unwrap();
+            let got_names: Vec<_> = got.iter().map(|e| e.name.as_str()).collect();
+            // A backslash in a name comes as a character of its own.
+            assert_eq!(
+                got_names,
+                [".", "..", "「夜」 100%.txt", "a\\b", "𝄞.flac", "x"]
+            );
+            assert!(got[0].is_directory && !got[2].is_directory);
+            assert_eq!(got[2].size, names[2].len() as u64);
+            let id = (form == WITH_IDS).then_some(3);
+            assert_eq!(got[2].index_number, id);
+            // As much as fits in an answer.
+            let name = "名".repeat(40);
+            let (mut full, mut last, mut n) = (Vec::new(), 0, 0);
+            loop {
+                let next = [item(&format!("{name}{n:05}"), 9)];
+                let mut next = smb2::msg::directory_info::pack_entries(form, &next).unwrap();
+                next.resize(next.len().next_multiple_of(8), 0);
+                if full.len() + next.len() > asked {
+                    break;
+                }
+                let len = next.len() as u32;
+                next[..4].copy_from_slice(&len.to_le_bytes());
+                last = full.len();
+                full.extend(next);
+                n += 1;
+            }
+            full[last..last + 4].fill(0);
+            assert!(n > 300 && full.len() > asked - 200);
+            let got = entries(form, &full, asked).unwrap();
+            assert_eq!(got.len(), n);
+            assert_eq!(got[n - 1].name, format!("{name}{:05}", n - 1));
+            assert_eq!(entries(form, &[], asked).unwrap().len(), 0);
         }
     }
 }
