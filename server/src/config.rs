@@ -324,6 +324,12 @@ pub fn http_addr() -> String {
     env_or("HTTP_ADDR", "0.0.0.0:8080")
 }
 
+/// The longest time a setting stands for: a century is as good as "never", and
+/// whatever adds it to a date or to a clock stays within what those can hold.
+/// Thousands of years would be beyond, and a panic where they are used: at
+/// every sign-in, say.
+const LONGEST: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
 /// Typed lookups that collect every bad value, so one start reports them all.
 #[derive(Default)]
 struct Env {
@@ -358,9 +364,11 @@ impl Env {
         self.get(k, def, "true or false", parse_bool)
     }
 
+    /// Longer than [`LONGEST`] counts as that.
     fn dur(&mut self, k: &str, def: Duration) -> Duration {
         self.get(k, def, "a duration like 15m or 1h30m", |v| {
-            parse_duration(v).filter(|d| !d.is_zero())
+            let d = parse_duration(v).filter(|d| !d.is_zero())?;
+            Some(d.min(LONGEST))
         })
     }
 
@@ -434,6 +442,32 @@ mod tests {
         assert_eq!(parse_duration("abc"), None);
         assert_eq!(parse_duration("10"), None);
         assert_eq!(parse_duration("99999999999999999999h"), None);
+    }
+
+    /// A time that stands for "never" is still one that can be added to a date
+    /// or to a clock: where it is used, going beyond those is a panic.
+    #[test]
+    fn long_durations_can_be_added_to_any_time() {
+        let mut e = Env::default();
+        for (i, v) in ["876000h", "99999999h", "99999999999h", "5000000000000000h"]
+            .into_iter()
+            .enumerate()
+        {
+            let k = format!("FT_TEST_LONG_{i}");
+            std::env::set_var(&k, v);
+            let d = e.dur(&k, Duration::from_secs(1));
+            assert!(d >= Duration::from_secs(876_000 * 3600), "{v}");
+            let date = time::Duration::try_from(d).ok();
+            let date = date.and_then(|d| time::OffsetDateTime::now_utc().checked_add(d));
+            assert!(date.is_some(), "{v}: the day a sign-in ends");
+            assert!(std::time::Instant::now().checked_add(d).is_some(), "{v}");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            assert!(now.unwrap().as_secs().checked_add(d.as_secs()).is_some());
+        }
+        assert_eq!(e.errors, Vec::<String>::new());
+        std::env::set_var("FT_TEST_LONG_NONE", "0s");
+        e.dur("FT_TEST_LONG_NONE", Duration::from_secs(1));
+        assert_eq!(e.errors.len(), 1, "{:?}", e.errors);
     }
 
     #[test]

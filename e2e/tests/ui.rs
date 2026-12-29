@@ -536,6 +536,36 @@ fn one_renewal_for_all_requests_of_a_page() {
     ui.xpath("//nav//a[contains(., 'admin')]");
 }
 
+/// A page that is opened with an access token that is no longer new renews it
+/// before it runs out, not as late as for a new one: what the browser asks for
+/// by itself (thumbnails, videos, downloads) cannot renew it and would fail.
+#[test]
+fn reloaded_page_renews_its_token_in_time() {
+    const TTL: u64 = 30;
+    let Some(server) = start_server_with(&[("ACCESS_TTL", "30s")]) else {
+        return;
+    };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    let issued = Instant::now();
+    ui.login();
+    // More than a third of its life is over when the page starts again.
+    std::thread::sleep(Duration::from_secs(TTL / 2));
+    ui.go("/account");
+    ui.xpath("//nav//a[contains(., 'admin')]");
+    // As an <img> asks: with the cookie or without, and nobody tries again.
+    let asks = "fetch('/api/auth/me').then(r => String(r.status))";
+    while issued.elapsed() < Duration::from_secs(TTL + 5) {
+        let answer = ui.tab.evaluate(asks, true).unwrap().value;
+        let after = issued.elapsed().as_secs();
+        assert_eq!(answer, Some("200".into()), "after {after} s");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// An https site opened with http://, where the browser keeps no cookies and
 /// the server signs nobody in: the login page still comes, and says so instead
 /// of coming back empty. Not at the browser's own machine, where a network
@@ -1765,6 +1795,75 @@ fn search_by_name() {
     ui.wait_text("document.activeElement.className", "chip-x");
     search("nowhere");
     ui.see("沒有符合的項目");
+}
+
+/// Who may manage everything without being a system administrator is sent to
+/// where they can scan, not to the administrators' pages.
+#[test]
+fn search_leads_a_manager_to_the_scan() {
+    let Some(server) = start_server() else { return };
+    let Some(browser) = browser() else { return };
+    let ui = Ui {
+        tab: browser.new_tab().unwrap(),
+        base: server.base.clone(),
+    };
+    ui.login();
+    for (name, root) in [("lib", "作品A"), ("other", "作品B")] {
+        ui.api(
+            "POST",
+            "/api/storages",
+            serde_json::json!({"name": name, "root_path": server.library.join(root)}),
+        );
+    }
+    let bob = serde_json::json!({"username": "bob", "password": "bob-pass-1"});
+    let bob = ui.api("POST", "/api/users", bob);
+    ui.api(
+        "POST",
+        "/api/permissions",
+        serde_json::json!({"principal_type": "user", "principal_id": bob["id"],
+            "resource_type": "system", "grant": {"read": true, "manage": true}}),
+    );
+    let links = "[...document.querySelectorAll('#about-names a')].map(a => a.getAttribute('href')).join(' ')";
+    ui.go("/search");
+    ui.see("「lib」「other」還沒有完整掃描過");
+    ui.wait_text(links, "/admin?tab=storages");
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+
+    ui.go("/search");
+    ui.fill("input[autocomplete=username]", "bob");
+    ui.fill("input[autocomplete=current-password]", "bob-pass-1");
+    ui.click_text("button", "登入");
+    ui.see("「lib」「other」還沒有完整掃描過");
+    ui.wait_text(links, "/browser?s=1&p= /browser?s=2&p=");
+    ui.xpath("//*[@id='about-names']//a[contains(., 'other')]")
+        .click()
+        .unwrap();
+    ui.click_text("button", "⟳ 掃描");
+    ui.see("掃描完成");
+    assert!(!ui.text_of("document.body.innerText").contains("系統管理員"));
+    // Only the other one is left.
+    ui.nav("/search");
+    ui.see("「lib」還沒有完整掃描過");
+    ui.wait_text(links, "/browser?s=1&p=");
+
+    // Nothing to follow for who cannot scan.
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    ui.login();
+    let carol = serde_json::json!({"username": "carol", "password": "carol-pass-1"});
+    let carol = ui.api("POST", "/api/users", carol);
+    ui.api(
+        "POST",
+        "/api/permissions",
+        serde_json::json!({"principal_type": "user", "principal_id": carol["id"],
+            "resource_type": "system", "grant": {"read": true}}),
+    );
+    ui.api("POST", "/api/auth/logout", serde_json::json!({}));
+    ui.go("/search");
+    ui.fill("input[autocomplete=username]", "carol");
+    ui.fill("input[autocomplete=current-password]", "carol-pass-1");
+    ui.click_text("button", "登入");
+    ui.see("「lib」還沒有完整掃描過，有些檔案會找不到。請管理員掃描。");
+    assert_eq!(ui.count("#about-names a"), 0);
 }
 
 /// An open preview is a step of its own in the browser's history: "back" closes

@@ -94,7 +94,8 @@ pub async fn list(
     Ok(axum::Json(listing))
 }
 
-/// Loads a file row and checks `action` on it.
+/// Loads a file row and checks `action` on it, and `read` as well (see
+/// [`crate::perm::Resolver::check_named`]).
 pub async fn file_for(
     state: &AppState,
     p: &Principal,
@@ -102,7 +103,13 @@ pub async fn file_for(
     action: Action,
 ) -> ApiResult<FileRow> {
     let f = state.db.read(move |c| catalog::get_file(c, id)).await?;
-    p.require(state, f.storage_id, &f.path, action).await?;
+    // By the rules for the row's path, whatever the disk says: `stat_for`
+    // gives up on a name with a control character before it looks at them, and
+    // the scanner keeps such names.
+    let rules = state.resolver(p, f.storage_id).await?;
+    if !rules.check_named(&f.path, action) {
+        return Err(Error::forbidden().into());
+    }
     match state.stat_for(p, f.storage_id, &f.path, action).await {
         // What is gone, or offline, is still remembered.
         Err(ApiError(Error::NotFound | Error::Conflict(_) | Error::PathEscape)) => Ok(f),
@@ -323,6 +330,11 @@ pub async fn set_thumbnail(
     Json(req): Json<ThumbReq>,
 ) -> ApiResult<StatusCode> {
     let f = file_for(&state, &p, id, Action::WriteMeta).await?;
+    // As in `storages::set_cover`. On a file nothing would show it, and its
+    // row would count as one that holds something.
+    if !f.is_dir || f.path.is_empty() {
+        return Err(Error::invalid("covers are set on folders").into());
+    }
     let sid = f.storage_id;
     // The cover must be a readable file in the same storage, never an arbitrary path.
     let fi = state

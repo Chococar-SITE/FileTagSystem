@@ -143,6 +143,31 @@ async fn a_folder_as_one_archive() {
     assert!(all.contains_key("main/GameA/readme.txt") && all.contains_key("main/GameB/"));
 }
 
+/// Asking only for the headers takes nothing: the address is still good for
+/// the one download.
+#[tokio::test]
+async fn looking_first_uses_nothing_up() {
+    let mut w = world().await;
+    let url = url(&prepare(&mut w.admin, w.sid, &["GameA/"]).await);
+    // Not for somebody else's.
+    let r = w.bob.req(Method::HEAD, &url, None, &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    for _ in 0..2 {
+        let r = w.admin.req(Method::HEAD, &url, None, &[]).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let header = |name: &str| r.headers[name].to_str().unwrap();
+        assert_eq!(header("content-type"), "application/zip");
+        assert!(header("content-disposition").contains("GameA.zip"));
+        assert!(r.body.is_empty());
+    }
+    let r = w.admin.get(&url).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(unpack(r.body).contains_key("GameA/readme.txt"));
+    // Used up by now, whatever is asked for.
+    let r = w.admin.req(Method::HEAD, &url, None, &[]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn only_what_one_may_read() {
     let mut w = world().await;

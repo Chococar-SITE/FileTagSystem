@@ -554,7 +554,7 @@ pub fn relink(
         }
     }
     if !merged.is_empty() {
-        make_way(c, &rows, &stay)?;
+        make_way(c, old.storage_id, target, &rows)?;
         merge(c, &old.path, &target.path, &merged, &stay)?;
     }
     rename(c, &old.path, &target.path, &renamed)?;
@@ -608,10 +608,12 @@ fn moving(c: &Connection, old: &FileRow, target: &str) -> Result<Vec<Moving>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// A scan found the new place first, so rules (§5.13) may have tagged the items
-/// `stay` there. They did not know what is remembered about `rows`: their tags
-/// go where one of these, or a folder it is in, has any in the same field.
-fn make_way(c: &Connection, rows: &[Moving], stay: &[i64]) -> Result<()> {
+/// A scan found the new place first, so rules (§5.13) may have tagged `target`
+/// and what is in it. They did not know what is remembered about `rows`: their
+/// tags go where one of these, or a folder it is in, has any in the same field.
+/// That is so for an item that only the new place knows, too: it is in a folder
+/// that now has a tag, which a rule would have left alone.
+fn make_way(c: &Connection, storage_id: i64, target: &FileInfo, rows: &[Moving]) -> Result<()> {
     let places: HashMap<i64, &str> = rows.iter().map(|r| (r.id, &*r.new_path)).collect();
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let mut st = c.prepare(
@@ -620,14 +622,20 @@ fn make_way(c: &Connection, rows: &[Moving], stay: &[i64]) -> Result<()> {
     )?;
     let tagged = st.query_map([id_list(&ids)], |r| Ok((places[&r.get(0)?], r.get(1)?)))?;
     let tagged = tagged.collect::<rusqlite::Result<HashSet<(&str, i64)>>>()?;
-    let mut st = c.prepare(
+    let there = match target.is_dir {
+        true => "substr(f.path, 1, length(?2)) = ?2",
+        false => "f.path = ?2",
+    };
+    let mut st = c.prepare(&format!(
         "SELECT f.id, ff.field_type_id, f.path FROM file_fields ff JOIN files f ON f.id=ff.file_id
-         WHERE ff.by_rule AND f.id IN (SELECT value FROM json_each(?))",
-    )?;
-    let by_rule = st.query_map([id_list(stay)], |r| {
-        let (field, path) = (r.get(1)?, r.text(2)?);
-        let go = ancestor_paths(path).any(|p| tagged.contains(&(p, field)));
-        Ok(go.then_some([r.get(0)?, field]))
+         WHERE ff.by_rule AND f.storage_id=?1 AND {there}"
+    ))?;
+    let by_rule = st.query_map(params![storage_id, target.path], |r| {
+        let (id, field, path) = (r.get(0)?, r.get(1)?, r.text(2)?);
+        // What moves keeps what it has.
+        let go =
+            !places.contains_key(&id) && ancestor_paths(path).any(|p| tagged.contains(&(p, field)));
+        Ok(go.then_some([id, field]))
     })?;
     let gone = by_rule.collect::<rusqlite::Result<Vec<Option<[i64; 2]>>>>()?;
     c.execute_many(
@@ -845,6 +853,132 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Random moves. What neither moves nor has a row coming to its place keeps
+    /// its tags, in whichever storage; only those of rules give way, and just
+    /// below a folder that brings a tag in the same field.
+    #[test]
+    fn random_relinks_only_take_what_rules_set_below_what_is_remembered() {
+        use rand::seq::IndexedRandom;
+        use rand::{RngExt, SeedableRng};
+        use std::collections::{BTreeMap, BTreeSet};
+        type Tags = BTreeSet<(i64, i64, bool)>; // field, value, by a rule
+
+        fn tags(c: &Connection) -> Result<BTreeMap<i64, Tags>> {
+            let mut st = c.prepare(
+                "SELECT file_id, field_type_id, field_value_id, by_rule FROM file_fields",
+            )?;
+            let mut rows = st.query([])?;
+            let mut all: BTreeMap<i64, Tags> = BTreeMap::new();
+            while let Some(r) = rows.next()? {
+                let tag = (r.get(1)?, r.get(2)?, r.get(3)?);
+                all.entry(r.get(0)?).or_default().insert(tag);
+            }
+            Ok(all)
+        }
+
+        let (_d, db) = test_db();
+        let mut gave_way = 0;
+        for seed in 0..150 {
+            let rng = &mut rand::rngs::StdRng::seed_from_u64(seed);
+            let n = db.write_tx_sync(|c| {
+                for t in ["storage_providers", "field_types"] {
+                    c.execute(&format!("DELETE FROM {t}"), [])?;
+                }
+                c.execute_batch(
+                    "INSERT INTO storage_providers(id,name,type,root_path) VALUES (1,'s','local','/r'),(2,'t','local','/t');
+                     INSERT INTO field_types(id,name,allow_multi) VALUES (1,'one',FALSE),(2,'many',TRUE);
+                     INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'a','/1/'),(2,1,'b','/2/'),(3,2,'x','/3/'),(4,2,'y','/4/');",
+                )?;
+                // A new name in one of the folders `paths`, or at the top.
+                let path = |rng: &mut rand::rngs::StdRng, paths: &BTreeSet<String>, folder: bool| {
+                    let folders: Vec<&String> = paths.iter().filter(|p| p.ends_with('/')).collect();
+                    let at = folders.choose(rng).filter(|_| rng.random_bool(0.8));
+                    let name = ["A", "B", "AB"].choose(rng).unwrap();
+                    let end = if folder { "/" } else { "" };
+                    format!("{}{name}{end}", at.map_or("", |p| p.as_str()))
+                };
+                let mut files: Vec<(i64, i64, String)> = Vec::new(); // id, storage, path
+                for sid in [1, 2] {
+                    let mut paths = BTreeSet::new();
+                    for _ in 0..rng.random_range(4..30) {
+                        let folder = rng.random_bool(0.5);
+                        paths.insert(path(rng, &paths, folder));
+                    }
+                    for p in paths {
+                        let sql = "INSERT INTO files(storage_id, path, is_dir, path_status) VALUES (?,?,?,'missing')";
+                        let id = c.insert(sql, params![sid, p, p.ends_with('/')])?;
+                        let one = [1, 2].choose(rng).filter(|_| rng.random_bool(0.4));
+                        let many = [3, 4].into_iter().filter(|_| rng.random_bool(0.3));
+                        let values: Vec<i64> = one.copied().into_iter().chain(many).collect();
+                        for value in values {
+                            let sql = "INSERT INTO file_fields(file_id, field_type_id, field_value_id, by_rule) VALUES (?,?,?,?)";
+                            let field: i64 = if value < 3 { 1 } else { 2 };
+                            c.execute(sql, params![id, field, value, rng.random_bool(0.6)])?;
+                        }
+                        files.push((id, sid, p));
+                    }
+                }
+                let here: Vec<&(i64, i64, String)> = files.iter().filter(|f| f.1 == 1).collect();
+                // Mostly folders: there is more to them.
+                let folders: Vec<&(i64, i64, String)> =
+                    here.iter().copied().filter(|f| f.2.ends_with('/')).collect();
+                let pick = match rng.random_bool(0.8) && !folders.is_empty() {
+                    true => &folders,
+                    false => &here,
+                };
+                let (old, _, from) = *pick.choose(rng).unwrap();
+                let folder = from.ends_with('/');
+                let paths: BTreeSet<String> = here.iter().map(|f| f.2.clone()).collect();
+                let same: Vec<&String> = paths.iter().filter(|p| p.ends_with('/') == folder).collect();
+                let to = match rng.random_bool(0.7) {
+                    true => same.choose(rng).unwrap().to_string(),
+                    false => path(rng, &paths, folder),
+                };
+                let before = tags(c)?;
+                match relink(c, *old, &info(&to), &|_, _| true, &|_, _, _| true) {
+                    Ok(_) => {}
+                    Err(Error::Invalid(_)) => return Ok(0),
+                    Err(e) => return Err(e),
+                }
+                let after = tags(c)?;
+
+                // Where the rows that move end up, and the fields they have.
+                let moves = |f: &&(i64, i64, String)| match folder {
+                    true => f.1 == 1 && f.2.starts_with(from.as_str()),
+                    false => f.0 == *old,
+                };
+                let moving: Vec<(i64, String)> = files
+                    .iter()
+                    .filter(moves)
+                    .map(|f| (f.0, format!("{to}{}", &f.2[from.len()..])))
+                    .collect();
+                let moved = |id: i64| moving.iter().any(|m| m.0 == id);
+                let met = |f: &(i64, i64, String)| f.1 == 1 && moving.iter().any(|m| m.1 == f.2);
+                let merges = files.iter().any(|f| !moved(f.0) && met(f));
+                let brought: BTreeSet<(&str, i64)> = moving
+                    .iter()
+                    .flat_map(|(id, to)| before.get(id).into_iter().flatten().map(|t| (&**to, t.0)))
+                    .collect();
+                let mut n = 0;
+                for f in files.iter().filter(|f| !moved(f.0) && !met(f)) {
+                    let mut want = before.get(&f.0).cloned().unwrap_or_default();
+                    if merges && f.1 == 1 && f.2.starts_with(&to) {
+                        let size = want.len();
+                        want.retain(|(field, _, by_rule)| {
+                            !(*by_rule && ancestor_paths(&f.2).any(|p| brought.contains(&(p, *field))))
+                        });
+                        n += size - want.len();
+                    }
+                    let got = after.get(&f.0).cloned().unwrap_or_default();
+                    assert_eq!(got, want, "seed {seed}: {from} to {to}, {f:?}");
+                }
+                Ok(n)
+            });
+            gave_way += n.unwrap();
+        }
+        assert!(gave_way > 20, "{gave_way} tags gave way: too few to tell");
     }
 
     /// The candidate of a renamed folder comes from the first 20 files below

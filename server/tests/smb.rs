@@ -663,6 +663,40 @@ async fn slow_files_do_not_stop_the_storage() {
     nas.stop().await;
 }
 
+/// A folder that takes many answers of the NAS to list (each holds some 300
+/// names of this length), with names in other scripts. All of it arrives, and
+/// what is in it can be opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_folder_is_listed_whole() {
+    let (env, mut a, nas, id) = with_nas().await;
+    let many = PathBuf::from(&env.root).join("GameA/many");
+    std::fs::create_dir(&many).unwrap();
+    let name = |n: usize| {
+        format!(
+            "{n:04} 第{n}話「夜の果て」 — ночь 🌙 {}.txt",
+            "長".repeat(30)
+        )
+    };
+    for n in 0..2500 {
+        std::fs::write(many.join(name(n)), n.to_string()).unwrap();
+    }
+    let url = format!("/api/files?storage_id={id}&path=GameA/many/");
+    let r = a.get(&url).await.json();
+    let listed = r["entries"].as_array().unwrap().iter();
+    let listed: Vec<_> = listed.map(|i| i["path"].as_str().unwrap()).collect();
+    let all: Vec<_> = (0..2500)
+        .map(|n| format!("GameA/many/{}", name(n)))
+        .collect();
+    assert_eq!(listed, all);
+    let last = all[2499].replace(' ', "%20");
+    let r = a.get(&format!("/api/storages/{id}/text?path={last}")).await;
+    assert_eq!(r.json()["text"], "2499");
+    let s = scan(&mut a, id).await;
+    assert_eq!((&s["state"], &s["unread"]), (&json!("done"), &json!(0)));
+    assert_eq!(s["processed"], 9 + 1 + 2500);
+    nas.stop().await;
+}
+
 /// A NAS may say that it holds any number of items. A scan takes so many and
 /// stops; nothing is missing for not having been reached.
 #[tokio::test(flavor = "multi_thread")]

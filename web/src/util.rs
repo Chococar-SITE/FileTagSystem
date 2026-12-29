@@ -1,7 +1,7 @@
 //! Pure helpers (no browser APIs), unit-tested on the host.
 
 pub use filetag_shared::enc;
-use filetag_shared::{EffectiveField, SearchFilter, SearchQuery, TagChip};
+use filetag_shared::{EffectiveField, FileEntry, SearchFilter, SearchQuery, TagChip};
 use leptos::prelude::*;
 
 /// Decodes `%XX` and `+` in a query component.
@@ -86,6 +86,25 @@ pub fn search_href(field_type_id: i64, value_id: i64) -> String {
 /// URL of the browser at a directory of a storage.
 pub fn browse_href(storage_id: i64, dir: &str) -> String {
     format!("/browser?s={storage_id}&p={}", enc(dir))
+}
+
+/// Sorts a listing by when each entry was changed, the latest first, folders
+/// before files. Stable: the order they came in stays among equals.
+pub fn newest_first(entries: &mut [FileEntry]) {
+    fn key(e: &FileEntry) -> (bool, Option<(&str, &str)>) {
+        (e.is_dir, e.modified_at_fs.as_deref().map(time_order))
+    }
+    entries.sort_by(|a, b| key(b).cmp(&key(a)));
+}
+
+/// What orders the server's times (RFC 3339 in UTC) like the times themselves:
+/// the second, then the digits of its fraction. The text as a whole does not:
+/// a fraction is left out when zero and loses the zeros at its end, and `Z`
+/// sorts after `.`, so `…05Z` would be later than `…05.5Z`.
+fn time_order(rfc3339: &str) -> (&str, &str) {
+    let time = rfc3339.strip_suffix('Z').unwrap_or(rfc3339);
+    let (second, fraction) = time.split_once('.').unwrap_or((time, ""));
+    (second, fraction.trim_end_matches('0'))
 }
 
 /// "手機遊戲 / 明日方舟" — falls back to the value when no breadcrumb.
@@ -504,6 +523,49 @@ mod tests {
         let href = browse_href(1, "50%20off/");
         assert_eq!(query_param(&href[9..], "p").unwrap(), "50%20off/");
         assert_eq!(query_param("s=1", "p"), None);
+    }
+
+    #[test]
+    fn newest_first_goes_by_the_time_not_its_text() {
+        let entry = |path: &str, at: Option<&str>| FileEntry {
+            path: path.into(),
+            is_dir: path.ends_with('/'),
+            size_bytes: None,
+            modified_at_fs: at.map(str::to_string),
+            id: None,
+            thumbnail_path: None,
+            tags: vec![],
+            can_tag: false,
+        };
+        // As the server writes them: no fraction of a second when it is zero,
+        // and no zeros at its end.
+        let mut list = vec![
+            entry("never", None),
+            entry("whole", Some("2026-01-02T03:04:05Z")),
+            entry("half", Some("2026-01-02T03:04:05.5Z")),
+            entry("half too", Some("2026-01-02T03:04:05.500Z")),
+            entry("more", Some("2026-01-02T03:04:05.51Z")),
+            entry("nanos", Some("2026-01-02T03:04:05.000000006Z")),
+            entry("before", Some("2026-01-02T03:04:04.999999999Z")),
+            entry("after", Some("2026-01-02T03:04:06Z")),
+            entry("old folder/", Some("2020-01-01T00:00:00Z")),
+            entry("new folder/", Some("2020-01-01T00:00:00.25Z")),
+        ];
+        newest_first(&mut list);
+        let names: Vec<_> = list.iter().map(|e| e.path.as_str()).collect();
+        let want = [
+            "new folder/",
+            "old folder/",
+            "after",
+            "more",
+            "half",
+            "half too",
+            "nanos",
+            "whole",
+            "before",
+            "never",
+        ];
+        assert_eq!(names, want);
     }
 
     #[test]

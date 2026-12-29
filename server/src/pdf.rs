@@ -5,9 +5,13 @@
 //! and memory that runs out ends the whole program. So another copy of this
 //! program draws the page: it may take [`MEMORY`], is ended when it takes too
 //! long, and has nothing to do with the database.
+//!
+//! The same for pictures whose decoder may take any amount of memory
+//! (see [`crate::thumbnail::apart`]).
 
 use crate::disk::{self, Held};
 use crate::error::{Error, Result};
+use crate::thumbnail::{self, Lent};
 use crate::transcode::{command, picture, PICTURE_TIME};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
@@ -17,6 +21,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::Instant;
 
 /// The first argument that makes `filetag-server` draw what it reads.
@@ -28,6 +33,14 @@ const MAX_FILE: u64 = 128 << 20;
 const MEMORY: isize = 384 << 20;
 /// Pixels on the longer side, see [`crate::transcode::FRAME`].
 const SIZE: f32 = 512.0;
+
+/// The first argument that makes `filetag-server` make the thumbnail of the
+/// picture it reads. The longer side in pixels and the bytes of memory it may
+/// take follow.
+pub const PICTURE: &str = "draw-picture";
+/// How long that may take: more than the largest picture does on a slow
+/// machine. Here it would have as long as it likes.
+const PICTURE_WAIT: Duration = Duration::from_secs(30);
 
 /// Draws the first page of `file`, of `size` bytes, with `program`: ourselves.
 /// `place` is for that.
@@ -46,15 +59,59 @@ pub async fn first_page(
     page.ok_or_else(|| Error::invalid("the PDF cannot be drawn"))
 }
 
+/// The thumbnail of the picture `data`, as [`thumbnail::generate`] makes it,
+/// but made by `program`, ourselves, with the memory that was `lent` and no
+/// more. `place` is for that.
+pub async fn thumbnail(
+    program: &Path,
+    data: Vec<u8>,
+    max_dim: u32,
+    lent: Lent,
+    place: Arc<disk::Program>,
+) -> Result<Vec<u8>> {
+    let (from, mut to) = std::io::pipe()?;
+    let mut c = command(program);
+    c.args([PICTURE, &max_dim.to_string(), &lent.bytes.to_string()]);
+    c.stdin(from);
+    // Fails, and so ends, when the program is gone before it has read all.
+    tokio::task::spawn_blocking(move || to.write_all(&data));
+    let thumb = picture(c, Instant::now() + PICTURE_WAIT, &place).await;
+    drop(lent);
+    let thumb = thumb?.ok_or_else(|| Error::invalid("the picture cannot be drawn"))?;
+    // From a program that has read a file from anywhere: a picture, no less.
+    match image::guess_format(&thumb) {
+        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png) => Ok(thumb),
+        _ => Err(Error::invalid("the picture cannot be drawn")),
+    }
+}
+
+/// Makes this copy one that may take `memory` bytes and `time`. The server
+/// ends it before that, unless it is gone itself.
+fn alone(memory: isize, time: Duration) {
+    LEFT.store(memory, Relaxed);
+    CAPPED.store(true, Relaxed);
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        std::process::exit(1);
+    });
+}
+
+/// The other copy for pictures: one comes in, its thumbnail goes out. `args`
+/// are what follows [`PICTURE`].
+pub fn draw_picture(mut args: impl Iterator<Item = String>) {
+    let max_dim = args.next().and_then(|n| n.parse().ok()).expect("a size");
+    let memory = args.next().and_then(|n| n.parse().ok());
+    alone(memory.expect("bytes of memory"), 2 * PICTURE_WAIT);
+    let mut data = Vec::new();
+    std::io::stdin().read_to_end(&mut data).expect("a file");
+    let thumb = thumbnail::generate_alone(&data, max_dim).expect("a picture");
+    std::io::stdout().write_all(&thumb).expect("a reader");
+}
+
 /// The other copy: a PDF comes in, a PNG goes out. Whatever goes wrong may end
 /// it, as nobody else depends on it.
 pub fn draw() {
-    CAPPED.store(true, Relaxed);
-    // The server ends it before that, unless it is gone itself.
-    std::thread::spawn(|| {
-        std::thread::sleep(2 * PICTURE_TIME);
-        std::process::exit(1);
-    });
+    alone(MEMORY, 2 * PICTURE_TIME);
     let mut data = Vec::new();
     let read = std::io::stdin().take(MAX_FILE).read_to_end(&mut data);
     read.expect("a file");
@@ -78,10 +135,10 @@ pub fn draw() {
 }
 
 static CAPPED: AtomicBool = AtomicBool::new(false);
-static LEFT: AtomicIsize = AtomicIsize::new(MEMORY);
+static LEFT: AtomicIsize = AtomicIsize::new(0);
 
-/// The memory allocator `A`, which gives [`draw`] no more than [`MEMORY`]. In
-/// the server it only looks whether it is there.
+/// The memory allocator `A`, which gives the other copy no more than it may
+/// take (see [`alone`]). In the server it only looks whether it is there.
 pub struct Capped<A>(pub A);
 
 impl<A> Capped<A> {

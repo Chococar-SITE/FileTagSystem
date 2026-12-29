@@ -603,10 +603,31 @@ struct Job {
     status: ScanStatus,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicI64>,
-    finished: Option<Instant>,
+    /// How the last scan of the whole storage ended, if not well.
+    gave_up: Option<GaveUp>,
+}
+
+/// A scan of the whole storage that failed or was cancelled.
+#[derive(Clone, Copy)]
+struct GaveUp {
+    at: Instant,
+    /// It stopped because there was too much.
+    too_large: bool,
 }
 
 impl Job {
+    /// The scan is over, as `status` says. One of a folder says nothing about
+    /// the rest: what the last scan of the whole storage came to stays.
+    fn over(&mut self) {
+        if self.status.path.is_empty() {
+            let why = self.status.error.as_deref();
+            self.gave_up = (self.status.state != "done").then(|| GaveUp {
+                at: Instant::now(),
+                too_large: [TOO_MANY, TOO_MANY_FOLDERS].map(Some).contains(&why),
+            });
+        }
+    }
+
     /// Cancelled, but its thread is still there: it may wait for a dead disk.
     fn hangs(&self) -> bool {
         self.status.state == "cancelled" && Arc::strong_count(&self.cancel) > 1
@@ -660,7 +681,7 @@ impl Jobs {
         let progress = Arc::new(AtomicI64::new(0));
         {
             let mut g = self.jobs();
-            match g.get(&storage_id) {
+            let gave_up = match g.get(&storage_id) {
                 Some(j) if j.status.state == "scanning" => {
                     return Err(Error::conflict("a scan is already running"));
                 }
@@ -668,8 +689,10 @@ impl Jobs {
                 Some(j) if j.hangs() => {
                     return Err(Error::conflict("the cancelled scan has not ended yet"));
                 }
-                _ => {}
-            }
+                // A scan of the whole storage finds out anew.
+                Some(j) if !prefix.is_empty() => j.gave_up,
+                _ => None,
+            };
             g.insert(
                 storage_id,
                 Job {
@@ -684,7 +707,7 @@ impl Jobs {
                     },
                     cancel: cancel.clone(),
                     progress: progress.clone(),
-                    finished: None,
+                    gave_up,
                 },
             );
         }
@@ -725,7 +748,6 @@ impl Jobs {
             let current =
                 |j: &&mut Job| j.status.state == "scanning" && Arc::ptr_eq(&j.cancel, cancel);
             if let Some(j) = g.get_mut(&id).filter(current) {
-                j.finished = Some(Instant::now());
                 j.status.processed = j.progress.load(Ordering::Relaxed);
                 match result {
                     // The server is stopping.
@@ -749,6 +771,7 @@ impl Jobs {
                         });
                     }
                 }
+                j.over();
             }
         }
     }
@@ -785,24 +808,17 @@ impl Jobs {
         self.jobs().values().any(|j| j.status.state == "scanning")
     }
 
-    /// Did a scan of the whole storage fail, or get cancelled, less than
-    /// `wait` ago? (Completed ones are recorded in the database.)
+    /// Did the last scan of the whole storage fail, or get cancelled, less
+    /// than `wait` ago? (Completed ones are recorded in the database.)
     pub fn gave_up_within(&self, id: i64, wait: Duration) -> bool {
-        self.jobs().get(&id).is_some_and(|j| {
-            j.status.path.is_empty()
-                && matches!(j.status.state.as_str(), "error" | "cancelled")
-                && j.finished.is_some_and(|t| t.elapsed() < wait)
-        })
+        let gave_up = self.jobs().get(&id).and_then(|j| j.gave_up);
+        gave_up.is_some_and(|g| g.at.elapsed() < wait)
     }
 
     /// Did the last scan of the whole storage stop because there was too much?
     pub fn too_large(&self, id: i64) -> bool {
-        self.jobs().get(&id).is_some_and(|j| {
-            let why = j.status.error.as_deref();
-            j.status.path.is_empty()
-                && j.status.state == "error"
-                && [TOO_MANY, TOO_MANY_FOLDERS].map(Some).contains(&why)
-        })
+        let gave_up = self.jobs().get(&id).and_then(|j| j.gave_up);
+        gave_up.is_some_and(|g| g.too_large)
     }
 
     /// Drops what is known about scans of a storage that is deleted, or gets
@@ -820,10 +836,10 @@ impl Jobs {
         match g.get_mut(&id) {
             Some(j) if j.status.state == "scanning" => {
                 j.cancel.store(true, Ordering::Relaxed);
-                j.finished = Some(Instant::now());
                 j.status.processed = j.progress.load(Ordering::Relaxed);
                 j.status.state = "cancelled".into();
                 j.status.phase = "cancelled".into();
+                j.over();
                 true
             }
             _ => false,

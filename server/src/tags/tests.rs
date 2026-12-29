@@ -709,6 +709,35 @@ fn inherit_search_scales_with_matches_not_library_size() {
     .unwrap();
 }
 
+/// The index has a value and its aliases as one text, a space between them.
+/// What is looked for is in one of them, not the end of one and the start of
+/// the next.
+#[test]
+fn value_search_does_not_match_across_names() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let t = ft(c, "作品", false);
+        let foo = create_value(c, t, None, "foo")?;
+        add_alias(c, foo.id, "bar")?;
+        add_alias(c, foo.id, "qux quux")?;
+        let other = create_value(c, t, None, "taboo bark")?;
+        let found = |word: &str| -> crate::error::Result<Vec<i64>> {
+            let hits = search::search_values(c, word, None, 10)?;
+            Ok(hits.iter().map(|h| h.value.id).collect())
+        };
+        for word in ["o b", "oo ba", "r q", "bar qux", "foo bar"] {
+            assert!(!found(word)?.contains(&foo.id), "{word}");
+        }
+        assert_eq!(found("oo ba")?, [other.id]);
+        // In one name, a space is a character like any other.
+        for word in ["ux qu", "UX QU", "qux quux"] {
+            assert_eq!(found(word)?, [foo.id], "{word}");
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Among more partial matches than fit, the value called just that, by its
 /// name or an alias, is the first.
 #[test]

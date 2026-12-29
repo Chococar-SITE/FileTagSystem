@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::storage::{clean_rel, stat_permitted, FileInfo};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::header;
+use axum::http::{header, Method};
 use axum::response::Response;
 use filetag_shared::paths::{file_name, normalize_dir, parent_dir};
 use filetag_shared::{Storage, ZipReady, ZipRequest};
@@ -169,15 +169,22 @@ pub async fn send(
     State(state): State<AppState>,
     p: Principal,
     claims: Claims,
+    method: Method,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let job = match state.bundles.waiting().entry(id) {
-        Entry::Occupied(e) if e.get().place.0 == p.user_id => e.remove(),
-        _ => return Err(Error::NotFound.into()),
+        Entry::Occupied(e) if e.get().place.0 != p.user_id => return Err(Error::NotFound.into()),
+        // HEAD comes here too. Whoever only looks has not had the one download.
+        Entry::Occupied(e) if method == Method::HEAD => {
+            let res = announced(&e.get().name).body(Body::empty());
+            return Ok(res.map_err(Error::internal)?);
+        }
+        Entry::Occupied(e) => e.remove(),
+        Entry::Vacant(_) => return Err(Error::NotFound.into()),
     };
     // If this is another storage by now, `load` below will tell.
     let (at, disk) = state.place(job.storage.id).await?;
-    let name = content_disposition("attachment", &job.name);
+    let res = announced(&job.name);
     let (tx, mut rx) = mpsc::channel(2);
     let out = Pipe {
         tx: tx.clone(),
@@ -234,11 +241,16 @@ pub async fn send(
         }
     });
     let body = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    let res = Response::builder()
+    let res = res.body(Body::from_stream(body));
+    Ok(res.map_err(Error::internal)?)
+}
+
+/// What an archive called `name` is sent with.
+fn announced(name: &str) -> axum::http::response::Builder {
+    let name = content_disposition("attachment", name);
+    Response::builder()
         .header(header::CONTENT_TYPE, "application/zip")
         .header(header::CONTENT_DISPOSITION, name)
-        .body(Body::from_stream(body));
-    Ok(res.map_err(Error::internal)?)
 }
 
 /// From the thread that makes the archive to the one that sends it. Fails as

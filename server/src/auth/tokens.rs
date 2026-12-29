@@ -148,9 +148,13 @@ pub fn list_sessions(
     Ok(out)
 }
 
+/// How many sessions were signed out, and how many one-time codes ended.
+pub type Ended = (i64, i64);
+
 /// Signs out one of the user's own sessions; `NotFound` for anyone else's.
 /// The one-time codes they made end too: whoever is put out may have made them.
-pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<()> {
+/// No session is counted if it had ended before.
+pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<Ended> {
     if sid.contains('\0') {
         return Err(Error::NotFound); // PostgreSQL would call it an error
     }
@@ -162,15 +166,14 @@ pub fn revoke_session(c: &Connection, uid: i64, sid: &str) -> Result<()> {
     if owner != Some(uid) {
         return Err(Error::NotFound);
     }
-    c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [uid])?;
-    revoke_family(c, sid)?;
-    Ok(())
+    let codes = c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [uid])?;
+    Ok((revoke_family(c, sid)?.into(), codes as i64))
 }
 
 /// Signs out all of the user's sessions but `keep`, and ends the one-time codes
-/// they made, as [`revoke_session`] does. Returns how many sessions.
-pub fn revoke_other_sessions(c: &Connection, uid: i64, keep: Option<&str>) -> Result<i64> {
-    c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [uid])?;
+/// they made, as [`revoke_session`] does.
+pub fn revoke_other_sessions(c: &Connection, uid: i64, keep: Option<&str>) -> Result<Ended> {
+    let codes = c.execute("DELETE FROM passkey_codes WHERE issued_by=?", [uid])?;
     let mut n = 0;
     for s in list_sessions(c, uid, None)? {
         if Some(s.id.as_str()) != keep {
@@ -178,7 +181,7 @@ pub fn revoke_other_sessions(c: &Connection, uid: i64, keep: Option<&str>) -> Re
             n += 1;
         }
     }
-    Ok(n)
+    Ok((n, codes as i64))
 }
 
 pub(crate) fn hash_token(t: &str) -> String {

@@ -1,6 +1,6 @@
 //! Copies everything from one database to another, whichever kind they are.
 
-use super::{latest_version, params_from_iter, schema_version, Connection};
+use super::{latest_version, params, params_from_iter, schema_version, Connection};
 use crate::error::{Error, Result};
 use rusqlite::types::Value;
 
@@ -32,6 +32,11 @@ const TABLES: &[Table] = &[
     ("settings", 1, "name, value"),
     ("audit_log", 1, "id, user_id, action, resource_type, resource_id, detail, created_at"),
 ];
+
+/// Tables whose ids are not given to another row once their row is gone
+/// (`AUTOINCREMENT`): a copy goes on counting where the original was. A test
+/// compares this with what is really there.
+const NEVER_AGAIN: &[&str] = &["tag_rules"];
 
 /// Rows held in memory at a time.
 const PAGE: usize = 5000;
@@ -107,10 +112,50 @@ pub fn copy(from: &Connection, target: &mut Connection, step: impl Fn(Progress))
             ))?;
         }
     }
+    for table in NEVER_AGAIN {
+        if let Some(last) = last_id(from, table)?.filter(|last| *last > 0) {
+            count_on(&to, table, last)?;
+        }
+    }
     to.commit()?;
     if let Err(e) = target.execute_batch("ANALYZE") {
         tracing::warn!("cannot have the new database look at its data: {e}");
     }
+    Ok(())
+}
+
+/// The highest id that `table` has ever given to a row, if it has given any.
+fn last_id(c: &Connection, table: &str) -> Result<Option<i64>> {
+    if !c.is_postgres() {
+        let sql = "SELECT max(seq) FROM sqlite_sequence WHERE name=?";
+        return Ok(c.query_row(sql, [table], |r| r.get(0))?);
+    }
+    let sql = format!("SELECT pg_get_serial_sequence('{table}', 'id')");
+    let sequence: String = c.query_row(&sql, [], |r| r.get(0))?;
+    let sql = format!("SELECT last_value, is_called FROM {sequence}");
+    let (last, used): (i64, bool) = c.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(used.then_some(last))
+}
+
+/// Has `table`, with its rows copied, give no id up to `last` to a new row.
+fn count_on(to: &Connection, table: &str, last: i64) -> Result<()> {
+    if to.is_postgres() {
+        to.raw_batch(&format!(
+            "SELECT setval(pg_get_serial_sequence('{table}', 'id'),
+                 GREATEST({last}, (SELECT COALESCE(max(id), 0) FROM {table})))"
+        ))?;
+        return Ok(());
+    }
+    // SQLite has counted up to the highest id among the rows, if there are any.
+    to.execute(
+        "UPDATE sqlite_sequence SET seq=?1 WHERE name=?2 AND seq<?1",
+        params![last, table],
+    )?;
+    to.execute(
+        "INSERT INTO sqlite_sequence(name, seq)
+         SELECT ?2, ?1 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name=?2)",
+        params![last, table],
+    )?;
     Ok(())
 }
 
@@ -284,6 +329,69 @@ mod tests {
         // Nothing is ever overwritten.
         let again = b.write_sync(|to| lite.read_sync(|from| copy(from, to, |_| ())));
         assert!(matches!(again, Err(Error::Conflict(_))));
+    }
+
+    /// The number of a rule is not given to another one (§4.1), and a copy
+    /// keeps to that: a page from before would delete or apply the new rule.
+    #[test]
+    fn a_copy_goes_on_counting_where_the_original_was() {
+        let (dir, a) = test_db();
+        a.write_sync(|c| {
+            Ok(c.execute_batch(
+                "INSERT INTO field_types(id,name,allow_multi) VALUES (1,'f',FALSE);
+                 INSERT INTO field_values(id,field_type_id,value,path) VALUES (1,1,'v','/1/');",
+            )?)
+        })
+        .unwrap();
+        let rule = |db: &Db| {
+            let new =
+                "INSERT INTO tag_rules(folder,on_files,on_folders,name_test,text,field_value_id)
+                       VALUES ('',TRUE,TRUE,'contains','x',1)";
+            db.write_sync(|c| Ok(c.insert(new, [])?)).unwrap()
+        };
+        let delete = |db: &Db, id: i64| {
+            db.write_sync(|c| Ok(c.execute("DELETE FROM tag_rules WHERE id=?", [id])?))
+                .unwrap();
+        };
+        let copy_of = |db: &Db| {
+            let (dir, new) = test_db();
+            new.write_sync(|to| db.read_sync(|from| copy(from, to, |_| ())))
+                .unwrap();
+            (dir, new)
+        };
+        let first = rule(&a);
+        let last = [rule(&a), rule(&a)][1];
+        delete(&a, last);
+        // To a file and from it, as a database is moved, and to another.
+        let file = dir.path().join("copy.db");
+        a.read_sync(|c| crate::db::snapshot(c, &file)).unwrap();
+        let lite = Db::open(&file).unwrap();
+        let (_b, b) = copy_of(&lite);
+        let (_c, c) = copy_of(&b);
+        for (db, name) in [(&lite, "a file"), (&b, "from a file"), (&c, "a copy")] {
+            assert_eq!(rule(db), last + 1, "{name}");
+        }
+        // With no rule left, too.
+        for id in [first, first + 1, last + 1] {
+            delete(&b, id);
+        }
+        let (_d, d) = copy_of(&b);
+        assert_eq!(rule(&d), last + 2);
+        assert_eq!(rule(&a), last + 1, "the original");
+
+        // These are all the tables that say so.
+        if !a.is_postgres() {
+            let sql =
+                "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%AUTOINCREMENT%'";
+            let tables: Vec<String> = a
+                .read_sync(|c| {
+                    let mut st = c.prepare(sql)?;
+                    let rows = st.query_map([], |r| r.get(0))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            assert_eq!(tables, NEVER_AGAIN);
+        }
     }
 
     #[test]

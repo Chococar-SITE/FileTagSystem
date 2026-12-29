@@ -509,6 +509,65 @@ async fn relinking_a_folder_leaves_the_rest_to_the_rules() {
     assert_eq!(w.tags(), set(&want));
 }
 
+/// What only came to be in the renamed folder has nothing remembered of its
+/// own, but the folders it is in have: it ends up as it would have, had the
+/// folder kept its name.
+#[tokio::test]
+async fn relinking_a_folder_counts_for_what_is_new_in_it() {
+    let mut w = world().await;
+    for path in ["Old/a.txt", "Old/sub/c.txt", "Keep/sub/c.txt"] {
+        w.write(path);
+    }
+    w.scan().await;
+    for top in ["Old/", "Keep/"] {
+        w.tag(top, w.n, "apply").await;
+        w.tag(&format!("{top}sub/"), w.y, "apply").await;
+    }
+    w.add(rule("txt", w.x)).await;
+    w.add(rule("txt", w.m)).await;
+    let root = std::path::Path::new(&w.env.root).to_owned();
+    std::fs::rename(root.join("Old"), root.join("New")).unwrap();
+    for top in ["New/", "Keep/"] {
+        for path in ["new.txt", "sub/new.txt", "sub/deep/new.txt"] {
+            w.write(&format!("{top}{path}"));
+        }
+    }
+    w.scan().await;
+    // The tags of `top` and what is in it.
+    let at = |w: &World, top: &str| -> Vec<(String, i64)> {
+        let mut tags = w.tags();
+        tags.retain(|(path, _)| path.starts_with(top));
+        tags
+    };
+    let kept = [("Keep/", w.n), ("Keep/new.txt", w.x), ("Keep/sub/", w.y)];
+    assert_eq!(at(&w, "Keep/"), set(&kept));
+    assert_eq!(at(&w, "New/").len(), 10, "five files, two rules");
+    assert_eq!(w.relink("Old/", "New/").await, StatusCode::OK);
+    let want = [
+        ("New/", w.n),
+        ("New/a.txt", w.x),
+        ("New/new.txt", w.x),
+        ("New/sub/", w.y),
+    ];
+    assert_eq!(at(&w, "New/"), set(&want));
+    // The folder is scanned again by itself.
+    while w.env.state.jobs.is_running(w.sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // One file takes the place of another: nothing else gives way.
+    w.add(rule("log", w.x)).await;
+    w.write("was.log");
+    w.scan().await;
+    w.tag("was.log", w.y, "apply").await;
+    std::fs::rename(root.join("was.log"), root.join("is.log")).unwrap();
+    w.write("is.log.gz");
+    w.scan().await;
+    assert_eq!(w.relink("was.log", "is.log").await, StatusCode::OK);
+    let want = [("is.log", w.y), ("is.log.gz", w.x)];
+    assert_eq!(at(&w, "is.log"), set(&want));
+}
+
 #[tokio::test]
 async fn rules_are_checked_and_limited() {
     let mut w = world().await;
@@ -709,4 +768,71 @@ async fn relinking_to_a_link_does_not_scan_there() {
     });
     let there = ("link/New/plan-1".to_string(), "ok".to_string(), None);
     assert_eq!(rows.unwrap(), [there]);
+}
+
+/// Going through everything takes a while. Whoever asked for it is looked at
+/// again for every portion: signed out, closed, or without the right since,
+/// they tag nothing more.
+#[tokio::test]
+async fn a_run_ends_with_the_right_to_it() {
+    for (change, status) in [
+        ("UPDATE users SET is_active=FALSE WHERE id=", 401),
+        (
+            "UPDATE user_sessions SET revoked_at=CURRENT_TIMESTAMP WHERE user_id=",
+            401,
+        ),
+        ("DELETE FROM user_groups WHERE user_id=", 403),
+    ] {
+        let mut w = world().await;
+        if w.env.db.is_postgres() {
+            return; // the trigger below is one of SQLite
+        }
+        let sid = w.sid;
+        // What bob may do, he may as one of a group.
+        let new = json!({"username": "bob", "password": "password-1"});
+        let bob = w.admin.post("/api/users", new).await.json()["id"].clone();
+        let bob = bob.as_i64().unwrap();
+        let crew = json!({"name": "crew"});
+        let crew = w.admin.post("/api/groups", crew).await.json()["id"].clone();
+        let members = format!("/api/groups/{crew}/members");
+        let r = w.admin.post(&members, json!({"user_id": bob})).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        for mut rule in [
+            json!({"resource_type": "system", "grant": {"manage": true}}),
+            json!({"resource_type": "storage", "resource_id": sid,
+                "grant": {"read": true, "write_meta": true}}),
+        ] {
+            rule["principal_type"] = "group".into();
+            rule["principal_id"] = crew.clone();
+            let r = w.admin.post("/api/permissions", rule).await;
+            assert_eq!(r.status, StatusCode::CREATED);
+        }
+        // The change comes while the first portion is tagged.
+        w.env
+            .db
+            .write_sync(move |c| {
+                for i in 0..4100 {
+                    c.execute(
+                        "INSERT INTO files(storage_id,path,is_dir,last_scanned) VALUES (?,?,FALSE,'2020')",
+                        filetag_server::db::params![sid, format!("Many/{i}.cbz")],
+                    )?;
+                }
+                Ok(c.execute_batch(&format!(
+                    "CREATE TRIGGER meanwhile AFTER INSERT ON file_fields
+                     BEGIN {change}{bob}; END;"
+                ))?)
+            })
+            .unwrap();
+        let id = w.add(rule("CBZ", w.x)).await;
+        let mut c = Client::new(&w.env);
+        c.login("bob", "password-1").await;
+        let r = c
+            .post(&format!("/api/tag-rules/{id}/apply"), json!({}))
+            .await;
+        assert_eq!(r.status, status, "{change}");
+        // What was done by then stays, and is on record.
+        assert_eq!(w.tags().len(), 2000, "{change}");
+        let done = json!({"count": 2000, "rules": [id]});
+        assert_eq!(w.audited("tag.rule"), [(Some(bob), done)], "{change}");
+    }
 }

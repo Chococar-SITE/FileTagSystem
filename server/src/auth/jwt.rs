@@ -32,6 +32,13 @@ pub struct Claims {
     pub sid: String,
 }
 
+impl Claims {
+    /// Seconds until the token expires.
+    pub fn left_secs(&self) -> u64 {
+        self.exp.saturating_sub(now())
+    }
+}
+
 #[derive(Clone)]
 pub struct Jwt {
     /// With the key already in it.

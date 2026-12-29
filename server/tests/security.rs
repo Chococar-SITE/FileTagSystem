@@ -1042,6 +1042,92 @@ async fn the_audit_log_says_what_was_removed() {
     assert_eq!(log[3], ("user.delete".into(), json!({"username": "bob"})));
 }
 
+/// And nothing that did not happen: a request that changes nothing is answered
+/// as before, but leaves no entry.
+#[tokio::test]
+async fn the_audit_log_says_nothing_of_what_did_not_happen() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let team = a.post("/api/groups", json!({"name": "team"})).await.json()["id"].clone();
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let before = audited(&mut a, 0).await.len();
+
+    // No other device to sign out, and one that is signed out already.
+    let sessions = "/api/auth/sessions";
+    let others = format!("{sessions}/revoke-others");
+    assert_eq!(bob.post(&others, json!({})).await.json()["count"], 0);
+    let mut phone = Client::new(&env);
+    phone.login("bob", "password-1").await;
+    let list = bob.get(sessions).await.json();
+    let mut list = list.as_array().unwrap().iter();
+    let id = &list.find(|s| s["current"] == false).unwrap()["id"];
+    let that = format!("{sessions}/{}", id.as_str().unwrap());
+    for _ in 0..2 {
+        assert_eq!(bob.delete(&that).await.status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(phone.get("/api/auth/me").await.status, 401);
+    // A one-time code of his ends with it, which is worth an entry.
+    let issue = |c: &_| filetag_server::auth::issue_code(c, 1, Some(bob_id));
+    env.db.write_tx_sync(|c| issue(c)).unwrap();
+    assert_eq!(bob.post(&others, json!({})).await.json()["count"], 0);
+
+    // Nobody to take out of a group, and no group.
+    let members = format!("/api/groups/{team}/members");
+    let bob_there = format!("{members}/{bob_id}");
+    assert_eq!(a.delete(&bob_there).await.status, StatusCode::NO_CONTENT);
+    let nowhere = format!("/api/groups/999999/members/{bob_id}");
+    assert_eq!(a.delete(&nowhere).await.status, StatusCode::NOT_FOUND);
+    let r = a.delete(&format!("{members}/999999")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = a.post(&members, json!({"user_id": bob_id})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for _ in 0..2 {
+        assert_eq!(a.delete(&bob_there).await.status, StatusCode::NO_CONTENT);
+    }
+
+    // No second factor to turn off. The one being set up stays.
+    let off = "/api/auth/2fa/disable";
+    let setup = bob.post("/api/auth/2fa/setup", json!({})).await.json();
+    for _ in 0..2 {
+        let r = bob.post(off, json!({"code": "x"})).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+    let code = totp(setup["secret"].as_str().unwrap());
+    let with = json!({"code": code, "password": "password-1"});
+    let r = bob.post("/api/auth/2fa/enable", with).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let backup = r.json()["backup_codes"][0].clone();
+    for code in [backup, "x".into()] {
+        let r = bob.post(off, json!({ "code": code })).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+
+    let about = ["session.revoke", "group.change", "2fa.change"];
+    let mut log = audited(&mut a, before).await;
+    log.retain(|(action, _)| about.contains(&action.as_str()));
+    let entry = |action: &str, detail| (action.to_string(), detail);
+    let want = [
+        entry("session.revoke", json!({"count": 1})),
+        entry(
+            "session.revoke",
+            json!({"count": 0, "others": true, "codes": 1}),
+        ),
+        entry(
+            "group.change",
+            json!({"add_user": bob_id, "username": "bob"}),
+        ),
+        entry(
+            "group.change",
+            json!({"remove_user": bob_id, "username": "bob"}),
+        ),
+        entry("2fa.change", json!({"enabled": true})),
+        entry("2fa.change", json!({"enabled": false})),
+    ];
+    assert_eq!(log, want);
+}
+
 /// So do changes that take something along: a value merged into another, a
 /// membership, and a missing item with its rules.
 #[tokio::test]
@@ -1233,15 +1319,19 @@ async fn an_http_page_cannot_change_an_https_site() {
         "127.0.0.1:8080",
         "[::1]:8080",
         "localhost",
+        // Every name below `localhost` is that machine, to browsers.
+        "files.localhost:8080",
+        "Files.LocalHost",
+        "localhost.:8080",
     ] {
         let from = [("host", local), ("origin", &*format!("http://{local}"))];
         assert_eq!(change(&env, &from).await.status, StatusCode::OK, "{local}");
     }
-    let from = [
-        ("host", "localhost.evil.example"),
-        ("origin", "http://localhost.evil.example"),
-    ];
-    assert_eq!(change(&env, &from).await.status, StatusCode::FORBIDDEN);
+    for other in ["localhost.evil.example", "notlocalhost:8080"] {
+        let from = [("host", other), ("origin", &*format!("http://{other}"))];
+        let r = change(&env, &from).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{other}");
+    }
 
     // Behind a proxy that says how each request came.
     let env = setup_with(|c| c.trust_proxy = 1);
@@ -1557,6 +1647,110 @@ async fn names_are_not_probed_without_read() {
     while env.state.jobs.is_running(sid) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+/// Nor by its number, where the disk has no answer: for a name that no request
+/// can spell (the scanner keeps one with a control character in it), and for a
+/// folder that is gone. The rules hold for them as for the items next to them.
+#[cfg(unix)]
+#[tokio::test]
+async fn odd_names_take_read_as_well() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Plain/odd\tfolder")).unwrap();
+    std::fs::create_dir_all(root.join("Away")).unwrap();
+    for name in ["Icon\r", "there.txt"] {
+        std::fs::write(root.join("Plain").join(name), b"x").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |set: serde_json::Value, deny: bool| {
+        json!({"principal_type": "user", "principal_id": bob_id, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid})
+    };
+    let off_limits = |path: &str| {
+        let mut v = rule(json!({"read": true}), true);
+        v["resource_type"] = "file".into();
+        v["storage_id"] = sid.into();
+        v["path"] = path.into();
+        v
+    };
+    for r in [
+        rule(json!({"read": true, "write_meta": true}), false),
+        off_limits("Plain/"),
+        off_limits("Away/"),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let scan = format!("/api/storages/{sid}/scan");
+    assert_eq!(a.post(&scan, json!({})).await.status, StatusCode::ACCEPTED);
+    while env.state.jobs.is_running(sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    std::fs::remove_dir(root.join("Away")).unwrap();
+    let id_of = |path: &str| -> i64 {
+        let sql = "SELECT id FROM files WHERE path=?";
+        let id = env
+            .db
+            .read_sync(|c| Ok(c.query_row(sql, [path], |r| r.get(0))?));
+        id.unwrap_or_else(|e| panic!("{path:?}: {e}"))
+    };
+    let tagged = || -> i64 {
+        let sql = "SELECT count(*) FROM file_fields";
+        let n = env
+            .db
+            .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?));
+        n.unwrap()
+    };
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let field = json!({"field_type_id": ft, "field_value_id": v});
+    let cover = json!({"thumbnail_path": "GameA/art/pic.png"});
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let paths = [
+        "Plain/there.txt",
+        "Plain/Icon\r",
+        "Plain/odd\tfolder/",
+        "Away/",
+    ];
+    let mut answers = Vec::new();
+    for path in paths {
+        let file = format!("/api/files/{}", id_of(path));
+        for (what, r) in [
+            ("see", bob.get(&file).await),
+            (
+                "tag",
+                bob.post(&format!("{file}/fields"), field.clone()).await,
+            ),
+            ("untag", bob.delete(&format!("{file}/fields/{ft}")).await),
+            (
+                "cover",
+                bob.put(&format!("{file}/thumbnail"), cover.clone()).await,
+            ),
+        ] {
+            answers.push((what, path, r.status.as_u16()));
+        }
+    }
+    for answer in &answers {
+        let (what, path, _) = *answer;
+        assert_eq!(*answer, (what, path, 403), "{answers:?}");
+    }
+    assert_eq!(tagged(), 0);
+
+    // Whoever may read them tags them by their number, like all that is gone:
+    // the disk cannot be asked about such a name either.
+    for path in paths {
+        let fields = format!("/api/files/{}/fields", id_of(path));
+        let r = a.post(&fields, field.clone()).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{path:?}");
+    }
+    assert_eq!(tagged(), 4);
 }
 
 /// A symlink in the library leads nowhere the rules do not.

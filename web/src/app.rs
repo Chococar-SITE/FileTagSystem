@@ -35,6 +35,52 @@ pub struct Session {
     pub can_manage: RwSignal<bool>,
     /// Access-token lifetime in seconds.
     pub access_ttl: RwSignal<u64>,
+    /// How long the access token had left, as far as this page knows.
+    access_left: StoredValue<Option<Left>>,
+}
+
+/// A moment on both of the browser's clocks. Neither alone tells how long ago
+/// it was: the one for the time of day is set back and forth, and the other
+/// may stand still while the computer sleeps.
+#[derive(Clone, Copy)]
+struct Moment {
+    wall: f64,
+    steady: f64,
+}
+
+impl Moment {
+    fn now() -> Self {
+        let steady = window().performance().map_or(f64::NAN, |p| p.now());
+        let wall = js_sys::Date::now();
+        Moment { wall, steady }
+    }
+
+    /// Milliseconds since then: the longer of the two answers, as too early
+    /// a renewal costs nothing. (`max` passes over a clock that is not there.)
+    fn ago_ms(self) -> f64 {
+        let now = Self::now();
+        (now.wall - self.wall).max(now.steady - self.steady)
+    }
+}
+
+/// The milliseconds an access token had left at a moment.
+#[derive(Clone, Copy)]
+struct Left {
+    ms: f64,
+    at: Moment,
+}
+
+impl Left {
+    fn new(secs: u64) -> Self {
+        let (ms, at) = (secs as f64 * 1000.0, Moment::now());
+        Left { ms, at }
+    }
+}
+
+/// Whether to renew an access token that lives `ttl_ms` and had `left_ms` of
+/// them `ago_ms` ago: once two thirds of its life are over.
+fn renewal_due(ttl_ms: f64, left_ms: f64, ago_ms: f64) -> bool {
+    left_ms - ago_ms <= ttl_ms / 3.0
 }
 
 impl Session {
@@ -104,6 +150,15 @@ impl Session {
         set_if_new(self.admin_passkey, m.admin_passkey);
         set_if_new(self.can_manage, m.can_manage);
         set_if_new(self.access_ttl, m.access_ttl_secs);
+        // The token may be an old one: the page was loaded again, or opened in
+        // another tab. A server that does not say how old is taken to have
+        // issued it just now, once; every later answer would put the renewal
+        // off again.
+        let unknown = || self.access_left.with_value(Option::is_none);
+        let left = m.access_left_secs;
+        if let Some(secs) = left.or_else(|| unknown().then_some(m.access_ttl_secs)) {
+            self.access_left.set_value(Some(Left::new(secs)));
+        }
     }
 
     /// Renews the access token at two thirds of its life while signed in.
@@ -111,17 +166,18 @@ impl Session {
     /// so thumbnails would break once an idle page's token ran out.
     fn keep_alive(self) {
         spawn_local(async move {
-            let mut renewed = js_sys::Date::now();
             loop {
                 sleep(5_000).await;
                 let ttl_ms = self.access_ttl.get_untracked() as f64 * 1000.0;
                 let signed_in = self.user.with_untracked(Option::is_some);
-                if !signed_in {
-                    renewed = js_sys::Date::now();
-                } else if ttl_ms > 0.0 && js_sys::Date::now() - renewed >= ttl_ms * 2.0 / 3.0 {
+                // Not known before the first answer of `/auth/me`.
+                let due =
+                    |l: &Option<Left>| l.is_some_and(|l| renewal_due(ttl_ms, l.ms, l.at.ago_ms()));
+                if signed_in && ttl_ms > 0.0 && self.access_left.with_value(due) {
                     match api::renew().await {
                         Ok(true) => {
-                            renewed = js_sys::Date::now();
+                            let new = Left::new(self.access_ttl.get_untracked());
+                            self.access_left.set_value(Some(new));
                             self.check_user().await;
                         }
                         Ok(false) => self.user.set(None),
@@ -243,6 +299,7 @@ pub fn App() -> impl IntoView {
         admin_passkey: RwSignal::default(),
         can_manage: RwSignal::new(false),
         access_ttl: RwSignal::new(0),
+        access_left: StoredValue::new(None),
     };
     let vocab = Vocab {
         types: RwSignal::new(Vec::new()),
@@ -488,8 +545,24 @@ fn NavBar() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::asks_for_passkey_first;
+    use super::{asks_for_passkey_first, renewal_due};
     use filetag_shared::AdminProof::{First, Needed, No, Yes};
+
+    #[test]
+    fn renews_by_what_the_token_has_left() {
+        let min = 60_000.0;
+        // A new one: after two thirds of its life.
+        assert!(!renewal_due(15.0 * min, 15.0 * min, 0.0));
+        assert!(!renewal_due(15.0 * min, 15.0 * min, 9.9 * min));
+        assert!(renewal_due(15.0 * min, 15.0 * min, 10.0 * min));
+        // One that was nine minutes old when the page started.
+        assert!(!renewal_due(15.0 * min, 6.0 * min, 0.9 * min));
+        assert!(renewal_due(15.0 * min, 6.0 * min, min));
+        // Nearly over, or over: at once.
+        assert!(renewal_due(15.0 * min, 4.0 * min, 0.0));
+        assert!(renewal_due(15.0 * min, 0.0, 0.0));
+        assert!(renewal_due(15.0 * min, 6.0 * min, 600.0 * min));
+    }
 
     #[test]
     fn the_passkey_comes_first_only_where_it_is_of_use() {
@@ -502,6 +575,11 @@ mod tests {
         ));
         assert!(!asks_for_passkey_first(First, https, false));
         assert!(!asks_for_passkey_first(First, "https://localhost", true));
+        assert!(!asks_for_passkey_first(
+            First,
+            "https://files.localhost",
+            true
+        ));
         assert!(!asks_for_passkey_first(
             First,
             "http://localhost:8080",

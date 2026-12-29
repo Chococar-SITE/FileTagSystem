@@ -43,8 +43,10 @@ filetag-server --version";
 
 fn main() {
     // First, before our secrets are read: what it draws comes from anywhere.
-    if std::env::args().nth(1).as_deref() == Some(pdf::COMMAND) {
-        return pdf::draw();
+    match std::env::args().nth(1).as_deref() {
+        Some(pdf::COMMAND) => return pdf::draw(),
+        Some(pdf::PICTURE) => return pdf::draw_picture(std::env::args().skip(2)),
+        _ => {}
     }
     filetag_server::config::load_env_file();
     // `filetag-server healthcheck`: the container HEALTHCHECK (the image has

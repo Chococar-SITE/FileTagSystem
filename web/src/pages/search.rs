@@ -244,13 +244,13 @@ pub fn SearchPage() -> impl IntoView {
     let unscanned = move || {
         let all = storages.get().and_then(Result::ok).unwrap_or_default();
         let only = q.with(|q| q.storage_id);
-        let names = all
+        let found = all
             .into_iter()
             .filter(|s| s.last_scan_at.is_none() && only.is_none_or(|id| id == s.id));
-        let names: Vec<_> = names.map(|s| format!("「{}」", s.name)).collect();
-        (!names.is_empty()).then(|| names.join(""))
+        let found: Vec<_> = found.map(|s| (s.id, format!("「{}」", s.name))).collect();
+        (!found.is_empty()).then_some(found)
     };
-    let can_manage = expect_context::<Session>().can_manage;
+    let session = expect_context::<Session>();
 
     // On a phone the results come below the facets: with a condition chosen
     // those are folded up, for the results to be seen.
@@ -282,12 +282,19 @@ pub fn SearchPage() -> impl IntoView {
                     </div>
                     <div id="about-names">
                         <p class="hint">"可輸入幾個詞，以空白分開。只找得到掃描過或貼過標籤的項目。"</p>
-                        {move || unscanned().map(|names| view! {
-                            <p class="hint">{names}"還沒有完整掃描過，有些檔案會找不到。"
-                                {move || if can_manage.get() {
+                        {move || unscanned().map(|found| view! {
+                            <p class="hint">{found.iter().map(|s| s.1.as_str()).collect::<String>()}"還沒有完整掃描過，有些檔案會找不到。"
+                                // The administrators' page is theirs alone; others
+                                // who may scan do so in the storage itself.
+                                {move || if session.is_admin.get() {
                                     view! { <a href="/admin?tab=storages">"前往掃描"</a> }.into_any()
-                                } else {
+                                } else if !session.can_manage.get() {
                                     "請管理員掃描。".into_any()
+                                } else if let [(id, _)] = found[..] {
+                                    view! { <a href=browse_href(id, "")>"前往掃描"</a> }.into_any()
+                                } else {
+                                    let links = found.iter().map(|(id, name)| view! { <a href=browse_href(*id, "")>{name.clone()}</a> });
+                                    view! { "前往掃描：" {links.collect_view()} }.into_any()
                                 }}
                             </p>
                         })}

@@ -4,9 +4,9 @@ use super::middleware::{by_https, client_ip};
 use super::passkeys::{origin, session};
 use super::AppState;
 use crate::audit;
-use crate::auth::{policy, AdminNeeds, LoginOutcome, WRONG_PASSWORD};
+use crate::auth::{policy, AdminNeeds, Claims, Ended, LoginOutcome, WRONG_PASSWORD};
 use crate::db::Connection;
-use crate::error::Error;
+use crate::error::{Error, Result};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -297,7 +297,11 @@ pub async fn refresh(
     }
 }
 
-pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::Json<MeResponse>> {
+pub async fn me(
+    State(state): State<AppState>,
+    p: Principal,
+    claims: Claims,
+) -> ApiResult<axum::Json<MeResponse>> {
     let uid = p.user_id;
     let twofa_enabled = state.auth.twofa_enabled(uid).await?;
     let is_admin = state.can_system(&p, crate::models::Action::Admin).await;
@@ -329,6 +333,7 @@ pub async fn me(State(state): State<AppState>, p: Principal) -> ApiResult<axum::
         admin_passkey,
         can_manage,
         access_ttl_secs: state.cfg.access_ttl.as_secs(),
+        access_left_secs: Some(claims.left_secs()),
     }))
 }
 
@@ -558,6 +563,25 @@ pub async fn sessions(
     ))
 }
 
+/// Records what signing out has ended, if anything: the devices, and the
+/// one-time codes if there were any. To ask twice changes nothing the second
+/// time, and the audit log is not to say otherwise.
+fn log_signed_out(c: &Connection, uid: i64, ended: Ended, others: bool) -> Result<()> {
+    let (count, codes) = ended;
+    if count == 0 && codes == 0 {
+        return Ok(());
+    }
+    let mut detail = json!({ "count": count });
+    if others {
+        detail["others"] = true.into();
+    }
+    if codes > 0 {
+        detail["codes"] = codes.into();
+    }
+    let (action, on) = (audit::SESSION_REVOKE, Some("user"));
+    audit::log(c, Some(uid), action, on, Some(uid), Some(detail))
+}
+
 /// Signs out one of the caller's devices (its refresh and access tokens).
 pub async fn revoke_session(
     State(state): State<AppState>,
@@ -568,16 +592,8 @@ pub async fn revoke_session(
     state
         .db
         .write_tx(move |c| {
-            crate::auth::revoke_session(c, uid, &sid)?;
-            audit::log(
-                c,
-                Some(uid),
-                audit::SESSION_REVOKE,
-                Some("user"),
-                Some(uid),
-                Some(json!({"count": 1})),
-            )?;
-            Ok(())
+            let ended = crate::auth::revoke_session(c, uid, &sid)?;
+            log_signed_out(c, uid, ended, false)
         })
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -598,16 +614,9 @@ pub async fn revoke_other_sessions(
                 Some(r) => crate::auth::session_of_refresh(c, r)?,
                 None => None,
             };
-            let n = crate::auth::revoke_other_sessions(c, uid, keep.as_deref())?;
-            audit::log(
-                c,
-                Some(uid),
-                audit::SESSION_REVOKE,
-                Some("user"),
-                Some(uid),
-                Some(json!({"count": n, "others": true})),
-            )?;
-            Ok(n)
+            let ended = crate::auth::revoke_other_sessions(c, uid, keep.as_deref())?;
+            log_signed_out(c, uid, ended, true)?;
+            Ok(ended.0)
         })
         .await?;
     Ok(axum::Json(CountResponse { count: n }))

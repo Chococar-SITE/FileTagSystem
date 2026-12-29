@@ -271,7 +271,7 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{create_user, test_auth};
+    use crate::auth::{create_user, test_auth, test_password};
     use crate::db::test_db;
 
     #[test]
@@ -291,7 +291,7 @@ mod tests {
     async fn unverified_email_cannot_link_or_create() {
         let (_d, db) = test_db();
         let auth = test_auth(&db);
-        db.write_sync(|c| create_user(c, "bob", "bob@x.com", "password123"))
+        db.write_sync(|c| create_user(c, "bob", "bob@x.com", &test_password()))
             .unwrap();
         let r = auth
             .login_with_oauth(
