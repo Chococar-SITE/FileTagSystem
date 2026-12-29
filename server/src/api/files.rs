@@ -330,6 +330,11 @@ pub async fn set_thumbnail(
     Json(req): Json<ThumbReq>,
 ) -> ApiResult<StatusCode> {
     let f = file_for(&state, &p, id, Action::WriteMeta).await?;
+    // As in `storages::set_cover`. On a file nothing would show it, and its
+    // row would count as one that holds something.
+    if !f.is_dir || f.path.is_empty() {
+        return Err(Error::invalid("covers are set on folders").into());
+    }
     let sid = f.storage_id;
     // The cover must be a readable file in the same storage, never an arbitrary path.
     let fi = state

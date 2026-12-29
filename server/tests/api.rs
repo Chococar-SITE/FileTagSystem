@@ -992,6 +992,51 @@ async fn wait_scan(c: &mut Client, sid: i64) -> Value {
     panic!("scan did not finish");
 }
 
+/// A cover is a folder's. By its number, too, neither a file nor the storage
+/// itself gets one: nothing would show it, and the row would count as in use.
+#[tokio::test]
+async fn only_folders_have_covers() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    a.post(&format!("/api/storages/{sid}/scan"), json!({}))
+        .await;
+    wait_scan(&mut a, sid).await;
+    env.db
+        .write_sync(|c| {
+            let sql = "INSERT INTO files(storage_id,path,is_dir) VALUES (?,'',TRUE)
+                       ON CONFLICT DO NOTHING";
+            Ok(c.execute(sql, [sid])?)
+        })
+        .unwrap();
+    let id_of = |path: &str| -> i64 {
+        let sql = "SELECT id FROM files WHERE path=?";
+        let id = env
+            .db
+            .read_sync(|c| Ok(c.query_row(sql, [path], |r| r.get(0))?));
+        id.unwrap_or_else(|e| panic!("{path:?}: {e}"))
+    };
+    let picture = json!({"thumbnail_path": "GameA/art/pic.png"});
+    for path in ["GameA/readme.txt", ""] {
+        let uri = format!("/api/files/{}/thumbnail", id_of(path));
+        let r = a.put(&uri, picture.clone()).await;
+        let answer = (r.status, r.json()["error"].clone());
+        let no = (StatusCode::BAD_REQUEST, json!("covers are set on folders"));
+        assert_eq!(answer, no, "{path:?}");
+    }
+    let uri = format!("/api/files/{}/thumbnail", id_of("GameA/"));
+    assert_eq!(a.put(&uri, picture).await.status, StatusCode::NO_CONTENT);
+    let covered = env.db.read_sync(|c| {
+        let mut st = c.prepare("SELECT path FROM files WHERE thumbnail_path IS NOT NULL")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    });
+    assert_eq!(covered.unwrap(), ["GameA/"]);
+    let log = a.get("/api/audit?limit=50").await.json();
+    let set = log.as_array().unwrap().iter();
+    assert_eq!(set.filter(|e| e["action"] == "cover.set").count(), 1);
+}
+
 /// What is known about the last scan (and whether a cancelled one still waits
 /// for a dead disk) holds until there really is another root.
 #[tokio::test]

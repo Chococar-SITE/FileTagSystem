@@ -1447,7 +1447,7 @@ POST   /api/storages/:id/scan/cancel  取消進行中的掃描（需要被掃描
 GET /api/files?storage_id=&path=  列出資料夾（即時列表 + 既有 files 列 JOIN;省略 path 為根目錄）
 GET /api/files/:id              取得單一檔案 / 資料夾資訊
 GET /api/files/:id/thumbnail    取得縮圖
-PUT /api/files/:id/thumbnail    設定縮圖（會 materialize files 列）
+PUT /api/files/:id/thumbnail    設定資料夾的封面 {thumbnail_path}（會 materialize 圖片的 files 列;對象是檔案或儲存空間的根目錄時回 400,同 PUT /api/storages/:id/cover）
 ```
 
 ### 8.4 欄位種類與欄位值
