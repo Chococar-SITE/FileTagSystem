@@ -820,7 +820,7 @@ WHERE fv.value LIKE '%關鍵字%'
 
 找到符合的 `field_value id` 後,後續模糊展開與 `file_fields` 查詢流程不變。
 
-> **索引**:前置萬用字元用不到 B-tree 索引。SQLite 在關鍵字滿 3 個字時用 FTS5(trigram)索引 `field_value_fts`,較短時用 `LIKE`。PostgreSQL 沒有這個索引,一律以 `LIKE` 掃過 value 與 alias:詞庫是詞彙而不是檔案,數量有限。唯一的差別是非 ASCII 字母的大小寫(如 `É` / `é`):FTS5 視為相同,`LIKE` 不會。
+> **索引**:前置萬用字元用不到 B-tree 索引。SQLite 在關鍵字滿 3 個字時用 FTS5(trigram)索引 `field_value_fts`,較短時用 `LIKE`。PostgreSQL 沒有這個索引,一律以 `LIKE` 掃過 value 與 alias:詞庫是詞彙而不是檔案,數量有限。唯一的差別是非 ASCII 字母的大小寫(如 `É` / `é`):FTS5 視為相同,`LIKE` 不會。索引把值與它的別名以空白串成同一段文字,所以含空白的關鍵字另以 `LIKE` 對值與各個別名逐一確認(大小寫也就照 `LIKE`):關鍵字要整段落在同一個名稱裡,不會命中前一個名稱的結尾接下一個的開頭。
 
 ### 5.6 標籤查閱顯示
 

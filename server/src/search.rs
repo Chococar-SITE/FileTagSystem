@@ -501,7 +501,8 @@ fn build_facets(
 
 /// Finds values whose label OR any alias contains `keyword` (§5.5). Three or
 /// more characters use the FTS5 trigram index; shorter input falls back to an
-/// escaped LIKE scan. Results carry field name, breadcrumb and aliases.
+/// escaped LIKE scan. Either way, all of it is in the one label or alias.
+/// Results carry field name, breadcrumb and aliases.
 pub fn search_values(
     c: &Connection,
     keyword: &str,
@@ -520,23 +521,27 @@ pub fn search_values(
         50
     };
     let mut args: Vec<Value> = Vec::new();
+    let mut sql = format!("{FV_SELECT} fv WHERE TRUE");
     // PostgreSQL has no such index here: with it, the whole vocabulary (it is
     // words, not files) is looked through.
-    let mut sql = if keyword.chars().count() >= 3 && !c.is_postgres() {
+    let indexed = keyword.chars().count() >= 3 && !c.is_postgres();
+    if indexed {
         // Quote as a phrase so FTS5 operators in user input are inert.
         args.push(Value::Text(format!("\"{}\"", keyword.replace('"', "\"\""))));
-        format!(
-            "{FV_SELECT} fv WHERE fv.id IN (SELECT rowid FROM field_value_fts WHERE text MATCH ?)"
-        )
-    } else {
+        sql.push_str(" AND fv.id IN (SELECT rowid FROM field_value_fts WHERE text MATCH ?)");
+    }
+    // The index has the value and its aliases as one text with spaces between
+    // them, so words with a space are also found where one name ends and the
+    // next begins: of what it finds, only those with it in one name count.
+    if !indexed || keyword.contains(' ') {
         let like = format!("%{}%", escape_like(keyword));
         args.push(Value::Text(like.clone()));
         args.push(Value::Text(like));
-        format!(
-            "{FV_SELECT} fv WHERE (fv.value LIKE ? ESCAPE '\\' OR EXISTS (
-                SELECT 1 FROM field_value_aliases a WHERE a.field_value_id = fv.id AND a.alias LIKE ? ESCAPE '\\'))"
-        )
-    };
+        sql.push_str(
+            " AND (fv.value LIKE ? ESCAPE '\\' OR EXISTS (
+                SELECT 1 FROM field_value_aliases a WHERE a.field_value_id = fv.id AND a.alias LIKE ? ESCAPE '\\'))",
+        );
+    }
     if let Some(ft) = ft {
         sql.push_str(" AND fv.field_type_id = ?");
         args.push(Value::Integer(ft));
