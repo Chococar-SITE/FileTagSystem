@@ -359,6 +359,63 @@ async fn a_picture_that_is_not_drawn_in_time() {
     assert_eq!(slots.available_permits(), all);
 }
 
+/// A copy of the program that is refused memory ends with a signal, and on
+/// many systems that leaves a file with all it had: hundreds of MiB for each
+/// crafted file somebody looks at. Not these, whatever the server may leave.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_other_copies_leave_no_core() {
+    use std::io::Write;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let start = |args: &[&str]| {
+        let mut draw = Command::new(env!("CARGO_BIN_EXE_filetag-server"));
+        draw.args(args).current_dir(dir.path());
+        draw.stdin(Stdio::piped()).stderr(Stdio::null());
+        // As large as this account may have them.
+        let cores = || {
+            let mut limit = std::mem::MaybeUninit::uninit();
+            // SAFETY: both only take the limit, which the first one fills in.
+            unsafe {
+                if libc::getrlimit(libc::RLIMIT_CORE, limit.as_mut_ptr()) == 0 {
+                    let mut limit = limit.assume_init();
+                    limit.rlim_cur = limit.rlim_max;
+                    libc::setrlimit(libc::RLIMIT_CORE, &limit);
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: nothing but those two calls, which may be made there.
+        unsafe { draw.pre_exec(cores) };
+        draw.spawn().unwrap()
+    };
+    // While they wait for their file, and so before they have read any of it.
+    for args in [&["draw-pdf"][..], &["draw-picture", "256", "100000000"]] {
+        let mut draw = start(args);
+        let limits = format!("/proc/{}/limits", draw.id());
+        let end = Instant::now() + 10 * MOMENT;
+        loop {
+            let limits = std::fs::read_to_string(&limits).unwrap();
+            let cores = limits.lines().find(|l| l.starts_with("Max core file size"));
+            let cores: Vec<_> = cores.unwrap().split_whitespace().skip(4).collect();
+            if cores == ["0", "0", "bytes"] {
+                break;
+            }
+            assert!(Instant::now() < end, "{args:?}: {cores:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(draw.stdin.take());
+        assert!(!draw.wait().unwrap().success());
+    }
+    // One that ends so, where the system would put the file beside it.
+    let mut draw = start(&["draw-picture", "256", "100000"]);
+    let _ = draw.stdin.take().unwrap().write_all(&png(600, 300));
+    assert_eq!(draw.wait().unwrap().signal(), Some(libc::SIGABRT));
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// The files are not to blame when the server is stopped, and the programs with
 /// it. ffmpeg then ends by itself, with 255.
 #[cfg(unix)]

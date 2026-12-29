@@ -96,8 +96,26 @@ pub async fn thumbnail(
 }
 
 /// Makes this copy one that may take `memory` bytes and `time`. The server
-/// ends it before that, unless it is gone itself.
+/// ends it before that, unless it is gone itself. One that is refused memory
+/// ends with a signal, and shall not leave a file with all it had (a core
+/// dump) where the system keeps those: hundreds of MiB for each crafted file.
 fn alone(memory: isize, time: Duration) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{setrlimit, Resource, Rlimit};
+        let none = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        let _ = setrlimit(Resource::Core, none);
+    }
+    // A program that the kernel hands them to (systemd-coredump, apport) is
+    // started whatever that limit, and is left to heed it. Not for this.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{set_dumpable_behavior, DumpableBehavior};
+        let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    }
     LEFT.store(memory, Relaxed);
     CAPPED.store(true, Relaxed);
     std::thread::spawn(move || {
