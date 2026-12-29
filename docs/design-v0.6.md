@@ -1375,6 +1375,7 @@ ON CONFLICT(storage_id, path) DO UPDATE SET
   - 資料庫:`database.move`
 - 每筆含 `user_id`(已刪使用者 → `NULL`)、`action`、資源、`detail`(JSON,依動作而定)。刪除使用者 / 群組、異動群組成員、合併標籤值(連同欄位)都記下名稱,授予與撤銷權限記下對象(含名稱)與規則內容,資料夾或檔案的權限規則另附 `storage_id` 與 `path`,因為 SQLite 會重用 id。`file.forget` 記下總數與前 10 個路徑,以及一併刪除的權限規則(總數 `rule_count`,與篇幅容許的前幾條)。
 - **寫入與被稽核的操作同交易**,確保「做了就一定留痕」;查詢另走唯讀連線。
+- **沒有改變就不留紀錄**:停用本來就沒有啟用的兩步驟驗證(設定到一半的 secret 也不動)、登出已經登出的裝置、沒有其他裝置可登出、把本來就不在群組裡的人移出群組,都照常回成功(重複送出結果相同),但不寫紀錄。`session.revoke` 記下登出的裝置數 `count`;連帶失效的一次性代碼(§6.5)另記 `codes`,只有代碼失效時也留一筆。
 - 保留 `AUDIT_RETENTION_DAYS` 天(§8.11)。
 
 ---
@@ -1529,7 +1530,7 @@ POST   /api/groups                              新增群組
 DELETE /api/groups/:id                          刪除群組
 GET    /api/groups/:id/members                  列出成員
 POST   /api/groups/:id/members                  加入成員    body: { user_id }
-DELETE /api/groups/:id/members/:user_id         移除成員
+DELETE /api/groups/:id/members/:user_id         移除成員(群組或使用者不存在回 404;本來就不是成員回 204,不留稽核紀錄)
 
 # 通用授權（principal = user | group;resource = system | storage | file）
 GET    /api/permissions?resource_type=&resource_id=   列出權限規則（系統管理員;兩個參數皆可省略）
@@ -1559,7 +1560,7 @@ POST   /api/users/:id/passkey-code        發出一次性代碼(§6.5)→ 201 {c
 GET    /api/admin-passkey                 { state: `off`、`new` 或 `on`, admins: 啟用中的系統管理員與其 Passkey }(系統管理員)
 POST   /api/admin-passkey                 從此系統管理員只能用 Passkey 登入(§6.5)→ 204;body 為上述 `for: "turnon"` 的簽章(系統管理員)
 POST   /api/auth/password                 自助變更密碼(驗證目前密碼、限流;其他裝置登出,本裝置換發新 token)
-POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼
+POST   /api/auth/2fa/disable              需附目前驗證碼或備用碼;沒有啟用時不需要,什麼都不改(§7.5)
 GET    /api/auth/me                       另回傳 twofa_enabled、is_admin(系統層 admin)、can_manage(系統層 manage)、access_ttl_secs、admin_needs_2fa(有 admin 權限,但因 `REQUIRE_ADMIN_2FA` 要先啟用 2FA 才生效)、admin_passkey(§6.5:`no`;`first` 請先建立 Passkey;`needed` 用 Passkey 登入後 admin 才算數;`yes` 已證明)
 GET    /api/groups/:id/members            群組成員
 GET    /api/permissions                   所有權限規則,附主體名稱與資源標籤(系統管理員)

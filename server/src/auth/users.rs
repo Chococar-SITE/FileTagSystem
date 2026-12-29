@@ -454,12 +454,15 @@ pub fn add_member(c: &Connection, group: i64, user: i64) -> Result<()> {
     crate::perm::ensure_admin_remains(c) // the group may be denied it
 }
 
-pub fn remove_member(c: &Connection, group: i64, user: i64) -> Result<()> {
-    c.execute(
+/// False if `user` was not in the group.
+pub fn remove_member(c: &Connection, group: i64, user: i64) -> Result<bool> {
+    c.query_row("SELECT id FROM groups WHERE id=?", [group], |_| Ok(()))?;
+    let left = c.execute(
         "DELETE FROM user_groups WHERE user_id=? AND group_id=?",
         params![user, group],
     )?;
-    crate::perm::ensure_admin_remains(c)
+    crate::perm::ensure_admin_remains(c)?;
+    Ok(left > 0)
 }
 
 pub fn group_members(c: &Connection, group: i64) -> Result<Vec<User>> {

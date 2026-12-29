@@ -275,7 +275,10 @@ pub async fn remove_member(
         .db
         .write_tx(move |c| {
             let user = auth::get_user(c, uid)?;
-            auth::remove_member(c, gid, uid)?;
+            // Not in it: nothing has changed, and nothing is on record.
+            if !auth::remove_member(c, gid, uid)? {
+                return Ok(());
+            }
             audit::log(
                 c,
                 Some(me),

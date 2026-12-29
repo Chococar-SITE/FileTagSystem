@@ -1042,6 +1042,92 @@ async fn the_audit_log_says_what_was_removed() {
     assert_eq!(log[3], ("user.delete".into(), json!({"username": "bob"})));
 }
 
+/// And nothing that did not happen: a request that changes nothing is answered
+/// as before, but leaves no entry.
+#[tokio::test]
+async fn the_audit_log_says_nothing_of_what_did_not_happen() {
+    let env = setup();
+    let mut a = admin(&env).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let team = a.post("/api/groups", json!({"name": "team"})).await.json()["id"].clone();
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+    let before = audited(&mut a, 0).await.len();
+
+    // No other device to sign out, and one that is signed out already.
+    let sessions = "/api/auth/sessions";
+    let others = format!("{sessions}/revoke-others");
+    assert_eq!(bob.post(&others, json!({})).await.json()["count"], 0);
+    let mut phone = Client::new(&env);
+    phone.login("bob", "password-1").await;
+    let list = bob.get(sessions).await.json();
+    let mut list = list.as_array().unwrap().iter();
+    let id = &list.find(|s| s["current"] == false).unwrap()["id"];
+    let that = format!("{sessions}/{}", id.as_str().unwrap());
+    for _ in 0..2 {
+        assert_eq!(bob.delete(&that).await.status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(phone.get("/api/auth/me").await.status, 401);
+    // A one-time code of his ends with it, which is worth an entry.
+    let issue = |c: &_| filetag_server::auth::issue_code(c, 1, Some(bob_id));
+    env.db.write_tx_sync(|c| issue(c)).unwrap();
+    assert_eq!(bob.post(&others, json!({})).await.json()["count"], 0);
+
+    // Nobody to take out of a group, and no group.
+    let members = format!("/api/groups/{team}/members");
+    let bob_there = format!("{members}/{bob_id}");
+    assert_eq!(a.delete(&bob_there).await.status, StatusCode::NO_CONTENT);
+    let nowhere = format!("/api/groups/999999/members/{bob_id}");
+    assert_eq!(a.delete(&nowhere).await.status, StatusCode::NOT_FOUND);
+    let r = a.delete(&format!("{members}/999999")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = a.post(&members, json!({"user_id": bob_id})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    for _ in 0..2 {
+        assert_eq!(a.delete(&bob_there).await.status, StatusCode::NO_CONTENT);
+    }
+
+    // No second factor to turn off. The one being set up stays.
+    let off = "/api/auth/2fa/disable";
+    let setup = bob.post("/api/auth/2fa/setup", json!({})).await.json();
+    for _ in 0..2 {
+        let r = bob.post(off, json!({"code": "x"})).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+    let code = totp(setup["secret"].as_str().unwrap());
+    let with = json!({"code": code, "password": "password-1"});
+    let r = bob.post("/api/auth/2fa/enable", with).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let backup = r.json()["backup_codes"][0].clone();
+    for code in [backup, "x".into()] {
+        let r = bob.post(off, json!({ "code": code })).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+
+    let about = ["session.revoke", "group.change", "2fa.change"];
+    let mut log = audited(&mut a, before).await;
+    log.retain(|(action, _)| about.contains(&action.as_str()));
+    let entry = |action: &str, detail| (action.to_string(), detail);
+    let want = [
+        entry("session.revoke", json!({"count": 1})),
+        entry(
+            "session.revoke",
+            json!({"count": 0, "others": true, "codes": 1}),
+        ),
+        entry(
+            "group.change",
+            json!({"add_user": bob_id, "username": "bob"}),
+        ),
+        entry(
+            "group.change",
+            json!({"remove_user": bob_id, "username": "bob"}),
+        ),
+        entry("2fa.change", json!({"enabled": true})),
+        entry("2fa.change", json!({"enabled": false})),
+    ];
+    assert_eq!(log, want);
+}
+
 /// So do changes that take something along: a value merged into another, a
 /// membership, and a missing item with its rules.
 #[tokio::test]

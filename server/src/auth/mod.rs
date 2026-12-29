@@ -13,7 +13,7 @@ pub mod policy;
 mod tokens;
 pub use tokens::{
     describe_session, is_proven, list_sessions, revoke_other_sessions, revoke_session,
-    session_of_refresh, Proof,
+    session_of_refresh, Ended, Proof,
 };
 mod twofa;
 mod users;

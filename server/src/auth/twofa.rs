@@ -189,7 +189,9 @@ impl Auth {
     }
 
     /// Disables 2FA. Requires a current code (or backup code) so a stolen
-    /// session alone cannot strip the second factor.
+    /// session alone cannot strip the second factor. Where none is on, nothing
+    /// changes: a secret that is only set up stays, and the audit log is told
+    /// of no change.
     pub async fn disable_twofa(&self, uid: i64, code: &str) -> Result<()> {
         let checked = self.twofa_enabled(uid).await?;
         if checked {
@@ -197,9 +199,13 @@ impl Auth {
         }
         self.db
             .write_tx(move |c| {
+                let on = Self::has_2fa(c, uid)?;
                 // Turned on since we looked: no code was asked for that.
-                if !checked && Self::has_2fa(c, uid)? {
+                if !checked && on {
                     return Err(Error::invalid("invalid code"));
+                }
+                if !on {
+                    return Ok(());
                 }
                 super::users::clear_twofa(c, uid)?;
                 audit_change(c, uid, false)
