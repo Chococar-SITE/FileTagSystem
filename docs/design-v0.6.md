@@ -211,7 +211,7 @@ PostgreSQL 連不上時會重試 60 秒(開機或 Docker Compose 時,資料庫�
 **之後搬移**(管理 → 資料庫,系統管理員,需再次輸入密碼;只能用 Passkey 登入時改為以 Passkey 確認,§6.4):SQLite ↔ PostgreSQL,或搬到另一個 PostgreSQL。
 
 1. 有掃描在執行時拒絕,請先取消。
-2. 先試連新的資料庫,再鎖住寫入(讀取照常;需要寫入的請求立刻回 `503`,不等待),在同一個時間點的快照上把所有資料表複製到空的新資料庫(`transfer.rs`),一筆交易,並核對每張表的筆數。
+2. 先試連新的資料庫,再鎖住寫入(讀取照常;需要寫入的請求立刻回 `503`,不等待),在同一個時間點的快照上把所有資料表複製到空的新資料庫(`transfer.rs`),一筆交易,並核對每張表的筆數。`tag_rules` 的編號從原資料庫發到的地方接著編(§4.1 的 id 不重用,複製、匯出與 PostgreSQL 的每日備份都一樣);其他資料表從現有最大的 id 接著編。
 3. 寫入稽核(`database.move`)、更新 `database.json`,把之後的請求交給新的資料庫;登入狀態不受影響。
 4. 任何一步失敗都維持原狀,原因顯示在畫面上;已複製或建立的東西會移除,可以直接再試。
 
@@ -455,7 +455,7 @@ CREATE INDEX idx_file_fields_value ON file_fields(field_value_id);
 
 ```sql
 CREATE TABLE tag_rules (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,   -- 不重用:舊頁面上的 id 不會指到別條規則
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,   -- 不重用(搬移資料庫後也是,§2.4):舊頁面上的 id 不會指到別條規則
   user_id        INTEGER REFERENCES users(id) ON DELETE SET NULL,              -- 建立者;NULL 時規則停擺
   storage_id     INTEGER REFERENCES storage_providers(id) ON DELETE CASCADE,   -- NULL = 所有儲存空間
   folder         TEXT NOT NULL,      -- 只限此資料夾底下;'' = 不限
