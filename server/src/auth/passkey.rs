@@ -628,7 +628,7 @@ mod tests {
     use super::webauthn::authenticator::Authenticator;
     use super::*;
     use crate::auth::codes::issue_agreed;
-    use crate::auth::{create_user, test_auth};
+    use crate::auth::{create_user, test_auth, test_password};
     use crate::db::test_db;
 
     #[test]
@@ -670,19 +670,20 @@ mod tests {
         const HERE: &str = "https://files.example";
         let (_d, db) = test_db();
         let auth = test_auth(&db);
+        let pass = test_password();
         let uid = db
             .write_sync(|c| {
                 c.execute_batch(
                     "INSERT INTO permissions(principal_type, principal_id, resource_type, can_admin)
                      VALUES ('user', 1, 'system', TRUE)",
                 )?;
-                create_user(c, "owner", "o@x", "owner-pass-1")
+                create_user(c, "owner", "o@x", &pass)
             })
             .unwrap();
         let (access, _) = auth.issue_tokens(uid, 0, Proof::Password).await.unwrap();
         let by = auth.jwt.verify(&access).unwrap();
         let with = PasskeyStart {
-            password: "owner-pass-1".into(),
+            password: pass.clone(),
             ..Default::default()
         };
         let mut device = Authenticator::new(HERE, -7);

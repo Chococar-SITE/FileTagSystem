@@ -284,21 +284,21 @@ pub(super) fn in_groups(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::auth::{create_user, test_auth, Auth, LoginOutcome};
+    use crate::auth::{create_user, test_auth, test_password, Auth, LoginOutcome};
     use crate::db::test_db;
     use crate::error::Result;
     use filetag_shared::TwoFaEnable;
 
-    /// Turned on by somebody who has just signed in as `alice`.
-    async fn enable(auth: &Auth, code: &str) -> Result<Vec<String>> {
-        let done = auth.login("alice", "password123", "1.1.1.1").await?;
+    /// Turned on by somebody who has just signed in as `alice` with `pass`.
+    async fn enable(auth: &Auth, pass: &str, code: &str) -> Result<Vec<String>> {
+        let done = auth.login("alice", pass, "1.1.1.1").await?;
         let LoginOutcome::Tokens { access, .. } = done else {
             panic!("no code expected yet")
         };
         let by = auth.jwt.verify(&access)?;
         let with = TwoFaEnable {
             code: code.into(),
-            password: "password123".into(),
+            password: pass.into(),
             signed: None,
         };
         auth.enable_twofa("", &by, with, "1.1.1.1").await
@@ -308,8 +308,9 @@ mod tests {
     async fn twofa_flow_with_backup_code() {
         let (_d, db) = test_db();
         let auth = test_auth(&db);
+        let pass = test_password();
         let uid = db
-            .write_sync(|c| create_user(c, "alice", "a@x", "password123"))
+            .write_sync(|c| create_user(c, "alice", "a@x", &pass))
             .unwrap();
         let (secret, url) = auth.setup_twofa(uid, "alice").await.unwrap();
         assert!(url.starts_with("otpauth://totp/"));
@@ -319,7 +320,7 @@ mod tests {
             .unwrap()
             .generate_current()
             .to_string();
-        let backups = enable(&auth, &code).await.unwrap();
+        let backups = enable(&auth, &pass, &code).await.unwrap();
         assert_eq!(backups.len(), 10);
         assert_eq!(backups[0].len(), "xxxxx-xxxxx-xxxxx-xxxxx".len());
         // The code used to enable cannot be replayed to log in.
@@ -328,7 +329,7 @@ mod tests {
             "TOTP replay must be refused"
         );
 
-        let out = auth.login("alice", "password123", "1.1.1.1").await.unwrap();
+        let out = auth.login("alice", &pass, "1.1.1.1").await.unwrap();
         let LoginOutcome::TwoFaRequired { pending, .. } = out else {
             panic!("2fa expected")
         };
@@ -368,8 +369,9 @@ mod tests {
         use std::sync::mpsc::channel;
         let (_d, db) = test_db();
         let auth = std::sync::Arc::new(test_auth(&db));
+        let pass = test_password();
         let uid = db
-            .write_sync(|c| create_user(c, "alice", "a@x", "password123"))
+            .write_sync(|c| create_user(c, "alice", "a@x", &pass))
             .unwrap();
         auth.setup_twofa(uid, "alice").await.unwrap();
         // Its owner is turning it on: that is being written.
@@ -398,8 +400,9 @@ mod tests {
     async fn codes_may_be_typed_the_way_apps_show_them() {
         let (_d, db) = test_db();
         let auth = test_auth(&db);
+        let pass = test_password();
         let uid = db
-            .write_sync(|c| create_user(c, "alice", "a@x", "password123"))
+            .write_sync(|c| create_user(c, "alice", "a@x", &pass))
             .unwrap();
         // The app shows the name after a colon, so it cannot have one itself.
         let (secret, url) = auth.setup_twofa(uid, "corp:alice").await.unwrap();
@@ -410,7 +413,7 @@ mod tests {
             .generate_current()
             .to_string();
         let shown = format!(" {} {}", &code[..3], &code[3..]);
-        assert!(enable(&auth, &shown).await.is_ok());
+        assert!(enable(&auth, &pass, &shown).await.is_ok());
         assert_eq!(super::plain_code("１２３ 456"), "123456");
     }
 }
