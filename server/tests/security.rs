@@ -1559,6 +1559,110 @@ async fn names_are_not_probed_without_read() {
     }
 }
 
+/// Nor by its number, where the disk has no answer: for a name that no request
+/// can spell (the scanner keeps one with a control character in it), and for a
+/// folder that is gone. The rules hold for them as for the items next to them.
+#[cfg(unix)]
+#[tokio::test]
+async fn odd_names_take_read_as_well() {
+    let env = setup();
+    let root = std::path::PathBuf::from(&env.root);
+    std::fs::create_dir_all(root.join("Plain/odd\tfolder")).unwrap();
+    std::fs::create_dir_all(root.join("Away")).unwrap();
+    for name in ["Icon\r", "there.txt"] {
+        std::fs::write(root.join("Plain").join(name), b"x").unwrap();
+    }
+    let mut a = admin(&env).await;
+    let sid = storage(&mut a, &env.root).await;
+    let bob_id = new_user(&mut a, "bob").await;
+    let rule = |set: serde_json::Value, deny: bool| {
+        json!({"principal_type": "user", "principal_id": bob_id, "grant": set,
+            "is_deny": deny, "resource_type": "storage", "resource_id": sid})
+    };
+    let off_limits = |path: &str| {
+        let mut v = rule(json!({"read": true}), true);
+        v["resource_type"] = "file".into();
+        v["storage_id"] = sid.into();
+        v["path"] = path.into();
+        v
+    };
+    for r in [
+        rule(json!({"read": true, "write_meta": true}), false),
+        off_limits("Plain/"),
+        off_limits("Away/"),
+    ] {
+        let r = a.post("/api/permissions", r).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let scan = format!("/api/storages/{sid}/scan");
+    assert_eq!(a.post(&scan, json!({})).await.status, StatusCode::ACCEPTED);
+    while env.state.jobs.is_running(sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    std::fs::remove_dir(root.join("Away")).unwrap();
+    let id_of = |path: &str| -> i64 {
+        let sql = "SELECT id FROM files WHERE path=?";
+        let id = env
+            .db
+            .read_sync(|c| Ok(c.query_row(sql, [path], |r| r.get(0))?));
+        id.unwrap_or_else(|e| panic!("{path:?}: {e}"))
+    };
+    let tagged = || -> i64 {
+        let sql = "SELECT count(*) FROM file_fields";
+        let n = env
+            .db
+            .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?));
+        n.unwrap()
+    };
+    let ft = a.post("/api/field-types", json!({"name": "k"})).await;
+    let ft = ft.json()["id"].clone();
+    let value = json!({"field_type_id": ft, "value": "v"});
+    let v = a.post("/api/field-values", value).await.json()["id"].clone();
+    let field = json!({"field_type_id": ft, "field_value_id": v});
+    let cover = json!({"thumbnail_path": "GameA/art/pic.png"});
+    let mut bob = Client::new(&env);
+    bob.login("bob", "password-1").await;
+
+    let paths = [
+        "Plain/there.txt",
+        "Plain/Icon\r",
+        "Plain/odd\tfolder/",
+        "Away/",
+    ];
+    let mut answers = Vec::new();
+    for path in paths {
+        let file = format!("/api/files/{}", id_of(path));
+        for (what, r) in [
+            ("see", bob.get(&file).await),
+            (
+                "tag",
+                bob.post(&format!("{file}/fields"), field.clone()).await,
+            ),
+            ("untag", bob.delete(&format!("{file}/fields/{ft}")).await),
+            (
+                "cover",
+                bob.put(&format!("{file}/thumbnail"), cover.clone()).await,
+            ),
+        ] {
+            answers.push((what, path, r.status.as_u16()));
+        }
+    }
+    for answer in &answers {
+        let (what, path, _) = *answer;
+        assert_eq!(*answer, (what, path, 403), "{answers:?}");
+    }
+    assert_eq!(tagged(), 0);
+
+    // Whoever may read them tags them by their number, like all that is gone:
+    // the disk cannot be asked about such a name either.
+    for path in paths {
+        let fields = format!("/api/files/{}/fields", id_of(path));
+        let r = a.post(&fields, field.clone()).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{path:?}");
+    }
+    assert_eq!(tagged(), 4);
+}
+
 /// A symlink in the library leads nowhere the rules do not.
 #[cfg(unix)]
 #[tokio::test]
