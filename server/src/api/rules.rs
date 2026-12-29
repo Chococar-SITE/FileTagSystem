@@ -5,6 +5,7 @@ use super::error::ApiResult;
 use super::extract::{Json, Principal};
 use super::AppState;
 use crate::audit;
+use crate::auth::Claims;
 use crate::db::Connection;
 use crate::error::{Error, Result};
 use crate::models::Action;
@@ -69,19 +70,36 @@ pub async fn list(
     Ok(axum::Json(rules))
 }
 
+/// The caller as they are by now, if still signed in and allowed to manage the
+/// vocabulary. Going through everything known takes a while, after waiting for
+/// its turn: asked for every portion, as a ZIP download asks every few seconds
+/// (§9.10).
+fn still(c: &Connection, claims: &Claims, require_2fa: bool) -> Result<Principal> {
+    let p = Principal::signed_in(c, claims, require_2fa)?;
+    match p.rules(c, 0)?.check("", Action::Manage) {
+        true => Ok(p),
+        false => Err(Error::forbidden()),
+    }
+}
+
 pub async fn preview(
     State(state): State<AppState>,
     p: Principal,
+    claims: Claims,
     Json(input): Json<TagRuleInput>,
 ) -> ApiResult<axum::Json<RulePreview>> {
     let rule = checked(&state, &p, &input).await?;
+    let require_2fa = state.cfg.require_admin_2fa;
     let _slot = state.rule_slot.acquire().await;
     let (mut at, mut sum) = (None, RulePreview::default());
     loop {
-        let (p, rule) = (p.clone(), rule.clone());
+        let (claims, rule) = (claims.clone(), rule.clone());
         (at, sum) = state
             .db
-            .read(move |c| Ok((tags::preview_rule(c, &p, &rule, at, &mut sum)?, sum)))
+            .read(move |c| {
+                let p = still(c, &claims, require_2fa)?;
+                Ok((tags::preview_rule(c, &p, &rule, at, &mut sum)?, sum))
+            })
             .await?;
         if at.is_none() {
             return Ok(axum::Json(sum));
@@ -138,10 +156,12 @@ pub async fn remove(
 }
 
 /// Applies a rule to everything known, a portion at a time. Ends early if the
-/// caller hangs up; what is done by then stays, and is in the audit log.
+/// caller hangs up, or is signed out or loses the right to it meanwhile (see
+/// [`still`]); what is done by then stays, and is in the audit log.
 pub async fn apply(
     State(state): State<AppState>,
     p: Principal,
+    claims: Claims,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<CountResponse>> {
     p.require_system(&state, Action::Manage).await?;
@@ -150,14 +170,18 @@ pub async fn apply(
         .db
         .read(move |c| get_visible(c, &caller, id).map(drop))
         .await?;
+    let require_2fa = state.cfg.require_admin_2fa;
     let _slot = state.rule_slot.acquire().await;
-    let mut run = RuleRun::new(state.cfg.require_admin_2fa, Some(p.user_id));
+    let mut run = RuleRun::new(require_2fa, Some(p.user_id));
     let mut at = None;
     loop {
-        let p = p.clone();
+        let claims = claims.clone();
         (at, run) = state
             .db
-            .write_tx(move |c| Ok((run.tag_known(c, &p, id, at)?, run)))
+            .write_tx(move |c| {
+                let p = still(c, &claims, require_2fa)?;
+                Ok((run.tag_known(c, &p, id, at)?, run))
+            })
             .await?;
         if at.is_none() {
             return Ok(axum::Json(CountResponse { count: run.count }));
