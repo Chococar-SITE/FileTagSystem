@@ -359,6 +359,35 @@ async fn a_picture_that_is_not_drawn_in_time() {
     assert_eq!(slots.available_permits(), all);
 }
 
+/// The other copy has read a file from anywhere. What it writes is kept and
+/// shown only if it begins as a thumbnail does: a JPEG or PNG picture, of no
+/// more pixels than were asked for.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_other_copy_writes_is_looked_at() {
+    let script = "cat > /dev/null; cat \"$0.out\"";
+    let mut w = world(|c| c.itself = Some(named(c, "itself", script))).await;
+    let out = w.env.state.cfg.data_dir.join("itself.out");
+    let small = png(40, 30);
+    let gif = b"GIF89a\x28\0\x1e\0\0\0\0\x3b";
+    for (name, written, status) in [
+        // Megabytes of pixels for whoever shows it, in a few thousand bytes.
+        ("large.webp", &png(1024, 1024)[..], StatusCode::NOT_FOUND),
+        ("more.webp", &png(257, 30), StatusCode::NOT_FOUND),
+        ("start.webp", &small[..8], StatusCode::NOT_FOUND),
+        ("cut.webp", &small[..20], StatusCode::NOT_FOUND),
+        ("other.webp", gif, StatusCode::NOT_FOUND),
+        ("good.webp", &small, StatusCode::OK),
+    ] {
+        std::fs::write(&out, written).unwrap();
+        w.put(name, lossless());
+        assert_eq!(w.status(name).await, status, "{name}");
+    }
+    let mut kept = w.cached();
+    kept.sort();
+    assert_eq!(kept, [0, 0, 0, 0, 0, small.len() as u64]);
+}
+
 /// A copy of the program that is refused memory ends with a signal, and on
 /// many systems that leaves a file with all it had: hundreds of MiB for each
 /// crafted file somebody looks at. Not these, whatever the server may leave.

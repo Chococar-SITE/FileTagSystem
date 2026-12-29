@@ -88,11 +88,12 @@ pub async fn thumbnail(
         }
         return Err(Error::invalid("the picture cannot be drawn"));
     };
-    // From a program that has read a file from anywhere: a picture, no less.
-    match image::guess_format(&thumb) {
-        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png) => Ok(Some(thumb)),
-        _ => Err(Error::invalid("the picture cannot be drawn")),
+    // From a program that has read a file from anywhere: a picture, no less,
+    // and of no more pixels than it was asked for.
+    if !thumbnail::is_one(&thumb, max_dim) {
+        return Err(Error::invalid("the picture cannot be drawn"));
     }
+    Ok(Some(thumb))
 }
 
 /// Makes this copy one that may take `memory` bytes and `time`. The server
