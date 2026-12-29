@@ -1130,7 +1130,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 針對 §6.1 / §6.2 的 token 與 OAuth 流程補上必要防護:
 
 - **JWT 演算法鎖定**:驗章只接受指定演算法,拒絕 `alg=none` 與 RS256→HS256 降級攻擊。簽章金鑰由 `APP_JWT_KEY` 提供(少於 32 個字元時伺服器拒絕啟動),未設定則產生一把、存在主金鑰的 keyfile 旁(`filetag-jwt.key`),不寫死於程式或 DB。換掉它不會登出任何人:只有現有的 access token 與登入到一半的第二步失效;refresh token 存在資料庫、驗證時不看這把金鑰,瀏覽器會自動換新。要讓某人登出,請停用帳號或重設密碼;本人可在「我的帳號」登出其他裝置。
-- **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。已知請求是 https 時(`COOKIE_SECURE=true`,或設了 `TRUST_PROXY` 而代理送來 `X-Forwarded-Proto: https`),`Origin` 也必須是 https:同名的 http 頁面可能出自途中的任何人,而有些瀏覽器仍會對它附上 cookie。瀏覽器自己那台機器的位址(`localhost`、`127.0.0.1`、`[::1]`)除外。被拒絕的也包括前端一開始的 refresh;前端把這個回應當成「沒有工作階段」,照常顯示登入頁,登入時提示改用 `https://` 的網址。同樣的情況下回應帶 `Strict-Transport-Security`(一年;瀏覽器以主機名稱為準、不分連接埠,同一個名稱不要另外以 http 提供)。
+- **Token 存放**:鑑於 §9.5 把預覽 / 執行內容當未信任來源,token **不放 `localStorage`**(一次 XSS 即被竊),改用 **httpOnly + `SameSite=Strict` cookie**(OAuth 流程的 `state` 為 `Lax`)。改寫請求另核對 `Origin` 與 `Host` 相同(在信任的代理後面也接受 `X-Forwarded-Host`),以防 CSRF;沒有另發 CSRF token。已知請求是 https 時(`COOKIE_SECURE=true`,或設了 `TRUST_PROXY` 而代理送來 `X-Forwarded-Proto: https`),`Origin` 也必須是 https:同名的 http 頁面可能出自途中的任何人,而有些瀏覽器仍會對它附上 cookie。瀏覽器自己那台機器的位址除外:`localhost` 與它底下的名稱(`*.localhost`,結尾多一個點也算;瀏覽器不查詢這些名稱,一律連到本機,在那裡也接受 `Secure` cookie)、`127.0.0.0/8`、`[::1]`。`localhost.example` 這類名稱不算。被拒絕的也包括前端一開始的 refresh;前端把這個回應當成「沒有工作階段」,照常顯示登入頁,登入時提示改用 `https://` 的網址。同樣的情況下回應帶 `Strict-Transport-Security`(一年;瀏覽器以主機名稱為準、不分連接埠,同一個名稱不要另外以 http 提供)。
 - **OAuth 加固**(§6.1 / §8.1):callback 必帶並驗證 `state`(防 CSRF)、採 **PKCE**、白名單 `redirect_uri`;**帳號連結**只接受 provider 回傳 `email_verified = true` 的 email,否則同名 email 可被用來接管既有帳號。
 - **OAuth 自動註冊預設關閉**:`OAUTH_ALLOW_SIGNUP=false`(預設)時,OAuth 只能登入「已存在且 email 相符」的帳號,不會替任何 GitHub / Google 使用者自動開帳號;設 `true` 才開放(新帳號仍無任何權限,§6.3 預設拒絕)。
 - **Access token 即時失效**:access token 是無狀態 JWT,內含 `sep`(`users.session_epoch`,遷移 0005)。撤銷帳號的所有工作階段(改密碼、管理員重設密碼或兩步驟驗證、停用帳號、`recover-admin`、使用別人或終端機發出的一次性代碼)時 epoch +1,請求驗證時 epoch 不符即拒絕,舊 access token 立即失效,而非等到 TTL 到期。登入(含兩步驟的第二步)在建立工作階段的同一筆交易核對 epoch:比對密碼期間若密碼被重設或帳號被停用,就不發出新的登入。請求開始時就檢查過身分,但對方可以把內容留到工作階段被登出後才送完,所以內容收完後會再檢查一次(`extract.rs` 的 `Json` 與 `Whole`):工作階段已結束回 401,身分的其他部分(群組、兩步驟驗證、Passkey 的證明)變了回 409,都不執行;有內容的端點一律用這兩個讀取。變更密碼、啟用 2FA 與新增 Passkey 另在寫入的同一筆交易核對 epoch,以及發出請求的工作階段仍然有效(`tokens::is_signed_in`)。
@@ -1162,7 +1162,7 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 
 以 Web Authentication Level 3 的驗證步驟自行實作(`auth/webauthn.rs`;CBOR 在 `auth/cbor.rs`,挑戰值與儲存在 `auth/passkey.rs`),密碼學由既有的 `aws-lc-rs` 提供。
 
-**何時能用**:瀏覽器只允許 `https` 加網域名稱,以及 `http://localhost`;`http` 與 IP 位址都不行。前後端以同一個函式判斷(`filetag_shared::passkey_domain`):不能用時登入頁沒有按鈕,「我的帳號」說明原因。網址取自瀏覽器送出的 `Origin`,它必須先通過既有的 `Origin` 檢查(§6.4,含 `TRUST_PROXY` 時的 `X-Forwarded-Host`),沒有另外的設定。RP ID 是其中的網域。Passkey 只在新增時的網址(含連接埠)有效,換網域或連接埠後要重新新增。裝置對同一個網域、同一個帳號只留一個:換連接埠後在同一個裝置上新增,會取代舊的,清單裡舊網址的那一筆可以移除。
+**何時能用**:瀏覽器只允許 `https` 加網域名稱,以及這台電腦自己的 `http://localhost`(與 `http://*.localhost`,同 §6.4 的判斷,`filetag_shared::is_local_name`);其他的 `http` 與 IP 位址都不行。前後端以同一個函式判斷(`filetag_shared::passkey_domain`):不能用時登入頁沒有按鈕,「我的帳號」說明原因。網址取自瀏覽器送出的 `Origin`,它必須先通過既有的 `Origin` 檢查(§6.4,含 `TRUST_PROXY` 時的 `X-Forwarded-Host`),沒有另外的設定。RP ID 是其中的網域。Passkey 只在新增時的網址(含連接埠)有效,換網域或連接埠後要重新新增。裝置對同一個網域、同一個帳號只留一個:換連接埠後在同一個裝置上新增,會取代舊的,清單裡舊網址的那一筆可以移除。
 
 **驗證**(任何一步不符就拒絕;原因只寫進伺服器的 log):
 
@@ -1184,8 +1184,8 @@ WHERE ( (p.principal_type = 'user'  AND p.principal_id = :uid)
 | `settings.admin_passkey` | 來源 | 系統管理員的密碼 |
 |---|---|---|
 | 沒有這一列 = 未啟用 | 升級前就有的安裝 | 照舊;「管理 → 使用者」的「系統管理員的 Passkey」可以啟用 |
-| `new` | 新安裝,與第一個帳號一起寫入 | 照舊;在 https 網址(不含 `localhost`)登入後,網頁先請他建立 Passkey |
-| `on` = 啟用 | `new` 時系統管理員在 https 網址(不含 `localhost`)存入第一個 Passkey;或按下啟用 | 有 Passkey 的不能再用;沒有的能登入,但 `admin` 不算數 |
+| `new` | 新安裝,與第一個帳號一起寫入 | 照舊;在 https 網址(不含 `localhost` 與 `*.localhost`)登入後,網頁先請他建立 Passkey |
+| `on` = 啟用 | `new` 時系統管理員在 https 網址(不含 `localhost` 與 `*.localhost`)存入第一個 Passkey;或按下啟用 | 有 Passkey 的不能再用;沒有的能登入,但 `admin` 不算數 |
 
 - **只有 `new` → `on` 看網址**:README 請大家先開啟 `http://localhost:8080`,那裡建立的 Passkey 在別處無效,之後的 https 網址卻會拒絕密碼。假稱是別的網址沒有好處,因為那仍然需要密碼。
 - **先建立 Passkey 的頁面**只由網頁要求(伺服器上密碼還有效,沒有損失)。失敗或取消後說明可能的原因,並可「這次先略過」,直到重新載入;否則憑證不受信任的網站會走不下去。

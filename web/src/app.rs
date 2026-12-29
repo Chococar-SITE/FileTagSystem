@@ -504,6 +504,11 @@ mod tests {
         assert!(!asks_for_passkey_first(First, "https://localhost", true));
         assert!(!asks_for_passkey_first(
             First,
+            "https://files.localhost",
+            true
+        ));
+        assert!(!asks_for_passkey_first(
+            First,
             "http://localhost:8080",
             true
         ));

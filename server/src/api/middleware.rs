@@ -129,14 +129,14 @@ pub fn by_https(cfg: &Config, headers: &HeaderMap) -> bool {
 }
 
 /// Is `host` (of an Origin, with its port) the browser's own machine? Nobody
-/// on the network can answer there, so browsers take http for safe too.
+/// on the network can answer there, so browsers take http for safe too: at
+/// `localhost`, the names below it, and the loopback addresses.
 fn is_local(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or_default(),
         None => host.rsplit_once(':').map_or(host, |(name, _)| name),
     };
-    name.eq_ignore_ascii_case("localhost")
-        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    filetag_shared::is_local_name(name) || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn peer(req: &Request) -> Option<SocketAddr> {
@@ -281,6 +281,10 @@ mod tests {
             "127.9.9.9:80",
             "[::1]:8080",
             "[::1]",
+            "files.localhost:8080",
+            "a.b.LocalHost",
+            "localhost.",
+            "files.localhost.:8080",
         ] {
             assert!(is_local(host), "{host}");
         }
@@ -288,6 +292,9 @@ mod tests {
             "",
             "files.example",
             "localhost.example:80",
+            "notlocalhost:80",
+            "localhost..",
+            "localhost.example.",
             "10.0.0.1",
             "[::2]:80",
             "[",

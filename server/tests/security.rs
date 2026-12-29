@@ -1233,15 +1233,19 @@ async fn an_http_page_cannot_change_an_https_site() {
         "127.0.0.1:8080",
         "[::1]:8080",
         "localhost",
+        // Every name below `localhost` is that machine, to browsers.
+        "files.localhost:8080",
+        "Files.LocalHost",
+        "localhost.:8080",
     ] {
         let from = [("host", local), ("origin", &*format!("http://{local}"))];
         assert_eq!(change(&env, &from).await.status, StatusCode::OK, "{local}");
     }
-    let from = [
-        ("host", "localhost.evil.example"),
-        ("origin", "http://localhost.evil.example"),
-    ];
-    assert_eq!(change(&env, &from).await.status, StatusCode::FORBIDDEN);
+    for other in ["localhost.evil.example", "notlocalhost:8080"] {
+        let from = [("host", other), ("origin", &*format!("http://{other}"))];
+        let r = change(&env, &from).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{other}");
+    }
 
     // Behind a proxy that says how each request came.
     let env = setup_with(|c| c.trust_proxy = 1);

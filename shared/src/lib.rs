@@ -242,6 +242,17 @@ pub struct PasskeyCodeUse {
     pub new: NewPasskey,
 }
 
+/// Is `host` (without a port) a name of the browser's own computer? That is
+/// `localhost` and every name below it, also with the dot that ends a full
+/// name: browsers look none of them up, so nobody on the network can answer
+/// there, and take http for as safe as https (Secure Contexts, "potentially
+/// trustworthy origin").
+pub fn is_local_name(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let last = name.rsplit('.').next().unwrap_or_default();
+    last.eq_ignore_ascii_case("localhost")
+}
+
 /// The name that passkeys made at `origin` belong to (the relying party id).
 /// `None` where browsers allow none: with http, except on this very computer,
 /// and with an IP address instead of a name.
@@ -251,7 +262,7 @@ pub fn passkey_domain(origin: &str) -> Option<&str> {
         Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => address,
     };
-    let secure = scheme == "https" || (scheme, host) == ("http", "localhost");
+    let secure = scheme == "https" || (scheme == "http" && is_local_name(host));
     // One in brackets is IPv6.
     let ip = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
     (secure && !ip && !host.is_empty()).then_some(host)
@@ -259,9 +270,11 @@ pub fn passkey_domain(origin: &str) -> Option<&str> {
 
 /// Is `origin` where a site is really used, so that the first passkey of an
 /// administrator there brings [`AdminPolicy::On`]? One made on the server's own
-/// computer (`localhost`, also with https) works nowhere else.
+/// computer (`localhost` or a name below it, also with https) works nowhere
+/// else.
 pub fn is_site_address(origin: &str) -> bool {
-    origin.starts_with("https://") && passkey_domain(origin).is_some_and(|name| name != "localhost")
+    origin.starts_with("https://")
+        && passkey_domain(origin).is_some_and(|name| !is_local_name(name))
 }
 
 // ── administration (§6.3, §7.5, §8.8) ────────────────────────────────────────
@@ -1302,8 +1315,11 @@ mod tests {
             ("https://nas", Some("nas")),
             ("http://localhost:8080", Some("localhost")),
             ("https://localhost", Some("localhost")),
+            ("http://files.localhost:8080", Some("files.localhost")),
+            ("http://localhost.:8080", Some("localhost.")),
             ("http://files.example", None),
             ("http://localhost.example", None),
+            ("http://notlocalhost", None),
             ("http://127.0.0.1:8080", None),
             ("https://192.168.1.5", None),
             ("https://192.168.1.5:8443", None),
@@ -1313,6 +1329,44 @@ mod tests {
             ("null", None),
         ] {
             assert_eq!(passkey_domain(origin), want, "{origin}");
+        }
+    }
+
+    #[test]
+    fn this_very_computer() {
+        for name in [
+            "localhost",
+            "LocalHost",
+            "localhost.",
+            "files.localhost",
+            "a.b.localhost.",
+        ] {
+            assert!(is_local_name(name), "{name}");
+        }
+        for name in [
+            "",
+            ".",
+            "localhost..",
+            "notlocalhost",
+            "localhost.example",
+            "localhost.example.",
+            "files.example",
+        ] {
+            assert!(!is_local_name(name), "{name}");
+        }
+        // A passkey made there works nowhere else.
+        for origin in ["https://files.example", "https://nas:8443"] {
+            assert!(is_site_address(origin), "{origin}");
+        }
+        for origin in [
+            "https://localhost",
+            "https://localhost.:8443",
+            "https://files.localhost",
+            "http://localhost:8080",
+            "http://files.example",
+            "https://192.168.1.5",
+        ] {
+            assert!(!is_site_address(origin), "{origin}");
         }
     }
 }

@@ -101,7 +101,12 @@ async fn the_first_passkey_at_https_brings_it_into_force() {
     assert_eq!(r.status, StatusCode::CREATED);
     assert_eq!(me(&mut b).await, told("no", false));
     // Nor one that works on this computer only.
-    for local in [LOCAL, "https://localhost:8443"] {
+    for local in [
+        LOCAL,
+        "https://localhost:8443",
+        "http://files.localhost:8080",
+        "https://files.localhost",
+    ] {
         let r = add_passkey(&mut a, ADMIN_PASS, &mut Authenticator::new(local, -7)).await;
         assert_eq!(r.status, StatusCode::CREATED);
         assert_eq!(state(&env), policy::State::New, "{local}");
