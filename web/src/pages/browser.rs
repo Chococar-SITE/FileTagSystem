@@ -6,7 +6,7 @@ use crate::components::{Apply, Chip, ChipList, PreviewDrawer, ScanControl, TagPi
 use crate::focus::{focus_nth, focus_on, pass_focus};
 use crate::latest::latest;
 use crate::places::{address, Places};
-use crate::util::{browse_href, group_fields, query_param, union_chips};
+use crate::util::{browse_href, group_fields, newest_first, query_param, union_chips};
 use filetag_shared::paths::{file_name, format_size, parent_dir};
 use filetag_shared::{BatchTagRequest, BatchTarget, FieldRef, FileEntry, FileListing, ValueHit};
 use leptos::ev::MouseEvent;
@@ -151,10 +151,7 @@ pub fn BrowserPage() -> impl IntoView {
                 // keeps that among equals.
                 match sort.get() {
                     Sort::Name => {}
-                    // RFC 3339 in UTC: the text sorts like the time.
-                    Sort::Modified => v.sort_by(|a, b| {
-                        (b.is_dir, &b.modified_at_fs).cmp(&(a.is_dir, &a.modified_at_fs))
-                    }),
+                    Sort::Modified => newest_first(&mut v),
                     Sort::Size => v.sort_by_key(|e| {
                         std::cmp::Reverse((e.is_dir, e.size_bytes.filter(|_| !e.is_dir)))
                     }),
