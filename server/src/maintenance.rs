@@ -150,11 +150,15 @@ pub fn purge(
             "DELETE FROM user_sessions WHERE id NOT IN (SELECT family_id FROM refresh_tokens)",
             [],
         )?;
-        let audit = if retention_days > 0 {
-            let cutoff = clock::sqlite(now - clock::Duration::days(i64::from(retention_days)));
-            c.execute("DELETE FROM audit_log WHERE created_at < ?", [cutoff])?
-        } else {
-            0
+        // So many days that the calendar does not go back that far: nothing
+        // is that old. (Subtracting them would be a panic, each day anew.)
+        let cutoff = now.checked_sub(clock::Duration::days(i64::from(retention_days)));
+        let audit = match cutoff.filter(|_| retention_days > 0) {
+            Some(cutoff) => c.execute(
+                "DELETE FROM audit_log WHERE created_at < ?",
+                [clock::sqlite(cutoff)],
+            )?,
+            None => 0,
         };
         Ok((tokens, audit))
     })?;
@@ -408,6 +412,17 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        // So many days that the calendar has no date that far back: nothing is
+        // that old, and the rest of the upkeep is still done.
+        for days in [4_000_000, 5_000_000, u32::MAX] {
+            assert_eq!(purge(&db, days, now).unwrap(), (1, 0), "{days}");
+            db.write_sync(|c| {
+                let sql = "INSERT INTO refresh_tokens(user_id,token_hash,family_id,expires_at) VALUES (1,?,'f',?)";
+                let past = clock::rfc3339(now - clock::Duration::days(1));
+                Ok(c.execute(sql, crate::db::params![format!("a{days}"), past])?)
+            })
+            .unwrap();
+        }
         assert_eq!(purge(&db, 365, now).unwrap(), (1, 1));
         assert_eq!(purge(&db, 0, now).unwrap(), (0, 0), "0 keeps audit forever");
     }

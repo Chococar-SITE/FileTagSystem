@@ -1045,6 +1045,8 @@ Token 策略(都放在 httpOnly cookie)：
   Refresh Token → 長效（REFRESH_TTL,預設 7 天）,存資料庫可撤銷
 ```
 
+> 以時間長度表示的設定(`ACCESS_TTL`、`REFRESH_TTL`、`LOGIN_LOCKOUT`、`FIRST_REQUEST_TIMEOUT`)超過 100 年時以 100 年計:更長的時間加到日期上會超出可表示的範圍。
+
 > 每個請求都核對工作階段是否仍有效,權限規則也即時從資料庫讀取,因此登出、撤銷與權限變更立即生效(§6.4)。
 
 ### 6.3 權限設計
@@ -1613,7 +1615,7 @@ PUT    /api/storages/:id/cover            {folder, image?}:設定 / 清除資料
 
 - **權限規則比對**:資料夾規則(路徑以 `/` 結尾)涵蓋其下所有項目;**檔案規則只涵蓋該檔案本身**(舊版以字串前綴比對,對 `a.txt` 的規則會誤套到 `a.txt.bak`)。`perm::Resolver` 一次載入使用者在某儲存空間的所有規則後於記憶體判定,搜尋結果與**分面計數**都逐筆過濾不可讀的項目。
 - **登入鎖定**:一般門檻以「帳號 + IP」計(陌生人無法把帳號擁有者鎖在外面),另有每 IP 4 倍、每帳號 20 倍的寬鬆門檻;失敗次數超過鎖定時間窗即遺忘(§7.4)。
-- **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留)的稽核紀錄,並(SQLite)`PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
+- **背景維運**:每日刪除已過期的 refresh token 與超過 `AUDIT_RETENTION_DAYS`(預設 365,0 = 永久保留;天數大到往回算不出日期時也不刪)的稽核紀錄,並(SQLite)`PRAGMA optimize` + WAL checkpoint;每小時把縮圖快取維持在 `THUMB_CACHE_MB`(預設 512)以下,最久未使用者先刪(命中時更新時間)。
 - **資料庫備份**:每日從唯讀連線寫出一致快照(SQLite 用 `VACUUM INTO`;PostgreSQL 在一個快照交易中匯出成 SQLite 檔案)到 `<DATA_DIR>/backups/filetag-YYYYMMDD-HHMMSS.db`(權限 0600、目錄 0700),保留最新 `BACKUP_KEEP` 份(預設 7,0 = 關閉)。以最新快照的時間判斷是否該備份,因此反覆重啟不會用幾分鐘內的副本洗掉歷史;時間在未來的快照(寫入時時鐘超前)不列入判斷。輪替時一定保留剛寫好的那一份,其餘依檔名留下最新的。失敗(例如磁碟空間不足)時刪除寫到一半的檔案;每次備份前先清掉上次中斷留下的 `.tmp`。還原:停止伺服器,刪除舊的 `-wal` / `-shm`(屬於舊資料庫;若伺服器不是正常停止,留著會損毀還原後的檔案),再把快照複製回資料庫檔案位置。不要直接把 `backups/` 裡的檔案當成使用中的資料庫:它會隨輪替被刪除。Docker 的步驟見 README,還原到 PostgreSQL 見 §2.4。
 - **容器運維**:`filetag-server healthcheck` 對本機 `/api/health` 發請求(映像沒有 curl,Dockerfile 的 `HEALTHCHECK` 用它);收到 SIGTERM(`docker stop`)會取消進行中的掃描,最多等進行中的下載 7 秒,再把 WAL 併回檔案後結束,全程不超過 10 秒。進行中的資料庫搬移會中斷,原資料庫不受影響,但可能要到新的資料庫伺服器上手動移除已建立的資料庫與帳號。`--help` 列出所有指令;不認得的指令會顯示用法並以代碼 2 結束,不會啟動伺服器。
 - **傳輸壓縮**:JSON 與網頁資源以 brotli / gzip 壓縮(WASM 約縮為 1/3);原檔下載(帶 `Content-Disposition`)與 Range 回應一律不壓縮,以維持位元組範圍語意。
