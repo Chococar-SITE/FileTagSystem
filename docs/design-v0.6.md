@@ -1046,7 +1046,7 @@ Token 策略(都放在 httpOnly cookie)：
   Refresh Token → 長效（REFRESH_TTL,預設 7 天）,存資料庫可撤銷
 ```
 
-> 以時間長度表示的設定(`ACCESS_TTL`、`REFRESH_TTL`、`LOGIN_LOCKOUT`、`FIRST_REQUEST_TIMEOUT`)超過 100 年時以 100 年計:更長的時間加到日期上會超出可表示的範圍。
+> 以時間長度表示的設定(`ACCESS_TTL`、`REFRESH_TTL`、`LOGIN_LOCKOUT`、`FIRST_REQUEST_TIMEOUT`)超過 100 年時以 100 年計:更長的時間加到日期上會超出可表示的範圍。伺服器啟動時在 log 記一行警告,指出是哪一項設定(可能是打錯了)。
 
 > 每個請求都核對工作階段是否仍有效,權限規則也即時從資料庫讀取,因此登出、撤銷與權限變更立即生效(§6.4)。
 

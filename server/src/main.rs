@@ -358,6 +358,9 @@ fn connections(wanted: usize) -> usize {
 async fn run() -> Result<()> {
     let mut cfg = Config::from_env().map_err(|e| Error::internal(format!("configuration: {e}")))?;
     cfg.itself = std::env::current_exe().ok();
+    for note in &cfg.notes {
+        tracing::warn!("{note}");
+    }
     for (name, o) in [("GITHUB", &cfg.github), ("GOOGLE", &cfg.google)] {
         let set = [&o.client_id, &o.client_secret, &o.redirect_url].map(|v| !v.is_empty());
         if set[0] != set[1] || (set[0] && !set[2]) {
