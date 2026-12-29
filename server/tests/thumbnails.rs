@@ -5,6 +5,8 @@ mod common;
 
 use axum::http::{header, Method, StatusCode};
 use common::*;
+use filetag_server::api::AppState;
+use filetag_server::config::Config;
 use filetag_server::disk::Disks;
 use serde_json::json;
 use std::path::Path;
@@ -56,15 +58,23 @@ struct World {
     sid: i64,
 }
 
-async fn world(change: impl FnOnce(&mut filetag_server::config::Config)) -> World {
+async fn world(change: impl FnOnce(&mut Config)) -> World {
+    world_with(change, |_| {}).await
+}
+
+/// Also changes the state before the server starts.
+async fn world_with(change: impl FnOnce(&mut Config), then: impl FnOnce(&mut AppState)) -> World {
     let itself = Some(env!("CARGO_BIN_EXE_filetag-server").into());
     let env = setup_state(
         |c| {
             c.itself = itself;
             change(c);
         },
-        // On a busy machine, too, no disk hangs here that is not meant to.
-        |s| s.disks = Arc::new(Disks::new(3 * MOMENT)),
+        |s| {
+            // On a busy machine, too, no disk hangs here that is not meant to.
+            s.disks = Arc::new(Disks::new(3 * MOMENT));
+            then(s);
+        },
     );
     let mut a = admin(&env).await;
     let sid = storage(&mut a, &env.root).await;
@@ -290,13 +300,149 @@ async fn waiting_has_an_end() {
 
 /// A program that takes the place of ffmpeg.
 #[cfg(unix)]
-fn program(c: &filetag_server::config::Config, script: &str) -> std::path::PathBuf {
+fn program(c: &Config, script: &str) -> std::path::PathBuf {
+    named(c, "ffmpeg", script)
+}
+
+/// A program for the server to run, by its `name`.
+#[cfg(unix)]
+fn named(c: &Config, name: &str, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let path = c.data_dir.join("ffmpeg");
+    let path = c.data_dir.join(name);
     std::fs::create_dir_all(&c.data_dir).unwrap();
     std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
     path
+}
+
+/// A picture that another copy of the program makes the thumbnail of: noise,
+/// coded without loss.
+#[cfg(unix)]
+fn lossless() -> Vec<u8> {
+    let mut seed = 1u32;
+    let img = image::RgbaImage::from_fn(300, 300, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgba(seed.to_be_bytes())
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::WebP).unwrap();
+    out.into_inner()
+}
+
+/// The other copy has its time, and is ended then. For a picture that says how
+/// busy the machine is, not what the file is: it has no thumbnail until the
+/// cache is tidied next, within the hour, and not for a day as one that cannot
+/// be drawn.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_picture_that_is_not_drawn_in_time() {
+    let slow = |c: &mut Config| c.itself = Some(named(c, "itself", "exec sleep 60"));
+    let mut w = world_with(slow, |s| s.picture_wait = MOMENT / 2).await;
+    w.put("slow.webp", lossless());
+    w.put("none.webp", "RIFF....WEBP");
+    let start = Instant::now();
+    let late = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(w.status("slow.webp").await, late);
+    assert!(start.elapsed() < 10 * MOMENT, "{:?}", start.elapsed());
+    // Not each time somebody opens the folder: a file that keeps the program
+    // busy would take the place of others for as long.
+    assert_eq!(w.status("slow.webp").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.status("none.webp").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.cached(), [0, 0]);
+    let cache = w.env.state.cfg.data_dir.join("thumbnails");
+    filetag_server::maintenance::evict_thumbnails(&cache, u64::MAX);
+    assert_eq!(w.cached(), [0]);
+    assert_eq!(w.status("none.webp").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.status("slow.webp").await, late, "not tried again");
+    let slots = &w.env.state.thumb_slots;
+    let all = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+    assert_eq!(slots.available_permits(), all);
+}
+
+/// The other copy has read a file from anywhere. What it writes is kept and
+/// shown only if it begins as a thumbnail does: a JPEG or PNG picture, of no
+/// more pixels than were asked for.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_other_copy_writes_is_looked_at() {
+    let script = "cat > /dev/null; cat \"$0.out\"";
+    let mut w = world(|c| c.itself = Some(named(c, "itself", script))).await;
+    let out = w.env.state.cfg.data_dir.join("itself.out");
+    let small = png(40, 30);
+    let gif = b"GIF89a\x28\0\x1e\0\0\0\0\x3b";
+    for (name, written, status) in [
+        // Megabytes of pixels for whoever shows it, in a few thousand bytes.
+        ("large.webp", &png(1024, 1024)[..], StatusCode::NOT_FOUND),
+        ("more.webp", &png(257, 30), StatusCode::NOT_FOUND),
+        ("start.webp", &small[..8], StatusCode::NOT_FOUND),
+        ("cut.webp", &small[..20], StatusCode::NOT_FOUND),
+        ("other.webp", gif, StatusCode::NOT_FOUND),
+        ("good.webp", &small, StatusCode::OK),
+    ] {
+        std::fs::write(&out, written).unwrap();
+        w.put(name, lossless());
+        assert_eq!(w.status(name).await, status, "{name}");
+    }
+    let mut kept = w.cached();
+    kept.sort();
+    assert_eq!(kept, [0, 0, 0, 0, 0, small.len() as u64]);
+}
+
+/// A copy of the program that is refused memory ends with a signal, and on
+/// many systems that leaves a file with all it had: hundreds of MiB for each
+/// crafted file somebody looks at. Not these, whatever the server may leave.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_other_copies_leave_no_core() {
+    use std::io::Write;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let start = |args: &[&str]| {
+        let mut draw = Command::new(env!("CARGO_BIN_EXE_filetag-server"));
+        draw.args(args).current_dir(dir.path());
+        draw.stdin(Stdio::piped()).stderr(Stdio::null());
+        // As large as this account may have them.
+        let cores = || {
+            let mut limit = std::mem::MaybeUninit::uninit();
+            // SAFETY: both only take the limit, which the first one fills in.
+            unsafe {
+                if libc::getrlimit(libc::RLIMIT_CORE, limit.as_mut_ptr()) == 0 {
+                    let mut limit = limit.assume_init();
+                    limit.rlim_cur = limit.rlim_max;
+                    libc::setrlimit(libc::RLIMIT_CORE, &limit);
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: nothing but those two calls, which may be made there.
+        unsafe { draw.pre_exec(cores) };
+        draw.spawn().unwrap()
+    };
+    // While they wait for their file, and so before they have read any of it.
+    for args in [&["draw-pdf"][..], &["draw-picture", "256", "100000000"]] {
+        let mut draw = start(args);
+        let limits = format!("/proc/{}/limits", draw.id());
+        let end = Instant::now() + 10 * MOMENT;
+        loop {
+            let limits = std::fs::read_to_string(&limits).unwrap();
+            let cores = limits.lines().find(|l| l.starts_with("Max core file size"));
+            let cores: Vec<_> = cores.unwrap().split_whitespace().skip(4).collect();
+            if cores == ["0", "0", "bytes"] {
+                break;
+            }
+            assert!(Instant::now() < end, "{args:?}: {cores:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(draw.stdin.take());
+        assert!(!draw.wait().unwrap().success());
+    }
+    // One that ends so, where the system would put the file beside it.
+    let mut draw = start(&["draw-picture", "256", "100000"]);
+    let _ = draw.stdin.take().unwrap().write_all(&png(600, 300));
+    assert_eq!(draw.wait().unwrap().signal(), Some(libc::SIGABRT));
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// The files are not to blame when the server is stopped, and the programs with

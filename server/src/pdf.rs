@@ -40,7 +40,7 @@ const SIZE: f32 = 512.0;
 pub const PICTURE: &str = "draw-picture";
 /// How long that may take: more than the largest picture does on a slow
 /// machine. Here it would have as long as it likes.
-const PICTURE_WAIT: Duration = Duration::from_secs(30);
+pub const PICTURE_WAIT: Duration = Duration::from_secs(30);
 
 /// Draws the first page of `file`, of `size` bytes, with `program`: ourselves.
 /// `place` is for that.
@@ -61,33 +61,62 @@ pub async fn first_page(
 
 /// The thumbnail of the picture `data`, as [`thumbnail::generate`] makes it,
 /// but made by `program`, ourselves, with the memory that was `lent` and no
-/// more. `place` is for that.
+/// more. `place` is for that, and `time` what it may take. `None` if that was
+/// not enough: a picture has its limit of pixels, so it is the machine that is
+/// busy or slow, and nothing is known about the file.
 pub async fn thumbnail(
     program: &Path,
     data: Vec<u8>,
     max_dim: u32,
     lent: Lent,
     place: Arc<disk::Program>,
-) -> Result<Vec<u8>> {
+    time: Duration,
+) -> Result<Option<Vec<u8>>> {
     let (from, mut to) = std::io::pipe()?;
     let mut c = command(program);
     c.args([PICTURE, &max_dim.to_string(), &lent.bytes.to_string()]);
     c.stdin(from);
     // Fails, and so ends, when the program is gone before it has read all.
     tokio::task::spawn_blocking(move || to.write_all(&data));
-    let thumb = picture(c, Instant::now() + PICTURE_WAIT, &place).await;
+    let end = Instant::now() + time;
+    let thumb = picture(c, end, &place).await;
     drop(lent);
-    let thumb = thumb?.ok_or_else(|| Error::invalid("the picture cannot be drawn"))?;
-    // From a program that has read a file from anywhere: a picture, no less.
-    match image::guess_format(&thumb) {
-        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png) => Ok(thumb),
-        _ => Err(Error::invalid("the picture cannot be drawn")),
+    let Some(thumb) = thumb? else {
+        // Ended by us, which is never before the time is up, or by itself?
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        return Err(Error::invalid("the picture cannot be drawn"));
+    };
+    // From a program that has read a file from anywhere: a picture, no less,
+    // and of no more pixels than it was asked for.
+    if !thumbnail::is_one(&thumb, max_dim) {
+        return Err(Error::invalid("the picture cannot be drawn"));
     }
+    Ok(Some(thumb))
 }
 
 /// Makes this copy one that may take `memory` bytes and `time`. The server
-/// ends it before that, unless it is gone itself.
+/// ends it before that, unless it is gone itself. One that is refused memory
+/// ends with a signal, and shall not leave a file with all it had (a core
+/// dump) where the system keeps those: hundreds of MiB for each crafted file.
 fn alone(memory: isize, time: Duration) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{setrlimit, Resource, Rlimit};
+        let none = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        let _ = setrlimit(Resource::Core, none);
+    }
+    // A program that the kernel hands them to (systemd-coredump, apport) is
+    // started whatever that limit, and is left to heed it. Not for this.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{set_dumpable_behavior, DumpableBehavior};
+        let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
+    }
     LEFT.store(memory, Relaxed);
     CAPPED.store(true, Relaxed);
     std::thread::spawn(move || {

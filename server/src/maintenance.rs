@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::ingest::Jobs;
 use crate::storage::Shares;
+use crate::thumbnail::NONE_FOR;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,7 +183,7 @@ pub fn evict_thumbnails(dir: &Path, cap: u64) -> usize {
             if let Ok(m) = e.metadata() {
                 let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 if m.is_file() && m.len() == 0 {
-                    if modified.elapsed().is_ok_and(|age| age > 24 * HOUR) {
+                    if modified.elapsed().is_ok_and(|age| age > NONE_FOR) {
                         let _ = std::fs::remove_file(e.path());
                     }
                 } else if m.is_file() {

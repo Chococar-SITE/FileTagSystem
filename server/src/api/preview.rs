@@ -926,6 +926,7 @@ async fn thumb_for(
     let slot = state.thumb_slots.clone().acquire_owned().await;
     let slot = slot.map_err(Error::internal)?;
     let (itself, runtime) = (state.cfg.itself.clone(), Handle::current());
+    let wait = state.picture_wait;
     let thumb = tokio::task::spawn_blocking(move || {
         // Held until the work is done, also if the viewer has gone.
         let _held = slot;
@@ -933,7 +934,16 @@ async fn thumb_for(
         if let Ok(data) = std::fs::read(&cache) {
             return kept(data);
         }
-        let thumb = draw(itself.as_deref(), &disk, &runtime, picture, buf);
+        let thumb = draw(itself.as_deref(), &disk, &runtime, picture, buf, wait);
+        let Some(thumb) = thumb.transpose() else {
+            // Tried again soon, but not whenever somebody opens the folder:
+            // until then the program had the place of another picture, and
+            // of the memory for them what this one may take.
+            if same {
+                keep_for_now(&cache);
+            }
+            return Err(Error::NotAnswering);
+        };
         finish(thumb, &cache, same)
     })
     .await
@@ -943,21 +953,23 @@ async fn thumb_for(
 
 /// The thumbnail of the picture `data`, which is in memory by `leave`. Another
 /// copy of the program, `itself`, makes it of a picture whose decoder may take
-/// any amount of memory (see [`thumbnail::apart`]). Without one, such a picture
-/// waits for all of that.
+/// any amount of memory (see [`thumbnail::apart`]), and may `wait` for it:
+/// `None` if it has not made one by then. Without such a copy, the picture
+/// waits for all of that memory.
 fn draw(
     itself: Option<&std::path::Path>,
     disk: &Arc<Disk>,
     runtime: &Handle,
     leave: crate::disk::Taken,
     data: Vec<u8>,
-) -> Result<Vec<u8>> {
+    wait: Duration,
+) -> Result<Option<Vec<u8>>> {
     let Some((itself, bytes)) = itself.zip(thumbnail::apart(&data)) else {
-        return thumbnail::generate(&data, THUMB_MAX_DIM);
+        return thumbnail::generate(&data, THUMB_MAX_DIM).map(Some);
     };
     let place = Arc::new(disk.drawing(leave)?);
     let lent = thumbnail::lend(bytes).ok_or_else(|| Error::invalid("too large"))?;
-    let made = crate::pdf::thumbnail(itself, data, THUMB_MAX_DIM, lent, place);
+    let made = crate::pdf::thumbnail(itself, data, THUMB_MAX_DIM, lent, place, wait);
     runtime.block_on(made)
 }
 
@@ -1108,6 +1120,17 @@ fn keep(cache: &std::path::Path, thumb: &[u8]) {
     };
     if write().is_err() {
         let _ = std::fs::remove_file(&part);
+    }
+}
+
+/// Keeps that there is no thumbnail, as [`finish`] does, but only until the
+/// cache is tidied next (`maintenance::evict_thumbnails`): as an empty file
+/// that is older than any it keeps.
+fn keep_for_now(cache: &std::path::Path) {
+    keep(cache, &[]);
+    let old = std::time::SystemTime::now().checked_sub(2 * thumbnail::NONE_FOR);
+    if let (Some(old), Ok(kept)) = (old, File::options().write(true).open(cache)) {
+        let _ = kept.set_modified(old);
     }
 }
 

@@ -431,6 +431,27 @@ fn a_short_key_for_sessions_is_refused_at_once() {
     assert!(said.contains("HTTP_ADDR"), "{said}");
 }
 
+/// A time that is too long to be taken as written is one that was mistyped,
+/// perhaps: the log says which setting, once, when the server starts.
+#[test]
+fn a_time_that_is_cut_short_is_mentioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = program(dir.path(), "nowhere");
+    let c = c.env("ADMIN_PASSWORD", PASSWORD);
+    let c = c
+        .env("REFRESH_TTL", "99999999h")
+        .env("ACCESS_TTL", "876000h");
+    let out = c.output().unwrap();
+    assert_eq!(code(&out), 1, "nowhere to listen");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let note = "REFRESH_TTL is more than 100 years: 100 years is used instead";
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+    assert!(
+        !said.contains("99999999") && !said.contains("ACCESS_TTL"),
+        "{said}"
+    );
+}
+
 /// Few open files are allowed by default, but more if the program asks.
 #[cfg(unix)]
 #[test]

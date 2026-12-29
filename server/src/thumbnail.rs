@@ -9,8 +9,13 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 pub const MAX_PIXELS: u64 = 50_000_000;
+
+/// For how long the cache remembers that a file has no thumbnail, as an empty
+/// file there: then it is tried again.
+pub const NONE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Bytes that the pictures being decoded may take together, however many of
 /// them there are at a time: what four of them were meant to take before, at
@@ -287,8 +292,40 @@ pub fn generate(data: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     generate_within(&DECODING, data, max_dim)
 }
 
+/// The most pixels on a side of a thumbnail that is asked for with `max_dim`.
+fn side(max_dim: u32) -> u32 {
+    if max_dim == 0 {
+        256
+    } else {
+        max_dim
+    }
+}
+
+/// Whether `thumb` begins as what [`generate`] returns for `max_dim`: a JPEG
+/// or PNG picture that is no larger, going by its header. For what another
+/// program made of a file from anywhere: whoever is shown it decodes no more
+/// pixels than that. Reading the header takes a copy of a JPEG, and up to
+/// [`SMALL`] for a PNG. The rest is not decoded again here: of what is not
+/// ours that takes several times as much, besides the allowance, and still
+/// does not tell what follows a picture.
+pub fn is_one(thumb: &[u8], max_dim: u32) -> bool {
+    let reader = ImageReader::new(Cursor::new(thumb)).with_guessed_format();
+    let Ok(mut reader) = reader else {
+        return false;
+    };
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        return false;
+    }
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(SMALL);
+    reader.limits(limits);
+    let side = 1..=side(max_dim);
+    let fits = |(w, h)| side.contains(&w) && side.contains(&h);
+    reader.into_dimensions().is_ok_and(fits)
+}
+
 fn generate_within(budget: &Budget, data: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    let max_dim = if max_dim == 0 { 256 } else { max_dim };
+    let max_dim = side(max_dim);
     // Reading the header takes memory, too: a PNG has its colour profile
     // there. That decoder goes before the rest is waited for.
     let header = (COPIES * data.len() as u64).saturating_add(2 * BESIDES);
@@ -401,6 +438,27 @@ mod tests {
             .unwrap();
         assert_eq!((w, h), (10, 20));
         assert!(generate(b"not an image", 256).is_err());
+    }
+
+    #[test]
+    fn what_begins_as_a_thumbnail() {
+        // A JPEG of a picture that was made smaller, a PNG of a small one.
+        let (shrunk, small) = (generate(&png(600, 300), 256), generate(&png(10, 20), 0));
+        let (shrunk, small) = (shrunk.unwrap(), small.unwrap());
+        assert_eq!((mime(&shrunk), mime(&small)), ("image/jpeg", "image/png"));
+        assert!(is_one(&shrunk, 256) && is_one(&shrunk, 0) && is_one(&small, 20));
+        // More pixels than were asked for, either way.
+        assert!(!is_one(&shrunk, 255) && !is_one(&small, 19));
+        assert!(!is_one(&png(20, 257), 256) && !is_one(&png(257, 20), 256));
+        // The first bytes of one and no more, or with something else.
+        assert!(!is_one(&small[..33], 256) && !is_one(&shrunk[..2], 256));
+        assert!(!is_one(&[&small[..8], &b"<script>"[..]].concat(), 256));
+        // Other pictures, and none.
+        let mut webp = Vec::new();
+        let img = image::RgbaImage::new(10, 10);
+        img.write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
+            .unwrap();
+        assert!(!is_one(&webp, 256) && !is_one(b"GIF89a", 256) && !is_one(b"", 256));
     }
 
     /// Whoever asks first is served first, also when a later one would fit.

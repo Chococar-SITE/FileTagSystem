@@ -136,6 +136,9 @@ pub struct Config {
     pub ffmpeg: PathBuf,
     /// The `filetag-server` program, for [`crate::pdf`]; set when it starts.
     pub itself: Option<PathBuf>,
+    /// Settings that are not taken as written, for the log of a server that
+    /// starts: a mistyped one is noticed.
+    pub notes: Vec<String>,
 }
 
 impl Config {
@@ -196,9 +199,13 @@ impl Config {
             }),
             ffmpeg: PathBuf::from(env_or("FFMPEG", "ffmpeg")),
             itself: None,
+            notes: Vec::new(),
         };
         if e.errors.is_empty() {
-            Ok(cfg)
+            Ok(Config {
+                notes: e.notes,
+                ..cfg
+            })
         } else {
             Err(e.errors.join("; "))
         }
@@ -240,6 +247,7 @@ impl Config {
             transcode_max: 2,
             ffmpeg: "ffmpeg".into(),
             itself: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -334,6 +342,9 @@ const LONGEST: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 #[derive(Default)]
 struct Env {
     errors: Vec<String>,
+    /// Values that are accepted, but not taken as written. They name the
+    /// setting only, like the errors about secrets: both end up in the log.
+    notes: Vec<String>,
 }
 
 impl Env {
@@ -364,12 +375,16 @@ impl Env {
         self.get(k, def, "true or false", parse_bool)
     }
 
-    /// Longer than [`LONGEST`] counts as that.
+    /// Longer than [`LONGEST`] counts as that, and is noted: it may be a typo.
     fn dur(&mut self, k: &str, def: Duration) -> Duration {
-        self.get(k, def, "a duration like 15m or 1h30m", |v| {
-            let d = parse_duration(v).filter(|d| !d.is_zero())?;
-            Some(d.min(LONGEST))
-        })
+        let d = self.get(k, def, "a duration like 15m or 1h30m", |v| {
+            parse_duration(v).filter(|d| !d.is_zero())
+        });
+        if d > LONGEST {
+            let note = format!("{k} is more than 100 years: 100 years is used instead");
+            self.notes.push(note);
+        }
+        d.min(LONGEST)
     }
 
     /// A secret of at least `min` characters, or nothing. It is not repeated in
@@ -465,6 +480,10 @@ mod tests {
             assert!(now.unwrap().as_secs().checked_add(d.as_secs()).is_some());
         }
         assert_eq!(e.errors, Vec::<String>::new());
+        // Said of those that are cut short, by name and without the value.
+        let noted = [1, 2, 3]
+            .map(|i| format!("FT_TEST_LONG_{i} is more than 100 years: 100 years is used instead"));
+        assert_eq!(e.notes, noted);
         std::env::set_var("FT_TEST_LONG_NONE", "0s");
         e.dur("FT_TEST_LONG_NONE", Duration::from_secs(1));
         assert_eq!(e.errors.len(), 1, "{:?}", e.errors);
