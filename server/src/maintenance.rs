@@ -478,4 +478,80 @@ mod tests {
             2
         );
     }
+
+    /// What is known about the last scan of the whole storage is not forgotten
+    /// when somebody scans a folder of it (relinking one does that, too).
+    #[tokio::test]
+    async fn a_scan_of_a_folder_does_not_bring_back_the_scheduled_one() {
+        let (dir, db) = test_db();
+        let root = dir.path().join("lib");
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        for f in ["1.txt", "2.txt", "3.txt", "A/4.txt", "A/5.txt"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        let hourly = ScanSettings {
+            rescan_hours: Some(1),
+            ..ScanSettings::default()
+        };
+        db.write_sync(|c| {
+            let id = catalog::create_storage(c, "s", "local", root.to_str().unwrap())?;
+            catalog::set_scan_settings(c, id, &hourly)
+        })
+        .unwrap();
+        let shares = Shares::new(KeyRing::new(&generate_key(), &[]).unwrap());
+        let due = |jobs: &Jobs| start_due_scans(&db, jobs, &shares, clock::now()).unwrap();
+        let folder = |jobs: &Jobs| {
+            let (db, settings) = (db.clone(), hourly.clone());
+            jobs.start(db, 1, root.clone(), "A/".into(), settings)
+        };
+        async fn over(jobs: &Jobs) {
+            while jobs.is_running(1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // Too large: not tried again until somebody asks for the whole of it.
+        let jobs = Jobs::new(false, 4);
+        assert_eq!(due(&jobs), 1);
+        over(&jobs).await;
+        assert!(jobs.too_large(1), "{:?}", jobs.status(1));
+        assert_eq!(due(&jobs), 0);
+        folder(&jobs).unwrap();
+        over(&jobs).await;
+        assert_eq!(jobs.status(1).state, "done");
+        assert_eq!(jobs.status(1).path, "A/");
+        assert!(jobs.too_large(1), "still");
+        assert_eq!(due(&jobs), 0);
+        // Not the storage it was any more: nothing is known about it.
+        jobs.forget(1);
+        assert!(!jobs.too_large(1));
+
+        // Failed: tried again after the interval, and no sooner because a scan
+        // of a folder was started, whether it ended or was cancelled.
+        let (jobs, away) = (Jobs::default(), dir.path().join("away"));
+        std::fs::rename(&root, &away).unwrap();
+        assert_eq!(due(&jobs), 1);
+        over(&jobs).await;
+        assert_eq!(jobs.status(1).state, "error");
+        std::fs::rename(&away, &root).unwrap();
+        for cancelled in [false, true] {
+            folder(&jobs).unwrap();
+            if cancelled {
+                jobs.cancel(1);
+            }
+            over(&jobs).await;
+            while jobs.hangs(1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(jobs.gave_up_within(1, HOUR), "{:?}", jobs.status(1));
+            assert_eq!(due(&jobs), 0);
+        }
+        assert!(!jobs.gave_up_within(1, Duration::ZERO));
+        // A scan of the whole storage is what says how it is now.
+        let whole = jobs.start(db.clone(), 1, root.clone(), String::new(), hourly.clone());
+        whole.unwrap();
+        over(&jobs).await;
+        assert_eq!(jobs.status(1).state, "done");
+        assert!(!jobs.gave_up_within(1, HOUR));
+    }
 }
