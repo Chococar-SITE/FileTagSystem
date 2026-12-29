@@ -509,6 +509,65 @@ async fn relinking_a_folder_leaves_the_rest_to_the_rules() {
     assert_eq!(w.tags(), set(&want));
 }
 
+/// What only came to be in the renamed folder has nothing remembered of its
+/// own, but the folders it is in have: it ends up as it would have, had the
+/// folder kept its name.
+#[tokio::test]
+async fn relinking_a_folder_counts_for_what_is_new_in_it() {
+    let mut w = world().await;
+    for path in ["Old/a.txt", "Old/sub/c.txt", "Keep/sub/c.txt"] {
+        w.write(path);
+    }
+    w.scan().await;
+    for top in ["Old/", "Keep/"] {
+        w.tag(top, w.n, "apply").await;
+        w.tag(&format!("{top}sub/"), w.y, "apply").await;
+    }
+    w.add(rule("txt", w.x)).await;
+    w.add(rule("txt", w.m)).await;
+    let root = std::path::Path::new(&w.env.root).to_owned();
+    std::fs::rename(root.join("Old"), root.join("New")).unwrap();
+    for top in ["New/", "Keep/"] {
+        for path in ["new.txt", "sub/new.txt", "sub/deep/new.txt"] {
+            w.write(&format!("{top}{path}"));
+        }
+    }
+    w.scan().await;
+    // The tags of `top` and what is in it.
+    let at = |w: &World, top: &str| -> Vec<(String, i64)> {
+        let mut tags = w.tags();
+        tags.retain(|(path, _)| path.starts_with(top));
+        tags
+    };
+    let kept = [("Keep/", w.n), ("Keep/new.txt", w.x), ("Keep/sub/", w.y)];
+    assert_eq!(at(&w, "Keep/"), set(&kept));
+    assert_eq!(at(&w, "New/").len(), 10, "five files, two rules");
+    assert_eq!(w.relink("Old/", "New/").await, StatusCode::OK);
+    let want = [
+        ("New/", w.n),
+        ("New/a.txt", w.x),
+        ("New/new.txt", w.x),
+        ("New/sub/", w.y),
+    ];
+    assert_eq!(at(&w, "New/"), set(&want));
+    // The folder is scanned again by itself.
+    while w.env.state.jobs.is_running(w.sid) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // One file takes the place of another: nothing else gives way.
+    w.add(rule("log", w.x)).await;
+    w.write("was.log");
+    w.scan().await;
+    w.tag("was.log", w.y, "apply").await;
+    std::fs::rename(root.join("was.log"), root.join("is.log")).unwrap();
+    w.write("is.log.gz");
+    w.scan().await;
+    assert_eq!(w.relink("was.log", "is.log").await, StatusCode::OK);
+    let want = [("is.log", w.y), ("is.log.gz", w.x)];
+    assert_eq!(at(&w, "is.log"), set(&want));
+}
+
 #[tokio::test]
 async fn rules_are_checked_and_limited() {
     let mut w = world().await;
