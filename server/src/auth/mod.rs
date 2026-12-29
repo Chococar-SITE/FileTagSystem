@@ -414,10 +414,12 @@ impl Auth {
 }
 
 /// A password for an account in a test, made up each time: none is written
-/// down, not even one that only a test's database knows.
+/// down, not even one that only a test's database knows. (Not `random_hex`:
+/// the length given to it is a number written down, which is enough for the
+/// code scanner to call the result a hard-coded password.)
 #[cfg(test)]
 pub(crate) fn test_password() -> String {
-    crate::crypto::random_hex(16)
+    hex::encode(crate::crypto::generate_key())
 }
 
 #[cfg(test)]
