@@ -9,8 +9,13 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 pub const MAX_PIXELS: u64 = 50_000_000;
+
+/// For how long the cache remembers that a file has no thumbnail, as an empty
+/// file there: then it is tried again.
+pub const NONE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Bytes that the pictures being decoded may take together, however many of
 /// them there are at a time: what four of them were meant to take before, at

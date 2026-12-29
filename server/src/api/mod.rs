@@ -60,6 +60,9 @@ pub struct AppState {
     /// As many for each user in each storage, held first: nobody has to wait
     /// for all that one user asked for.
     media_shares: Arc<Mutex<MediaShares>>,
+    /// How long another copy of this program may take to make the thumbnail
+    /// of a picture (see [`crate::pdf::thumbnail`]).
+    pub picture_wait: std::time::Duration,
     /// Caps concurrent work on each storage. File calls may hang (a dead network
     /// mount); without a cap they would use up the threads the database needs.
     pub disks: Arc<Disks>,
@@ -132,6 +135,7 @@ impl AppState {
             )),
             media_slots: Arc::new(tokio::sync::Semaphore::new(MEDIA_SLOTS)),
             media_shares: Arc::default(),
+            picture_wait: crate::pdf::PICTURE_WAIT,
             disks: Arc::new(Disks::new(crate::disk::PATIENCE)),
             bundles: Default::default(),
             rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),

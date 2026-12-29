@@ -5,6 +5,8 @@ mod common;
 
 use axum::http::{header, Method, StatusCode};
 use common::*;
+use filetag_server::api::AppState;
+use filetag_server::config::Config;
 use filetag_server::disk::Disks;
 use serde_json::json;
 use std::path::Path;
@@ -56,15 +58,23 @@ struct World {
     sid: i64,
 }
 
-async fn world(change: impl FnOnce(&mut filetag_server::config::Config)) -> World {
+async fn world(change: impl FnOnce(&mut Config)) -> World {
+    world_with(change, |_| {}).await
+}
+
+/// Also changes the state before the server starts.
+async fn world_with(change: impl FnOnce(&mut Config), then: impl FnOnce(&mut AppState)) -> World {
     let itself = Some(env!("CARGO_BIN_EXE_filetag-server").into());
     let env = setup_state(
         |c| {
             c.itself = itself;
             change(c);
         },
-        // On a busy machine, too, no disk hangs here that is not meant to.
-        |s| s.disks = Arc::new(Disks::new(3 * MOMENT)),
+        |s| {
+            // On a busy machine, too, no disk hangs here that is not meant to.
+            s.disks = Arc::new(Disks::new(3 * MOMENT));
+            then(s);
+        },
     );
     let mut a = admin(&env).await;
     let sid = storage(&mut a, &env.root).await;
@@ -290,13 +300,63 @@ async fn waiting_has_an_end() {
 
 /// A program that takes the place of ffmpeg.
 #[cfg(unix)]
-fn program(c: &filetag_server::config::Config, script: &str) -> std::path::PathBuf {
+fn program(c: &Config, script: &str) -> std::path::PathBuf {
+    named(c, "ffmpeg", script)
+}
+
+/// A program for the server to run, by its `name`.
+#[cfg(unix)]
+fn named(c: &Config, name: &str, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let path = c.data_dir.join("ffmpeg");
+    let path = c.data_dir.join(name);
     std::fs::create_dir_all(&c.data_dir).unwrap();
     std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
     path
+}
+
+/// A picture that another copy of the program makes the thumbnail of: noise,
+/// coded without loss.
+#[cfg(unix)]
+fn lossless() -> Vec<u8> {
+    let mut seed = 1u32;
+    let img = image::RgbaImage::from_fn(300, 300, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgba(seed.to_be_bytes())
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::WebP).unwrap();
+    out.into_inner()
+}
+
+/// The other copy has its time, and is ended then. For a picture that says how
+/// busy the machine is, not what the file is: it has no thumbnail until the
+/// cache is tidied next, within the hour, and not for a day as one that cannot
+/// be drawn.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_picture_that_is_not_drawn_in_time() {
+    let slow = |c: &mut Config| c.itself = Some(named(c, "itself", "exec sleep 60"));
+    let mut w = world_with(slow, |s| s.picture_wait = MOMENT / 2).await;
+    w.put("slow.webp", lossless());
+    w.put("none.webp", "RIFF....WEBP");
+    let start = Instant::now();
+    let late = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(w.status("slow.webp").await, late);
+    assert!(start.elapsed() < 10 * MOMENT, "{:?}", start.elapsed());
+    // Not each time somebody opens the folder: a file that keeps the program
+    // busy would take the place of others for as long.
+    assert_eq!(w.status("slow.webp").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.status("none.webp").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.cached(), [0, 0]);
+    let cache = w.env.state.cfg.data_dir.join("thumbnails");
+    filetag_server::maintenance::evict_thumbnails(&cache, u64::MAX);
+    assert_eq!(w.cached(), [0]);
+    assert_eq!(w.status("none.webp").await, StatusCode::NOT_FOUND);
+    assert_eq!(w.status("slow.webp").await, late, "not tried again");
+    let slots = &w.env.state.thumb_slots;
+    let all = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+    assert_eq!(slots.available_permits(), all);
 }
 
 /// The files are not to blame when the server is stopped, and the programs with

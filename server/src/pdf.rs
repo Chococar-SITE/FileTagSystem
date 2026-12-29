@@ -40,7 +40,7 @@ const SIZE: f32 = 512.0;
 pub const PICTURE: &str = "draw-picture";
 /// How long that may take: more than the largest picture does on a slow
 /// machine. Here it would have as long as it likes.
-const PICTURE_WAIT: Duration = Duration::from_secs(30);
+pub const PICTURE_WAIT: Duration = Duration::from_secs(30);
 
 /// Draws the first page of `file`, of `size` bytes, with `program`: ourselves.
 /// `place` is for that.
@@ -61,26 +61,36 @@ pub async fn first_page(
 
 /// The thumbnail of the picture `data`, as [`thumbnail::generate`] makes it,
 /// but made by `program`, ourselves, with the memory that was `lent` and no
-/// more. `place` is for that.
+/// more. `place` is for that, and `time` what it may take. `None` if that was
+/// not enough: a picture has its limit of pixels, so it is the machine that is
+/// busy or slow, and nothing is known about the file.
 pub async fn thumbnail(
     program: &Path,
     data: Vec<u8>,
     max_dim: u32,
     lent: Lent,
     place: Arc<disk::Program>,
-) -> Result<Vec<u8>> {
+    time: Duration,
+) -> Result<Option<Vec<u8>>> {
     let (from, mut to) = std::io::pipe()?;
     let mut c = command(program);
     c.args([PICTURE, &max_dim.to_string(), &lent.bytes.to_string()]);
     c.stdin(from);
     // Fails, and so ends, when the program is gone before it has read all.
     tokio::task::spawn_blocking(move || to.write_all(&data));
-    let thumb = picture(c, Instant::now() + PICTURE_WAIT, &place).await;
+    let end = Instant::now() + time;
+    let thumb = picture(c, end, &place).await;
     drop(lent);
-    let thumb = thumb?.ok_or_else(|| Error::invalid("the picture cannot be drawn"))?;
+    let Some(thumb) = thumb? else {
+        // Ended by us, which is never before the time is up, or by itself?
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        return Err(Error::invalid("the picture cannot be drawn"));
+    };
     // From a program that has read a file from anywhere: a picture, no less.
     match image::guess_format(&thumb) {
-        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png) => Ok(thumb),
+        Ok(image::ImageFormat::Jpeg | image::ImageFormat::Png) => Ok(Some(thumb)),
         _ => Err(Error::invalid("the picture cannot be drawn")),
     }
 }
