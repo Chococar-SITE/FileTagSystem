@@ -308,8 +308,9 @@ jobs:
             echo "$i: $(docker save "$i" | gzip | wc -c) bytes to pull"
           done
 
-  # Committed secrets, in the whole history and in what a PR adds. Documents can
-  # hold them too, so this one is never skipped.
+  # Committed secrets in what is to be merged: the commits a PR adds, and the
+  # whole history of main after every merge. Documents can hold them too, so
+  # this one is never skipped.
   secret-scan:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
@@ -332,7 +333,20 @@ jobs:
           tar -xzf "$tarball" gitleaks
           sudo install gitleaks /usr/local/bin/gitleaks
       - name: Scan
-        run: gitleaks detect --source . --redact --no-banner --verbose --exit-code 1
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # Left to itself gitleaks reads every branch and tag that was fetched
+          # (`git log --all`): a string that looks like a key on a branch that
+          # has nothing to do with this one would stop every pull request.
+          if [ "$EVENT" = "pull_request" ]; then
+            # HEAD is the PR's merge commit; its first parent is the base tip.
+            commits="HEAD^1..HEAD"
+          else
+            commits="HEAD"
+          fi
+          gitleaks detect --source . --redact --no-banner --verbose --exit-code 1 --log-opts="$commits"
 
   # Supply-chain policy (deny.toml): RustSec advisories (vulnerable, unmaintained,
   # unsound, yanked; the same database cargo audit reads), permissive licences
