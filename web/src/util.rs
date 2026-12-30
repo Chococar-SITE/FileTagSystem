@@ -148,6 +148,7 @@ pub fn zh_error(msg: &str) -> String {
     let known = match msg {
         "2FA is already enabled; disable it first" => "兩步驟驗證已經啟用，請先停用",
         "a field type with this name already exists" => "已經有同名的欄位",
+        "a folder needs a storage" => "指定資料夾時也要指定儲存空間",
         "a scan is already running" => "已有掃描在進行中",
         "the cancelled scan has not ended yet" => {
             "剛才取消的掃描還在等磁碟回應，請稍後再試；若磁碟已經無法使用，請更改根目錄或重新啟動伺服器"
@@ -231,7 +232,11 @@ pub fn zh_error(msg: &str) -> String {
         }
         "cannot move a folder into itself" => "不能把資料夾對應到它自己裡面",
         "cannot move a value into its own subtree" => "不能移到自己的子分類底下",
+        "choose files, folders or both" => "請至少選擇檔案或資料夾其中一種",
         "covers are set on folders" => "只有資料夾能設定封面",
+        "cross-origin request refused" => {
+            "伺服器不接受從這個網址送出的變更。經由反向代理開啟時，請管理員檢查 TRUST_PROXY 與代理轉送的主機名稱"
+        }
         "current password is incorrect" => "目前的密碼不正確",
         filetag_shared::MOVING => "資料庫正在搬移，完成之前無法修改，請稍後再試",
         filetag_shared::NOT_ANSWERING => {
@@ -280,12 +285,16 @@ pub fn zh_error(msg: &str) -> String {
         "group already exists" => "已經有同名的群組",
         "invalid code" => "驗證碼不正確",
         "invalid path" => "路徑無效",
+        "invalid request body" | "expected application/json" | "bad resource_type"
+        | "resource_id required" => "伺服器看不懂這個要求，請重新載入頁面後再試",
         "invalid resource" => "找不到這個範圍",
         "invalid zip" => "這個 zip 檔已損壞或格式不正確",
         "is a directory" => "這是資料夾",
         "max depth too large" => "最大深度過大",
         "name is required" | "name required" => "請輸入名稱",
         "name too long" | "value too long" | "alias too long" => "名稱太長（最多 200 字）",
+        "no targets" => "請先選取項目",
+        "nothing to do" => "請先選擇要套用或移除的標籤",
         "no scan running" => "目前沒有掃描在進行",
         "only folders can be scanned" => "只能掃描資料夾",
         filetag_shared::HTTPS_ONLY => {
@@ -306,13 +315,17 @@ pub fn zh_error(msg: &str) -> String {
             "這個項目（或它裡面）設有權限規則，需要管理員才能對應或清除"
         }
         "on a NAS the cover must be a picture" => "NAS 儲存空間的封面必須是圖片",
-        "the cover must be a picture, a PDF or a video" => "封面必須是圖片、PDF 或影片",
+        "the cover must be a picture (not AVIF), a PDF or a video" => "封面必須是圖片（AVIF 除外）、PDF 或影片",
         "several names in this folder are not valid Unicode and look the same; rename them on the server" => {
             "這個資料夾裡有多個檔名無法辨識且看起來相同，請先在伺服器上重新命名"
         }
         "the folder cannot be read" => "伺服器無法讀取這個資料夾，請檢查權限",
         "the server has no permission to read this" => {
             "伺服器程式沒有權限讀取這個項目，請檢查檔案系統的權限"
+        }
+        "the items must be in one folder" => "一次下載的項目必須在同一個資料夾裡",
+        "the Origin header is missing" => {
+            "瀏覽器沒有說明這個頁面的網址，無法使用 Passkey；請換一個瀏覽器，或停用會移除它的擴充功能"
         }
         "the item is there again, or cannot be checked; scan the storage again" => {
             "這個項目可能已經回到原位，或目前無法確認；請重新掃描後再處理"
@@ -341,6 +354,9 @@ pub fn zh_error(msg: &str) -> String {
         "this folder is reached through a link; scan the real folder" => {
             "這個資料夾是經由連結進入的，請改為掃描實際的資料夾"
         }
+        "the NAS sent a list of this folder that makes no sense" => {
+            "NAS 傳來的資料夾清單內容不合理，無法顯示這個資料夾（可能是 NAS 故障，請檢查或重新啟動它）"
+        }
         "this folder has too many items" => "這個資料夾的項目太多，無法顯示",
         "more items than one scan takes; nothing was marked missing" => {
             "項目數量超過一次掃描的上限（SCAN_MAX_ITEMS），掃描已停止，沒有把任何項目標為遺失"
@@ -361,6 +377,11 @@ pub fn zh_error(msg: &str) -> String {
             "這個標籤已不存在，請重新整理"
         }
         "unknown user or group" => "找不到這個使用者或群組",
+        "unsupported storage type" => "不支援這種儲存空間",
+        "value does not belong to this field type" => "這個值不屬於這個欄位，請重新整理",
+        "name contains control characters"
+        | "value contains control characters"
+        | "alias contains control characters" => "名稱含有不允許的字元",
         "username contains control characters" => "帳號含有不允許的字元",
         "username or email already exists" => "帳號或 Email 已經有人使用",
         "text required" => "請輸入要比對的文字",
@@ -604,6 +625,283 @@ mod tests {
         assert!(zh_error(newer).contains("較新版本"));
         let table = "the database is not empty: it has a table \"users\"";
         assert!(zh_error(table).contains("（資料表 users）"));
+    }
+
+    /// Messages that nobody sees as they are.
+    const NOT_SHOWN: &[&str] = &[
+        // `ApiError` has its own words for these, by the status.
+        "forbidden",
+        "not found",
+        "rate limit exceeded",
+        "unauthorized",
+        "invalid credentials",
+        "this took too long",
+        filetag_shared::SETUP_REQUIRED,
+        // Where to go after signing in with GitHub or Google.
+        "email_unverified",
+        "signup_disabled",
+        // Why there is no thumbnail: then there is none.
+        "the PDF cannot be drawn",
+        "the PDF is too large",
+        "the picture cannot be drawn",
+        "the video has no picture",
+        "unsupported image",
+        "image exceeds pixel limit",
+        "decoding the image would exceed the memory limit",
+        "too large",
+        // The scan is "cancelled", which is no error.
+        "cancelled",
+        // The player that has asked for something else does not wait for this.
+        "the player asked for something else",
+    ];
+
+    /// What the server puts together first: the file, how it is written there,
+    /// and what comes of it.
+    const PUT_TOGETHER: &[(&str, &str, &[&str])] = &[
+        (
+            "api/files.rs",
+            r#"format!("at most {MAX_BATCH} targets per batch")"#,
+            &["at most 2000 targets per batch"],
+        ),
+        (
+            "api/bundle.rs",
+            r#"format!("at most {MAX_BATCH} targets per batch")"#,
+            &["at most 2000 targets per batch"],
+        ),
+        (
+            "api/files.rs",
+            r#"format!("at most {MAX_CHANGES} changes per batch")"#,
+            &["at most 50 changes per batch"],
+        ),
+        (
+            "api/tags.rs",
+            r#"format!("at most {MAX_FILTERS} filters")"#,
+            &["at most 20 filters"],
+        ),
+        (
+            "api/tags.rs",
+            "what",
+            &["search for a name of at most 100 characters"],
+        ),
+        (
+            "storage/smb.rs",
+            "why",
+            &[
+                "the NAS's address is missing or invalid",
+                "the share's name is missing or invalid",
+                "the NAS account is missing or invalid",
+                "the NAS's name cannot be found",
+                "this address may not be used for a storage",
+                "the NAS cannot be reached",
+                "the NAS refused the account or its password",
+                "no protected connection to the NAS is possible (SMB 2 or later)",
+                "the NAS has no share of this name",
+                "the account may not open this share",
+            ],
+        ),
+        (
+            "server/src/database.rs",
+            r#"format!("{what} is missing or invalid")"#,
+            &[
+                "the database's name is missing or invalid",
+                "the account's name is missing or invalid",
+            ],
+        ),
+        (
+            "server/src/database.rs",
+            r#"format!("database: {m}")"#,
+            &["database: something new"],
+        ),
+        (
+            "db/transfer.rs",
+            r#"format!("database: copying {}: {e}", table.0)"#,
+            &["database: copying files: something new"],
+        ),
+        (
+            "db/transfer.rs",
+            r#"format!( "the path {path:?} is too long for PostgreSQL" )"#,
+            &["the path \"a/b\" is too long for PostgreSQL"],
+        ),
+        // Of DATABASE_URL, which stops the server: nobody can open a page.
+        (
+            "db/pg.rs",
+            r#"format!("database address: {e}")"#,
+            &[],
+        ),
+        (
+            "server/src/db.rs",
+            r#"format!( "the database (schema v{version}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup" )"#,
+            &["the database (schema v10) was written by a newer version; this program supports up to v9. Update it, or restore a backup"],
+        ),
+        (
+            "server/src/db.rs",
+            r#"format!( "the database is not empty: it has a table {name:?}" )"#,
+            &["the database is not empty: it has a table \"users\""],
+        ),
+        (
+            "server/src/db.rs",
+            r#"format!( "PostgreSQL {version} is too old: {PG_OLDEST} or later is needed" )"#,
+            &["PostgreSQL 17 is too old: 18 or later is needed"],
+        ),
+        (
+            "server/src/db.rs",
+            r#"format!( "the database's encoding is {encoding}, but must be UTF8" )"#,
+            &["the database's encoding is LATIN1, but must be UTF8"],
+        ),
+        (
+            "tags/vocab.rs",
+            r#"format!( "{dupes} item(s) still have several values for this field; remove extras first" )"#,
+            &["3 item(s) still have several values for this field; remove extras first"],
+        ),
+        // These are `clean_label`, see below.
+        ("tags/vocab.rs", r#"format!("{what} required")"#, &[]),
+        ("tags/vocab.rs", r#"format!("{what} too long")"#, &[]),
+        (
+            "tags/vocab.rs",
+            r#"format!( "{what} contains control characters" )"#,
+            &[],
+        ),
+    ];
+
+    /// What is between the brackets that end after the start of `src`.
+    fn in_brackets(src: &str) -> &str {
+        let (mut depth, mut quoted, mut chars) = (0, false, src.char_indices());
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' if quoted => drop(chars.next()),
+                '"' => quoted = !quoted,
+                '(' if !quoted => depth += 1,
+                ')' if !quoted && depth == 0 => return &src[..i],
+                ')' if !quoted => depth -= 1,
+                _ => {}
+            }
+        }
+        panic!("no end: {src:.200}");
+    }
+
+    /// The strings in `code`, and what is around them.
+    fn strings(code: &str) -> (Vec<String>, String) {
+        let (mut found, mut around, mut chars) = (vec![], String::new(), code.chars().peekable());
+        while let Some(c) = chars.next() {
+            if c != '"' {
+                around.push(c);
+                continue;
+            }
+            let mut text = String::new();
+            loop {
+                match chars.next().expect("the end of a string") {
+                    '"' => break,
+                    '\\' if chars.peek().is_some_and(|c| c.is_whitespace()) => {
+                        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                    }
+                    '\\' => text.extend(chars.next()),
+                    c => text.push(c),
+                }
+            }
+            found.push(text);
+        }
+        (found, around)
+    }
+
+    /// Goes through the source of the server for all that it may answer: a new
+    /// message without a translation is found here, not by those who read it.
+    #[test]
+    fn every_message_of_the_server_is_translated() {
+        fn read(dir: &std::path::Path, to: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    read(&path, to);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = text.split("\nmod tests {").next().unwrap();
+                    let name = path.to_string_lossy().replace('\\', "/");
+                    to.push((name, code.to_string()));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        read(&root.join("server/src"), &mut files);
+        read(&root.join("shared/src"), &mut files);
+
+        // A constant of the same file, or of any other.
+        let constant = |file: &str, name: &str| {
+            let is = format!("const {name}: &str =");
+            let value = |(_, code): &(String, String)| {
+                let (_, rest) = code.split_once(&is)?;
+                strings(rest.split_inclusive("\";").next()?).0.pop()
+            };
+            let here = files.iter().filter(|(f, _)| f == file).find_map(value);
+            here.or_else(|| files.iter().find_map(value))
+        };
+        let (mut said, mut unknown) = (Vec::new(), Vec::new());
+        let mut unused: Vec<_> = PUT_TOGETHER.iter().collect();
+        for (file, code) in &files {
+            for call in [
+                "Error::invalid(",
+                "Error::conflict(",
+                "Error::Invalid(",
+                "Error::Conflict(",
+                "Error::Forbidden(",
+                "error_response(",
+                "clean_label(",
+            ] {
+                for (at, _) in code.match_indices(call) {
+                    let mut arg = in_brackets(&code[at + call.len()..]);
+                    if call == "error_response(" {
+                        arg = arg.split_once(',').unwrap().1;
+                    }
+                    let (mut found, around) = strings(arg);
+                    if call == "clean_label(" {
+                        // What it is a label of comes last; not in its own code.
+                        let what = found.pop().filter(|what| !what.is_empty());
+                        let ends = ["required", "too long", "contains control characters"];
+                        said.extend(
+                            what.iter()
+                                .flat_map(|w| ends.map(|end| format!("{w} {end}"))),
+                        );
+                        continue;
+                    }
+                    let words = around.split(|c: char| !c.is_alphanumeric() && c != '_');
+                    let names = words.filter(|w| w.len() > 1 && !w.contains(char::is_lowercase));
+                    found.extend(names.filter_map(|name| constant(file, name)));
+                    let arg = arg.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let arg = arg.trim_end_matches(',');
+                    if ["m", "&m", "_", "msg: &str", "msg.into()"].contains(&arg) {
+                        continue; // only passed on
+                    }
+                    // A variable: what it was set to just before.
+                    let name = arg.trim_end_matches(".into()");
+                    if let Some(set) = code[..at].rfind(&format!("let {name} =")) {
+                        found = strings(&code[set..at]).0;
+                        found.retain(|m| m.contains(' ') && !m.contains('{'));
+                    }
+                    if !found.is_empty() && !arg.contains("format!") {
+                        said.extend(found);
+                    } else if let Some((.., all)) = PUT_TOGETHER
+                        .iter()
+                        .find(|(f, a, _)| file.ends_with(f) && *a == arg)
+                    {
+                        unused.retain(|(f, a, _)| !(file.ends_with(f) && *a == arg));
+                        said.extend(all.iter().map(|m| m.to_string()));
+                    } else {
+                        unknown.push(format!("{file}: {arg}"));
+                    }
+                }
+            }
+        }
+        assert!(said.len() > 200, "{} found", said.len());
+        assert!(
+            unknown.is_empty(),
+            "what do these say? See PUT_TOGETHER: {unknown:#?}"
+        );
+        assert!(unused.is_empty(), "no longer there: {unused:?}");
+        said.sort();
+        said.dedup();
+        said.retain(|m| !NOT_SHOWN.contains(&&**m) && zh_error(m) == *m);
+        assert!(said.is_empty(), "not translated: {said:#?}");
     }
 
     #[test]

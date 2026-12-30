@@ -46,19 +46,23 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some(pdf::COMMAND) => return pdf::draw(),
         Some(pdf::PICTURE) => return pdf::draw_picture(std::env::args().skip(2)),
+        // Nor do these need any settings.
+        Some("--help" | "-h") => return println!("{USAGE}"),
+        Some("--version") => return println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
-    filetag_server::config::load_env_file();
+    if let Err(e) = filetag_server::config::load_env_file() {
+        eprintln!("filetag-server: {e}");
+        std::process::exit(1);
+    }
     // `filetag-server healthcheck`: the container HEALTHCHECK (the image has
     // no shell or curl), so it must not start the server or touch the DB.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        std::process::exit(healthcheck(&filetag_server::config::http_addr()));
+        std::process::exit(healthcheck());
     }
     match std::env::args().nth(1).as_deref() {
         Some("recover-admin") => std::process::exit(recover_admin(std::env::args().skip(2))),
         Some("export-database") => std::process::exit(export_database(std::env::args().nth(2))),
-        Some("--help" | "-h") => println!("{USAGE}"),
-        Some("--version") => println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
         // Not a server: a second one on the same database would be the worst
         // answer to a mistyped command.
         Some(other) => {
@@ -82,7 +86,7 @@ fn open_beside() -> std::result::Result<Db, String> {
         };
         match database::configured(&cfg, &KeyRing::new(&key, &[])?)? {
             Some(Place::Postgres(target)) => Db::connect(*target, false),
-            Some(Place::File(path)) if path.exists() => Db::open(&path),
+            Some(Place::File(path)) if path.exists() => Db::open_beside(&path),
             _ => Err(Error::internal(format!(
                 "no database at {}",
                 cfg.db_path.display()
@@ -266,9 +270,16 @@ fn recover_admin(args: impl Iterator<Item = String>) -> i32 {
 
 /// GET /api/health on the configured address (a wildcard bind is probed on
 /// loopback). Exit code 0 = healthy, 1 = not.
-fn healthcheck(addr: &str) -> i32 {
+fn healthcheck() -> i32 {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+    let addr = match filetag_server::config::http_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("healthcheck: {e}");
+            return 1;
+        }
+    };
     let Some(mut sa) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
         eprintln!("healthcheck: bad HTTP_ADDR {addr:?}");
         return 1;
@@ -305,6 +316,9 @@ fn serve() {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        // A line that cannot be written is lost. To say so on stderr would be a
+        // panic if that goes to the same place, and what logs would end.
+        .log_internal_errors(false)
         // Colour only on a terminal: container / journald logs stay plain text.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
@@ -404,9 +418,9 @@ async fn run() -> Result<()> {
         None => {
             let code = site.ask();
             // Like a password: on the terminal only.
-            eprintln!(
+            on_terminal(format_args!(
                 "\n  This server is new. Open its web page to set it up.\n  這台伺服器尚未設定，請用瀏覽器開啟它的網頁完成設定。\n\n  Setup code / 設定碼:  {code}\n"
-            );
+            ));
         }
     }
     if !cfg.web_dist.join("index.html").is_file() {
@@ -468,6 +482,13 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+/// For whoever started the server, not for the log. If nobody can be told, that
+/// is no reason to end, as it would be with `eprintln!`.
+fn on_terminal(what: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{what}");
+}
+
 /// Opens the database and puts the server in charge.
 fn start(site: &Arc<Site>, place: Place, cfg: &Config, keys: &KeyRing) -> Result<()> {
     let db = match &place {
@@ -487,7 +508,7 @@ fn start(site: &Arc<Site>, place: Place, cfg: &Config, keys: &KeyRing) -> Result
     if state.bootstrap(&admin_user, "", &admin_pass)? {
         if generated {
             // Printed once, to the operator's terminal only — never to a log file by design.
-            eprintln!("bootstrap: created admin user {admin_user:?} with password {admin_pass:?} — change it now");
+            on_terminal(format_args!("bootstrap: created admin user {admin_user:?} with password {admin_pass:?} — change it now"));
         } else {
             tracing::info!("bootstrap: created admin user {admin_user:?} from ADMIN_PASSWORD");
         }

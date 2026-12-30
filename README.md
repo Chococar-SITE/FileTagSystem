@@ -120,7 +120,7 @@ Passkey 只在建立時的網址有效。有**第二個網址**,或要**換網�
 
 - 除非資料庫就在本機,`DATABASE_URL` 的連線預設加密並驗證憑證。自己的 CA 用 `?sslrootcert=/path/ca.pem`;私有網路內可用 `?sslmode=disable` 關閉加密。要抗量子,在 PostgreSQL(搭配 OpenSSL 3.5 以上)設 `ssl_groups = 'X25519MLKEM768:X25519'`。
 - 請直接連到 PostgreSQL,不要經過 transaction 模式的連線池(如 PgBouncer)。一個資料庫同時只能給一台伺服器使用。
-- 每日備份仍是 `<DATA_DIR>/backups` 裡的 SQLite 檔案。`filetag-server export-database <檔案>` 可隨時把全部內容寫成一個新的 SQLite 檔案,伺服器執行中也可以。
+- 每日備份仍是 `<DATA_DIR>/backups` 裡的 SQLite 檔案。`filetag-server export-database <檔案>` 可隨時把全部內容寫成一個新的 SQLite 檔案,伺服器執行中也可以。升級前要匯出的話,用舊版的執行檔(或映像):指令不會替資料庫升級,版本不符就拒絕。
 - 從 `DATABASE_URL` 換回 SQLite:停止伺服器,執行 `filetag-server export-database <DATA_DIR>/filetag-new.db`(Docker:`docker compose run --rm filetag export-database /data/filetag-new.db`),再把 `DATABASE_URL` 換成 `DB_PATH=<那個檔案>` 並啟動。`<DATA_DIR>/database.json` 存在的話,先移走。
 
 ### 用 Docker 部署
@@ -324,7 +324,7 @@ With PostgreSQL:
 
 - Unless the server is on the same machine, connections made with `DATABASE_URL` are encrypted and the certificate is checked. Add `?sslrootcert=/path/ca.pem` for a CA of your own, or `?sslmode=disable` for no encryption within a private network. For a post-quantum key exchange, set `ssl_groups = 'X25519MLKEM768:X25519'` in PostgreSQL (with OpenSSL 3.5 or later).
 - Connect to PostgreSQL directly, not through a pooler in transaction mode (such as PgBouncer). Only one server can use a database at a time.
-- Daily backups are still SQLite files in `<DATA_DIR>/backups`. `filetag-server export-database <file>` writes everything to a new SQLite file at any time, also while the server runs.
+- Daily backups are still SQLite files in `<DATA_DIR>/backups`. `filetag-server export-database <file>` writes everything to a new SQLite file at any time, also while the server runs. Before an update, use the old version for that: the command does not upgrade a database, and refuses one of another version.
 - To go back from `DATABASE_URL` to SQLite: stop the server, run `filetag-server export-database <DATA_DIR>/filetag-new.db` (Docker: `docker compose run --rm filetag export-database /data/filetag-new.db`), replace `DATABASE_URL` with `DB_PATH=<that file>` and start. If there is a `<DATA_DIR>/database.json`, move it away first.
 
 ### Deploy with Docker

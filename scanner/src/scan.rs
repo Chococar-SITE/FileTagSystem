@@ -6,6 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use time::OffsetDateTime;
 
+/// Says something on stderr, if anybody can still read it there: `eprintln!` is
+/// a panic otherwise, and would end the scan.
+macro_rules! warning {
+    ($($what:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), "warning: {}", format_args!($($what)*));
+    }};
+}
+
 /// Options for a single scan run.
 pub struct ScanOptions {
     pub root: PathBuf,
@@ -250,7 +258,7 @@ fn read_sorted(
                 match e {
                     Ok(e) => out.push(e),
                     Err(e) => {
-                        eprintln!("warning: error reading entry in {dir:?}: {e}");
+                        warning!("error reading entry in {dir:?}: {e}");
                         partial = true;
                     }
                 }
@@ -260,7 +268,7 @@ fn read_sorted(
             }
         }
         Err(e) => {
-            eprintln!("warning: cannot read directory {dir:?}: {e}");
+            warning!("cannot read directory {dir:?}: {e}");
             unread.push(rel.to_string());
         }
     }
@@ -343,7 +351,7 @@ fn examine(
     // Reserved device names (CON, NUL, aux.c …) cannot be opened reliably on
     // Windows; elsewhere they are ordinary names.
     if cfg!(windows) && is_windows_reserved_name(&file_name) {
-        eprintln!("warning: skipping Windows reserved name {entry_path:?}");
+        warning!("skipping Windows reserved name {entry_path:?}");
         return None;
     }
 
@@ -353,7 +361,7 @@ fn examine(
         // Deleted between listing and now: simply not there any more.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            eprintln!("warning: cannot read metadata for {entry_path:?}: {e}");
+            warning!("cannot read metadata for {entry_path:?}: {e}");
             // File or folder? Unknown, so keep both spellings.
             if let Some(p) = build_relative_path(root, &entry_path, false) {
                 unread.push(format!("{p}/"));
@@ -371,19 +379,19 @@ fn examine(
         match entry_path.canonicalize() {
             Ok(canon) => {
                 if visited.contains(&canon) {
-                    eprintln!("warning: symlink loop detected at {entry_path:?}, skipping");
+                    warning!("symlink loop detected at {entry_path:?}, skipping");
                     return None;
                 }
                 match std::fs::metadata(&entry_path) {
                     Ok(m) => (m, Some(canon)),
                     Err(e) => {
-                        eprintln!("warning: cannot follow symlink {entry_path:?}: {e}");
+                        warning!("cannot follow symlink {entry_path:?}: {e}");
                         return None;
                     }
                 }
             }
             Err(e) => {
-                eprintln!("warning: cannot canonicalize symlink {entry_path:?}: {e}");
+                warning!("cannot canonicalize symlink {entry_path:?}: {e}");
                 return None;
             }
         }
@@ -393,14 +401,14 @@ fn examine(
 
     let is_dir = meta.is_dir();
     let Some(relative) = build_relative_path(root, &entry_path, is_dir) else {
-        eprintln!("warning: cannot build relative path for {entry_path:?}, skipping");
+        warning!("cannot build relative path for {entry_path:?}, skipping");
         return None;
     };
 
     // Enforce max_path_length on the relative path (in bytes)
     if relative.len() > opts.max_path_length {
-        eprintln!(
-            "warning: path too long ({} bytes), skipping: {relative}",
+        warning!(
+            "path too long ({} bytes), skipping: {relative}",
             relative.len()
         );
         return None;

@@ -70,8 +70,10 @@ pub struct AppState {
     bundles: bundle::Bundles,
     /// Going through everything known for a tagging rule: one at a time.
     rule_slot: Arc<tokio::sync::Semaphore>,
-    /// Searches and their counts, which have turns.
-    searches: tags::Searches,
+    /// Searches, and what else reads as much; they have turns.
+    searches: tags::Turns,
+    /// Lists that are quick, but longer the more there is.
+    lists: tags::Turns,
     /// See [`preview::etag_key`].
     etag_key: [u8; 32],
     /// See [`AppState::transcoder`].
@@ -139,7 +141,8 @@ impl AppState {
             disks: Arc::new(Disks::new(crate::disk::PATIENCE)),
             bundles: Default::default(),
             rule_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            searches: Default::default(),
+            searches: tags::Turns::for_searches(),
+            lists: tags::Turns::for_lists(),
             etag_key: preview::etag_key(jwt_key),
             transcoder: Arc::default(),
         })

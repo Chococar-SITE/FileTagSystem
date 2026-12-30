@@ -8,9 +8,15 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-const PASSWORD: &str = "admin-pass-123";
+/// Of the first administrator.
+static PASSWORD: LazyLock<String> = LazyLock::new(any_password);
+
+fn any_password() -> String {
+    hex::encode(filetag_server::crypto::generate_key())
+}
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_filetag-server");
 
@@ -80,7 +86,7 @@ fn start_by(command: impl Fn() -> Command, url: String) -> Server {
         let addr = free.local_addr().unwrap().to_string();
         drop(free);
         let child = set_up(command(), dir.path(), &addr)
-            .env("ADMIN_PASSWORD", PASSWORD)
+            .env("ADMIN_PASSWORD", PASSWORD.as_str())
             .env("DATABASE_URL", &url)
             .stdout(Stdio::null())
             .spawn()
@@ -228,7 +234,7 @@ fn commands_work_beside_a_running_server() {
 
     let out = server.run(&["recover-admin", "nobody"]);
     assert_eq!(code(&out), 1, "{out:?}");
-    assert_eq!(server.sign_in(PASSWORD).0, 200);
+    assert_eq!(server.sign_in(&PASSWORD).0, 200);
     // `--password` says nothing new where passwords count anyway.
     let mut last = PASSWORD.to_string();
     for args in [
@@ -305,13 +311,28 @@ fn commands_work_beside_a_running_server() {
     assert_eq!(code(&out), 0, "{out:?}");
 }
 
+/// Whoever forgot the password has tried it too often before asking for a new
+/// one.
+#[test]
+fn a_new_password_from_the_terminal_ends_a_lockout() {
+    let server = start(new_database());
+    let tries = [0; 6].map(|_| server.sign_in(&any_password()).0);
+    assert_eq!(tries, [401, 401, 401, 401, 401, 429]);
+    assert_eq!(server.sign_in(&PASSWORD).0, 429);
+    let said = said(server.run(&["recover-admin", "admin"]));
+    let new = new_password(&said).expect("a password");
+    assert_eq!(server.sign_in(new).0, 200);
+    assert_eq!(server.sign_in(&PASSWORD).0, 401);
+}
+
 /// Where administrators sign in only with a passkey, the terminal gives a code
 /// for a new one, and goes back to passwords only if asked to.
 #[test]
 fn recovering_where_administrators_need_a_passkey() {
     let server = start(new_database());
     let db = server.db();
-    let hash = auth::hash_password("password-1").unwrap();
+    let theirs = any_password();
+    let hash = auth::hash_password(&theirs).unwrap();
     let set_up = |c: &db::Connection| {
         policy::set_state(c, policy::State::On)?;
         for (name, admin) in [("ann", true), ("ben", true), ("eve", false)] {
@@ -330,11 +351,11 @@ fn recovering_where_administrators_need_a_passkey() {
         let sql = "UPDATE users SET is_active=FALSE WHERE username='ann'";
         Ok(c.execute(sql, [])?)
     };
-    let ben = || server.sign_in_as("ben", "password-1");
-    let (_, before) = server.sign_in(PASSWORD);
+    let ben = || server.sign_in_as("ben", &theirs);
+    let (_, before) = server.sign_in(&PASSWORD);
     assert!(server.is_admin(&before));
     db.write_tx_sync(|c| set_up(c)).unwrap();
-    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    assert_eq!(server.sign_in(&PASSWORD).0, 401);
 
     // A code, with an address or not, and no password.
     for args in [&["admin"][..], &["https://files.example"]] {
@@ -353,7 +374,7 @@ fn recovering_where_administrators_need_a_passkey() {
         assert!(!left);
         assert_eq!(server.post("/api/groups", &before, json!({})).0, 401);
         // The password signs in again, but not as an administrator.
-        let (status, cookies) = server.sign_in(PASSWORD);
+        let (status, cookies) = server.sign_in(&PASSWORD);
         assert_eq!(status, 200);
         assert!(!server.is_admin(&cookies));
     }
@@ -370,15 +391,15 @@ fn recovering_where_administrators_need_a_passkey() {
     assert!(lines.contains(&"ann"), "{first}");
     db.write_sync(|c| Ok(c.execute("UPDATE users SET is_active=TRUE", [])?))
         .unwrap();
-    assert_eq!(server.sign_in_as("ann", "password-1").0, 401);
+    assert_eq!(server.sign_in_as("ann", &theirs).0, 401);
     assert!(!first.contains("One-time code"), "{first}");
-    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    assert_eq!(server.sign_in(&PASSWORD).0, 401);
     let (status, cookies) = server.sign_in(new_password(&first).expect("a password"));
     assert_eq!(status, 200);
     assert!(server.is_admin(&cookies));
     assert_eq!(server.post("/api/groups", &bens, json!({})).0, 401);
     assert_eq!(ben().0, 401);
-    assert_eq!(server.sign_in_as("eve", "password-1").0, 200);
+    assert_eq!(server.sign_in_as("eve", &theirs).0, 200);
     let sql = "SELECT count(*) FROM audit_log WHERE action='admin.passkey' AND user_id IS NULL";
     let noted: i64 = db
         .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
@@ -408,6 +429,59 @@ fn commands_make_nothing_themselves() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+/// Only the server upgrades a database: an older server may be using it, or the
+/// upgrade may yet be called off.
+#[test]
+fn commands_leave_a_database_of_another_version_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db/migrations");
+    let mut files: Vec<_> = std::fs::read_dir(migrations)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let c = rusqlite::Connection::open(data.join("filetag.db")).unwrap();
+    for file in &files[..5] {
+        c.execute_batch(&std::fs::read_to_string(file).unwrap())
+            .unwrap();
+    }
+    let user = "INSERT INTO users(username, email, password_hash) VALUES ('admin', '', '')";
+    c.execute(user, []).unwrap();
+    drop(c);
+    let all = || -> std::collections::BTreeMap<_, _> {
+        let files = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().path());
+        files
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect()
+    };
+    // As a server that has stopped leaves it, as a copy is, and a newer one.
+    for (mode, version) in [("WAL", 5), ("DELETE", 5), ("DELETE", 999)] {
+        let c = rusqlite::Connection::open(data.join("filetag.db")).unwrap();
+        let set = format!("PRAGMA journal_mode = {mode}");
+        c.query_row(&set, [], |_| Ok(())).unwrap();
+        c.pragma_update(None, "user_version", version).unwrap();
+        drop(c);
+        let before = all();
+        assert_eq!(before.len(), 1);
+        for args in [&["export-database", "x.db"][..], &["recover-admin"]] {
+            let out = program(dir.path(), "nowhere").args(args).output().unwrap();
+            assert_eq!(code(&out), 1, "{args:?}: {out:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                said.contains(&format!("schema v{version}, not v")),
+                "{said}"
+            );
+            assert!(
+                all() == before,
+                "{args:?} changed something: {mode} {version}"
+            );
+        }
+        assert!(!dir.path().join("x.db").exists());
+    }
+}
+
 /// Found out before there is a database: one that exists already keeps the next
 /// start from showing the setup wizard.
 #[test]
@@ -415,7 +489,9 @@ fn a_short_key_for_sessions_is_refused_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let run = |key: &str| {
         let mut c = program(dir.path(), "nowhere");
-        let c = c.env("ADMIN_PASSWORD", PASSWORD).env("APP_JWT_KEY", key);
+        let c = c
+            .env("ADMIN_PASSWORD", PASSWORD.as_str())
+            .env("APP_JWT_KEY", key);
         let out = c.output().unwrap();
         assert_eq!(code(&out), 1);
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -437,7 +513,7 @@ fn a_short_key_for_sessions_is_refused_at_once() {
 fn a_time_that_is_cut_short_is_mentioned() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = program(dir.path(), "nowhere");
-    let c = c.env("ADMIN_PASSWORD", PASSWORD);
+    let c = c.env("ADMIN_PASSWORD", PASSWORD.as_str());
     let c = c
         .env("REFRESH_TTL", "99999999h")
         .env("ACCESS_TTL", "876000h");
@@ -450,6 +526,109 @@ fn a_time_that_is_cut_short_is_mentioned() {
         !said.contains("99999999") && !said.contains("ACCESS_TTL"),
         "{said}"
     );
+}
+
+/// Settings that cannot be read are not settings that are not there: with the
+/// defaults, everything that protects the site would be off.
+#[test]
+fn a_settings_file_that_cannot_be_read_stops_everything() {
+    let big5 = b"# settings\n# \xb3\xf8\xa9w\nADMIN_PASSWORD=s3cret-in-the-file\n";
+    // What Notepad once called "Unicode", without the mark that says so.
+    let utf16 = b"A\0=\0b\0\n\0";
+    // A folder is as good as a file without the permission to read it, which
+    // root has.
+    for (text, why) in [
+        (Some(&big5[..]), "line 2"),
+        (Some(&utf16[..]), "NUL"),
+        (None, ".env"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        match text {
+            Some(text) => std::fs::write(file, text).unwrap(),
+            None => std::fs::create_dir(file).unwrap(),
+        }
+        for args in [
+            &[][..],
+            &["healthcheck"],
+            &["recover-admin"],
+            &["export-database", "x"],
+        ] {
+            // It cannot listen there: had it gone on, it would say so.
+            let out = program(dir.path(), "nowhere").args(args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), 1, "{args:?}: {said}");
+            assert!(said.contains(".env") && said.contains(why), "{said}");
+            assert!(!said.contains("s3cret"), "{said}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("s3cret"));
+        }
+        // Nothing was begun, and what needs no settings still works.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let out = program(dir.path(), "nowhere").arg("--version").output();
+        assert_eq!(code(&out.unwrap()), 0);
+    }
+}
+
+/// What an editor puts before the first line does not hide it, and of a
+/// setting that is there twice the last one counts, but not over the
+/// environment.
+#[test]
+fn the_first_line_counts_and_the_last_of_two() {
+    let refused = |text: &str, env: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), text).unwrap();
+        let mut c = program(dir.path(), "nowhere");
+        let c = c
+            .env("ADMIN_PASSWORD", PASSWORD.as_str())
+            .env("API_RATE_BURST", env);
+        let out = c.output().unwrap();
+        assert_eq!(code(&out), 1);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let said = refused("\u{feff}COOKIE_SECURE=maybe\n", "1");
+    assert!(said.contains("COOKIE_SECURE=\"maybe\""), "{said}");
+    let said = refused("COOKIE_SECURE=false\nCOOKIE_SECURE=maybe\n", "1");
+    assert!(said.contains("COOKIE_SECURE=\"maybe\""), "{said}");
+    let said = refused("COOKIE_SECURE=maybe\nCOOKIE_SECURE=false\n", "1");
+    assert!(!said.contains("COOKIE_SECURE"), "{said}");
+    let said = refused("API_RATE_BURST=a\nAPI_RATE_BURST=b\n", "outside");
+    assert!(said.contains("API_RATE_BURST=\"outside\""), "{said}");
+}
+
+/// The same for a variable: it is set, only not to anything that can be used.
+#[cfg(unix)]
+#[test]
+fn a_variable_that_is_not_unicode_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"hidden\xe9");
+    let dir = tempfile::tempdir().unwrap();
+    let run = |name: &str, args: &[&str]| {
+        let mut c = program(dir.path(), "nowhere");
+        let out = c.env(name, bad).args(args).output().unwrap();
+        assert_eq!(code(&out), 1, "{name}");
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert!(said.contains(name), "{name}: {said}");
+        assert!(said.contains("is not valid Unicode"), "{said}");
+        assert!(!said.contains("hidden"), "{said}");
+    };
+    for name in [
+        "REQUIRE_ADMIN_2FA",
+        "DATA_DIR",
+        "DATABASE_URL",
+        "APP_MASTER_KEY",
+        "APP_JWT_KEY",
+        "ADMIN_USERNAME",
+        "ADMIN_PASSWORD",
+        "GITHUB_OAUTH_CLIENT_SECRET",
+        "WEB_DIST",
+        "RUST_LOG",
+    ] {
+        run(name, &[]);
+    }
+    run("DATA_DIR", &["recover-admin"]);
+    run("HTTP_ADDR", &["healthcheck"]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 /// Few open files are allowed by default, but more if the program asks.
@@ -523,7 +702,7 @@ fn what_is_the_servers_own_is_not_served_through_links() {
     };
     assert!(big.join("site.db").is_file());
 
-    let (_, cookies) = server.sign_in(PASSWORD);
+    let (_, cookies) = server.sign_in(&PASSWORD);
     let body = json!({"name": "big", "type": "local", "root_path": big});
     assert_eq!(server.post("/api/storages", &cookies, body).0, 201);
     let list = |path: &str| server.get(&format!("/api/files?storage_id=1&path={path}"), &cookies);
@@ -560,13 +739,59 @@ fn what_the_server_makes_is_its_own() {
     }
 }
 
+/// What takes the log may end before the server does (`2>&1 | tee`): then the
+/// lines are lost, and nothing else.
+#[cfg(unix)]
+#[test]
+fn it_goes_on_when_nobody_reads_the_log() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let piped = || {
+        let mut c = Command::new("sh");
+        c.args(["-c", "exec \"$0\" >&2", PROGRAM])
+            .env("SCAN_MAX_ITEMS", "1")
+            .stderr(writer.try_clone().unwrap());
+        c
+    };
+    let mut server = start_by(piped, String::new());
+    let (_, cookies) = server.sign_in(&PASSWORD);
+    let lib = server.dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    for f in ["1.txt", "2.txt"] {
+        std::fs::write(lib.join(f), b"x").unwrap();
+    }
+    drop(reader);
+
+    // A scan that fails says so in the log.
+    let body = json!({"name": "lib", "type": "local", "root_path": lib});
+    assert_eq!(server.post("/api/storages", &cookies, body).0, 201);
+    let scan = || server.post("/api/storages/1/scan", &cookies, json!({})).0;
+    assert_eq!(scan(), 202);
+    let start = Instant::now();
+    loop {
+        let (_, said) = server.get("/api/storages/1/status", &cookies);
+        if said.contains("\"error\"") && !said.contains("\"scanning\"") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{said}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(scan(), 202, "another one");
+
+    // So does stopping.
+    let stop = Command::new("kill")
+        .arg(server.child.id().to_string())
+        .status();
+    assert!(stop.unwrap().success());
+    assert_eq!(server.child.wait().unwrap().code(), Some(0));
+}
+
 /// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
 /// `filetag.db` can be copied by itself.
 #[cfg(unix)]
 #[test]
 fn stopping_is_quick_and_leaves_one_complete_file() {
     let mut server = start(String::new());
-    let (status, cookies) = server.sign_in(PASSWORD);
+    let (status, cookies) = server.sign_in(&PASSWORD);
     assert_eq!(status, 200);
     for i in 0..5 {
         let body = json!({"name": format!("g{i}")});
@@ -574,7 +799,7 @@ fn stopping_is_quick_and_leaves_one_complete_file() {
     }
     // Moving to a server that never says anything.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    let body = json!({"password": PASSWORD, "database": {"kind": "postgres",
+    let body = json!({"password": *PASSWORD, "database": {"kind": "postgres",
         "host": "127.0.0.1", "port": silent.local_addr().unwrap().port(),
         "tls": "off", "database": "x", "user": "x", "password": "x"}});
     assert_eq!(server.post("/api/database/move", &cookies, body).0, 202);

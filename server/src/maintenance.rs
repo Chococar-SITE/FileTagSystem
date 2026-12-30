@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::{Instant, SystemTime};
+use tokio::task::spawn_blocking;
 
 const TICK: Duration = Duration::from_secs(5 * 60);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -26,48 +27,66 @@ pub async fn run(db: Db, jobs: Jobs, shares: Arc<Shares>, cfg: Arc<Config>) {
     loop {
         tick.tick().await;
         let (db2, jobs2, shares2) = (db.clone(), jobs.clone(), shares.clone());
-        let start = move || start_due_scans(&db2, &jobs2, &shares2, clock::now());
-        match tokio::task::spawn_blocking(start).await {
-            Ok(Ok(n)) if n > 0 => tracing::info!("scheduled rescans started: {n}"),
-            Ok(Err(e)) => tracing::warn!("scheduled rescans: {e}"),
-            Err(e) => tracing::warn!("scheduled rescans task: {e}"),
-            _ => {}
-        }
+        apart("scheduled rescans", move || {
+            let n = start_due_scans(&db2, &jobs2, &shares2, clock::now())?;
+            if n > 0 {
+                tracing::info!("scheduled rescans started: {n}");
+            }
+            Ok(())
+        })
+        .await;
         if last_evict.is_none_or(|t| t.elapsed() >= HOUR) {
             last_evict = Some(Instant::now());
             let dir = cfg.data_dir.join("thumbnails");
             let cap = cfg.thumb_cache_mb.saturating_mul(1 << 20);
-            match tokio::task::spawn_blocking(move || evict_thumbnails(&dir, cap)).await {
-                Ok(n) if n > 0 => tracing::info!("thumbnail cache: evicted {n} files"),
-                _ => {}
-            }
+            apart("thumbnail cache", move || {
+                let n = evict_thumbnails(&dir, cap);
+                if n > 0 {
+                    tracing::info!("thumbnail cache: evicted {n} files");
+                }
+                Ok(())
+            })
+            .await;
         }
         if last_purge.is_none_or(|t| t.elapsed() >= 24 * HOUR) {
             last_purge = Some(Instant::now());
             let (db2, days) = (db.clone(), cfg.audit_retention_days);
-            match tokio::task::spawn_blocking(move || purge(&db2, days, clock::now())).await {
-                Ok(Ok((t, a))) => {
-                    tracing::info!("purge: {t} expired refresh tokens, {a} old audit entries")
-                }
-                Ok(Err(e)) => tracing::warn!("purge: {e}"),
-                Err(e) => tracing::warn!("purge task: {e}"),
-            }
+            apart("purge", move || {
+                let (t, a) = purge(&db2, days, clock::now())?;
+                tracing::info!("purge: {t} expired refresh tokens, {a} old audit entries");
+                Ok(())
+            })
+            .await;
         }
         if cfg.backup_keep > 0 && last_backup.is_none_or(|t| t.elapsed() >= HOUR) {
             last_backup = Some(Instant::now());
             let (db2, dir, keep) = (db.clone(), cfg.data_dir.join("backups"), cfg.backup_keep);
-            let run = move || {
-                backup_due(&dir)
-                    .then(|| backup(&db2, &dir, keep, clock::now()))
-                    .transpose()
-            };
-            match tokio::task::spawn_blocking(run).await {
-                Ok(Ok(Some(p))) => tracing::info!("backup: wrote {}", p.display()),
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => tracing::warn!("backup: {e}"),
-                Err(e) => tracing::warn!("backup task: {e}"),
-            }
+            apart("backup", move || {
+                if backup_due(&dir) {
+                    let p = backup(&db2, &dir, keep, clock::now())?;
+                    tracing::info!("backup: wrote {}", p.display());
+                }
+                Ok(())
+            })
+            .await;
         }
+    }
+}
+
+/// Does one piece of the upkeep on another thread, and writes there what the
+/// log is to say of it: a panic in either is the end of this piece, and not of
+/// all upkeep until the next restart.
+async fn apart(
+    what: &'static str,
+    piece: impl FnOnce() -> crate::error::Result<()> + Send + 'static,
+) {
+    let piece = move || {
+        if let Err(e) = piece() {
+            tracing::warn!("{what}: {e}");
+        }
+    };
+    if let Err(e) = spawn_blocking(piece).await {
+        let _ = spawn_blocking(move || tracing::warn!("{what}: {e}")).await;
     }
 }
 
@@ -94,9 +113,9 @@ pub fn backup_due(dir: &Path) -> bool {
 }
 
 /// Writes a consistent snapshot of the live database to
-/// `dir/filetag-<stamp>.db` with `VACUUM INTO` (a reader connection, so
-/// writers are not blocked), owner-only on Unix, then keeps it and the newest
-/// of the others, `keep` in all.
+/// `dir/filetag-<stamp>.db` with `VACUUM INTO` (from a reading
+/// connection of its own, so nobody waits for it), owner-only on Unix, then
+/// keeps it and the newest of the others, `keep` in all.
 pub fn backup(
     db: &Db,
     dir: &Path,
@@ -122,7 +141,7 @@ pub fn backup(
         }
     }
     let path = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
-    db.read_sync(|c| crate::db::snapshot(c, &path))?;
+    db.read_apart(|c| crate::db::snapshot(c, &path))?;
     let mut snaps = files()?;
     snaps.retain(|p| is_snapshot(p, ".db") && *p != path);
     snaps.sort(); // stamps sort chronologically
@@ -370,6 +389,36 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(left, [newer]);
+    }
+
+    /// Writing one may take minutes. The connections that read are counted: one
+    /// is left for other requests when searches have the rest.
+    #[test]
+    fn a_backup_takes_no_connection_from_the_requests() {
+        use std::sync::{mpsc, Barrier};
+        let (d, db) = test_db();
+        let all = Barrier::new(crate::db::READERS + 1);
+        let (done, waiting) = mpsc::channel();
+        std::thread::scope(|s| {
+            let readers = [(); crate::db::READERS].map(|_| {
+                let (free, held) = mpsc::channel::<()>();
+                let (db, all) = (&db, &all);
+                s.spawn(move || {
+                    db.read_sync(|_| {
+                        all.wait();
+                        let _ = held.recv();
+                        Ok(())
+                    })
+                });
+                free
+            });
+            all.wait();
+            let dir = d.path().join("backups");
+            s.spawn(|| done.send(backup(&db, &{ dir }, 1, clock::now()).is_ok()));
+            let written = waiting.recv_timeout(Duration::from_secs(10));
+            drop(readers);
+            assert_eq!(written, Ok(true));
+        });
     }
 
     /// A full disk, say. What is left of the attempt would keep it full.

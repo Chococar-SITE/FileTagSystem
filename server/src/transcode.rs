@@ -263,6 +263,12 @@ async fn run(
 ) -> Result<(Child, ChildStdout, JoinHandle<String>)> {
     let started = spawn_blocking(move || {
         let child = c.spawn();
+        if let Err(e) = &child {
+            // Such as our own, replaced by an update: until the server is
+            // started again there are no thumbnails of PDFs and WebPs.
+            let program = c.as_std().get_program().to_string_lossy();
+            tracing::warn!("cannot start {program}: {e}");
+        }
         drop((c, place));
         child
     });

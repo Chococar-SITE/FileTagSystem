@@ -711,11 +711,14 @@ impl Jobs {
                 },
             );
         }
-        let jobs = self.clone();
+        let mut ending = Ending {
+            jobs: self.clone(),
+            storage_id,
+            cancel: cancel.clone(),
+            result: Err(Error::internal("scan panicked")),
+        };
         tokio::task::spawn_blocking(move || {
-            // A panic must not leave the storage "scanning" (and so locked
-            // against further scans) until the next restart.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ending.result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_scan(
                     &db,
                     storage_id,
@@ -724,8 +727,8 @@ impl Jobs {
                     &settings,
                     &cancel,
                     &progress,
-                    jobs.require_2fa,
-                    jobs.max_items,
+                    ending.jobs.require_2fa,
+                    ending.jobs.max_items,
                 )
             }))
             .unwrap_or_else(|_| Err(Error::internal("scan panicked")));
@@ -735,7 +738,11 @@ impl Jobs {
                     tracing::warn!("PostgreSQL cannot look at its data: {e}");
                 }
             }
-            jobs.finish(storage_id, result, &cancel);
+            let failed = ending.result.as_ref().err().map(Error::to_string);
+            drop(ending);
+            if let Some(e) = failed.filter(|_| !cancel.load(Ordering::Relaxed)) {
+                tracing::warn!("scan of storage {storage_id} failed: {e}");
+            }
         });
         Ok(())
     }
@@ -762,7 +769,6 @@ impl Jobs {
                         j.status.phase = "done".into();
                     }
                     Err(e) => {
-                        tracing::warn!("scan of storage {id} failed: {e}");
                         j.status.state = "error".into();
                         j.status.phase = "error".into();
                         j.status.error = Some(match e {
@@ -850,6 +856,24 @@ impl Jobs {
         for j in self.jobs().values() {
             j.cancel.store(true, Ordering::Relaxed);
         }
+    }
+}
+
+/// Tells [`Jobs`] how a scan ended when it is dropped, so whatever becomes of
+/// its thread: a storage that stays "scanning" takes no other scan until the
+/// next restart.
+struct Ending {
+    jobs: Jobs,
+    storage_id: i64,
+    cancel: Arc<AtomicBool>,
+    result: Result<Scanned>,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        // No log here: another panic while one is under way ends the program.
+        let result = std::mem::replace(&mut self.result, Err(Error::NotFound));
+        self.jobs.finish(self.storage_id, result, &self.cancel);
     }
 }
 

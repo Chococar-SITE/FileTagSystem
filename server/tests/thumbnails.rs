@@ -203,6 +203,44 @@ async fn covers() {
     assert!(is_red(w.look("New/").await.2));
 }
 
+/// Only browsers show AVIF pictures. One is no cover, and a folder that has
+/// got one all the same (before that was refused) shows what it would without.
+#[tokio::test]
+async fn no_cover_without_a_thumbnail() {
+    let mut w = world(|_| {}).await;
+    w.put("New/a.pdf", red());
+    w.put("New/b.png", png(40, 30));
+    w.put("New/c.avif", "only browsers show these");
+    let url = format!("/api/storages/{}/cover", w.sid);
+    let cover = |image: &str| json!({"folder": "New", "image": image});
+    let r = w.admin.put(&url, cover("New/a.pdf")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let id: i64 = w
+        .env
+        .db
+        .read_sync(|c| {
+            let sql = "SELECT id FROM files WHERE path='New/'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let by_id = format!("/api/files/{id}/thumbnail");
+    let avif = json!({"thumbnail_path": "New/c.avif"});
+    for (url, body) in [(&url, cover("New/c.avif")), (&by_id, avif)] {
+        let r = w.admin.put(url, body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url}");
+        assert!(is_red(w.look("New/").await.2), "the cover there was");
+    }
+    w.env
+        .db
+        .write_sync(|c| {
+            let sql = "UPDATE files SET path='New/c.avif' WHERE path='New/a.pdf'";
+            assert_eq!(c.execute(sql, [])?, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(w.look("New/").await.0, 40, "the first picture");
+}
+
 fn ffmpeg(args: &str, out: &Path) {
     let ok = Command::new("ffmpeg")
         .args(["-v", "error", "-y"])
@@ -359,6 +397,51 @@ async fn a_picture_that_is_not_drawn_in_time() {
     assert_eq!(slots.available_permits(), all);
 }
 
+/// A PNG of one pixel whose palette has four bytes, not a multiple of three:
+/// its decoder panics.
+#[rustfmt::skip]
+const ODD_PALETTE: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x03, 0x00, 0x00, 0x00, 0x28, 0xcb, 0x34,
+    0xbb, 0x00, 0x00, 0x00, 0x04, 0x50, 0x4c, 0x54, 0x45, 0x01, 0x02, 0x03, 0x04, 0x23, 0xdb, 0x8a,
+    0xab, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+];
+
+/// An animated WebP picture with a frame of one pixel, in which there are
+/// 64 × 64: that decoder panics, too.
+#[rustfmt::skip]
+const LARGER_FRAME: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x78, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+    0x0a, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x4e,
+    0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x4e, 0x4d, 0x46,
+    0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x64, 0x00, 0x00, 0x02, 0x41, 0x4c, 0x50, 0x48, 0x02, 0x00, 0x00, 0x00, 0x00, 0xff, 0x56, 0x50,
+    0x38, 0x20, 0x2a, 0x00, 0x00, 0x00, 0x90, 0x03, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x40, 0x00,
+    0x3f, 0xfd, 0xfe, 0xff, 0x7f, 0xbf, 0xbb, 0xb8, 0xb2, 0x22, 0x08, 0x03, 0xf0, 0x3f, 0x89, 0x69,
+    0x00, 0x00, 0x10, 0x37, 0x53, 0x50, 0x05, 0x78, 0x85, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// A decoder that panics says that the file cannot be drawn, like any other
+/// error, wherever it runs: that is remembered, and all the places are free.
+#[tokio::test]
+async fn a_decoder_that_panics() {
+    let mut w = world(|_| {}).await;
+    let free = w.env.state.thumb_slots.available_permits();
+    for (i, (name, data)) in [("a.png", ODD_PALETTE), ("b.webp", LARGER_FRAME)]
+        .into_iter()
+        .enumerate()
+    {
+        w.put(name, data);
+        for _ in 0..2 {
+            assert_eq!(w.status(name).await, StatusCode::NOT_FOUND, "{name}");
+            assert_eq!(w.cached(), vec![0; i + 1], "{name}");
+        }
+    }
+    assert_eq!(w.env.state.thumb_slots.available_permits(), free);
+}
+
 /// The other copy has read a file from anywhere. What it writes is kept and
 /// shown only if it begins as a thumbnail does: a JPEG or PNG picture, of no
 /// more pixels than were asked for.
@@ -386,6 +469,42 @@ async fn what_the_other_copy_writes_is_looked_at() {
     let mut kept = w.cached();
     kept.sort();
     assert_eq!(kept, [0, 0, 0, 0, 0, small.len() as u64]);
+}
+
+/// Two people ask for the same thumbnail at the same time. One of the programs
+/// fails, after the other has made it: that one is kept, and shown to both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_does_not_replace_a_thumbnail() {
+    // The first to run waits to be told, and fails.
+    let script = "if mkdir \"$0.first\" 2> /dev/null; then \
+                  while ! [ -e \"$0.go\" ]; do sleep 0.05; done; exit 1; fi; \
+                  cat > /dev/null; cat \"$0.out\"";
+    let two = |s: &mut AppState| s.thumb_slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let set = |c: &mut Config| c.itself = Some(named(c, "itself", script));
+    let mut w = world_with(set, two).await;
+    let beside = |end: &str| w.env.state.cfg.data_dir.join(format!("itself.{end}"));
+    let (first, go) = (beside("first"), beside("go"));
+    std::fs::write(beside("out"), png(40, 30)).unwrap();
+    w.put("a.webp", lossless());
+    let url = w.url("a.webp");
+    let mut other = admin(&w.env).await;
+    let fails = async {
+        let failed = other.get(&url).await.status;
+        assert_eq!(failed, StatusCode::OK, "the thumbnail that there is");
+    };
+    let works = async {
+        while !first.exists() {
+            tokio::time::sleep(MOMENT / 100).await;
+        }
+        assert_eq!(w.status("a.webp").await, StatusCode::OK);
+        std::fs::write(&go, "").unwrap();
+    };
+    let both = async { tokio::join!(fails, works) };
+    let ended = tokio::time::timeout(30 * MOMENT, both).await;
+    ended.expect("both are answered");
+    assert_eq!(w.status("a.webp").await, StatusCode::OK);
+    assert_eq!(w.cached().len(), 1);
 }
 
 /// A copy of the program that is refused memory ends with a signal, and on

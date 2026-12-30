@@ -67,30 +67,28 @@ pub async fn list(
             Ok((at, found, rights, rules))
         })
         .await?;
-    let listing = state
-        .db
-        .read(move |c| {
-            let mut entries = catalog::describe(c, sid, found)?;
-            // Folders merely on the way to something readable show their name only.
-            let readable = entries.iter().zip(&rights).filter(|(_, may)| may.read);
-            let paths: Vec<&str> = readable.map(|(e, _)| e.path.as_str()).collect();
-            let mut chips = tags::effective_chips_batch(c, sid, &paths)?.into_iter();
-            for (e, may) in entries.iter_mut().zip(rights) {
-                // Tagging takes `read` too (see `Resolver::check_named`).
-                e.can_tag = may.read && may.write_meta;
-                if may.read {
-                    e.tags = chips.next().unwrap_or_default();
-                } else {
-                    (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
-                }
+    let listing = super::tags::listing(&state, &p, move |c| {
+        let mut entries = catalog::describe(c, sid, found)?;
+        // Folders merely on the way to something readable show their name only.
+        let readable = entries.iter().zip(&rights).filter(|(_, may)| may.read);
+        let paths: Vec<&str> = readable.map(|(e, _)| e.path.as_str()).collect();
+        let mut chips = tags::effective_chips_batch(c, sid, &paths)?.into_iter();
+        for (e, may) in entries.iter_mut().zip(rights) {
+            // Tagging takes `read` too (see `Resolver::check_named`).
+            e.can_tag = may.read && may.write_meta;
+            if may.read {
+                e.tags = chips.next().unwrap_or_default();
+            } else {
+                (e.id, e.thumbnail_path, e.modified_at_fs) = (None, None, None);
             }
-            Ok(FileListing {
-                can: rules.effective_item(&at),
-                path: at.path,
-                entries,
-            })
+        }
+        Ok(FileListing {
+            can: rules.effective_item(&at),
+            path: at.path,
+            entries,
         })
-        .await?;
+    })
+    .await?;
     Ok(axum::Json(listing))
 }
 

@@ -1,5 +1,6 @@
 use super::error::{ApiError, ApiResult};
 use super::extract::{Json, Principal, Whole};
+use super::tags::{listing, searching};
 use super::AppState;
 use crate::audit;
 use crate::catalog;
@@ -302,10 +303,8 @@ pub async fn remove(
 ) -> ApiResult<Response> {
     p.require(&state, id, "", Action::Admin).await?;
     if matches!(q.dry_run.as_deref(), Some("1" | "true")) {
-        let impact: StorageImpact = state
-            .db
-            .read(move |c| catalog::storage_impact(c, id))
-            .await?;
+        let impact: StorageImpact =
+            searching(&state, &p, move |c| catalog::storage_impact(c, id)).await?;
         return Ok(axum::Json(impact).into_response());
     }
     p.require_fresh(&state).await?;
@@ -413,17 +412,17 @@ pub async fn missing(
 ) -> ApiResult<axum::Json<MissingList>> {
     let rules = require_visible(&state, &p, id).await?;
     let count_only = matches!(q.count.as_deref(), Some("1" | "true"));
-    Ok(axum::Json(
-        state
-            .db
-            .read(move |c| {
-                let visible = |path: &str| rules.check(path, Action::Read);
-                let mut list = relink::missing_items(c, id, &visible, count_only)?;
-                list.can_manage = rules.check("", Action::Manage);
-                Ok(list)
-            })
-            .await?,
-    ))
+    let missing = move |c: &Connection| {
+        let visible = |path: &str| rules.check(path, Action::Read);
+        let mut list = relink::missing_items(c, id, &visible, count_only)?;
+        list.can_manage = rules.check("", Action::Manage);
+        Ok(list)
+    };
+    // To see where they went, it goes through the whole storage.
+    Ok(axum::Json(match count_only {
+        true => listing(&state, &p, missing).await?,
+        false => searching(&state, &p, missing).await?,
+    }))
 }
 
 /// May the caller forget the missing row at `path`? Only one that the list of
@@ -477,7 +476,7 @@ pub async fn forget_missing(
         relink::forgettable(c, id, &req.ids, req.all_unused, below, &manage, &may)
     };
     let count = if dry_run {
-        state.db.read(move |c| Ok(targets(c)?.len())).await?
+        searching(&state, &p, move |c| Ok(targets(c)?.len())).await?
     } else {
         state
             .db

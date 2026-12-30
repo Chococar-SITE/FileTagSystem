@@ -148,13 +148,14 @@ impl Auth {
             audit::log(c, Some(uid), what, on, Some(uid), Some(detail))?;
             Ok((uid, session_epoch(c, uid)?, get_user(c, uid)?.username))
         });
-        let (uid, epoch, username) = self.if_valid(ip, stored).await?;
+        let stored = stored.await;
+        self.count_invalid(&limit_key(ip), &stored).await?;
+        let (uid, epoch, username) = stored?;
         self.unlock(uid, &username);
         self.signed_in(uid, epoch, Proof::Passkey(id)).await
     }
 
-    /// Runs what needs a valid code. One that is not counts for the address
-    /// alone: under a key that all share, anybody could lock codes for all.
+    /// Looks up a code with `run`. Asked before and after, as in `throttled`.
     async fn if_valid<T>(
         &self,
         ip: &str,
@@ -165,10 +166,20 @@ impl Auth {
             return Err(Error::Locked);
         }
         let done = run.await;
-        if matches!(&done, Err(Error::Invalid(m)) if m == NOT_VALID) {
-            self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
-                .await?;
+        self.count_invalid(ip, &done).await?;
+        if done.is_ok() && !self.ip_limiter.allowed(ip) {
+            return Err(Error::Locked);
         }
         done
+    }
+
+    /// A code that is not valid counts for the address alone: under a key that
+    /// all share, anybody could lock codes for all.
+    async fn count_invalid<T>(&self, ip: &str, done: &Result<T>) -> Result<()> {
+        if matches!(done, Err(Error::Invalid(m)) if m == NOT_VALID) {
+            self.count_failure(&self.ip_limiter, ip, "", None, json!({ "ip": ip }))
+                .await?;
+        }
+        Ok(())
     }
 }

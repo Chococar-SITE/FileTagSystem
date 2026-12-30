@@ -239,6 +239,33 @@ impl ReadPool {
     }
 }
 
+/// Where the database is.
+enum Place {
+    File(PathBuf),
+    Postgres(Arc<Target>),
+}
+
+impl Place {
+    /// One more connection that only reads.
+    fn reader(&self) -> Result<Connection> {
+        let path = match self {
+            Place::File(path) => path,
+            Place::Postgres(target) => {
+                let session = pg::Session::new(target.clone(), pg::Role::Reader);
+                return Ok(Connection(Backend::Pg(session)));
+            }
+        };
+        let mut r = rusqlite::Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        configure(&mut r, false)?;
+        Ok(Connection(Backend::Lite(r)))
+    }
+}
+
 /// Handle to the database: cheap to clone.
 #[derive(Clone)]
 pub struct Db {
@@ -249,25 +276,27 @@ pub struct Db {
     /// Everything is being moved to another database, or has been: what was
     /// written here now would be lost.
     closed: Arc<AtomicBool>,
-    postgres: bool,
+    place: Arc<Place>,
 }
 
 impl Db {
     /// Opens (creating if needed) and migrates the SQLite database at `path`.
     pub fn open(path: &Path) -> Result<Db> {
-        let writer = open_file(path)?;
-        let readers = (0..READERS).map(|_| {
-            let mut r = rusqlite::Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_URI,
-            )?;
-            configure(&mut r, false)?;
-            Ok(Connection(Backend::Lite(r)))
-        });
-        let readers = readers.collect::<Result<_>>()?;
-        Ok(Db::new(writer, readers))
+        Db::new(open_file(path)?, Place::File(path.into()))
+    }
+
+    /// Opens the SQLite database at `path` beside a server that may be using
+    /// it: one of another version stays as it is and is refused.
+    pub fn open_beside(path: &Path) -> Result<Db> {
+        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+        let mut c = rusqlite::Connection::open_with_flags(path, flags)?;
+        configure(&mut c, false)?;
+        let mut c = Connection(Backend::Lite(c));
+        must_be_current(&c)?;
+        if let Backend::Lite(c) = &mut c.0 {
+            configure(c, true)?;
+        }
+        Db::new(c, Place::File(path.into()))
     }
 
     /// Connects to a PostgreSQL database: as the server, which migrates it and
@@ -284,36 +313,34 @@ impl Db {
         if sole {
             migrate(&mut writer)?;
         } else {
-            let (is, wanted) = (schema_version(&writer)?, latest_version());
-            if is != wanted {
-                return Err(Error::internal(format!(
-                    "the database has schema v{is}, not v{wanted}; start the server of this version with it first"
-                )));
-            }
+            must_be_current(&writer)?;
         }
-        let readers = (0..READERS)
-            .map(|_| pg::Session::new(target.clone(), pg::Role::Reader))
-            .map(|s| Connection(Backend::Pg(s)))
-            .collect();
-        Ok(Db::new(writer, readers))
+        Db::new(writer, Place::Postgres(target))
     }
 
-    fn new(writer: Connection, readers: Vec<Connection>) -> Db {
-        let postgres = writer.is_postgres();
-        Db {
+    fn new(writer: Connection, place: Place) -> Result<Db> {
+        let readers = (0..READERS).map(|_| place.reader());
+        let readers: Vec<_> = readers.collect::<Result<_>>()?;
+        Ok(Db {
             read: Arc::new(ReadPool {
                 conns: Mutex::new(readers),
                 available: Condvar::new(),
             }),
             write: Arc::new(Mutex::new(writer)),
             closed: Arc::default(),
-            postgres,
-        }
+            place: Arc::new(place),
+        })
     }
 
     /// Runs `f` on a read-only connection (blocking).
     pub fn read_sync<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.read.with(f)
+    }
+
+    /// [`Db::read_sync`] for what takes minutes, like a backup: on a connection
+    /// of its own, so those that requests wait for are all there.
+    pub fn read_apart<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        f(&self.place.reader()?)
     }
 
     /// Runs `f` on the single write connection (blocking).
@@ -355,7 +382,7 @@ impl Db {
     }
 
     pub fn is_postgres(&self) -> bool {
-        self.postgres
+        matches!(*self.place, Place::Postgres(_))
     }
 
     /// Runs `f` on a read connection off the async runtime.
@@ -437,7 +464,7 @@ impl Db {
     /// itself, but only within minutes; until then it plans for the few files
     /// there were before, and a search takes seconds instead of milliseconds.
     pub fn count_files(&self) -> Result<()> {
-        match self.postgres {
+        match self.is_postgres() {
             true => self.write_sync(|c| Ok(c.execute_batch("ANALYZE files")?)),
             false => Ok(()),
         }
@@ -479,6 +506,17 @@ pub fn must_be_known(version: i64) -> Result<()> {
     if version > latest {
         return Err(Error::conflict(format!(
             "the database (schema v{version}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup"
+        )));
+    }
+    Ok(())
+}
+
+/// For those that do not migrate a database.
+fn must_be_current(c: &Connection) -> Result<()> {
+    let (is, wanted) = (schema_version(c)?, latest_version());
+    if is != wanted {
+        return Err(Error::internal(format!(
+            "the database has schema v{is}, not v{wanted}; start the server of this version with it first"
         )));
     }
     Ok(())

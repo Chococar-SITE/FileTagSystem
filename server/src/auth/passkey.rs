@@ -341,9 +341,11 @@ impl Auth {
             }
         };
         match &done {
-            Ok(_) => self.not_failed(which, ip),
+            // Even if it is locked by now, unlike a password: as in `throttled`.
+            Ok(_) => self.limiter.reset(&super::pair(which, ip)),
             Err(Error::InvalidCredentials) => {
-                self.failed(which, ip, json!({ "passkey": true })).await?
+                self.failed(which, ip, "", json!({ "passkey": true }))
+                    .await?
             }
             Err(_) => {}
         }

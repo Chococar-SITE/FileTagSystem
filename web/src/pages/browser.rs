@@ -43,14 +43,14 @@ fn local_date(rfc3339: &str) -> Option<String> {
     (!d.get_time().is_nan()).then_some(day)
 }
 
-/// What may have a thumbnail, and be a cover: pictures, PDFs and videos, as
-/// `kind_for` in the server's `preview.rs` knows them.
+/// What may have a thumbnail, and be a cover: pictures (not AVIF), PDFs and
+/// videos, as `thumb_rank` in the server's `preview.rs` knows them.
 #[rustfmt::skip]
 fn has_picture(path: &str) -> bool {
     let name = file_name(path).to_ascii_lowercase();
     matches!(
         name.rsplit_once('.').map_or("", |(_, ext)| ext),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "avif" | "pdf"
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "pdf"
             | "mp4" | "webm" | "mov" | "m4v" | "mkv" | "ogv" | "ogm" | "avi" | "divx" | "flv"
             | "f4v" | "wmv" | "asf" | "mpg" | "mpeg" | "m2v" | "vob" | "m2ts" | "mts" | "3gp"
             | "3g2" | "rm" | "rmvb"
@@ -915,4 +915,19 @@ fn CoverActions(sid: i64, entry: FileEntry, version: RwSignal<u32>) -> impl Into
         .into_any();
     }
     ().into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_can_be_a_cover() {
+        for path in ["a/b.JPG", "b.webp", "c.pdf", "d.mkv"] {
+            assert!(has_picture(path), "{path}");
+        }
+        for path in ["a/b.avif", "B.AVIF", "jpg", "c.txt", "d.png/e"] {
+            assert!(!has_picture(path), "{path}");
+        }
+    }
 }
