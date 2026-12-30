@@ -728,6 +728,52 @@ fn what_the_server_makes_is_its_own() {
     }
 }
 
+/// What takes the log may end before the server does (`2>&1 | tee`): then the
+/// lines are lost, and nothing else.
+#[cfg(unix)]
+#[test]
+fn it_goes_on_when_nobody_reads_the_log() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let piped = || {
+        let mut c = Command::new("sh");
+        c.args(["-c", "exec \"$0\" >&2", PROGRAM])
+            .env("SCAN_MAX_ITEMS", "1")
+            .stderr(writer.try_clone().unwrap());
+        c
+    };
+    let mut server = start_by(piped, String::new());
+    let (_, cookies) = server.sign_in(PASSWORD);
+    let lib = server.dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    for f in ["1.txt", "2.txt"] {
+        std::fs::write(lib.join(f), b"x").unwrap();
+    }
+    drop(reader);
+
+    // A scan that fails says so in the log.
+    let body = json!({"name": "lib", "type": "local", "root_path": lib});
+    assert_eq!(server.post("/api/storages", &cookies, body).0, 201);
+    let scan = || server.post("/api/storages/1/scan", &cookies, json!({})).0;
+    assert_eq!(scan(), 202);
+    let start = Instant::now();
+    loop {
+        let (_, said) = server.get("/api/storages/1/status", &cookies);
+        if said.contains("\"error\"") && !said.contains("\"scanning\"") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{said}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(scan(), 202, "another one");
+
+    // So does stopping.
+    let stop = Command::new("kill")
+        .arg(server.child.id().to_string())
+        .status();
+    assert!(stop.unwrap().success());
+    assert_eq!(server.child.wait().unwrap().code(), Some(0));
+}
+
 /// `docker stop` waits 10 seconds, whatever the server is doing; and afterwards
 /// `filetag.db` can be copied by itself.
 #[cfg(unix)]

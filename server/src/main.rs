@@ -316,6 +316,9 @@ fn serve() {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        // A line that cannot be written is lost. To say so on stderr would be a
+        // panic if that goes to the same place, and what logs would end.
+        .log_internal_errors(false)
         // Colour only on a terminal: container / journald logs stay plain text.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
@@ -415,9 +418,9 @@ async fn run() -> Result<()> {
         None => {
             let code = site.ask();
             // Like a password: on the terminal only.
-            eprintln!(
+            on_terminal(format_args!(
                 "\n  This server is new. Open its web page to set it up.\n  這台伺服器尚未設定，請用瀏覽器開啟它的網頁完成設定。\n\n  Setup code / 設定碼:  {code}\n"
-            );
+            ));
         }
     }
     if !cfg.web_dist.join("index.html").is_file() {
@@ -479,6 +482,13 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+/// For whoever started the server, not for the log. If nobody can be told, that
+/// is no reason to end, as it would be with `eprintln!`.
+fn on_terminal(what: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{what}");
+}
+
 /// Opens the database and puts the server in charge.
 fn start(site: &Arc<Site>, place: Place, cfg: &Config, keys: &KeyRing) -> Result<()> {
     let db = match &place {
@@ -498,7 +508,7 @@ fn start(site: &Arc<Site>, place: Place, cfg: &Config, keys: &KeyRing) -> Result
     if state.bootstrap(&admin_user, "", &admin_pass)? {
         if generated {
             // Printed once, to the operator's terminal only — never to a log file by design.
-            eprintln!("bootstrap: created admin user {admin_user:?} with password {admin_pass:?} — change it now");
+            on_terminal(format_args!("bootstrap: created admin user {admin_user:?} with password {admin_pass:?} — change it now"));
         } else {
             tracing::info!("bootstrap: created admin user {admin_user:?} from ADMIN_PASSWORD");
         }
