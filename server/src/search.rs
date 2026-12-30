@@ -112,9 +112,11 @@ fn candidates(
     }
     // "Below a folder" is an index range on (storage_id, path): a folder `A/`
     // covers exactly the paths in ["A/", "A0") since '0' is the byte after '/',
-    // and the root (`''`) covers all. A tagged file covers only itself.
+    // and the root (`''`) covers all, up to the last path there is: no text is
+    // greater than every other. A tagged file covers only itself.
     const BELOW: &str = "t.storage_id = a.storage_id AND t.path >= a.path AND t.path <
-        CASE WHEN a.path = '' THEN '\u{10ffff}'
+        CASE WHEN a.path = '' THEN
+                  (SELECT max(m.path) || '0' FROM files m WHERE m.storage_id = a.storage_id)
              WHEN a.is_dir THEN substr(a.path, 1, length(a.path) - 1) || '0'
              ELSE a.path || '\u{1}' END";
     // For SQLite, `CROSS JOIN` also means: in this order. PostgreSQL cannot

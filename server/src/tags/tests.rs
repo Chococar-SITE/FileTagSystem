@@ -831,6 +831,47 @@ fn facets_say_that_they_looked_at_some_only() {
     .unwrap();
 }
 
+/// A tag on the storage itself counts for all that is in it, whatever it is
+/// called.
+#[test]
+fn a_tag_on_the_storage_reaches_every_name() {
+    let (_d, db) = test_db();
+    db.write_sync(|c| {
+        let sid = storage(c);
+        let t = ft(c, "t", false);
+        let v = create_value(c, t, None, "v")?;
+        let paths = [
+            "",
+            "a",
+            "漫/",
+            "漫/a",
+            "\u{10ffff}",
+            "\u{10ffff}\u{10ffff}/",
+        ];
+        let below = format!("{}a", "\u{10ffff}\u{10ffff}/".repeat(4));
+        for path in paths.into_iter().chain([&*below]) {
+            let is_dir = path.is_empty() || path.ends_with('/');
+            c.execute(
+                "INSERT INTO files(storage_id, path, is_dir) VALUES (?,?,?)",
+                params![sid, path, is_dir],
+            )?;
+        }
+        let root: i64 = c.query_row("SELECT id FROM files WHERE path=''", [], |r| r.get(0))?;
+        apply(c, root, None, v.id)?;
+        let f = [SearchFilter {
+            field_type_id: t,
+            field_value_id: v.id,
+            strict: false,
+        }];
+        let (hits, _) = find(c, None, &f, true, 50, 0)?;
+        let mut found: Vec<&str> = hits.iter().map(|h| &*h.path).collect();
+        found.sort_unstable();
+        assert_eq!(found, [&paths[..], &[&*below]].concat());
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Searches and facets in small random libraries give what going through every
 /// item by the rules in §4.2 gives.
 #[test]
@@ -886,8 +927,9 @@ fn random_searches_agree_with_a_simple_model() {
                 values.push((field, id, line));
             }
 
-            // Names around the end of the range that stands for a folder.
-            let names = ["A", "A-", "A0", "A_", "a", "漫", "é%", "É A"];
+            // Names around the end of the range that stands for a folder, and of
+            // all there are: the last character is one that a name can have.
+            let names = ["A", "A-", "A0", "A_", "a", "漫", "é%", "É A", "\u{10ffff}"];
             let mut items: Vec<Item> = Vec::new();
             let storages = [storage(c), storage(c)];
             for sid in storages {
