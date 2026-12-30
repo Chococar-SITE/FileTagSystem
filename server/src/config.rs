@@ -1,6 +1,7 @@
 //! Runtime configuration from environment variables. Secrets are never read
 //! from files in the repo — only env or an out-of-tree keyfile (§7.2).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -308,7 +309,9 @@ pub fn load_env_file() -> Result<(), String> {
         let at = line(e.valid_up_to());
         bad(&format!("line {at} is not UTF-8; save it as UTF-8"))
     })?;
-    for (k, v) in parse_env_file(text) {
+    // Of a setting that is there twice, the last one counts.
+    let found: BTreeMap<_, _> = parse_env_file(text).into_iter().collect();
+    for (k, v) in found {
         if std::env::var_os(&k).is_none() {
             std::env::set_var(k, v);
         }
@@ -318,17 +321,23 @@ pub fn load_env_file() -> Result<(), String> {
 
 /// `KEY=value` lines, read as Docker Compose does: blank lines and `#`
 /// comments are skipped, also after a value; quotes around it are removed, and
-/// protect a `#` inside.
+/// protect a `#` inside. `KEY: value` is the same, as in Compose's own files.
+/// Unlike there, a `$` or `\` has no meaning, which single quotes make so for both.
 fn parse_env_file(text: &str) -> Vec<(String, String)> {
+    // Some editors begin a file with a mark that is no space.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#'))
-        .filter_map(|l| l.strip_prefix("export ").unwrap_or(l).split_once('='))
+        .map(|l| match l.split_once(char::is_whitespace) {
+            Some(("export", l)) => l,
+            _ => l,
+        })
+        .filter_map(|l| l.split_once(['=', ':']))
         .filter(|(k, _)| !k.trim().is_empty())
         .map(|(k, v)| {
-            let v = v.trim();
             let quoted = ['"', '\''].iter().find_map(|q| {
-                let v = v.strip_prefix(*q)?;
+                let v = v.trim().strip_prefix(*q)?;
                 // The first quote with nothing but a comment after it, which
                 // may have quotes of its own.
                 v.match_indices(*q).find_map(|(i, _)| {
@@ -337,10 +346,10 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
                 })
             });
             let v = quoted.unwrap_or_else(|| {
-                let comment =
-                    |(i, _): &(usize, _)| v[..*i].chars().last().is_none_or(char::is_whitespace);
+                // After a space. One that the value begins with belongs to it.
+                let comment = |(i, _): &(usize, _)| v[..*i].ends_with(char::is_whitespace);
                 let end = v.match_indices('#').find(comment);
-                v[..end.map_or(v.len(), |(i, _)| i)].trim_end()
+                v[..end.map_or(v.len(), |(i, _)| i)].trim()
             });
             (k.trim().to_string(), v.to_string())
         })
@@ -557,6 +566,33 @@ mod tests {
         for ((k, v), (wk, wv)) in got.iter().zip(want) {
             assert_eq!((k.as_str(), v.as_str()), (wk, wv));
         }
+    }
+
+    /// The same file means the same to Docker Compose, whose reading of these
+    /// lines this is.
+    #[test]
+    fn env_file_is_read_as_compose_does() {
+        let got = parse_env_file(
+            "\u{feff}FIRST=1\r\nTWICE=false\r\nTAB=\"x\"\r\nTWICE=true\r\nGONE=1\r\nGONE=\r\n\
+             export\tE1=1\nexport   E2=2\nHASH=#1\nURL=postgres://u:p%20w@h/d?sslmode=disable#x\n\
+             KEY=YWJj+/==\nYAML: \"on\"\nSINGLE='a\\b\"$c # d' # it's\nexportED=1\n",
+        );
+        let want = [
+            ("E1", "1"),
+            ("E2", "2"),
+            ("FIRST", "1"),
+            ("GONE", ""),
+            ("HASH", "#1"),
+            ("KEY", "YWJj+/=="),
+            ("SINGLE", "a\\b\"$c # d"),
+            ("TAB", "x"),
+            ("TWICE", "true"),
+            ("URL", "postgres://u:p%20w@h/d?sslmode=disable#x"),
+            ("YAML", "on"),
+            ("exportED", "1"),
+        ];
+        let got: BTreeMap<_, _> = got.iter().map(|(k, v)| (&**k, &**v)).collect();
+        assert_eq!(got, BTreeMap::from(want));
     }
 
     #[test]

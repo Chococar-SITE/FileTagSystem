@@ -560,6 +560,30 @@ fn a_settings_file_that_cannot_be_read_stops_everything() {
     }
 }
 
+/// What an editor puts before the first line does not hide it, and of a
+/// setting that is there twice the last one counts, but not over the
+/// environment.
+#[test]
+fn the_first_line_counts_and_the_last_of_two() {
+    let refused = |text: &str, env: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), text).unwrap();
+        let mut c = program(dir.path(), "nowhere");
+        let c = c.env("ADMIN_PASSWORD", PASSWORD).env("API_RATE_BURST", env);
+        let out = c.output().unwrap();
+        assert_eq!(code(&out), 1);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let said = refused("\u{feff}COOKIE_SECURE=maybe\n", "1");
+    assert!(said.contains("COOKIE_SECURE=\"maybe\""), "{said}");
+    let said = refused("COOKIE_SECURE=false\nCOOKIE_SECURE=maybe\n", "1");
+    assert!(said.contains("COOKIE_SECURE=\"maybe\""), "{said}");
+    let said = refused("COOKIE_SECURE=maybe\nCOOKIE_SECURE=false\n", "1");
+    assert!(!said.contains("COOKIE_SECURE"), "{said}");
+    let said = refused("API_RATE_BURST=a\nAPI_RATE_BURST=b\n", "outside");
+    assert!(said.contains("API_RATE_BURST=\"outside\""), "{said}");
+}
+
 /// The same for a variable: it is set, only not to anything that can be used.
 #[cfg(unix)]
 #[test]
