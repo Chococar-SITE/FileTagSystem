@@ -94,9 +94,9 @@ pub fn backup_due(dir: &Path) -> bool {
 }
 
 /// Writes a consistent snapshot of the live database to
-/// `dir/filetag-<stamp>.db` with `VACUUM INTO` (a reader connection, so
-/// writers are not blocked), owner-only on Unix, then keeps it and the newest
-/// of the others, `keep` in all.
+/// `dir/filetag-<stamp>.db` with `VACUUM INTO` (from a reading
+/// connection of its own, so nobody waits for it), owner-only on Unix, then
+/// keeps it and the newest of the others, `keep` in all.
 pub fn backup(
     db: &Db,
     dir: &Path,
@@ -122,7 +122,7 @@ pub fn backup(
         }
     }
     let path = dir.join(format!("filetag-{}.db", clock::file_stamp(now)));
-    db.read_sync(|c| crate::db::snapshot(c, &path))?;
+    db.read_apart(|c| crate::db::snapshot(c, &path))?;
     let mut snaps = files()?;
     snaps.retain(|p| is_snapshot(p, ".db") && *p != path);
     snaps.sort(); // stamps sort chronologically
@@ -370,6 +370,36 @@ mod tests {
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(left, [newer]);
+    }
+
+    /// Writing one may take minutes. The connections that read are counted: one
+    /// is left for other requests when searches have the rest.
+    #[test]
+    fn a_backup_takes_no_connection_from_the_requests() {
+        use std::sync::{mpsc, Barrier};
+        let (d, db) = test_db();
+        let all = Barrier::new(crate::db::READERS + 1);
+        let (done, waiting) = mpsc::channel();
+        std::thread::scope(|s| {
+            let readers = [(); crate::db::READERS].map(|_| {
+                let (free, held) = mpsc::channel::<()>();
+                let (db, all) = (&db, &all);
+                s.spawn(move || {
+                    db.read_sync(|_| {
+                        all.wait();
+                        let _ = held.recv();
+                        Ok(())
+                    })
+                });
+                free
+            });
+            all.wait();
+            let dir = d.path().join("backups");
+            s.spawn(|| done.send(backup(&db, &{ dir }, 1, clock::now()).is_ok()));
+            let written = waiting.recv_timeout(Duration::from_secs(10));
+            drop(readers);
+            assert_eq!(written, Ok(true));
+        });
     }
 
     /// A full disk, say. What is left of the attempt would keep it full.
