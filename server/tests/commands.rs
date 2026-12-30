@@ -519,6 +519,83 @@ fn a_time_that_is_cut_short_is_mentioned() {
     );
 }
 
+/// Settings that cannot be read are not settings that are not there: with the
+/// defaults, everything that protects the site would be off.
+#[test]
+fn a_settings_file_that_cannot_be_read_stops_everything() {
+    let big5 = b"# settings\n# \xb3\xf8\xa9w\nADMIN_PASSWORD=s3cret-in-the-file\n";
+    // What Notepad once called "Unicode", without the mark that says so.
+    let utf16 = b"A\0=\0b\0\n\0";
+    // A folder is as good as a file without the permission to read it, which
+    // root has.
+    for (text, why) in [
+        (Some(&big5[..]), "line 2"),
+        (Some(&utf16[..]), "NUL"),
+        (None, ".env"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        match text {
+            Some(text) => std::fs::write(file, text).unwrap(),
+            None => std::fs::create_dir(file).unwrap(),
+        }
+        for args in [
+            &[][..],
+            &["healthcheck"],
+            &["recover-admin"],
+            &["export-database", "x"],
+        ] {
+            // It cannot listen there: had it gone on, it would say so.
+            let out = program(dir.path(), "nowhere").args(args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), 1, "{args:?}: {said}");
+            assert!(said.contains(".env") && said.contains(why), "{said}");
+            assert!(!said.contains("s3cret"), "{said}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("s3cret"));
+        }
+        // Nothing was begun, and what needs no settings still works.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let out = program(dir.path(), "nowhere").arg("--version").output();
+        assert_eq!(code(&out.unwrap()), 0);
+    }
+}
+
+/// The same for a variable: it is set, only not to anything that can be used.
+#[cfg(unix)]
+#[test]
+fn a_variable_that_is_not_unicode_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"hidden\xe9");
+    let dir = tempfile::tempdir().unwrap();
+    let run = |name: &str, args: &[&str]| {
+        let mut c = program(dir.path(), "nowhere");
+        let out = c.env(name, bad).args(args).output().unwrap();
+        assert_eq!(code(&out), 1, "{name}");
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert!(said.contains(name), "{name}: {said}");
+        assert!(said.contains("is not valid Unicode"), "{said}");
+        assert!(!said.contains("hidden"), "{said}");
+    };
+    for name in [
+        "REQUIRE_ADMIN_2FA",
+        "DATA_DIR",
+        "DATABASE_URL",
+        "APP_MASTER_KEY",
+        "APP_JWT_KEY",
+        "ADMIN_USERNAME",
+        "ADMIN_PASSWORD",
+        "GITHUB_OAUTH_CLIENT_SECRET",
+        "WEB_DIST",
+        "RUST_LOG",
+    ] {
+        run(name, &[]);
+    }
+    run("DATA_DIR", &["recover-admin"]);
+    run("HTTP_ADDR", &["healthcheck"]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 /// Few open files are allowed by default, but more if the program asks.
 #[cfg(unix)]
 #[test]

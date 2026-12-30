@@ -46,19 +46,23 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some(pdf::COMMAND) => return pdf::draw(),
         Some(pdf::PICTURE) => return pdf::draw_picture(std::env::args().skip(2)),
+        // Nor do these need any settings.
+        Some("--help" | "-h") => return println!("{USAGE}"),
+        Some("--version") => return println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
-    filetag_server::config::load_env_file();
+    if let Err(e) = filetag_server::config::load_env_file() {
+        eprintln!("filetag-server: {e}");
+        std::process::exit(1);
+    }
     // `filetag-server healthcheck`: the container HEALTHCHECK (the image has
     // no shell or curl), so it must not start the server or touch the DB.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        std::process::exit(healthcheck(&filetag_server::config::http_addr()));
+        std::process::exit(healthcheck());
     }
     match std::env::args().nth(1).as_deref() {
         Some("recover-admin") => std::process::exit(recover_admin(std::env::args().skip(2))),
         Some("export-database") => std::process::exit(export_database(std::env::args().nth(2))),
-        Some("--help" | "-h") => println!("{USAGE}"),
-        Some("--version") => println!("filetag-server {}", env!("CARGO_PKG_VERSION")),
         // Not a server: a second one on the same database would be the worst
         // answer to a mistyped command.
         Some(other) => {
@@ -266,9 +270,16 @@ fn recover_admin(args: impl Iterator<Item = String>) -> i32 {
 
 /// GET /api/health on the configured address (a wildcard bind is probed on
 /// loopback). Exit code 0 = healthy, 1 = not.
-fn healthcheck(addr: &str) -> i32 {
+fn healthcheck() -> i32 {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+    let addr = match filetag_server::config::http_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("healthcheck: {e}");
+            return 1;
+        }
+    };
     let Some(mut sa) = addr.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
         eprintln!("healthcheck: bad HTTP_ADDR {addr:?}");
         return 1;

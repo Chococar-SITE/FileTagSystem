@@ -15,11 +15,11 @@ impl OAuth {
     pub fn configured(&self) -> bool {
         !self.client_id.is_empty() && !self.client_secret.is_empty()
     }
-    fn from_env(prefix: &str) -> Self {
+    fn from_env(e: &mut Env, prefix: &str) -> Self {
         OAuth {
-            client_id: env(&format!("{prefix}_OAUTH_CLIENT_ID")),
-            client_secret: env(&format!("{prefix}_OAUTH_CLIENT_SECRET")),
-            redirect_url: env(&format!("{prefix}_OAUTH_REDIRECT_URL")),
+            client_id: e.text(&format!("{prefix}_OAUTH_CLIENT_ID")),
+            client_secret: e.text(&format!("{prefix}_OAUTH_CLIENT_SECRET")),
+            redirect_url: e.text(&format!("{prefix}_OAUTH_REDIRECT_URL")),
         }
     }
 }
@@ -146,25 +146,30 @@ impl Config {
     /// silent default: `REQUIRE_ADMIN_2FA=enabled` must not mean "off".
     pub fn from_env() -> Result<Self, String> {
         let mut e = Env::default();
-        let data_dir = PathBuf::from(env_or("DATA_DIR", "./data"));
-        let db_path_set = !env("DB_PATH").is_empty();
+        let data_dir = PathBuf::from(e.text_or("DATA_DIR", "./data"));
+        let db_path = e.text("DB_PATH");
+        let db_path_set = !db_path.is_empty();
+        // Read elsewhere, where it is too late to refuse them.
+        for k in ["ADMIN_USERNAME", "RUST_LOG"] {
+            e.text(k);
+        }
         let cfg = Config {
-            http_addr: http_addr(),
+            http_addr: e.text_or("HTTP_ADDR", HTTP_ADDR),
             db_path: match db_path_set {
-                true => env("DB_PATH").into(),
+                true => db_path.into(),
                 false => data_dir.join("filetag.db"),
             },
             db_path_set,
-            database_url: env("DATABASE_URL").trim().into(),
-            unattended: db_path_set || !env("ADMIN_PASSWORD").is_empty(),
+            database_url: e.text("DATABASE_URL").trim().into(),
+            unattended: db_path_set || !e.text("ADMIN_PASSWORD").is_empty(),
             data_dir,
-            master_key_b64: env("APP_MASTER_KEY"),
+            master_key_b64: e.text("APP_MASTER_KEY"),
             jwt_key: e.long("APP_JWT_KEY", 32),
-            keyfile_path: PathBuf::from(env_or("APP_KEYFILE", "filetag-master.key")),
+            keyfile_path: PathBuf::from(e.text_or("APP_KEYFILE", "filetag-master.key")),
             access_ttl: e.dur("ACCESS_TTL", Duration::from_secs(15 * 60)),
             refresh_ttl: e.dur("REFRESH_TTL", Duration::from_secs(7 * 24 * 3600)),
-            github: OAuth::from_env("GITHUB"),
-            google: OAuth::from_env("GOOGLE"),
+            github: OAuth::from_env(&mut e, "GITHUB"),
+            google: OAuth::from_env(&mut e, "GOOGLE"),
             login_max_fails: e.parse("LOGIN_MAX_FAILS", 5),
             login_lockout: e.dur("LOGIN_LOCKOUT", Duration::from_secs(15 * 60)),
             text_preview_cap: e.parse("TEXT_PREVIEW_CAP", 256 * 1024),
@@ -178,7 +183,7 @@ impl Config {
                 |v| v.parse().ok().filter(|n| *n > 0),
             ),
             first_request_timeout: e.dur("FIRST_REQUEST_TIMEOUT", FIRST_REQUEST),
-            web_dist: web_dist(),
+            web_dist: web_dist(e.text("WEB_DIST")),
             audit_retention_days: e.parse("AUDIT_RETENTION_DAYS", 365),
             thumb_cache_mb: e.parse("THUMB_CACHE_MB", 512),
             cookie_secure: e.bool("COOKIE_SECURE", false),
@@ -197,7 +202,7 @@ impl Config {
             transcode_max: e.get("TRANSCODE_MAX", 2, "a number from 1 to 100", |v| {
                 v.parse().ok().filter(|n| (1..=100).contains(n))
             }),
-            ffmpeg: PathBuf::from(env_or("FFMPEG", "ffmpeg")),
+            ffmpeg: PathBuf::from(e.text_or("FFMPEG", "ffmpeg")),
             itself: None,
             notes: Vec::new(),
         };
@@ -252,22 +257,18 @@ impl Config {
     }
 }
 
-fn env(k: &str) -> String {
-    std::env::var(k).unwrap_or_default()
+/// The variable `k`, or nothing if it is not set. One that is set, but not to
+/// text, is an error, which does not repeat the value.
+fn env(k: &str) -> Result<String, String> {
+    let v = std::env::var_os(k).unwrap_or_default();
+    v.into_string()
+        .map_err(|_| format!("{k} is not valid Unicode"))
 }
 
-fn env_or(k: &str, def: &str) -> String {
-    std::env::var(k)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| def.to_string())
-}
-
-/// Where the built web UI is: `WEB_DIST`, else the first place that has one —
+/// Where the built web UI is: `set`, else the first place that has one —
 /// the source tree's `web/dist`, or `web` beside the program, as in the
 /// release archives.
-fn web_dist() -> PathBuf {
-    let set = env("WEB_DIST");
+fn web_dist(set: String) -> PathBuf {
     if !set.is_empty() {
         return set.into();
     }
@@ -285,15 +286,34 @@ fn web_dist() -> PathBuf {
 /// Loads `.env` from the working directory into the environment, as Docker
 /// Compose does for the container. Variables that are already set win. Call it
 /// first thing in `main`, before other threads exist.
-pub fn load_env_file() {
-    let Ok(text) = std::fs::read_to_string(".env") else {
-        return;
+///
+/// Only a file that does not exist is no file. One that cannot be read is an
+/// error: with the defaults instead, everything it switches on would be off.
+pub fn load_env_file() -> Result<(), String> {
+    let bad = |why: &dyn std::fmt::Display| {
+        format!("the settings in .env (in the folder this was started in) cannot be read: {why}")
     };
-    for (k, v) in parse_env_file(&text) {
+    let text = match std::fs::read(".env") {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(bad(&e)),
+    };
+    // Its contents are not for the log: the number of the line has to do.
+    let line = |at: usize| 1 + text[..at].iter().filter(|b| **b == b'\n').count();
+    if let Some(at) = text.iter().position(|b| *b == 0) {
+        let why = format!("line {} has a NUL character; save it as UTF-8", line(at));
+        return Err(bad(&why));
+    }
+    let text = std::str::from_utf8(&text).map_err(|e| {
+        let at = line(e.valid_up_to());
+        bad(&format!("line {at} is not UTF-8; save it as UTF-8"))
+    })?;
+    for (k, v) in parse_env_file(text) {
         if std::env::var_os(&k).is_none() {
             std::env::set_var(k, v);
         }
     }
+    Ok(())
 }
 
 /// `KEY=value` lines, read as Docker Compose does: blank lines and `#`
@@ -327,9 +347,16 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The listen address (also what `healthcheck` probes).
-pub fn http_addr() -> String {
-    env_or("HTTP_ADDR", "0.0.0.0:8080")
+const HTTP_ADDR: &str = "0.0.0.0:8080";
+
+/// The listen address, for `healthcheck`, which needs no other setting.
+pub fn http_addr() -> Result<String, String> {
+    let set = env("HTTP_ADDR")?;
+    Ok(if set.is_empty() {
+        HTTP_ADDR.into()
+    } else {
+        set
+    })
 }
 
 /// The longest time a setting stands for: a century is as good as "never", and
@@ -348,9 +375,26 @@ struct Env {
 }
 
 impl Env {
+    /// The value of `k` as it is, or nothing.
+    fn text(&mut self, k: &str) -> String {
+        env(k).unwrap_or_else(|e| {
+            self.errors.push(e);
+            String::new()
+        })
+    }
+
+    fn text_or(&mut self, k: &str, def: &str) -> String {
+        let v = self.text(k);
+        if v.is_empty() {
+            def.into()
+        } else {
+            v
+        }
+    }
+
     /// The value of `k` through `f`; unset or empty means `def`.
     fn get<T>(&mut self, k: &str, def: T, want: &str, f: impl Fn(&str) -> Option<T>) -> T {
-        let v = env(k);
+        let v = self.text(k);
         let v = v.trim();
         if v.is_empty() {
             return def;
@@ -390,7 +434,7 @@ impl Env {
     /// A secret of at least `min` characters, or nothing. It is not repeated in
     /// the message, which ends up in the log.
     fn long(&mut self, k: &str, min: usize) -> String {
-        let v = env(k);
+        let v = self.text(k);
         if !v.is_empty() && v.len() < min {
             let why = format!("{k} must have at least {min} characters");
             self.errors.push(why);
