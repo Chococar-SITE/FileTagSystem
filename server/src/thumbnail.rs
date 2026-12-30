@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -121,6 +122,13 @@ fn too_large() -> Error {
 
 fn too_much() -> Error {
     Error::invalid("decoding the image would exceed the memory limit")
+}
+
+/// Does `work` with a decoder, which may panic over a file it does not expect.
+/// Then that cannot be decoded, like any other that a decoder gives up on.
+fn caught<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    // What was being worked on is gone, and nothing else has been changed.
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(unsupported(())))
 }
 
 /// A decoder for `data` that has read no more than its header, and the format.
@@ -263,7 +271,7 @@ fn is_webp(data: &[u8]) -> bool {
 /// decoder does, and a crafted file only ends it.
 pub fn apart(data: &[u8]) -> Option<u64> {
     // The header of these is a few bytes, read without leave.
-    is_webp(data).then(|| needs(data).ok()).flatten()
+    is_webp(data).then(|| caught(|| needs(data)).ok()).flatten()
 }
 
 /// A part of the allowance that another program takes, until this is dropped.
@@ -326,10 +334,14 @@ pub fn is_one(thumb: &[u8], max_dim: u32) -> bool {
     reader.limits(limits);
     let side = 1..=side(max_dim);
     let fits = |(w, h)| side.contains(&w) && side.contains(&h);
-    reader.into_dimensions().is_ok_and(fits)
+    caught(|| reader.into_dimensions().map_err(unsupported)).is_ok_and(fits)
 }
 
 fn generate_within(budget: &Budget, data: &[u8], max_dim: u32) -> Result<Vec<u8>> {
+    caught(|| decode(budget, data, max_dim))
+}
+
+fn decode(budget: &Budget, data: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     let max_dim = side(max_dim);
     // Reading the header takes memory, too: a PNG has its colour profile
     // there. That decoder goes before the rest is waited for.
@@ -512,6 +524,26 @@ mod tests {
         // Read with the same limits, and given back when it fails.
         assert!(generate_within(&enough, &data[..data.len() / 2], 256).is_err());
         assert_eq!(enough.turns().free, enough.all);
+    }
+
+    #[test]
+    fn a_panic_gives_back_the_allowance() {
+        // A palette of four bytes, not a multiple of three.
+        let mut data = png(1, 1);
+        data[25] = 3;
+        let sum = crc32fast::hash(&data[12..29]).to_be_bytes();
+        data[29..33].copy_from_slice(&sum);
+        let palette = b"PLTE\x01\x02\x03\x04";
+        let sum = crc32fast::hash(palette).to_be_bytes();
+        let palette = [&[0, 0, 0, 4], &palette[..], &sum].concat();
+        data.splice(33..33, palette);
+        let budget = Budget::new(ALL_DECODING);
+        let refused = generate_within(&budget, &data, 256);
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        assert_eq!(budget.turns().free, budget.all);
+        // It does panic. Once it does not, it needs another file here.
+        let panics = catch_unwind(|| decode(&Budget::new(ALL_DECODING), &data, 256));
+        assert!(panics.is_err());
     }
 
     /// A WebP picture of noise, which an encoder cannot make smaller: nearly
