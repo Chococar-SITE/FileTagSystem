@@ -841,6 +841,8 @@ async fn thumb_for(
         let cover = state
             .files(sid, move |prov| {
                 if let Some(fi) = chosen
+                    // One that has no thumbnail is as good as none.
+                    .filter(|p| thumb_rank(p).is_some())
                     .and_then(|p| prov.stat(&p).ok())
                     .filter(|fi| rules.check_item(fi, Action::Read))
                 {
@@ -1176,15 +1178,15 @@ fn thumb_rank(path: &str) -> Option<u8> {
 /// Refuses what there is no picture of. As in [`thumb_for`], other programs
 /// draw only files on this machine: on a NAS, only pictures can be covers.
 pub async fn check_cover(state: &AppState, sid: i64, fi: &FileInfo) -> ApiResult<()> {
-    let why = match kind_for(&fi.path).kind {
-        "image" if !fi.is_dir => return Ok(()),
-        "pdf" | "video" if !fi.is_dir => {
+    let why = match thumb_rank(&fi.path).filter(|_| !fi.is_dir) {
+        Some(PICTURE) => return Ok(()),
+        Some(_) => {
             if matches!(state.place(sid).await?.0, Place::Local(_)) {
                 return Ok(());
             }
             "on a NAS the cover must be a picture"
         }
-        _ => "the cover must be a picture, a PDF or a video",
+        None => "the cover must be a picture (not AVIF), a PDF or a video",
     };
     Err(Error::invalid(why).into())
 }

@@ -203,6 +203,44 @@ async fn covers() {
     assert!(is_red(w.look("New/").await.2));
 }
 
+/// Only browsers show AVIF pictures. One is no cover, and a folder that has
+/// got one all the same (before that was refused) shows what it would without.
+#[tokio::test]
+async fn no_cover_without_a_thumbnail() {
+    let mut w = world(|_| {}).await;
+    w.put("New/a.pdf", red());
+    w.put("New/b.png", png(40, 30));
+    w.put("New/c.avif", "only browsers show these");
+    let url = format!("/api/storages/{}/cover", w.sid);
+    let cover = |image: &str| json!({"folder": "New", "image": image});
+    let r = w.admin.put(&url, cover("New/a.pdf")).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let id: i64 = w
+        .env
+        .db
+        .read_sync(|c| {
+            let sql = "SELECT id FROM files WHERE path='New/'";
+            Ok(c.query_row(sql, [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let by_id = format!("/api/files/{id}/thumbnail");
+    let avif = json!({"thumbnail_path": "New/c.avif"});
+    for (url, body) in [(&url, cover("New/c.avif")), (&by_id, avif)] {
+        let r = w.admin.put(url, body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url}");
+        assert!(is_red(w.look("New/").await.2), "the cover there was");
+    }
+    w.env
+        .db
+        .write_sync(|c| {
+            let sql = "UPDATE files SET path='New/c.avif' WHERE path='New/a.pdf'";
+            assert_eq!(c.execute(sql, [])?, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(w.look("New/").await.0, 40, "the first picture");
+}
+
 fn ffmpeg(args: &str, out: &Path) {
     let ok = Command::new("ffmpeg")
         .args(["-v", "error", "-y"])
