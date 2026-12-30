@@ -69,9 +69,9 @@ impl TokenBucket {
     }
 }
 
-/// Failures in the current window, window start, locked-until (and with what
-/// at stake, see [`Lockout::fail`]).
-type LockState = (u32, Instant, Option<(Instant, String)>);
+/// Failures in the current window, window start, locked-until, and what was at
+/// stake (see [`Lockout::fail`]).
+type LockState = (u32, Instant, Option<Instant>, String);
 
 /// What became of a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +107,8 @@ impl Lockout {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         match g.get(key) {
-            Some((_, _, Some((until, _)))) if now < *until => false,
-            Some((_, _, Some(_))) => {
+            Some((_, _, Some(until), _)) if now < *until => false,
+            Some((_, _, Some(_), _)) => {
                 g.remove(key);
                 true
             }
@@ -125,19 +125,20 @@ impl Lockout {
         // Keep the map bounded: drop idle, unlocked entries.
         if g.len() > 10_000 {
             let window = self.lockout;
-            g.retain(|_, (_, start, until)| {
-                until.as_ref().is_some_and(|(u, _)| *u > now) || now.duration_since(*start) < window
+            g.retain(|_, (_, start, until, _)| {
+                until.is_some_and(|u| u > now) || now.duration_since(*start) < window
             });
         }
-        let e = g.entry(key.to_string()).or_insert((0, now, None));
+        let new = || (0, now, None, about.to_string());
+        let e = g.entry(key.to_string()).or_insert_with(new);
         match e.2 {
-            Some((until, _)) if now < until => return Failure::Late,
+            Some(until) if now < until => return Failure::Late,
             None if now.duration_since(e.1) <= self.lockout => {}
-            _ => *e = (0, now, None),
+            _ => *e = new(),
         }
         e.0 += 1;
         if self.max > 0 && e.0 >= self.max {
-            e.2 = Some((now + self.lockout, about.to_string()));
+            e.2 = Some(now + self.lockout);
             return Failure::Locks;
         }
         Failure::Counted
@@ -148,7 +149,7 @@ impl Lockout {
     pub fn pass(&self, key: &str) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let locked = |s: &LockState| s.2.as_ref().is_some_and(|(until, _)| now < *until);
+        let locked = |s: &LockState| s.2.is_some_and(|until| now < until);
         if g.get(key).is_some_and(locked) {
             return false;
         }
@@ -156,11 +157,11 @@ impl Lockout {
         true
     }
 
-    /// Unlocks `key` if it was locked over another secret than `about`, the
-    /// present one: those failures say nothing about this one.
+    /// Forgets the failures of `key`, and unlocks it, if they were about another
+    /// secret than `about`, the present one: they say nothing about this one.
     pub fn renew(&self, key: &str, about: &str) {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(g.get(key), Some((_, _, Some((_, was)))) if was != about) {
+        if g.get(key).is_some_and(|(.., was)| was != about) {
             g.remove(key);
         }
     }
@@ -303,5 +304,10 @@ mod tests {
         assert!(!l.allowed("w"));
         l.renew("w", "new");
         assert!(l.allowed("w"));
+        l.fail("w", "new");
+        l.renew("w", "newer");
+        assert_eq!(l.fail("w", "newer"), Failure::Counted, "counted anew");
+        l.renew("w", "newer");
+        assert_eq!(l.fail("w", "newer"), Failure::Locks);
     }
 }
