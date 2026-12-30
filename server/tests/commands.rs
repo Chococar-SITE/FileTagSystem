@@ -8,9 +8,15 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-const PASSWORD: &str = "admin-pass-123";
+/// Of the first administrator.
+static PASSWORD: LazyLock<String> = LazyLock::new(any_password);
+
+fn any_password() -> String {
+    hex::encode(filetag_server::crypto::generate_key())
+}
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_filetag-server");
 
@@ -80,7 +86,7 @@ fn start_by(command: impl Fn() -> Command, url: String) -> Server {
         let addr = free.local_addr().unwrap().to_string();
         drop(free);
         let child = set_up(command(), dir.path(), &addr)
-            .env("ADMIN_PASSWORD", PASSWORD)
+            .env("ADMIN_PASSWORD", PASSWORD.as_str())
             .env("DATABASE_URL", &url)
             .stdout(Stdio::null())
             .spawn()
@@ -228,7 +234,7 @@ fn commands_work_beside_a_running_server() {
 
     let out = server.run(&["recover-admin", "nobody"]);
     assert_eq!(code(&out), 1, "{out:?}");
-    assert_eq!(server.sign_in(PASSWORD).0, 200);
+    assert_eq!(server.sign_in(&PASSWORD).0, 200);
     // `--password` says nothing new where passwords count anyway.
     let mut last = PASSWORD.to_string();
     for args in [
@@ -310,13 +316,13 @@ fn commands_work_beside_a_running_server() {
 #[test]
 fn a_new_password_from_the_terminal_ends_a_lockout() {
     let server = start(new_database());
-    let tries = [0; 6].map(|_| server.sign_in("forgotten").0);
+    let tries = [0; 6].map(|_| server.sign_in(&any_password()).0);
     assert_eq!(tries, [401, 401, 401, 401, 401, 429]);
-    assert_eq!(server.sign_in(PASSWORD).0, 429);
+    assert_eq!(server.sign_in(&PASSWORD).0, 429);
     let said = said(server.run(&["recover-admin", "admin"]));
     let new = new_password(&said).expect("a password");
     assert_eq!(server.sign_in(new).0, 200);
-    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    assert_eq!(server.sign_in(&PASSWORD).0, 401);
 }
 
 /// Where administrators sign in only with a passkey, the terminal gives a code
@@ -325,7 +331,8 @@ fn a_new_password_from_the_terminal_ends_a_lockout() {
 fn recovering_where_administrators_need_a_passkey() {
     let server = start(new_database());
     let db = server.db();
-    let hash = auth::hash_password("password-1").unwrap();
+    let theirs = any_password();
+    let hash = auth::hash_password(&theirs).unwrap();
     let set_up = |c: &db::Connection| {
         policy::set_state(c, policy::State::On)?;
         for (name, admin) in [("ann", true), ("ben", true), ("eve", false)] {
@@ -344,11 +351,11 @@ fn recovering_where_administrators_need_a_passkey() {
         let sql = "UPDATE users SET is_active=FALSE WHERE username='ann'";
         Ok(c.execute(sql, [])?)
     };
-    let ben = || server.sign_in_as("ben", "password-1");
-    let (_, before) = server.sign_in(PASSWORD);
+    let ben = || server.sign_in_as("ben", &theirs);
+    let (_, before) = server.sign_in(&PASSWORD);
     assert!(server.is_admin(&before));
     db.write_tx_sync(|c| set_up(c)).unwrap();
-    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    assert_eq!(server.sign_in(&PASSWORD).0, 401);
 
     // A code, with an address or not, and no password.
     for args in [&["admin"][..], &["https://files.example"]] {
@@ -367,7 +374,7 @@ fn recovering_where_administrators_need_a_passkey() {
         assert!(!left);
         assert_eq!(server.post("/api/groups", &before, json!({})).0, 401);
         // The password signs in again, but not as an administrator.
-        let (status, cookies) = server.sign_in(PASSWORD);
+        let (status, cookies) = server.sign_in(&PASSWORD);
         assert_eq!(status, 200);
         assert!(!server.is_admin(&cookies));
     }
@@ -384,15 +391,15 @@ fn recovering_where_administrators_need_a_passkey() {
     assert!(lines.contains(&"ann"), "{first}");
     db.write_sync(|c| Ok(c.execute("UPDATE users SET is_active=TRUE", [])?))
         .unwrap();
-    assert_eq!(server.sign_in_as("ann", "password-1").0, 401);
+    assert_eq!(server.sign_in_as("ann", &theirs).0, 401);
     assert!(!first.contains("One-time code"), "{first}");
-    assert_eq!(server.sign_in(PASSWORD).0, 401);
+    assert_eq!(server.sign_in(&PASSWORD).0, 401);
     let (status, cookies) = server.sign_in(new_password(&first).expect("a password"));
     assert_eq!(status, 200);
     assert!(server.is_admin(&cookies));
     assert_eq!(server.post("/api/groups", &bens, json!({})).0, 401);
     assert_eq!(ben().0, 401);
-    assert_eq!(server.sign_in_as("eve", "password-1").0, 200);
+    assert_eq!(server.sign_in_as("eve", &theirs).0, 200);
     let sql = "SELECT count(*) FROM audit_log WHERE action='admin.passkey' AND user_id IS NULL";
     let noted: i64 = db
         .read_sync(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
@@ -482,7 +489,9 @@ fn a_short_key_for_sessions_is_refused_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let run = |key: &str| {
         let mut c = program(dir.path(), "nowhere");
-        let c = c.env("ADMIN_PASSWORD", PASSWORD).env("APP_JWT_KEY", key);
+        let c = c
+            .env("ADMIN_PASSWORD", PASSWORD.as_str())
+            .env("APP_JWT_KEY", key);
         let out = c.output().unwrap();
         assert_eq!(code(&out), 1);
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -504,7 +513,7 @@ fn a_short_key_for_sessions_is_refused_at_once() {
 fn a_time_that_is_cut_short_is_mentioned() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = program(dir.path(), "nowhere");
-    let c = c.env("ADMIN_PASSWORD", PASSWORD);
+    let c = c.env("ADMIN_PASSWORD", PASSWORD.as_str());
     let c = c
         .env("REFRESH_TTL", "99999999h")
         .env("ACCESS_TTL", "876000h");
@@ -569,7 +578,9 @@ fn the_first_line_counts_and_the_last_of_two() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), text).unwrap();
         let mut c = program(dir.path(), "nowhere");
-        let c = c.env("ADMIN_PASSWORD", PASSWORD).env("API_RATE_BURST", env);
+        let c = c
+            .env("ADMIN_PASSWORD", PASSWORD.as_str())
+            .env("API_RATE_BURST", env);
         let out = c.output().unwrap();
         assert_eq!(code(&out), 1);
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -691,7 +702,7 @@ fn what_is_the_servers_own_is_not_served_through_links() {
     };
     assert!(big.join("site.db").is_file());
 
-    let (_, cookies) = server.sign_in(PASSWORD);
+    let (_, cookies) = server.sign_in(&PASSWORD);
     let body = json!({"name": "big", "type": "local", "root_path": big});
     assert_eq!(server.post("/api/storages", &cookies, body).0, 201);
     let list = |path: &str| server.get(&format!("/api/files?storage_id=1&path={path}"), &cookies);
@@ -742,7 +753,7 @@ fn it_goes_on_when_nobody_reads_the_log() {
         c
     };
     let mut server = start_by(piped, String::new());
-    let (_, cookies) = server.sign_in(PASSWORD);
+    let (_, cookies) = server.sign_in(&PASSWORD);
     let lib = server.dir.path().join("lib");
     std::fs::create_dir(&lib).unwrap();
     for f in ["1.txt", "2.txt"] {
@@ -780,7 +791,7 @@ fn it_goes_on_when_nobody_reads_the_log() {
 #[test]
 fn stopping_is_quick_and_leaves_one_complete_file() {
     let mut server = start(String::new());
-    let (status, cookies) = server.sign_in(PASSWORD);
+    let (status, cookies) = server.sign_in(&PASSWORD);
     assert_eq!(status, 200);
     for i in 0..5 {
         let body = json!({"name": format!("g{i}")});
@@ -788,7 +799,7 @@ fn stopping_is_quick_and_leaves_one_complete_file() {
     }
     // Moving to a server that never says anything.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    let body = json!({"password": PASSWORD, "database": {"kind": "postgres",
+    let body = json!({"password": *PASSWORD, "database": {"kind": "postgres",
         "host": "127.0.0.1", "port": silent.local_addr().unwrap().port(),
         "tls": "off", "database": "x", "user": "x", "password": "x"}});
     assert_eq!(server.post("/api/database/move", &cookies, body).0, 202);

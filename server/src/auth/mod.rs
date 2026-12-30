@@ -80,14 +80,16 @@ async fn is_password(turn: Turn, hash: String, pw: &str) -> Result<bool> {
 /// change by anything that takes less than `what` itself, or an administrator:
 /// whoever knows the password, but not the code, can change the password.
 fn at_stake(c: &Connection, what: &str, uid: i64) -> Result<String> {
-    let secret = match what {
-        "password" => "password_hash FROM users WHERE id",
+    let sql = match what {
+        "password" => "SELECT COALESCE((SELECT password_hash FROM users WHERE id=?), '')",
         // Encrypted, and that differently each time.
-        "2fa" => "totp_secret FROM user_2fa WHERE user_id",
-        _ => "min(credential_id) FROM user_passkeys WHERE user_id",
+        "2fa" => "SELECT COALESCE((SELECT totp_secret FROM user_2fa WHERE user_id=?), '')",
+        _ => {
+            "SELECT COALESCE((SELECT min(credential_id) FROM user_passkeys
+                              WHERE user_id=?), '')"
+        }
     };
-    let sql = format!("SELECT COALESCE((SELECT {secret}=?), '')");
-    Ok(c.query_row(&sql, [uid], |r| r.get(0))?)
+    Ok(c.query_row(sql, [uid], |r| r.get(0))?)
 }
 
 /// The key of a name and an address in `Auth::limiter`.
