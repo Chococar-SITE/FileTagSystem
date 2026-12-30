@@ -89,10 +89,7 @@ pub async fn delete_type(
 ) -> ApiResult<Response> {
     vocab_admin(&state, &p).await?;
     if q.on() {
-        let d: DryRun = state
-            .db
-            .read(move |c| tags::field_type_influence(c, id))
-            .await?;
+        let d: DryRun = searching(&state, &p, move |c| tags::field_type_influence(c, id)).await?;
         return Ok(axum::Json(d).into_response());
     }
     let uid = p.user_id;
@@ -117,14 +114,11 @@ pub async fn delete_type(
 
 pub async fn root_values(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<FieldValue>>> {
     Ok(axum::Json(
-        state
-            .db
-            .read(move |c| tags::list_root_values(c, id))
-            .await?,
+        listing(&state, &p, move |c| tags::list_root_values(c, id)).await?,
     ))
 }
 
@@ -134,12 +128,12 @@ pub async fn tree(
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<TreeNode>>> {
     let counts = state.can_system(&p, Action::Manage).await;
-    Ok(axum::Json(
-        state
-            .db
-            .read(move |c| tags::value_tree(c, id, counts))
-            .await?,
-    ))
+    let tree = move |c: &Connection| tags::value_tree(c, id, counts);
+    // Counting goes through all that is tagged.
+    Ok(axum::Json(match counts {
+        true => searching(&state, &p, tree).await?,
+        false => listing(&state, &p, tree).await?,
+    }))
 }
 
 pub async fn unused(
@@ -149,7 +143,7 @@ pub async fn unused(
 ) -> ApiResult<axum::Json<Vec<FieldValue>>> {
     vocab_admin(&state, &p).await?;
     Ok(axum::Json(
-        state.db.read(move |c| tags::unused_values(c, id)).await?,
+        searching(&state, &p, move |c| tags::unused_values(c, id)).await?,
     ))
 }
 
@@ -172,14 +166,11 @@ pub async fn get_value(
 
 pub async fn children(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<axum::Json<Vec<FieldValue>>> {
     Ok(axum::Json(
-        state
-            .db
-            .read(move |c| tags::list_child_values(c, id))
-            .await?,
+        listing(&state, &p, move |c| tags::list_child_values(c, id)).await?,
     ))
 }
 
@@ -225,7 +216,7 @@ pub async fn delete_value(
 ) -> ApiResult<Response> {
     vocab_admin(&state, &p).await?;
     if q.on() {
-        let d: DryRun = state.db.read(move |c| tags::value_influence(c, id)).await?;
+        let d: DryRun = searching(&state, &p, move |c| tags::value_influence(c, id)).await?;
         return Ok(axum::Json(d).into_response());
     }
     let uid = p.user_id;
@@ -260,15 +251,15 @@ pub struct ValueSearchQuery {
 /// Text lookup over labels and aliases, across all fields unless narrowed.
 pub async fn search_values(
     State(state): State<AppState>,
-    _p: Principal,
+    p: Principal,
     Query(q): Query<ValueSearchQuery>,
 ) -> ApiResult<axum::Json<Vec<ValueHit>>> {
     let limit = q.limit.unwrap_or(50);
     Ok(axum::Json(
-        state
-            .db
-            .read(move |c| search::search_values(c, &q.q, q.field_type_id, limit))
-            .await?,
+        listing(&state, &p, move |c| {
+            search::search_values(c, &q.q, q.field_type_id, limit)
+        })
+        .await?,
     ))
 }
 
@@ -347,7 +338,7 @@ pub async fn usage(
 ) -> ApiResult<axum::Json<Usage>> {
     vocab_admin(&state, &p).await?;
     Ok(axum::Json(
-        state.db.read(move |c| tags::value_usage(c, id)).await?,
+        searching(&state, &p, move |c| tags::value_usage(c, id)).await?,
     ))
 }
 
@@ -376,30 +367,42 @@ fn parse_search(pairs: &[(String, String)]) -> Result<SearchQuery> {
 /// one connection is left for everything else, like telling who sent a request.
 const AT_ONCE: usize = crate::db::READERS - 1;
 const PER_USER: usize = 2;
-/// How long a search waits for its turn before the caller is told to come
-/// back, and how long it may take then: what PostgreSQL gives one statement.
+/// The same for lists (see [`listing`]). They may use what the searches leave,
+/// but none keeps it for long.
+const LISTS_AT_ONCE: usize = 2;
+const LISTS_PER_USER: usize = 1;
+/// How long one waits for its turn before the caller is told to come back, and
+/// how long it may take then: what PostgreSQL gives one statement.
 const PATIENCE: Duration = Duration::from_secs(10);
 const TIME: Duration = Duration::from_secs(60);
 
-/// The searches that are running.
+/// What is running of one kind.
 #[derive(Clone)]
-pub struct Searches {
+pub struct Turns {
     all: Arc<Semaphore>,
     /// Of each user, held first: nobody has to wait for all that one user
     /// asked for.
     users: Arc<Mutex<HashMap<i64, Weak<Semaphore>>>>,
+    per_user: usize,
 }
 
-impl Default for Searches {
-    fn default() -> Self {
-        Searches {
-            all: Arc::new(Semaphore::new(AT_ONCE)),
+impl Turns {
+    fn new(at_once: usize, per_user: usize) -> Self {
+        Turns {
+            all: Arc::new(Semaphore::new(at_once)),
             users: Arc::default(),
+            per_user,
         }
     }
-}
 
-impl Searches {
+    pub fn for_searches() -> Self {
+        Turns::new(AT_ONCE, PER_USER)
+    }
+
+    pub fn for_lists() -> Self {
+        Turns::new(LISTS_AT_ONCE, LISTS_PER_USER)
+    }
+
     /// Waits for a turn of `user`'s, which lasts until the result is dropped.
     async fn turn(&self, user: i64) -> Result<[OwnedSemaphorePermit; 2]> {
         let own = {
@@ -407,7 +410,7 @@ impl Searches {
             users.retain(|_, s| s.strong_count() > 0);
             let known = users.get(&user).and_then(Weak::upgrade);
             known.unwrap_or_else(|| {
-                let new = Arc::new(Semaphore::new(PER_USER));
+                let new = Arc::new(Semaphore::new(self.per_user));
                 users.insert(user, Arc::downgrade(&new));
                 new
             })
@@ -419,21 +422,42 @@ impl Searches {
         };
         timeout(PATIENCE, turn).await.unwrap_or(Err(Error::Busy))
     }
+
+    /// Reads for `p` when it is its turn. It keeps the turn until it has ended,
+    /// also if the caller has gone: the database goes on reading.
+    async fn read<T, F>(&self, state: &AppState, p: &Principal, f: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let turn = self.turn(p.user_id).await?;
+        let read = move |c: &Connection| {
+            let _turn = turn;
+            f(c)
+        };
+        Ok(state.db.read_within(TIME, read).await?)
+    }
 }
 
-/// Runs a search of `p` when it is its turn. It keeps the turn until it has
-/// ended, also if the caller has gone: the database goes on reading.
-async fn searching<T, F>(state: &AppState, p: &Principal, f: F) -> ApiResult<T>
+/// Runs a search of `p`, or something else that goes through much of what is
+/// known about files, as soon as it is its turn.
+pub(super) async fn searching<T, F>(state: &AppState, p: &Principal, f: F) -> ApiResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&Connection) -> Result<T> + Send + 'static,
 {
-    let turn = state.searches.turn(p.user_id).await?;
-    let search = move |c: &Connection| {
-        let _turn = turn;
-        f(c)
-    };
-    Ok(state.db.read_within(TIME, search).await?)
+    state.searches.read(state, p, f).await
+}
+
+/// The same for what takes less than a second or so, but longer the more there
+/// is: the vocabulary, a folder. It does not wait for searches: people see
+/// these on every page.
+pub(super) async fn listing<T, F>(state: &AppState, p: &Principal, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+{
+    state.lists.read(state, p, f).await
 }
 
 /// A search must be bounded by something readable: one storage, or system-wide.
@@ -528,7 +552,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn searches_take_turns() {
-        let searches = Searches::default();
+        let searches = Turns::for_searches();
         let busy = |r: Result<_>| assert!(matches!(r, Err(Error::Busy)));
         let mut first: Vec<_> = Vec::new();
         for _ in 0..PER_USER {
@@ -557,5 +581,96 @@ mod tests {
         drop((first, others));
         let _last = searches.turn(100).await.unwrap();
         assert_eq!(searches.users.lock().unwrap().len(), 1);
+    }
+
+    /// Whoever may read one folder can ask for most of these, as often as they
+    /// like.
+    #[tokio::test]
+    async fn what_reads_much_takes_turns() {
+        use axum::body::Body;
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        let db = crate::db::open_for_test(dir.path());
+        let key = crate::crypto::generate_key();
+        let keys = crate::crypto::KeyRing::new(&key, &[]).unwrap();
+        let cfg = crate::config::Config::for_tests(dir.path());
+        let state = AppState::new(cfg, db.clone(), keys, &key).unwrap();
+        let pass = crate::auth::test_password();
+        state.bootstrap("admin", "", &pass).unwrap();
+        let set_up = |c: &mut Connection| {
+            let ann = crate::auth::insert_user(c, "ann", "", "")?;
+            crate::catalog::create_storage(c, "s", "local", &lib.to_string_lossy())?;
+            c.execute(
+                "INSERT INTO permissions(principal_type, principal_id, resource_type, resource_id,
+                   can_read, is_deny) VALUES ('user', ?, 'storage', 1, TRUE, FALSE)",
+                [ann],
+            )?;
+            c.execute_batch(
+                "INSERT INTO field_types(name) VALUES ('f');
+                 INSERT INTO field_values(field_type_id, value, path) VALUES (1, 'v', '/1/');",
+            )?;
+            Ok(ann)
+        };
+        let (admin, ann) = (1, db.write_sync(set_up).unwrap());
+
+        let addr = MockConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 1], 5555)));
+        let app = super::super::router(state.clone()).layer(addr);
+        for (turns, user, asked) in [
+            (
+                &state.searches,
+                admin,
+                &[
+                    "GET /storages/1/missing",
+                    "POST /storages/1/missing/forget",
+                    "DELETE /storages/1?dry_run=1",
+                    "GET /field-types/1/tree",
+                    "GET /field-types/1/unused",
+                    "DELETE /field-types/1?dry_run=1",
+                    "DELETE /field-values/1?dry_run=1",
+                    "GET /field-values/1/usage",
+                ][..],
+            ),
+            (&state.searches, ann, &["GET /storages/1/missing"]),
+            (
+                &state.lists,
+                ann,
+                &[
+                    "GET /storages/1/missing?count=1",
+                    "GET /files?storage_id=1",
+                    "GET /field-types/1/tree",
+                    "GET /field-types/1/values",
+                    "GET /field-values/1/children",
+                    "GET /field-values/search?q=v",
+                ],
+            ),
+        ] {
+            let proof = crate::auth::Proof::Password;
+            let (access, _) = state.auth.issue_tokens(user, 0, proof).await.unwrap();
+            for what in asked {
+                let (method, url) = what.split_once(' ').unwrap();
+                let request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(format!("/api{url}"))
+                    .header("host", "localhost")
+                    .header("origin", "http://localhost")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("ft_access={access}"))
+                    .body(Body::from(
+                        r#"{"ids": [], "all_unused": true, "dry_run": true}"#,
+                    ));
+                let mut taken = Vec::new();
+                for _ in 0..turns.per_user {
+                    taken.push(turns.turn(user).await.unwrap());
+                }
+                let mut asking = std::pin::pin!(app.clone().oneshot(request.unwrap()));
+                let early = timeout(Duration::from_millis(200), &mut asking).await;
+                assert!(early.is_err(), "{what} does not wait for its turn");
+                drop(taken);
+                assert_eq!(asking.await.unwrap().status(), 200, "{what}");
+            }
+        }
     }
 }
