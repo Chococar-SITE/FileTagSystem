@@ -215,7 +215,7 @@ impl Auth {
 
     /// Counts one more repeat of `tok`; false if those were too many.
     fn may_repeat(&self, tok: &str) -> bool {
-        self.repeats.fail(&hash_token(tok)) != Failure::Late
+        self.repeats.fail(&hash_token(tok), "") != Failure::Late
     }
 
     /// Was `tok` rotated moments ago, with its successor still unused? (False

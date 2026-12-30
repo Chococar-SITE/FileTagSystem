@@ -24,7 +24,7 @@ pub use oauth::{new_pkce, new_state, OAuthProvider, OAuthUser, Pkce};
 pub use users::*;
 
 use crate::crypto::KeyRing;
-use crate::db::Db;
+use crate::db::{Connection, Db};
 use crate::error::{Error, Result};
 use crate::ratelimit::{limit_key, AtOnce, Failure, Lockout, Place};
 use filetag_shared::User;
@@ -74,6 +74,20 @@ async fn is_password(turn: Turn, hash: String, pw: &str) -> Result<bool> {
     tokio::task::spawn_blocking(check)
         .await
         .map_err(Error::internal)
+}
+
+/// What guesses at `what` of a user are about ([`Lockout::fail`]). It must not
+/// change by anything that takes less than `what` itself, or an administrator:
+/// whoever knows the password, but not the code, can change the password.
+fn at_stake(c: &Connection, what: &str, uid: i64) -> Result<String> {
+    let secret = match what {
+        "password" => "password_hash FROM users WHERE id",
+        // Encrypted, and that differently each time.
+        "2fa" => "totp_secret FROM user_2fa WHERE user_id",
+        _ => "min(credential_id) FROM user_passkeys WHERE user_id",
+    };
+    let sql = format!("SELECT COALESCE((SELECT {secret}=?), '')");
+    Ok(c.query_row(&sql, [uid], |r| r.get(0))?)
 }
 
 /// The key of a name and an address in `Auth::limiter`.
@@ -172,22 +186,24 @@ impl Auth {
             if !self.ip_limiter.allowed(ip) {
                 return Err(Error::Locked);
             }
-            self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
+            self.count_failure(&self.ip_limiter, ip, "", None, json!({ "ip": ip }))
                 .await?;
             return Err(Error::InvalidCredentials);
         }
         let turn = self.password_turn(ip).await?;
-        if self.locked(username, ip) {
-            return Err(Error::Locked);
-        }
         let uname = username.to_string();
         let cred = self.db.read(move |c| users::credentials(c, &uname)).await?;
         let hash = cred
             .as_ref()
             .map(|c| c.hash.clone())
             .unwrap_or_else(|| DUMMY_HASH.clone());
+        self.limiter.renew(&pair(username, ip), &hash);
+        self.account_limiter.renew(username, &hash);
+        if self.locked(username, ip) {
+            return Err(Error::Locked);
+        }
         // Always run bcrypt so timing does not reveal whether the user exists.
-        let ok = is_password(turn, hash, password).await?;
+        let ok = is_password(turn, hash.clone(), password).await?;
         if self.locked(username, ip) {
             return Err(Error::Locked); // as in `throttled`
         }
@@ -203,7 +219,7 @@ impl Auth {
                 self.finish_login(c.id, c.epoch).await
             }
             _ => {
-                self.failed(username, ip, json!({ "username": username }))
+                self.failed(username, ip, &hash, json!({ "username": username }))
                     .await?;
                 Err(Error::InvalidCredentials)
             }
@@ -219,15 +235,22 @@ impl Auth {
     }
 
     /// Counts a failure for [`Auth::locked`], or fails with [`Error::Locked`]
-    /// if that is so by now. `who`: what the audit log says of `name`.
-    async fn failed(&self, name: &str, ip: &str, who: serde_json::Value) -> Result<()> {
+    /// if that is so by now. `about`: see [`Lockout::fail`]. `who`: what the
+    /// audit log says of `name`.
+    async fn failed(
+        &self,
+        name: &str,
+        ip: &str,
+        about: &str,
+        who: serde_json::Value,
+    ) -> Result<()> {
         let mut both = who.clone();
         both["ip"] = ip.into();
-        self.count_failure(&self.limiter, &pair(name, ip), None, both)
+        self.count_failure(&self.limiter, &pair(name, ip), about, None, both)
             .await?;
-        self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
+        self.count_failure(&self.ip_limiter, ip, "", None, json!({ "ip": ip }))
             .await?;
-        self.count_failure(&self.account_limiter, name, None, who)
+        self.count_failure(&self.account_limiter, name, about, None, who)
             .await
     }
 
@@ -246,11 +269,12 @@ impl Auth {
         &self,
         limiter: &Lockout,
         key: &str,
+        about: &str,
         user: Option<i64>,
         detail: serde_json::Value,
     ) -> Result<()> {
         use crate::audit::{log, LOGIN_LOCKED};
-        match limiter.fail(key) {
+        match limiter.fail(key, about) {
             Failure::Counted => Ok(()),
             Failure::Locks => {
                 self.db
@@ -287,18 +311,20 @@ impl Auth {
     /// whether they were right.
     async fn throttled(
         &self,
-        what: &str,
+        what: &'static str,
         uid: i64,
         check: impl std::future::Future<Output = Result<bool>>,
     ) -> Result<bool> {
         let key = &format!("{what}:{uid}");
+        let about = &self.db.read(move |c| at_stake(c, what, uid)).await?;
+        self.limiter.renew(key, about);
         if !self.limiter.allowed(key) {
             return Err(Error::Locked);
         }
         let ok = check.await?;
         if !ok {
             let detail = json!({ "check": what });
-            self.count_failure(&self.limiter, key, Some(uid), detail)
+            self.count_failure(&self.limiter, key, about, Some(uid), detail)
                 .await?;
         } else if !self.limiter.pass(key) {
             return Err(Error::Locked);
@@ -527,7 +553,7 @@ mod lockout_tests {
                     }
                     // What signing in with a password or a passkey does.
                     let (name, ip) = (format!("u{round}"), format!("n{round}"));
-                    if !a.locked(&name, &ip) && a.failed(&name, &ip, json!({})).await.is_ok() {
+                    if !a.locked(&name, &ip) && a.failed(&name, &ip, "", json!({})).await.is_ok() {
                         count(1);
                     }
                     let ip = format!("c{round}");
@@ -543,6 +569,68 @@ mod lockout_tests {
             let answered = [0, 1, 2].map(|n: usize| answered[n].load(Relaxed));
             assert_eq!(answered, [3, 3, 12], "round {round}");
         }
+    }
+
+    /// Failures say nothing about a new password or second factor. A reset at
+    /// the terminal tells the server nothing but what is in the database.
+    #[tokio::test]
+    async fn a_lockout_ends_with_the_secret_it_protects() {
+        let (_d, db) = test_db();
+        let auth = test_auth(&db); // threshold 3
+        let (old, new, wrong) = (test_password(), test_password(), test_password());
+        let uid = db
+            .write_sync(|c| create_user(c, "owner", "o@x", &old))
+            .unwrap();
+        let locked = |r: Result<LoginOutcome>| matches!(r, Err(Error::Locked));
+        let hash = |pass: &str| hash_password(pass).unwrap();
+        let hash_now = || db.read_sync(|c| at_stake(c, "password", uid)).unwrap();
+        let all_locked = async || {
+            for _ in 0..3 {
+                let _ = auth.login("owner", &wrong, "1.1.1.1").await;
+                let _ = auth.confirm_password(uid, &wrong, "1.1.1.1").await;
+                let _ = auth.confirm_twofa(uid, "wrong code").await;
+            }
+            // From everywhere.
+            for _ in 0..60 {
+                let _ = auth.account_limiter.fail("owner", &hash_now());
+            }
+        };
+        let setup = "UPDATE user_2fa SET is_enabled=TRUE";
+        auth.setup_twofa(uid, "owner").await.unwrap();
+        db.write_sync(|c| Ok(c.execute(setup, [])?)).unwrap();
+        all_locked().await;
+        assert!(locked(auth.login("owner", &old, "1.1.1.1").await));
+
+        // Whoever knows the password, but not the code, gets no more tries for
+        // the code by changing the password.
+        db.write_sync(|c| set_password_hash(c, uid, &hash(&old)))
+            .unwrap();
+        db.write_sync(|c| revoke_sessions(c, uid)).unwrap();
+        assert!(auth.login("owner", &old, "1.1.1.1").await.is_ok());
+        assert!(auth.confirm_password(uid, &old, "1.1.1.1").await.is_ok());
+        let code = auth.confirm_twofa(uid, "wrong code").await;
+        assert!(matches!(code, Err(Error::Locked)));
+
+        all_locked().await;
+        db.write_sync(|c| recover_admin(c, "owner", Some(&hash(&new))))
+            .unwrap();
+        assert!(auth.login("owner", &new, "1.1.1.1").await.is_ok());
+        assert!(auth.confirm_password(uid, &new, "1.1.1.1").await.is_ok());
+        auth.setup_twofa(uid, "owner").await.unwrap();
+        let code = auth.confirm_twofa(uid, "wrong code").await;
+        assert!(matches!(code, Err(Error::Invalid(_))));
+
+        // The new password is as well protected, ...
+        all_locked().await;
+        assert!(locked(auth.login("owner", &new, "1.1.1.1").await));
+        // ... and an address that tried too much, whatever the name, stays out.
+        for _ in 0..12 {
+            let _ = auth.ip_limiter.fail("2.2.2.2", "");
+        }
+        db.write_sync(|c| recover_admin(c, "owner", Some(&hash(&old))))
+            .unwrap();
+        assert!(locked(auth.login("owner", &old, "2.2.2.2").await));
+        assert!(auth.login("owner", &old, "1.1.1.1").await.is_ok());
     }
 
     /// Signing in takes a moment. A session that starts after the password was

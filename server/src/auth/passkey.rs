@@ -344,7 +344,8 @@ impl Auth {
             }
         };
         if matches!(done, Err(Error::InvalidCredentials)) {
-            self.failed(which, ip, json!({ "passkey": true })).await?;
+            self.failed(which, ip, "", json!({ "passkey": true }))
+                .await?;
         }
         done
     }

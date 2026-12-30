@@ -305,6 +305,20 @@ fn commands_work_beside_a_running_server() {
     assert_eq!(code(&out), 0, "{out:?}");
 }
 
+/// Whoever forgot the password has tried it too often before asking for a new
+/// one.
+#[test]
+fn a_new_password_from_the_terminal_ends_a_lockout() {
+    let server = start(new_database());
+    let tries = [0; 6].map(|_| server.sign_in("forgotten").0);
+    assert_eq!(tries, [401, 401, 401, 401, 401, 429]);
+    assert_eq!(server.sign_in(PASSWORD).0, 429);
+    let said = said(server.run(&["recover-admin", "admin"]));
+    let new = new_password(&said).expect("a password");
+    assert_eq!(server.sign_in(new).0, 200);
+    assert_eq!(server.sign_in(PASSWORD).0, 401);
+}
+
 /// Where administrators sign in only with a passkey, the terminal gives a code
 /// for a new one, and goes back to passwords only if asked to.
 #[test]

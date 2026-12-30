@@ -177,7 +177,7 @@ impl Auth {
     /// all share, anybody could lock codes for all.
     async fn count_invalid<T>(&self, ip: &str, done: &Result<T>) -> Result<()> {
         if matches!(done, Err(Error::Invalid(m)) if m == NOT_VALID) {
-            self.count_failure(&self.ip_limiter, ip, None, json!({ "ip": ip }))
+            self.count_failure(&self.ip_limiter, ip, "", None, json!({ "ip": ip }))
                 .await?;
         }
         Ok(())

@@ -69,8 +69,9 @@ impl TokenBucket {
     }
 }
 
-/// Failures in the current window, window start, locked-until.
-type LockState = (u32, Instant, Option<Instant>);
+/// Failures in the current window, window start, locked-until (and with what
+/// at stake, see [`Lockout::fail`]).
+type LockState = (u32, Instant, Option<(Instant, String)>);
 
 /// What became of a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +107,7 @@ impl Lockout {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         match g.get(key) {
-            Some((_, _, Some(until))) if now < *until => false,
+            Some((_, _, Some((until, _)))) if now < *until => false,
             Some((_, _, Some(_))) => {
                 g.remove(key);
                 true
@@ -116,26 +117,27 @@ impl Lockout {
     }
 
     /// Counts a failure, unless `key` is locked: one step, so that no more
-    /// than `max` are counted however many fail at the same moment.
-    pub fn fail(&self, key: &str) -> Failure {
+    /// than `max` are counted however many fail at the same moment. `about`:
+    /// the secret they were to find out, or something that changes with it.
+    pub fn fail(&self, key: &str, about: &str) -> Failure {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         // Keep the map bounded: drop idle, unlocked entries.
         if g.len() > 10_000 {
             let window = self.lockout;
             g.retain(|_, (_, start, until)| {
-                until.is_some_and(|u| u > now) || now.duration_since(*start) < window
+                until.as_ref().is_some_and(|(u, _)| *u > now) || now.duration_since(*start) < window
             });
         }
         let e = g.entry(key.to_string()).or_insert((0, now, None));
         match e.2 {
-            Some(until) if now < until => return Failure::Late,
+            Some((until, _)) if now < until => return Failure::Late,
             None if now.duration_since(e.1) <= self.lockout => {}
             _ => *e = (0, now, None),
         }
         e.0 += 1;
         if self.max > 0 && e.0 >= self.max {
-            e.2 = Some(now + self.lockout);
+            e.2 = Some((now + self.lockout, about.to_string()));
             return Failure::Locks;
         }
         Failure::Counted
@@ -146,12 +148,21 @@ impl Lockout {
     pub fn pass(&self, key: &str) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let locked = |s: &LockState| s.2.is_some_and(|until| now < until);
+        let locked = |s: &LockState| s.2.as_ref().is_some_and(|(until, _)| now < *until);
         if g.get(key).is_some_and(locked) {
             return false;
         }
         g.remove(key);
         true
+    }
+
+    /// Unlocks `key` if it was locked over another secret than `about`, the
+    /// present one: those failures say nothing about this one.
+    pub fn renew(&self, key: &str, about: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(g.get(key), Some((_, _, Some((_, was)))) if was != about) {
+            g.remove(key);
+        }
     }
 
     pub fn reset(&self, key: &str) {
@@ -258,9 +269,9 @@ mod tests {
     #[test]
     fn failures_expire_after_the_window() {
         let l = Lockout::new(2, Duration::from_millis(30));
-        l.fail("k");
+        l.fail("k", "");
         std::thread::sleep(Duration::from_millis(40));
-        l.fail("k"); // first failure is outside the window
+        l.fail("k", ""); // first failure is outside the window
         assert!(l.allowed("k"));
     }
 
@@ -268,23 +279,29 @@ mod tests {
     fn lockout_after_max() {
         let l = Lockout::new(2, Duration::from_secs(60));
         assert!(l.allowed("u"));
-        assert_eq!(l.fail("u"), Failure::Counted);
+        assert_eq!(l.fail("u", ""), Failure::Counted);
         assert!(l.allowed("u"));
-        assert_eq!(l.fail("u"), Failure::Locks);
+        assert_eq!(l.fail("u", ""), Failure::Locks);
         assert!(!l.allowed("u"));
-        assert_eq!(l.fail("u"), Failure::Late);
+        assert_eq!(l.fail("u", ""), Failure::Late);
         assert!(!l.pass("u"), "a success that comes too late");
         assert!(!l.allowed("u"));
         l.reset("u");
         assert!(l.allowed("u"));
-        l.fail("v");
+        l.fail("v", "");
         assert!(l.pass("v"));
-        l.fail("v");
+        l.fail("v", "");
         assert!(l.allowed("v"), "counted anew after a success");
-        l.fail("v");
+        l.fail("v", "");
         l.reset_all("u");
         assert!(!l.allowed("v"));
         l.reset_all("v");
         assert!(l.allowed("v"));
+        l.fail("w", "old");
+        l.fail("w", "old");
+        l.renew("w", "old");
+        assert!(!l.allowed("w"));
+        l.renew("w", "new");
+        assert!(l.allowed("w"));
     }
 }
