@@ -7,6 +7,7 @@
 use crate::error::{Error, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -27,9 +28,9 @@ pub const NONE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const ALL_DECODING: u64 = 1 << 30;
 static DECODING: Budget = Budget::new(ALL_DECODING);
 
-/// What a PNG may keep besides its pixels (a colour profile, text), and a GIF
-/// for a first frame that is not the whole picture. Their decoders are held to
-/// it, and have twice as much for a moment while such a buffer grows.
+/// What a PNG may keep besides its pixels (a colour profile, say). Its decoder
+/// is held to it, and has twice as much for a moment while such a buffer grows.
+/// The same for a GIF, unless its first frame needs more (see [`open`]).
 const BESIDES: u64 = 32 << 20;
 /// For the thumbnail itself, and odds and ends.
 const SMALL: u64 = 2 << 20;
@@ -131,6 +132,46 @@ fn caught<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(unsupported(())))
 }
 
+/// The file `data` without the text that a PNG has before its pixels: what a
+/// program was told to make it, or all of a drawing, in some MiB. No thumbnail
+/// shows it, but the decoder keeps it, and gives up on the picture where that
+/// is more than its limit.
+fn without_text(data: &[u8]) -> Cow<'_, [u8]> {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Cow::Borrowed(data);
+    }
+    // Hands over all of the file, piece by piece, and whether each is text.
+    let pieces = |found: &mut dyn FnMut(bool, &[u8])| {
+        let (start, mut rest) = data.split_at(8);
+        found(false, start);
+        while let Some(&[a, b, c, d, ref name @ ..]) = rest.get(..8) {
+            // The length, the name, what is in it and a sum.
+            let len = u32::from_be_bytes([a, b, c, d]) as usize;
+            let Some((chunk, after)) = rest.split_at_checked(len.saturating_add(12)) else {
+                break;
+            };
+            if name == b"IDAT" {
+                break;
+            }
+            found(matches!(name, b"tEXt" | b"zTXt" | b"iTXt"), chunk);
+            rest = after;
+        }
+        found(false, rest);
+    };
+    let mut text = 0;
+    pieces(&mut |is_text, piece| text += if is_text { piece.len() } else { 0 });
+    if text == 0 {
+        return Cow::Borrowed(data);
+    }
+    let mut kept = Vec::with_capacity(data.len() - text);
+    pieces(&mut |is_text, piece| {
+        if !is_text {
+            kept.extend_from_slice(piece);
+        }
+    });
+    Cow::Owned(kept)
+}
+
 /// A decoder for `data` that has read no more than its header, and the format.
 fn open(data: &[u8]) -> Result<(ImageFormat, impl ImageDecoder + '_)> {
     let mut reader = ImageReader::new(Cursor::new(data))
@@ -138,9 +179,15 @@ fn open(data: &[u8]) -> Result<(ImageFormat, impl ImageDecoder + '_)> {
         .map_err(unsupported)?;
     let mut limits = Limits::default();
     limits.max_alloc = Some(BESIDES);
-    reader.limits(limits);
+    reader.limits(limits.clone());
     let format = reader.format().ok_or_else(|| unsupported(()))?;
-    Ok((format, reader.into_decoder().map_err(unsupported)?))
+    let mut decoder = reader.into_decoder().map_err(unsupported)?;
+    if format == ImageFormat::Gif {
+        // A first frame that does not fill the picture is read apart from it.
+        limits.max_alloc = Some(decoder.total_bytes().max(BESIDES));
+        decoder.set_limits(limits).map_err(unsupported)?;
+    }
+    Ok((format, decoder))
 }
 
 /// Bytes for each pixel that `zune-jpeg` keeps of a JPEG picture besides the
@@ -227,8 +274,9 @@ fn measure(data: &[u8]) -> Result<(u32, u32, u64)> {
     // Decoders work on whole blocks, of up to 32 pixels.
     let (w, h) = (u64::from(width) + 32, u64::from(height) + 32);
     let besides = match format {
-        ImageFormat::Png => 2 * BESIDES,
-        ImageFormat::Gif => 2 * BESIDES + len,
+        // And the file without its text.
+        ImageFormat::Png => 2 * BESIDES + len,
+        ImageFormat::Gif => BESIDES + decoder.total_bytes().max(BESIDES) + len,
         ImageFormat::Bmp => 0,
         ImageFormat::Jpeg => {
             let grey = decoder.color_type() == ColorType::L8;
@@ -253,7 +301,7 @@ fn measure(data: &[u8]) -> Result<(u32, u32, u64)> {
 /// Bytes that making a thumbnail of `data` takes at most, of the allowance
 /// that all pictures share.
 pub fn needs(data: &[u8]) -> Result<u64> {
-    Ok(measure(data)?.2)
+    Ok(measure(&without_text(data))?.2)
 }
 
 fn is_webp(data: &[u8]) -> bool {
@@ -344,14 +392,15 @@ fn generate_within(budget: &Budget, data: &[u8], max_dim: u32) -> Result<Vec<u8>
 fn decode(budget: &Budget, data: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     let max_dim = side(max_dim);
     // Reading the header takes memory, too: a PNG has its colour profile
-    // there. That decoder goes before the rest is waited for.
+    // there. That goes before the rest is waited for.
     let header = (COPIES * data.len() as u64).saturating_add(2 * BESIDES);
     let (w, h, need) = {
         let _taken = budget.take(header).ok_or_else(too_much)?;
-        measure(data)?
+        measure(&without_text(data))?
     };
     let _taken = budget.take(need.max(header)).ok_or_else(too_much)?;
-    let (_, mut decoder) = open(data)?;
+    let data = without_text(data);
+    let (_, mut decoder) = open(&data)?;
     let orientation = decoder.orientation().map_err(unsupported)?;
     let mut img = DynamicImage::from_decoder(decoder).map_err(unsupported)?;
     let shrink = w > max_dim || h > max_dim;
@@ -544,6 +593,30 @@ mod tests {
         // It does panic. Once it does not, it needs another file here.
         let panics = catch_unwind(|| decode(&Budget::new(ALL_DECODING), &data, 256));
         assert!(panics.is_err());
+    }
+
+    #[test]
+    fn text_is_left_out_of_a_png() {
+        let whole = png(600, 300);
+        assert!(matches!(without_text(&whole), Cow::Borrowed(_)));
+        let chunk = |name: &[u8; 4], body: &[u8]| {
+            let len = (body.len() as u32).to_be_bytes();
+            [&len, &name[..], body, b"sum?"].concat()
+        };
+        let texts = [chunk(b"tEXt", b"a\0b"), chunk(b"iTXt", b"")].concat();
+        let (other, more) = (chunk(b"gAMA", b"none"), chunk(b"zTXt", b"c"));
+        let (head, rest) = whole.split_at(33);
+        let with = [head, &texts, &other, &more, rest].concat();
+        assert_eq!(*without_text(&with), [head, &other, rest].concat());
+        // Not after the pixels, nor what is cut off or only looks like it.
+        for (before, after) in [(head, &[][..]), (&whole, &texts), (head, &texts[..14])] {
+            let odd = [before, after].concat();
+            assert_eq!(*without_text(&odd), odd);
+        }
+        let endless = [head, &u32::MAX.to_be_bytes(), b"tEXt", rest].concat();
+        assert_eq!(*without_text(&endless), endless);
+        let gif = [b"GIF89a..", &texts[..]].concat();
+        assert_eq!(*without_text(&gif), gif);
     }
 
     /// A WebP picture of noise, which an encoder cannot make smaller: nearly

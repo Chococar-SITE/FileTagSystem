@@ -176,6 +176,13 @@ fn with_profile(png: &[u8], len: usize) -> Vec<u8> {
     [&png[..33], &png_chunk(b"iCCP", &profile), &png[33..]].concat()
 }
 
+/// `png` with `texts` before its pixels, each a chunk and what is in it.
+fn with_texts(png: &[u8], texts: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let texts = texts.iter().map(|(name, body)| png_chunk(name, body));
+    let texts = texts.collect::<Vec<_>>().concat();
+    [&png[..33], &texts, &png[33..]].concat()
+}
+
 /// The start of a PNG of `w` × `h` in 16 bits with transparency, in seven
 /// passes (`interlaced`) or one.
 fn png16_head(w: u32, h: u32, interlaced: bool) -> Vec<u8> {
@@ -536,6 +543,24 @@ fn decoding_takes_no_more_than_it_asks_for() {
     let took = within("PNG with a large profile", &profile);
     assert!(took < 100 * MIB, "{took}");
 
+    // Text that programs keep in a PNG: a drawing with its pictures, or how
+    // it was made. As much as a file may have, in one piece or several.
+    let small_png = png16(300, 200, false);
+    let text = |start: &[u8], mib: usize| [start, &vec![b'a'; mib << 20]].concat();
+    for (name, texts) in [
+        ("tEXt", vec![(b"tEXt", text(b"scene\0", 17))]),
+        ("zTXt", vec![(b"zTXt", text(b"mxfile\0\0", 17))]),
+        ("iTXt", vec![(b"iTXt", text(b"workflow\0\0\0\0\0", 49))]),
+        ("four", vec![(b"tEXt", text(b"scene\0", 6)); 4]),
+    ] {
+        within(&format!("PNG, {name}"), &with_texts(&small_png, &texts));
+    }
+    // With a profile that would take as much as it can get, too.
+    let texts = [(b"tEXt", text(b"scene\0", 17))];
+    within("PNG, both", &with_texts(&profile, &texts));
+    // Over 32 MiB for the first frame, which does not fill the picture.
+    within("GIF, large frame apart", &gif(2900, 2900));
+
     // Tables that have nothing to do with the size of the picture: 41 MiB
     // for one pixel here, and 660 MiB with all the sets there can be. There
     // is room for those of a picture that an encoder made.
@@ -577,5 +602,8 @@ fn decoding_takes_no_more_than_it_asks_for() {
     };
     let start = [png16_head(side, side, false), png_chunk(b"IDAT", &[])].concat();
     large("PNG, 16 bits", start, 8);
+    let mut huge = gif(16, 16);
+    huge[6..10].copy_from_slice(&[0x9f, 0x1b, 0x9f, 0x1b]);
+    large("GIF", huge, 8);
     large("WebP, animation", animation(side, side), 12);
 }
