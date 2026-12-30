@@ -500,7 +500,9 @@ async fn a_failure_does_not_replace_a_thumbnail() {
         assert_eq!(w.status("a.webp").await, StatusCode::OK);
         std::fs::write(&go, "").unwrap();
     };
-    tokio::join!(fails, works);
+    let both = async { tokio::join!(fails, works) };
+    let ended = tokio::time::timeout(30 * MOMENT, both).await;
+    ended.expect("both are answered");
     assert_eq!(w.status("a.webp").await, StatusCode::OK);
     assert_eq!(w.cached().len(), 1);
 }
