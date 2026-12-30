@@ -334,18 +334,20 @@ impl Auth {
         }
         let purpose = to_sign_in(origin);
         let done = match self.check_passkey(origin, signed, &purpose, None).await? {
-            Ok((uid, epoch, id)) => {
-                self.passed(which, ip)?;
-                self.signed_in(uid, epoch, Proof::Passkey(id)).await
-            }
+            Ok((uid, epoch, id)) => self.signed_in(uid, epoch, Proof::Passkey(id)).await,
             Err(why) => {
                 tracing::info!("passkey refused: {why}");
                 Err(Error::InvalidCredentials)
             }
         };
-        if matches!(done, Err(Error::InvalidCredentials)) {
-            self.failed(which, ip, "", json!({ "passkey": true }))
-                .await?;
+        match &done {
+            // Even if it is locked by now, unlike a password: as in `throttled`.
+            Ok(_) => self.limiter.reset(&super::pair(which, ip)),
+            Err(Error::InvalidCredentials) => {
+                self.failed(which, ip, "", json!({ "passkey": true }))
+                    .await?
+            }
+            Err(_) => {}
         }
         done
     }

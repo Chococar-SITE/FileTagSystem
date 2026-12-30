@@ -304,11 +304,11 @@ impl Auth {
         Ok((place, slots.acquire_owned().await.map_err(Error::internal)?))
     }
 
-    /// Runs `check` of a user's password (`what` = "password") or code
-    /// ("2fa"), and counts its failures. Asked before and, in one step with
-    /// the counting, after: of many attempts made at the same time, all start
-    /// before the first one has failed. Those that end too late do not learn
-    /// whether they were right.
+    /// Runs `check` of a user's password (`what` = "password"), code ("2fa")
+    /// or signature ("passkey"), and counts its failures. Asked before and, in
+    /// one step with the counting, after: of many attempts made at the same
+    /// time, all start before the first one has failed. Those that end too late
+    /// do not learn whether they were right.
     async fn throttled(
         &self,
         what: &'static str,
@@ -326,6 +326,10 @@ impl Auth {
             let detail = json!({ "check": what });
             self.count_failure(&self.limiter, key, about, Some(uid), detail)
                 .await?;
+        } else if what == "passkey" {
+            // Nobody guesses a signature, and this one is used up: accepted
+            // even if others have failed too often meanwhile.
+            self.limiter.reset(key);
         } else if !self.limiter.pass(key) {
             return Err(Error::Locked);
         }
@@ -568,6 +572,32 @@ mod lockout_tests {
             tries.join_all().await;
             let answered = [0, 1, 2].map(|n: usize| answered[n].load(Relaxed));
             assert_eq!(answered, [3, 3, 12], "round {round}");
+        }
+    }
+
+    /// The right answer that comes when others have just locked the account: a
+    /// password or a code may have been guessed, the signature of a passkey not.
+    /// Sent several times, it is used up by the one that succeeds.
+    #[tokio::test]
+    async fn a_right_signature_is_never_too_late() {
+        let (_d, db) = test_db();
+        let auth = test_auth(&db); // threshold 3
+        let uid = db
+            .write_sync(|c| create_user(c, "owner", "o@x", &test_password()))
+            .unwrap();
+        for (what, accepted) in [("password", false), ("2fa", false), ("passkey", true)] {
+            let right = async {
+                for _ in 0..3 {
+                    assert!(!auth.throttled(what, uid, async { Ok(false) }).await?);
+                }
+                Ok(true)
+            };
+            match auth.throttled(what, uid, right).await {
+                Ok(ok) => assert!(ok && accepted, "{what}"),
+                Err(e) => assert!(matches!(e, Error::Locked) && !accepted, "{what}: {e}"),
+            }
+            let next = auth.throttled(what, uid, async { Ok(true) }).await;
+            assert_eq!(next.is_ok(), accepted, "{what}: the next one");
         }
     }
 
