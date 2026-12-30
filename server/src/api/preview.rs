@@ -954,8 +954,8 @@ async fn thumb_for(
 /// The thumbnail of the picture `data`, which is in memory by `leave`. Another
 /// copy of the program, `itself`, makes it of a picture whose decoder may take
 /// any amount of memory (see [`thumbnail::apart`]), and may `wait` for it:
-/// `None` if it has not made one by then. Without such a copy, the picture
-/// waits for all of that memory.
+/// `None` if it has not made one by then. Without such a copy there is no
+/// thumbnail of those, as with PDFs.
 fn draw(
     itself: Option<&std::path::Path>,
     disk: &Arc<Disk>,
@@ -964,9 +964,10 @@ fn draw(
     data: Vec<u8>,
     wait: Duration,
 ) -> Result<Option<Vec<u8>>> {
-    let Some((itself, bytes)) = itself.zip(thumbnail::apart(&data)) else {
+    let Some(bytes) = thumbnail::apart(&data) else {
         return thumbnail::generate(&data, THUMB_MAX_DIM).map(Some);
     };
+    let itself = itself.ok_or(Error::NotFound)?;
     let place = Arc::new(disk.drawing(leave)?);
     let lent = thumbnail::lend(bytes).ok_or_else(|| Error::invalid("too large"))?;
     let made = crate::pdf::thumbnail(itself, data, THUMB_MAX_DIM, lent, place, wait);

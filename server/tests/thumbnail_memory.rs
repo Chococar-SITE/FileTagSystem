@@ -11,7 +11,7 @@ mod common;
 
 use axum::http::StatusCode;
 use filetag_server::error::Error;
-use filetag_server::thumbnail::{generate, needs};
+use filetag_server::thumbnail::{apart, generate, generate_alone, needs};
 use image::{DynamicImage, ImageFormat};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{Cursor, Write};
@@ -344,6 +344,43 @@ fn animation(w: u32, h: u32) -> Vec<u8> {
     ])
 }
 
+/// 46 bytes, 4 GiB of them EXIF data by its header.
+fn said_to_have_4_gib() -> Vec<u8> {
+    let start = [
+        riff_chunk(b"VP8X", &[8, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        riff_chunk(b"VP8 ", &[]),
+    ];
+    let mut out = webp(&start);
+    out.extend([&b"EXIF"[..], &0xffff_fffe_u32.to_le_bytes()].concat());
+    out
+}
+
+/// A picture of one pixel, on its own or as the frame of an animation, whose
+/// lossy data is said to be 16383 pixels wide and high.
+fn larger_inside(moving: bool) -> Vec<u8> {
+    let vp8 = riff_chunk(b"VP8 ", &[0, 0, 0, 0x9d, 1, 0x2a, 0xff, 0x3f, 0xff, 0x3f]);
+    let head = |flags| riff_chunk(b"VP8X", &[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    if !moving {
+        return webp(&[head(0), vp8]);
+    }
+    let frame = [&[0; 12][..], &[100, 0, 0, 2], &vp8].concat();
+    let start = riff_chunk(b"ANIM", &[0; 6]);
+    webp(&[head(2), start, riff_chunk(b"ANMF", &frame)])
+}
+
+/// A lossy picture of 64 × 64 that an encoder made, with `more` zeros at the
+/// end of its data. The decoder has all of that several times.
+fn padded_lossy(more: usize) -> Vec<u8> {
+    #[rustfmt::skip]
+    let vp8 = &[
+        0x90, 0x03, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x00, 0x40, 0x00, 0x3e, 0xd1,
+        0x68, 0xaf, 0x52, 0xa8, 0x26, 0x24, 0x22, 0xa2, 0x08, 0x01, 0x00, 0x1a,
+        0x09, 0x69, 0x00, 0x00, 0x10, 0x37, 0x53, 0x50, 0x05, 0x78, 0x85, 0xb9,
+        0x00, 0x00, 0xfe, 0xf3, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ][..];
+    webp(&[riff_chunk(b"VP8 ", &[vp8, &vec![0; more]].concat())])
+}
+
 /// What the server does with pictures whose decoder may take any amount of
 /// memory for its tables: `real` is one that an encoder made, `hostile` one
 /// with all the tables there can be. Another copy of the program draws them,
@@ -380,6 +417,18 @@ async fn drawn_apart(real: &[u8], hostile: &[u8]) {
     kept.sort();
     assert!(kept.len() == 2 && kept[0] == 0 && kept[1] > 0, "{kept:?}");
 
+    // Files that say one thing where the server looks, and another where the
+    // decoder does: it would take gigabytes for the first, hundreds of MiB for
+    // the second and third, and for the last twice what was thought.
+    for (name, data, status) in [
+        ("exif.webp", said_to_have_4_gib(), StatusCode::NOT_FOUND),
+        ("larger.webp", larger_inside(false), StatusCode::NOT_FOUND),
+        ("frame.webp", larger_inside(true), StatusCode::NOT_FOUND),
+        ("padded.webp", padded_lossy(9 << 20), StatusCode::OK),
+    ] {
+        assert_eq!(look(name, &data).await.status, status, "{name}");
+    }
+
     // It is the limit that ends the other copy: here it is given what the
     // tables of an ordinary picture take three times over.
     let mut draw = Command::new(itself);
@@ -392,10 +441,15 @@ async fn drawn_apart(real: &[u8], hostile: &[u8]) {
     assert!(!out.status.success() && complaint.contains("memory allocation"));
 }
 
-/// Decodes `data` and holds its memory against what was asked for.
+/// Decodes `data` and holds its memory against what was asked for. A WebP
+/// picture as the other copy of the program does, which is given that much.
 fn within(name: &str, data: &[u8]) -> u64 {
     let asked = needs(data).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let (thumb, took) = most(|| generate(data, 256));
+    let make = match apart(data) {
+        Some(_) => generate_alone,
+        None => generate,
+    };
+    let (thumb, took) = most(|| make(data, 256));
     assert!(thumb.is_ok(), "{name}: {:?}", thumb.err());
     assert!(
         took <= asked,
@@ -454,8 +508,6 @@ fn decoding_takes_no_more_than_it_asks_for() {
     within("GIF", &encoded(part, ImageFormat::Gif));
     let took = within("GIF, frame apart", &gif(w as u16, h as u16));
     assert!(took >= small * 7);
-    // Not the noise: what is coded without loss counts for its tables, and
-    // so much of it would be turned away (see below).
     let even = image::RgbaImage::from_fn(w, h, |x, y| {
         image::Rgba([
             (x / 8) as u8,
@@ -471,6 +523,8 @@ fn decoding_takes_no_more_than_it_asks_for() {
         "WebP, one colour",
         &webp(&[riff_chunk(b"VP8L", &vp8l(w, h, 1))]),
     );
+    // Most of it at the end of its data.
+    within("WebP, padded", &padded_lossy(17 << 20));
     // The picture, the canvas and the frame.
     let took = within("WebP, animation", &animation(w, h));
     assert!(took >= small * 11);
@@ -483,13 +537,14 @@ fn decoding_takes_no_more_than_it_asks_for() {
     assert!(took < 100 * MIB, "{took}");
 
     // Tables that have nothing to do with the size of the picture: 41 MiB
-    // for one pixel here, and 660 MiB with all the sets there can be.
+    // for one pixel here, and 660 MiB with all the sets there can be. There
+    // is room for those of a picture that an encoder made.
     let tables = webp(&[riff_chunk(b"VP8L", &vp8l(1, 1, 4096))]);
     let took = within("WebP with many tables", &tables);
     assert!(took > 32 * MIB, "{took}");
     let sets = vp8l(1, 1, 65536);
     let asked = needs(&webp(&[riff_chunk(b"VP8L", &sets)])).unwrap();
-    assert!(asked > 700 * MIB && asked < all, "{asked}");
+    assert!(asked > 64 * MIB && asked < 100 * MIB, "{asked}");
     // Wherever they are in the file.
     let alpha = [&[1][..], &sets[..]].concat();
     let asked = needs(&webp(&[
@@ -497,7 +552,7 @@ fn decoding_takes_no_more_than_it_asks_for() {
         riff_chunk(b"ALPH", &alpha),
         riff_chunk(b"VP8 ", &[0, 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0]),
     ]));
-    assert!(asked.is_ok_and(|asked| asked > 700 * MIB));
+    assert!(asked.is_ok_and(|asked| asked > 64 * MIB && asked < 100 * MIB));
 
     // A picture of noise that an encoder made, in more than 5 MiB, and the
     // one with all the tables: for another copy of the program.
@@ -508,15 +563,12 @@ fn decoding_takes_no_more_than_it_asks_for() {
     let runtime = runtime.enable_all().build().unwrap();
     runtime.block_on(drawn_apart(&real, &hostile));
 
-    // Without one, what would take more than there is for all pictures
-    // together is not decoded at all: the same tables in a file half as
-    // large again.
-    let padded = [&sets[..], &vec![0; sets.len() / 2]].concat();
-    let padded = webp(&[riff_chunk(b"VP8L", &padded)]);
-    assert!(needs(&padded).unwrap() > all);
-    let (refused, took) = most(|| generate(&padded, 256));
-    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
-    assert!(took < MIB, "{took}");
+    // The server itself decodes none of them, not even a small one.
+    for data in [&hostile, &padded_lossy(0)] {
+        let (refused, took) = most(|| generate(data, 256));
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        assert!(took < MIB, "{took}");
+    }
 
     // The largest pictures of the other kinds, by what their headers say.
     let large = |name: &str, data: Vec<u8>, least: u64| {

@@ -6,7 +6,7 @@
 //! program draws the page: it may take [`MEMORY`], is ended when it takes too
 //! long, and has nothing to do with the database.
 //!
-//! The same for pictures whose decoder may take any amount of memory
+//! The same for pictures whose decoder may take any amount of memory: WebP
 //! (see [`crate::thumbnail::apart`]).
 
 use crate::disk::{self, Held};
