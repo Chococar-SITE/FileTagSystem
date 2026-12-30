@@ -6,6 +6,7 @@ use super::extract::Principal;
 use super::files::file_for;
 use super::AppState;
 use crate::catalog;
+use crate::crypto::{new_private_file, private_dir};
 use crate::disk::{answers, finished, Disk, Held};
 use crate::error::{Error, Result};
 use crate::models::Action;
@@ -27,7 +28,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -891,7 +892,7 @@ async fn thumb_for(
         let c2 = cache.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(f) = std::fs::File::options().write(true).open(&c2) {
-                let _ = f.set_modified(std::time::SystemTime::now());
+                let _ = f.set_modified(SystemTime::now());
             }
         });
         return Ok(thumb_response(etag, data));
@@ -939,10 +940,8 @@ async fn thumb_for(
             // Tried again soon, but not whenever somebody opens the folder:
             // until then the program had the place of another picture, and
             // of the memory for them what this one may take.
-            if same {
-                keep_for_now(&cache);
-            }
-            return Err(Error::NotAnswering);
+            let other = same.then(|| keep_for_now(&cache)).flatten();
+            return other.ok_or(Error::NotAnswering);
         };
         finish(thumb, &cache, same)
     })
@@ -1083,16 +1082,21 @@ fn on_disk(prov: &dyn Provider, path: &str) -> Result<std::path::PathBuf> {
 
 /// Keeps the thumbnail `thumb` if that `is_current`. If there cannot be one,
 /// it keeps an empty file: finding out again each time somebody opens the
-/// folder would cost most for the worst files.
+/// folder would cost most for the worst files. Somebody else who asked at the
+/// same time may have been luckier: then it is theirs that stays, and is shown.
 fn finish(thumb: Result<Vec<u8>>, cache: &std::path::Path, is_current: bool) -> Result<Vec<u8>> {
-    let thumb = match thumb {
-        Err(Error::Invalid(_)) => Vec::new(),
-        thumb => thumb?,
-    };
     // Not of another file that has taken its place just now.
-    if is_current {
-        keep(cache, &thumb);
-    }
+    let thumb = match thumb {
+        Err(Error::Invalid(_)) if is_current => keep_none(cache, None).unwrap_or_default(),
+        Err(Error::Invalid(_)) => Vec::new(),
+        thumb => {
+            let thumb = thumb?;
+            if is_current {
+                keep(cache, &thumb);
+            }
+            thumb
+        }
+    };
     kept(thumb)
 }
 
@@ -1109,13 +1113,10 @@ fn kept(thumb: Vec<u8>) -> Result<Vec<u8>> {
 /// Only the server's account can read there: a thumbnail shows what is in a
 /// file, to whoever may read that or not.
 fn keep(cache: &std::path::Path, thumb: &[u8]) {
-    use crate::crypto::{new_private_file, private_dir};
     use std::io::Write;
     let part = cache.with_extension(crate::crypto::random_hex(8));
     let write = || {
-        // `thumbnails`, and the folder in it.
-        let dirs: Vec<_> = cache.ancestors().skip(1).take(2).collect();
-        dirs.into_iter().rev().try_for_each(private_dir)?;
+        folders(cache)?;
         new_private_file(&part)?.write_all(thumb)?;
         std::fs::rename(&part, cache)
     };
@@ -1124,15 +1125,35 @@ fn keep(cache: &std::path::Path, thumb: &[u8]) {
     }
 }
 
+/// Makes the folder `thumbnails`, and the one in it that `cache` is in.
+fn folders(cache: &std::path::Path) -> std::io::Result<()> {
+    let dirs: Vec<_> = cache.ancestors().skip(1).take(2).collect();
+    dirs.into_iter().rev().try_for_each(private_dir)
+}
+
+/// Keeps that there is no thumbnail, as an empty file from the time `since`,
+/// or now. Only if nothing is there yet, which the system sees to: a thumbnail
+/// that somebody has kept meanwhile stays, and is returned.
+fn keep_none(cache: &std::path::Path, since: Option<SystemTime>) -> Option<Vec<u8>> {
+    match folders(cache).and_then(|()| new_private_file(cache)) {
+        Ok(none) => {
+            if let Some(since) = since {
+                let _ = none.set_modified(since);
+            }
+            None
+        }
+        Err(_) => std::fs::read(cache).ok().filter(|t| !t.is_empty()),
+    }
+}
+
 /// Keeps that there is no thumbnail, as [`finish`] does, but only until the
 /// cache is tidied next (`maintenance::evict_thumbnails`): as an empty file
 /// that is older than any it keeps.
-fn keep_for_now(cache: &std::path::Path) {
-    keep(cache, &[]);
-    let old = std::time::SystemTime::now().checked_sub(2 * thumbnail::NONE_FOR);
-    if let (Some(old), Ok(kept)) = (old, File::options().write(true).open(cache)) {
-        let _ = kept.set_modified(old);
-    }
+fn keep_for_now(cache: &std::path::Path) -> Option<Vec<u8>> {
+    keep_none(
+        cache,
+        SystemTime::now().checked_sub(2 * thumbnail::NONE_FOR),
+    )
 }
 
 const PICTURE: u8 = 0;
@@ -1205,6 +1226,37 @@ mod tests {
             assert_eq!(parse_range(h, 100), want, "{h}");
         }
         assert_eq!(parse_range("bytes=0-", 0), Unsatisfiable);
+    }
+
+    /// What is kept while a thumbnail was being made stays, unless there is
+    /// something better.
+    #[test]
+    fn only_a_thumbnail_replaces_what_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("thumbnails/ab/abc");
+        let failed = || Err(Error::invalid("unsupported image"));
+        let age = || std::fs::metadata(&cache).unwrap().modified().unwrap();
+        // That there is none, for an hour or a day, and then a thumbnail.
+        assert_eq!(keep_for_now(&cache), None);
+        assert!(age().elapsed().unwrap() > thumbnail::NONE_FOR);
+        assert!(matches!(
+            finish(failed(), &cache, true),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(std::fs::read(&cache).unwrap(), b"");
+        assert_eq!(finish(Ok(vec![1, 2]), &cache, true).unwrap(), [1, 2]);
+        let made = age();
+        // Then one that fails, or is not made in time.
+        assert_eq!(finish(failed(), &cache, true).unwrap(), [1, 2]);
+        assert_eq!(keep_for_now(&cache), Some(vec![1, 2]));
+        assert_eq!((std::fs::read(&cache).unwrap(), age()), (vec![1, 2], made));
+        // Not that of a file which has been replaced since.
+        assert!(finish(failed(), &cache, false).is_err());
+        // Nothing else is left there.
+        assert_eq!(
+            std::fs::read_dir(cache.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]

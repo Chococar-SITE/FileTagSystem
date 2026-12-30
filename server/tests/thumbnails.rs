@@ -433,6 +433,40 @@ async fn what_the_other_copy_writes_is_looked_at() {
     assert_eq!(kept, [0, 0, 0, 0, 0, small.len() as u64]);
 }
 
+/// Two people ask for the same thumbnail at the same time. One of the programs
+/// fails, after the other has made it: that one is kept, and shown to both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failure_does_not_replace_a_thumbnail() {
+    // The first to run waits to be told, and fails.
+    let script = "if mkdir \"$0.first\" 2> /dev/null; then \
+                  while ! [ -e \"$0.go\" ]; do sleep 0.05; done; exit 1; fi; \
+                  cat > /dev/null; cat \"$0.out\"";
+    let two = |s: &mut AppState| s.thumb_slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let set = |c: &mut Config| c.itself = Some(named(c, "itself", script));
+    let mut w = world_with(set, two).await;
+    let beside = |end: &str| w.env.state.cfg.data_dir.join(format!("itself.{end}"));
+    let (first, go) = (beside("first"), beside("go"));
+    std::fs::write(beside("out"), png(40, 30)).unwrap();
+    w.put("a.webp", lossless());
+    let url = w.url("a.webp");
+    let mut other = admin(&w.env).await;
+    let fails = async {
+        let failed = other.get(&url).await.status;
+        assert_eq!(failed, StatusCode::OK, "the thumbnail that there is");
+    };
+    let works = async {
+        while !first.exists() {
+            tokio::time::sleep(MOMENT / 100).await;
+        }
+        assert_eq!(w.status("a.webp").await, StatusCode::OK);
+        std::fs::write(&go, "").unwrap();
+    };
+    tokio::join!(fails, works);
+    assert_eq!(w.status("a.webp").await, StatusCode::OK);
+    assert_eq!(w.cached().len(), 1);
+}
+
 /// A copy of the program that is refused memory ends with a signal, and on
 /// many systems that leaves a file with all it had: hundreds of MiB for each
 /// crafted file somebody looks at. Not these, whatever the server may leave.
