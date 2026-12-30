@@ -72,6 +72,17 @@ impl TokenBucket {
 /// Failures in the current window, window start, locked-until.
 type LockState = (u32, Instant, Option<Instant>);
 
+/// What became of a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Counted,
+    /// Counted, and the one that locks the key.
+    Locks,
+    /// Not counted: others had locked the key by then. Whoever tried is not
+    /// to learn that it failed.
+    Late,
+}
+
 /// Failure counter that locks a key for `lockout` after `max` failures
 /// (0 = never).
 pub struct Lockout {
@@ -104,8 +115,9 @@ impl Lockout {
         }
     }
 
-    /// Counts a failure; true if it is the one that locks `key`.
-    pub fn fail(&self, key: &str) -> bool {
+    /// Counts a failure, unless `key` is locked: one step, so that no more
+    /// than `max` are counted however many fail at the same moment.
+    pub fn fail(&self, key: &str) -> Failure {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         // Keep the map bounded: drop idle, unlocked entries.
@@ -116,15 +128,30 @@ impl Lockout {
             });
         }
         let e = g.entry(key.to_string()).or_insert((0, now, None));
-        if now.duration_since(e.1) > self.lockout {
-            *e = (0, now, None);
+        match e.2 {
+            Some(until) if now < until => return Failure::Late,
+            None if now.duration_since(e.1) <= self.lockout => {}
+            _ => *e = (0, now, None),
         }
         e.0 += 1;
-        let was_locked = e.2.is_some();
         if self.max > 0 && e.0 >= self.max {
             e.2 = Some(now + self.lockout);
+            return Failure::Locks;
         }
-        !was_locked && e.2.is_some()
+        Failure::Counted
+    }
+
+    /// Forgets the failures of `key` after a success; false if it is locked,
+    /// and stays so.
+    pub fn pass(&self, key: &str) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let locked = |s: &LockState| s.2.is_some_and(|until| now < until);
+        if g.get(key).is_some_and(locked) {
+            return false;
+        }
+        g.remove(key);
+        true
     }
 
     pub fn reset(&self, key: &str) {
@@ -241,14 +268,19 @@ mod tests {
     fn lockout_after_max() {
         let l = Lockout::new(2, Duration::from_secs(60));
         assert!(l.allowed("u"));
-        assert!(!l.fail("u"));
+        assert_eq!(l.fail("u"), Failure::Counted);
         assert!(l.allowed("u"));
-        assert!(l.fail("u"), "this one locks");
+        assert_eq!(l.fail("u"), Failure::Locks);
         assert!(!l.allowed("u"));
-        assert!(!l.fail("u"), "locked already");
+        assert_eq!(l.fail("u"), Failure::Late);
+        assert!(!l.pass("u"), "a success that comes too late");
+        assert!(!l.allowed("u"));
         l.reset("u");
         assert!(l.allowed("u"));
         l.fail("v");
+        assert!(l.pass("v"));
+        l.fail("v");
+        assert!(l.allowed("v"), "counted anew after a success");
         l.fail("v");
         l.reset_all("u");
         assert!(!l.allowed("v"));

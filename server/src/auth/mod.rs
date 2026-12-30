@@ -26,7 +26,7 @@ pub use users::*;
 use crate::crypto::KeyRing;
 use crate::db::Db;
 use crate::error::{Error, Result};
-use crate::ratelimit::{limit_key, AtOnce, Lockout, Place};
+use crate::ratelimit::{limit_key, AtOnce, Failure, Lockout, Place};
 use filetag_shared::User;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -199,7 +199,7 @@ impl Auth {
         }
         match cred {
             Some(c) if ok && c.is_active && !refused => {
-                self.not_failed(username, ip);
+                self.passed(username, ip)?;
                 self.finish_login(c.id, c.epoch).await
             }
             _ => {
@@ -218,8 +218,8 @@ impl Auth {
             || !self.account_limiter.allowed(name)
     }
 
-    /// Counts a failure for [`Auth::locked`]. `who`: what the audit log says of
-    /// `name`.
+    /// Counts a failure for [`Auth::locked`], or fails with [`Error::Locked`]
+    /// if that is so by now. `who`: what the audit log says of `name`.
     async fn failed(&self, name: &str, ip: &str, who: serde_json::Value) -> Result<()> {
         let mut both = who.clone();
         both["ip"] = ip.into();
@@ -231,12 +231,17 @@ impl Auth {
             .await
     }
 
-    fn not_failed(&self, name: &str, ip: &str) {
-        self.limiter.reset(&pair(name, ip));
+    /// Signed in: forgets the failures, unless there are too many by now.
+    fn passed(&self, name: &str, ip: &str) -> Result<()> {
+        match !self.locked(name, ip) && self.limiter.pass(&pair(name, ip)) {
+            true => Ok(()),
+            false => Err(Error::Locked),
+        }
     }
 
     /// Counts a failure under `key`, and notes when that locks it: once, not
-    /// for every attempt it refuses from then on.
+    /// for every attempt it refuses from then on. One of those is this if
+    /// `key` was locked while it was being checked.
     async fn count_failure(
         &self,
         limiter: &Lockout,
@@ -245,12 +250,15 @@ impl Auth {
         detail: serde_json::Value,
     ) -> Result<()> {
         use crate::audit::{log, LOGIN_LOCKED};
-        if limiter.fail(key) {
-            self.db
-                .write(move |c| log(c, user, LOGIN_LOCKED, None, None, Some(detail)))
-                .await?;
+        match limiter.fail(key) {
+            Failure::Counted => Ok(()),
+            Failure::Locks => {
+                self.db
+                    .write(move |c| log(c, user, LOGIN_LOCKED, None, None, Some(detail)))
+                    .await
+            }
+            Failure::Late => Err(Error::Locked),
         }
-        Ok(())
     }
 
     /// Forgets the failures of an account whose password or second factor was
@@ -273,9 +281,10 @@ impl Auth {
     }
 
     /// Runs `check` of a user's password (`what` = "password") or code
-    /// ("2fa"), and counts its failures. Asked before and after: of many
-    /// attempts made at the same time, all start before the first one has
-    /// failed. Those that end too late do not learn whether they were right.
+    /// ("2fa"), and counts its failures. Asked before and, in one step with
+    /// the counting, after: of many attempts made at the same time, all start
+    /// before the first one has failed. Those that end too late do not learn
+    /// whether they were right.
     async fn throttled(
         &self,
         what: &str,
@@ -287,15 +296,12 @@ impl Auth {
             return Err(Error::Locked);
         }
         let ok = check.await?;
-        if !self.limiter.allowed(key) {
-            return Err(Error::Locked);
-        }
-        if ok {
-            self.limiter.reset(key);
-        } else {
+        if !ok {
             let detail = json!({ "check": what });
             self.count_failure(&self.limiter, key, Some(uid), detail)
                 .await?;
+        } else if !self.limiter.pass(key) {
+            return Err(Error::Locked);
         }
         Ok(ok)
     }
@@ -489,6 +495,53 @@ mod lockout_tests {
             let answered = tries.join_all().await.into_iter();
             let answered = answered.filter(|r| matches!(r, Err(Error::InvalidCredentials)));
             assert_eq!(answered.count(), 3);
+        }
+    }
+
+    /// The same where many threads count, as in the server: these guesses turn
+    /// out to be wrong at the same moment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guesses_that_fail_at_the_same_moment_are_counted() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        const AT_ONCE: usize = 8;
+        let (_d, db) = test_db();
+        let auth = Arc::new(test_auth(&db)); // threshold 3, 12 for an address
+        let uid = db
+            .write_sync(|c| create_user(c, "owner", "o@x", &test_password()))
+            .unwrap();
+        for round in 0..250 {
+            auth.unlock(uid, "owner");
+            let answered = Arc::new([(); 3].map(|_| AtomicUsize::new(0)));
+            let start = Arc::new(tokio::sync::Barrier::new(AT_ONCE));
+            let mut tries = tokio::task::JoinSet::new();
+            for _ in 0..AT_ONCE {
+                let (a, start, answered) = (auth.clone(), start.clone(), answered.clone());
+                tries.spawn(async move {
+                    let count = |n: usize| answered[n].fetch_add(1, Relaxed);
+                    let wrong = async {
+                        start.wait().await;
+                        Ok(false)
+                    };
+                    if a.throttled("2fa", uid, wrong).await.is_ok() {
+                        count(0);
+                    }
+                    // What signing in with a password or a passkey does.
+                    let (name, ip) = (format!("u{round}"), format!("n{round}"));
+                    if !a.locked(&name, &ip) && a.failed(&name, &ip, json!({})).await.is_ok() {
+                        count(1);
+                    }
+                    let ip = format!("c{round}");
+                    for _ in 0..2 {
+                        match a.ask_with_code("", "made up", &ip).await {
+                            Err(Error::Locked) => {}
+                            _ => _ = count(2),
+                        }
+                    }
+                });
+            }
+            tries.join_all().await;
+            let answered = [0, 1, 2].map(|n: usize| answered[n].load(Relaxed));
+            assert_eq!(answered, [3, 3, 12], "round {round}");
         }
     }
 

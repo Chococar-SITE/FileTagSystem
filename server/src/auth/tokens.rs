@@ -18,7 +18,7 @@ use crate::audit;
 use crate::clock;
 use crate::db::{params, Connection};
 use crate::error::{Error, Result};
-use crate::ratelimit::limit_key;
+use crate::ratelimit::{limit_key, Failure};
 use filetag_shared::SessionInfo;
 use rusqlite::OptionalExtension;
 use serde_json::json;
@@ -215,10 +215,7 @@ impl Auth {
 
     /// Counts one more repeat of `tok`; false if those were too many.
     fn may_repeat(&self, tok: &str) -> bool {
-        let key = hash_token(tok);
-        let may = self.repeats.allowed(&key);
-        self.repeats.fail(&key);
-        may
+        self.repeats.fail(&hash_token(tok)) != Failure::Late
     }
 
     /// Was `tok` rotated moments ago, with its successor still unused? (False
