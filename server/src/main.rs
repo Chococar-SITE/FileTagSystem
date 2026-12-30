@@ -82,7 +82,7 @@ fn open_beside() -> std::result::Result<Db, String> {
         };
         match database::configured(&cfg, &KeyRing::new(&key, &[])?)? {
             Some(Place::Postgres(target)) => Db::connect(*target, false),
-            Some(Place::File(path)) if path.exists() => Db::open(&path),
+            Some(Place::File(path)) if path.exists() => Db::open_beside(&path),
             _ => Err(Error::internal(format!(
                 "no database at {}",
                 cfg.db_path.display()

@@ -422,6 +422,59 @@ fn commands_make_nothing_themselves() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+/// Only the server upgrades a database: an older server may be using it, or the
+/// upgrade may yet be called off.
+#[test]
+fn commands_leave_a_database_of_another_version_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let migrations = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/db/migrations");
+    let mut files: Vec<_> = std::fs::read_dir(migrations)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let c = rusqlite::Connection::open(data.join("filetag.db")).unwrap();
+    for file in &files[..5] {
+        c.execute_batch(&std::fs::read_to_string(file).unwrap())
+            .unwrap();
+    }
+    let user = "INSERT INTO users(username, email, password_hash) VALUES ('admin', '', '')";
+    c.execute(user, []).unwrap();
+    drop(c);
+    let all = || -> std::collections::BTreeMap<_, _> {
+        let files = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().path());
+        files
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect()
+    };
+    // As a server that has stopped leaves it, as a copy is, and a newer one.
+    for (mode, version) in [("WAL", 5), ("DELETE", 5), ("DELETE", 999)] {
+        let c = rusqlite::Connection::open(data.join("filetag.db")).unwrap();
+        let set = format!("PRAGMA journal_mode = {mode}");
+        c.query_row(&set, [], |_| Ok(())).unwrap();
+        c.pragma_update(None, "user_version", version).unwrap();
+        drop(c);
+        let before = all();
+        assert_eq!(before.len(), 1);
+        for args in [&["export-database", "x.db"][..], &["recover-admin"]] {
+            let out = program(dir.path(), "nowhere").args(args).output().unwrap();
+            assert_eq!(code(&out), 1, "{args:?}: {out:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                said.contains(&format!("schema v{version}, not v")),
+                "{said}"
+            );
+            assert!(
+                all() == before,
+                "{args:?} changed something: {mode} {version}"
+            );
+        }
+        assert!(!dir.path().join("x.db").exists());
+    }
+}
+
 /// Found out before there is a database: one that exists already keeps the next
 /// start from showing the setup wizard.
 #[test]

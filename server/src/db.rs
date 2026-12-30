@@ -255,7 +255,24 @@ pub struct Db {
 impl Db {
     /// Opens (creating if needed) and migrates the SQLite database at `path`.
     pub fn open(path: &Path) -> Result<Db> {
-        let writer = open_file(path)?;
+        Db::with_writer(open_file(path)?, path)
+    }
+
+    /// Opens the SQLite database at `path` beside a server that may be using
+    /// it: one of another version stays as it is and is refused.
+    pub fn open_beside(path: &Path) -> Result<Db> {
+        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+        let mut c = rusqlite::Connection::open_with_flags(path, flags)?;
+        configure(&mut c, false)?;
+        let mut c = Connection(Backend::Lite(c));
+        must_be_current(&c)?;
+        if let Backend::Lite(c) = &mut c.0 {
+            configure(c, true)?;
+        }
+        Db::with_writer(c, path)
+    }
+
+    fn with_writer(writer: Connection, path: &Path) -> Result<Db> {
         let readers = (0..READERS).map(|_| {
             let mut r = rusqlite::Connection::open_with_flags(
                 path,
@@ -284,12 +301,7 @@ impl Db {
         if sole {
             migrate(&mut writer)?;
         } else {
-            let (is, wanted) = (schema_version(&writer)?, latest_version());
-            if is != wanted {
-                return Err(Error::internal(format!(
-                    "the database has schema v{is}, not v{wanted}; start the server of this version with it first"
-                )));
-            }
+            must_be_current(&writer)?;
         }
         let readers = (0..READERS)
             .map(|_| pg::Session::new(target.clone(), pg::Role::Reader))
@@ -479,6 +491,17 @@ pub fn must_be_known(version: i64) -> Result<()> {
     if version > latest {
         return Err(Error::conflict(format!(
             "the database (schema v{version}) was written by a newer version; this program supports up to v{latest}. Update it, or restore a backup"
+        )));
+    }
+    Ok(())
+}
+
+/// For those that do not migrate a database.
+fn must_be_current(c: &Connection) -> Result<()> {
+    let (is, wanted) = (schema_version(c)?, latest_version());
+    if is != wanted {
+        return Err(Error::internal(format!(
+            "the database has schema v{is}, not v{wanted}; start the server of this version with it first"
         )));
     }
     Ok(())
